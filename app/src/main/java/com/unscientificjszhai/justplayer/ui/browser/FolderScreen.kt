@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -78,12 +80,14 @@ sealed interface FolderIntent : UiIntent {
  * 按窗口宽度排列可浏览项目，并将返回和打开操作交给导航层。
  *
  * @param state 当前目录的标题和项目。
+ * @param gridState 网格滚动状态，也供调用方判断哪些远程缩略图进入视口。
  * @param leadingContent 绘制在各卡片名称之前的缩略图或目录图标。
  * @param onIntent 接收用户返回或打开项目的操作。
  */
 @Composable
 fun FolderScreen(
     state: FolderState,
+    gridState: LazyGridState = rememberLazyGridState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     onIntent: (FolderIntent) -> Unit,
 ) {
@@ -92,6 +96,7 @@ fun FolderScreen(
             Text(stringResource(if (state.loading) R.string.scanning_local else R.string.no_videos), Modifier.padding(16.dp))
         } else {
             LazyVerticalGrid(
+                state = gridState,
                 columns = if (isWideWindow()) GridCells.Adaptive(240.dp) else GridCells.Fixed(1),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),

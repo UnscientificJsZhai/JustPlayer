@@ -1,0 +1,126 @@
+package com.unscientificjszhai.justplayer.data.lan
+
+import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import org.apache.commons.net.ftp.FTP
+import org.apache.commons.net.ftp.FTPClient
+import org.apache.commons.net.ftp.FTPReply
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.time.Duration
+import javax.inject.Inject
+
+/** 使用 FTP 列举目录并在服务端支持 REST 时按偏移读取视频。 */
+class FtpProtocolClient
+    @Inject
+    constructor() : LanProtocolClient {
+        private fun connect(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+        ): FTPClient {
+            val ftp =
+                FTPClient().apply {
+                    connectTimeout = 4_000
+                    defaultTimeout = 8_000
+                    dataTimeout = Duration.ofSeconds(10)
+                    controlEncoding = "UTF-8"
+                }
+            try {
+                ftp.connect(server.host, server.port)
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw IOException("FTP 服务不可用")
+                if (!server.anonymousAccess && credentials == null) throw AuthenticationRequired()
+                val user = credentials?.username ?: "anonymous"
+                val password = credentials?.password ?: "anonymous@"
+                if (!ftp.login(user, password)) throw AuthenticationRequired()
+                ftp.enterLocalPassiveMode()
+                ftp.sendCommand("OPTS", "UTF8 ON")
+                if (!ftp.setFileType(FTP.BINARY_FILE_TYPE)) throw IOException("FTP 不支持二进制传输")
+                return ftp
+            } catch (e: Exception) {
+                if (ftp.isConnected) ftp.disconnect()
+                throw e
+            }
+        }
+
+        private fun path(
+            server: LanServerConfig,
+            relative: String,
+        ) = (cleanPath(server.shareOrBasePath) + cleanPath(relative)).joinToString("/", prefix = "/")
+
+        /**
+         * 登录 FTP 服务器并列出配置根目录下的直接子项。
+         *
+         * @param server 连接参数和共享根路径。
+         * @param credentials 可选的 FTP 登录凭据。
+         * @param relativePath 相对配置根路径的目录。
+         * @return 可用于继续浏览和打开文件的目录项。
+         */
+        override fun list(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+            relativePath: String,
+        ): List<LanRemoteNode> {
+            val ftp = connect(server, credentials)
+            try {
+                val target = path(server, relativePath)
+                val entries = if (ftp.hasFeature("MLST")) ftp.mlistDir(target) else ftp.listFiles(target)
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw IOException("无法列出 FTP 目录")
+                return entries.mapNotNull { entry ->
+                    val child = childPath(relativePath, entry.name) ?: return@mapNotNull null
+                    LanRemoteNode(child, entry.name, entry.isDirectory, entry.size, entry.timestamp?.timeInMillis ?: 0)
+                }
+            } finally {
+                ftp.disconnect()
+            }
+        }
+
+        /**
+         * 探测 FTP 重启偏移能力，为文件提供独立的下载流。
+         *
+         * @param server FTP 服务器配置。
+         * @param credentials 可选的 FTP 登录凭据。
+         * @param file 要打开的远端文件。
+         * @return 带长度和精确定位能力说明的远程媒体流。
+         */
+        override fun open(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+            file: LanRemoteNode,
+        ): RandomAccessRemoteStream {
+            val target = path(server, file.relativePath)
+            val ftp = connect(server, credentials)
+            val canSeek =
+                try {
+                    ftp.hasFeature("REST", "STREAM") || ftp.sendCommand("REST", "0") == 350
+                } finally {
+                    ftp.disconnect()
+                }
+            return object : RandomAccessRemoteStream {
+                override val totalLengthBytes = file.sizeBytes
+                override val isExactSeekSupported = canSeek
+
+                override fun openAt(byteOffset: Long): InputStream {
+                    require(byteOffset >= 0 && (byteOffset == 0L || canSeek))
+                    val session = connect(server, credentials)
+                    try {
+                        session.restartOffset = byteOffset
+                        val input = session.retrieveFileStream(target) ?: throw IOException("FTP 无法读取文件")
+                        return object : FilterInputStream(input) {
+                            override fun close() {
+                                try {
+                                    super.close()
+                                } finally {
+                                    session.disconnect()
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        session.disconnect()
+                        throw e
+                    }
+                }
+            }
+        }
+    }

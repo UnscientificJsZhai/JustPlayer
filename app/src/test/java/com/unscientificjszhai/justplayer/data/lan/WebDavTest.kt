@@ -1,0 +1,76 @@
+package com.unscientificjszhai.justplayer.data.lan
+
+import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import javax.net.ssl.SSLHandshakeException
+
+/** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析和 TLS 信任校验。 */
+class WebDavTest {
+    private val xml = """<D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        <D:response><D:href>/dav/%E5%BD%B1%E7%89%87.mkv</D:href><D:propstat><D:prop><D:getcontentlength>128</D:getcontentlength></D:prop></D:propstat></D:response>
+        <D:response><D:href>/dav/deep/sub/other</D:href></D:response></D:multistatus>"""
+
+    private fun config(
+        server: MockWebServer,
+        tls: Boolean = false,
+    ) = LanServerConfig(
+        displayName = "NAS",
+        protocol = if (tls) LanProtocol.WEBDAV_HTTPS else LanProtocol.WEBDAV_HTTP,
+        host = server.hostName,
+        port = server.port,
+        shareOrBasePath = "dav",
+    )
+
+    /** 模拟 Digest 挑战和带编码路径的多状态响应，检查深度为 1 的 PROPFIND、重试认证头，以及仅包含直接子文件的解码结果。 */
+    @Test fun digestChallengeAndEncodedHrefYieldOnlyImmediateChildren() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(
+                        401,
+                    ).addHeader("WWW-Authenticate", """Digest realm="media", nonce="one", algorithm=SHA-256, qop="auth"""".trimIndent()),
+            )
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            server.start()
+            val files = WebDavProtocolClient().list(config(server), LanCredentials("reader", "secret"), "")
+            assertEquals(listOf(LanRemoteNode("影片.mkv", "影片.mkv", false, 128, 0)), files)
+            val challenge = server.takeRequest()
+            assertEquals("PROPFIND", challenge.method)
+            assertEquals("1", challenge.getHeader("Depth"))
+            assertTrue(server.takeRequest().getHeader("Authorization")!!.startsWith("Digest username=\"reader\""))
+        }
+    }
+
+    /** 向同一 HTTPS 服务分别使用默认信任配置和显式测试证书发起枚举，确认前者握手失败、后者能读到目标文件。 */
+    @Test fun untrustedCertificateFailsAndExplicitTestRootAcceptsSameServer() {
+        val cert =
+            HeldCertificate
+                .Builder()
+                .commonName("localhost")
+                .addSubjectAlternativeName("localhost")
+                .build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
+        MockWebServer().use { server ->
+            server.useHttps(serverCertificates.sslSocketFactory(), false)
+            server.start()
+            val endpoint = config(server, true)
+            val failure = runCatching { WebDavProtocolClient().list(endpoint, null, "") }.exceptionOrNull()
+            assertTrue(failure is SSLHandshakeException)
+            val root = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+            val client = OkHttpClient.Builder().sslSocketFactory(root.sslSocketFactory(), root.trustManager).build()
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            assertEquals("影片.mkv", WebDavProtocolClient(client).list(endpoint, null, "").single().name)
+        }
+    }
+}

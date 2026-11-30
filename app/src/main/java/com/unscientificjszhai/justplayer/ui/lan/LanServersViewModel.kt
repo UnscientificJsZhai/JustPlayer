@@ -1,0 +1,311 @@
+package com.unscientificjszhai.justplayer.ui.lan
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.viewModelScope
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.data.lan.AuthStatus
+import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
+import com.unscientificjszhai.justplayer.data.lan.MonitoredServer
+import com.unscientificjszhai.justplayer.data.lan.ProbeResult
+import com.unscientificjszhai.justplayer.data.lan.ServerStatusMonitor
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
+import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
+import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
+import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
+import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
+import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
+import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
+import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import java.io.IOException
+import javax.inject.Inject
+import javax.net.ssl.SSLException
+
+/**
+ * 描述已配置服务器的探活结果及当前进行中的管理操作。
+ *
+ * @property permission 当前局域网访问权限。
+ * @property servers 已配置服务器及各自的连通性检测结果。
+ * @property editing 正在新增或编辑的服务器配置，未编辑时为空。
+ * @property login 当前需要输入登录凭据的配置。
+ * @property remove 等待用户确认移除的配置。
+ * @property busy 正在提交配置或登录操作时为真。
+ * @property error 最近操作失败时显示的字符串资源，成功时为空。
+ */
+@Immutable
+data class ServersState(
+    val permission: LanPermissionState,
+    val servers: List<MonitoredServer> = emptyList(),
+    val editing: LanServerConfig? = null,
+    val login: LanServerConfig? = null,
+    val remove: LanServerConfig? = null,
+    val busy: Boolean = false,
+    val error: Int? = null,
+) : UiState
+
+/** 表示服务器管理、访问授权和共享浏览操作。 */
+sealed interface ServersIntent : UiIntent {
+    /** 检查局域网权限并重新探测已保存服务器。 */
+    data object Refresh : ServersIntent
+
+    /** 请求 Android 局域网访问权限。 */
+    data object Authorize : ServersIntent
+
+    /** 前往系统应用详情页调整权限。 */
+    data object OpenSettings : ServersIntent
+
+    /** 进入服务器管理列表。 */
+    data object Manage : ServersIntent
+
+    /** 创建一份供新增服务器填写的配置草稿。 */
+    data object Add : ServersIntent
+
+    /** 关闭当前可取消的编辑、登录或移除对话框。 */
+    data object Dismiss : ServersIntent
+
+    /**
+     * 根据探活结果打开共享，或要求补充登录凭据。
+     *
+     * @property server 用户希望访问的已配置服务器及其状态。
+     */
+    data class Browse(
+        val server: MonitoredServer,
+    ) : ServersIntent
+
+    /**
+     * 为指定服务器显示登录表单。
+     *
+     * @property config 需要验证访问凭据的配置。
+     */
+    data class Authenticate(
+        val config: LanServerConfig,
+    ) : ServersIntent
+
+    /**
+     * 打开已保存配置的编辑表单。
+     *
+     * @property config 用户选中的服务器配置。
+     */
+    data class Edit(
+        val config: LanServerConfig,
+    ) : ServersIntent
+
+    /**
+     * 提交服务器表单，并按调用场景决定是否在验证成功后打开共享。
+     *
+     * @param config 待保存或验证的服务器配置。
+     * @param password 本次输入的密码，未输入时为空。
+     * @param openAfter 验证通过后是否导航到该共享。
+     */
+    class Save(
+        val config: LanServerConfig,
+        val password: String?,
+        val openAfter: Boolean = false,
+    ) : ServersIntent
+
+    /**
+     * 清除指定服务器已保存的密码。
+     *
+     * @property id 服务器配置标识。
+     */
+    data class Forget(
+        val id: String,
+    ) : ServersIntent
+
+    /**
+     * 关闭服务器的密码保存选项并清理已有凭据。
+     *
+     * @property config 待更新密码保存策略的配置。
+     */
+    data class DisableSaving(
+        val config: LanServerConfig,
+    ) : ServersIntent
+
+    /**
+     * 要求用户确认删除服务器及其凭据。
+     *
+     * @property config 待移除的服务器。
+     */
+    data class Remove(
+        val config: LanServerConfig,
+    ) : ServersIntent
+
+    /** 执行已确认的服务器删除操作。 */
+    data object ConfirmRemove : ServersIntent
+}
+
+/** 由页面执行的局域网授权、系统设置及导航操作。 */
+sealed interface ServersEffect : UiEffect {
+    /** 显示局域网访问权限申请。 */
+    data object Permission : ServersEffect
+
+    /** 打开本应用的系统详情页以调整局域网访问权限。 */
+    data object SystemSettings : ServersEffect
+
+    /**
+     * 打开已解析的共享目录或管理页面。
+     *
+     * @property destination 下一页面的路由。
+     */
+    data class Navigate(
+        val destination: AppDestination,
+    ) : ServersEffect
+}
+
+/**
+ * 协调权限检查、服务器探活、配置编辑及身份验证。
+ *
+ * @param monitor 提供已保存服务器的可用状态并执行重新探测。
+ * @param repository 管理连接配置和凭据。
+ * @param permissions 检查并记录局域网权限请求。
+ */
+@HiltViewModel
+class LanServersViewModel
+    @Inject
+    constructor(
+        private val monitor: ServerStatusMonitor,
+        private val repository: LanServerRepository,
+        private val permissions: LanPermissionManager,
+    ) : MviViewModel<ServersState, ServersIntent, ServersEffect>(ServersState(permissions.currentState())) {
+        init {
+            viewModelScope.launch { monitor.servers.collect { servers -> updateState { it.copy(servers = servers) } } }
+        }
+
+        /**
+         * 按管理或浏览请求修改服务器状态、提交仓库操作或发出导航事件。
+         *
+         * @param intent 来自首页或服务器管理页的操作。
+         */
+        override fun dispatch(intent: ServersIntent) {
+            when (intent) {
+                ServersIntent.Refresh -> {
+                    updateState { it.copy(permission = permissions.currentState()) }
+                    monitor.refresh()
+                }
+
+                ServersIntent.Authorize -> {
+                    permissions.markRequested()
+                    sendEffect(ServersEffect.Permission)
+                }
+
+                ServersIntent.OpenSettings -> {
+                    sendEffect(ServersEffect.SystemSettings)
+                }
+
+                ServersIntent.Manage -> {
+                    sendEffect(ServersEffect.Navigate(LanServersManageRoute))
+                }
+
+                ServersIntent.Add -> {
+                    updateState {
+                        it.copy(
+                            editing =
+                                LanServerConfig(
+                                    displayName = "",
+                                    protocol = LanProtocol.SMB,
+                                    host = "",
+                                    shareOrBasePath = "",
+                                    savePasswordEnabled = true,
+                                ),
+                            error = null,
+                        )
+                    }
+                }
+
+                ServersIntent.Dismiss -> {
+                    if (!uiState.value.busy) updateState { it.copy(editing = null, login = null, remove = null, error = null) }
+                }
+
+                is ServersIntent.Authenticate -> {
+                    updateState { it.copy(login = intent.config, error = null) }
+                }
+
+                is ServersIntent.Edit -> {
+                    updateState { it.copy(editing = intent.config, error = null) }
+                }
+
+                is ServersIntent.Browse -> {
+                    val server = intent.server
+                    if (uiState.value.permission != LanPermissionState.GRANTED) {
+                        dispatch(ServersIntent.Authorize)
+                    } else if ((server.status as? ProbeResult.Online)?.authStatus == AuthStatus.AUTHENTICATED) {
+                        browse(server.config)
+                    } else if (server.status is ProbeResult.Online) {
+                        updateState { it.copy(login = server.config, error = null) }
+                    }
+                }
+
+                is ServersIntent.Save -> {
+                    mutate {
+                        repository.save(intent.config, intent.password)
+                        updateState { it.copy(editing = null, login = null) }
+                        if (intent.openAfter) browse(intent.config)
+                    }
+                }
+
+                is ServersIntent.DisableSaving -> {
+                    mutate { repository.save(intent.config.copy(savePasswordEnabled = false)) }
+                }
+
+                is ServersIntent.Forget -> {
+                    mutate { repository.clearPassword(intent.id) }
+                }
+
+                is ServersIntent.Remove -> {
+                    updateState { it.copy(remove = intent.config, error = null) }
+                }
+
+                ServersIntent.ConfirmRemove -> {
+                    uiState.value.remove?.let { config ->
+                        mutate {
+                            repository.remove(config.serverId)
+                            updateState { it.copy(editing = null, remove = null) }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun browse(config: LanServerConfig) {
+            sendEffect(ServersEffect.Navigate(LanFolderRoute(config.serverId, "", config.displayName)))
+        }
+
+        private fun mutate(action: suspend () -> Unit) {
+            if (uiState.value.busy) return
+            updateState { it.copy(busy = true, error = null) }
+            viewModelScope.launch {
+                try {
+                    action()
+                    monitor.refresh()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    updateState { it.copy(error = connectionError(failure)) }
+                } finally {
+                    updateState { it.copy(busy = false) }
+                }
+            }
+        }
+    }
+
+/**
+ * 将连接和认证异常转换为可展示的错误提示。
+ *
+ * @param error 访问共享时遇到的异常。
+ * @return 区分凭据、证书、权限、配置或连接失败的字符串资源。
+ */
+internal fun connectionError(error: Exception): Int =
+    when (error) {
+        is AuthenticationRequired -> R.string.lan_login_failed
+        is SSLException -> R.string.lan_tls_error
+        is SecurityException -> R.string.lan_permission_needed
+        is IllegalArgumentException -> R.string.lan_invalid_config
+        is IOException -> R.string.lan_connection_failed
+        else -> R.string.lan_operation_failed
+    }

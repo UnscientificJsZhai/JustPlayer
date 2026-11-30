@@ -7,11 +7,11 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -36,13 +36,19 @@ class NavigationAndThemeTest {
     @get:Rule
     val compose = createAndroidComposeRule<MainActivity>()
 
+    private fun awaitDarkSelection() {
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodes(hasText("深色") and isSelected()).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
     /** 在设置中选择深色主题并重建 Activity，检查主题得以保留，并按系统版本验证动态颜色开关的可用性和状态。 */
     @Test
     fun appearanceSelection_survivesActivityRecreation() {
         compose.onNodeWithContentDescription("设置").performClick()
         compose.onNode(hasClickAction() and hasText("外观与媒体来源")).performClick()
         compose.onNodeWithText("深色").performClick()
-        compose.onNodeWithText("深色").assertIsSelected()
+        awaitDarkSelection()
         val dynamic = compose.onNodeWithText("使用设备动态颜色")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             dynamic.assertIsEnabled()
@@ -50,15 +56,19 @@ class NavigationAndThemeTest {
                 dynamic.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ToggleableState] ==
                     androidx.compose.ui.state.ToggleableState.On
             dynamic.performClick()
+            compose.waitUntil(timeoutMillis = 5_000) {
+                val toggled = dynamic.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ToggleableState]
+                (toggled == androidx.compose.ui.state.ToggleableState.On) != wasOn
+            }
             compose.activityRule.scenario.recreate()
-            compose.onNodeWithText("深色").assertIsSelected()
+            awaitDarkSelection()
             if (wasOn) dynamic.assertIsOff() else dynamic.assertIsOn()
             dynamic.performClick()
         } else {
             dynamic.assertIsNotEnabled().assertIsOff()
             compose.onNodeWithText("Android 12 及以上可用，当前使用应用配色。").assertExists()
             compose.activityRule.scenario.recreate()
-            compose.onNodeWithText("深色").assertIsSelected()
+            awaitDarkSelection()
         }
         compose.onNodeWithText("跟随系统").performClick()
     }

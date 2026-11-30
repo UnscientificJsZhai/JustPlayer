@@ -1,0 +1,184 @@
+package com.unscientificjszhai.justplayer.data.lan
+
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.security.CredentialStore
+import com.unscientificjszhai.justplayer.core.security.credentialBinding
+import com.unscientificjszhai.justplayer.data.local.db.LanServerDao
+import com.unscientificjszhai.justplayer.data.local.db.LanServerEntity
+import com.unscientificjszhai.justplayer.data.local.db.toEntity
+import com.unscientificjszhai.justplayer.di.IoDispatcher
+import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * 协调服务器配置、协议验证、会话密码与加密密码的生命周期。
+ *
+ * @param dao 保存非敏感服务器配置的 DAO。
+ * @param vault 保存已验证密码的加密存储。
+ * @param clients 按协议选择客户端的注册表。
+ * @param permissions 执行连接前检查的权限管理器。
+ * @param io 执行协议与持久化操作的调度器。
+ */
+@Singleton
+class SavedLanServers
+    @Inject
+    constructor(
+        private val dao: LanServerDao,
+        private val vault: CredentialStore,
+        private val clients: LanClientRegistry,
+        private val permissions: LanPermissionManager,
+        @param:IoDispatcher private val io: CoroutineDispatcher,
+    ) : LanServerRepository {
+        private val lock = Mutex()
+        private val session = mutableMapOf<String, String>()
+        private val changes = MutableStateFlow(0L)
+
+        override val servers: Flow<List<LanServerConfig>> =
+            combine(dao.observeAllServers(), changes) { rows, _ -> rows.map(LanServerEntity::config) }
+
+        /**
+         * 验证并保存共享配置，根据账号变更及保存偏好处理旧密码。
+         *
+         * @param config 待保存的服务器配置。
+         * @param password 用户新输入的密码，未输入时为空。
+         */
+        override suspend fun save(
+            config: LanServerConfig,
+            password: String?,
+        ) {
+            validate(config)
+            withContext(io) {
+                lock.withLock {
+                    persist(config, dao.get(config.serverId), password)
+                }
+            }
+        }
+
+        /**
+         * 用新密码验证已添加的服务器，并按用户偏好更新密码存储。
+         *
+         * @param serverId 需要重新登录的服务器标识。
+         * @param password 本次输入的登录密码。
+         * @param savePassword 是否将验证成功的密码加密保存。
+         */
+        override suspend fun login(
+            serverId: String,
+            password: String,
+            savePassword: Boolean,
+        ) {
+            withContext(io) {
+                lock.withLock {
+                    val old = requireNotNull(dao.get(serverId)) { "服务器已移除" }
+                    persist(old.config().copy(anonymousAccess = false, savePasswordEnabled = savePassword), old, password)
+                }
+            }
+        }
+
+        private fun validate(config: LanServerConfig) {
+            require(runCatching { UUID.fromString(config.serverId).toString() }.getOrNull() == config.serverId) { "无效的服务器标识" }
+            require(config.displayName.isNotBlank()) { "请输入服务器名称" }
+            require(config.port in 1..65535) { "端口须在 1 至 65535 之间" }
+            require(
+                config.host.isNotBlank() && config.host.none { it.isWhitespace() || it.isISOControl() || it in "/@?#\\" },
+            ) { "请输入主机名或 IP 地址" }
+            require(config.username.none(Char::isISOControl)) { "用户名包含无效字符" }
+            val segments = cleanPath(config.shareOrBasePath)
+            require(config.protocol != LanProtocol.SMB || segments.isNotEmpty()) { "请输入 SMB 共享名" }
+            require(config.anonymousAccess || config.username.isNotBlank()) { "请输入用户名" }
+        }
+
+        private suspend fun persist(
+            config: LanServerConfig,
+            old: LanServerEntity?,
+            password: String?,
+        ) {
+            val id = config.serverId
+            val sameAccount = old?.config()?.credentialBinding() == config.credentialBinding()
+            val priorSession =
+                if (sameAccount && !config.anonymousAccess) {
+                    session[id] ?: old?.takeIf { it.savePasswordEnabled }?.config()?.let(vault::get)
+                } else {
+                    null
+                }
+            val secret = password?.takeUnless { config.anonymousAccess }
+            if (secret != null) {
+                permissions.requireAccess()
+                clients[config.protocol].verify(config, LanCredentials(config.username, secret))
+            }
+            withContext(NonCancellable) {
+                val verified = secret ?: priorSession
+                // 在端点变更或停用保存时先擦除旧密文；任何中断均不能使旧密码流向新端点。
+                if (!sameAccount || !config.savePasswordEnabled || config.anonymousAccess) vault.delete(id)
+                if (!sameAccount || config.anonymousAccess) session.remove(id)
+                dao.upsert(config.toEntity(old?.createdAtEpochMs ?: System.currentTimeMillis()))
+                if (verified != null && !config.anonymousAccess) {
+                    if (config.savePasswordEnabled) vault.put(config, verified)
+                    session[id] = verified
+                }
+                changes.update { it + 1 }
+            }
+        }
+
+        /**
+         * 删除该服务器的会话密码和凭据库密文，并通知观察者凭据已变更。
+         *
+         * @param serverId 需要清除密码的服务器标识。
+         */
+        override suspend fun clearPassword(serverId: String) {
+            withContext(io + NonCancellable) {
+                lock.withLock {
+                    session.remove(serverId)
+                    vault.delete(serverId)
+                    changes.update { it + 1 }
+                }
+            }
+        }
+
+        /**
+         * 删除服务器配置并清理对应的会话与持久密码。
+         *
+         * @param serverId 需要移除的服务器标识。
+         */
+        override suspend fun remove(serverId: String) {
+            withContext(io + NonCancellable) {
+                lock.withLock {
+                    session.remove(serverId)
+                    vault.delete(serverId)
+                    dao.delete(serverId)
+                }
+            }
+        }
+
+        /**
+         * 取出当前连接配置及仍适用于该配置的凭据。
+         *
+         * @param id 已添加的服务器标识。
+         * @return 服务器配置与可用登录凭据，缺少密码或匿名时凭据可为空。
+         */
+        internal suspend fun access(id: String): Pair<LanServerConfig, LanCredentials?> =
+            withContext(io) {
+                lock.withLock {
+                    val config = requireNotNull(dao.get(id)) { "服务器已移除" }.config()
+                    val password =
+                        when {
+                            config.anonymousAccess -> null
+                            else -> session[id] ?: if (config.savePasswordEnabled) vault.get(config) else null
+                        }
+                    config to password?.let { LanCredentials(config.username, it) }
+                }
+            }
+    }

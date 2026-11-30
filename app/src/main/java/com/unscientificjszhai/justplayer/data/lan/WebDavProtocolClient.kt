@@ -1,0 +1,345 @@
+package com.unscientificjszhai.justplayer.data.lan
+
+import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.xml.sax.Attributes
+import org.xml.sax.helpers.DefaultHandler
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.xml.parsers.SAXParserFactory
+
+/**
+ * 使用 HTTP 或 HTTPS 的 WebDAV 请求列目录、验证共享并读取文件。
+ *
+ * @param http 执行 WebDAV 请求的 HTTP 客户端。
+ */
+class WebDavProtocolClient(
+    private val http: OkHttpClient,
+) : LanProtocolClient {
+    @Inject
+    constructor() : this(
+        OkHttpClient
+            .Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build(),
+    )
+
+    private fun url(
+        server: LanServerConfig,
+        relative: String,
+    ): HttpUrl {
+        val builder =
+            HttpUrl
+                .Builder()
+                .scheme(if (server.protocol == LanProtocol.WEBDAV_HTTPS) "https" else "http")
+                .host(server.host)
+                .port(server.port)
+        (cleanPath(server.shareOrBasePath) + cleanPath(relative)).forEach(builder::addPathSegment)
+        return builder.build()
+    }
+
+    private fun execute(
+        request: Request,
+        credentials: LanCredentials?,
+        verifyIdentity: Boolean = false,
+    ): Response {
+        val challenge = http.newCall(request).execute()
+        if (challenge.code == 403) {
+            challenge.close()
+            throw AuthenticationRequired()
+        }
+        if (challenge.code != 401) {
+            if (verifyIdentity && challenge.isSuccessful) {
+                challenge.close()
+                throw IOException("此目录支持匿名访问，服务器未验证输入的密码")
+            }
+            return challenge
+        }
+        val authorization =
+            challenge.use {
+                if (credentials == null) throw AuthenticationRequired()
+                val options = it.challenges()
+                val digest = options.firstOrNull { option -> option.scheme.equals("Digest", ignoreCase = true) }
+                if (digest != null) {
+                    digestAuthorization(request, credentials, digest.authParams)
+                } else if (options.any { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
+                    Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+                } else {
+                    throw AuthenticationRequired()
+                }
+            }
+        val result = http.newCall(request.newBuilder().header("Authorization", authorization).build()).execute()
+        if (result.code == 401 || result.code == 403) {
+            result.close()
+            throw AuthenticationRequired()
+        }
+        return result
+    }
+
+    /**
+     * 通过 PROPFIND 读取指定目录的直接子项。
+     *
+     * @param server WebDAV 服务器及根路径配置。
+     * @param credentials 可选的 WebDAV 登录凭据。
+     * @param relativePath 相对配置根目录的路径。
+     * @return 解析后的 WebDAV 文件与目录。
+     */
+    override fun list(
+        server: LanServerConfig,
+        credentials: LanCredentials?,
+        relativePath: String,
+    ): List<LanRemoteNode> = readDirectory(server, credentials, relativePath, false)
+
+    /**
+     * 验证配置的 WebDAV 根是否可访问并检查认证响应。
+     *
+     * @param server 待验证的 WebDAV 配置。
+     * @param credentials 验证时使用的登录凭据，可为空。
+     */
+    override fun verify(
+        server: LanServerConfig,
+        credentials: LanCredentials?,
+    ) {
+        readDirectory(server, credentials, "", credentials != null)
+    }
+
+    private fun readDirectory(
+        server: LanServerConfig,
+        credentials: LanCredentials?,
+        relativePath: String,
+        verifyIdentity: Boolean,
+    ): List<LanRemoteNode> {
+        val directory = url(server, relativePath).newBuilder().addPathSegment("").build()
+        val body = """<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"""
+        val request =
+            Request
+                .Builder()
+                .url(
+                    directory,
+                ).header("Depth", "1")
+                .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
+                .build()
+        return execute(request, credentials, verifyIdentity).use { response ->
+            if (response.code != 207) throw IOException("服务器未返回 WebDAV 目录")
+            parseDav(directory, relativePath, response.body?.byteStream() ?: throw IOException("目录响应为空"))
+        }
+    }
+
+    /**
+     * 探测并使用 HTTP Range 为 WebDAV 文件提供按偏移读取的入口。
+     *
+     * @param server WebDAV 服务器及根路径配置。
+     * @param credentials 可选的 WebDAV 登录凭据。
+     * @param file 目标远程文件节点。
+     * @return 带服务器定位能力及文件长度的远程流。
+     */
+    override fun open(
+        server: LanServerConfig,
+        credentials: LanCredentials?,
+        file: LanRemoteNode,
+    ): RandomAccessRemoteStream {
+        val target = url(server, file.relativePath)
+        val request =
+            Request
+                .Builder()
+                .url(target)
+                .header("Accept-Encoding", "identity")
+                .build()
+        val seekable =
+            execute(request.newBuilder().header("Range", "bytes=0-0").build(), credentials).use {
+                if (!it.isSuccessful) throw IOException("无法打开 WebDAV 文件")
+                it.code == 206 && it.header("Content-Range").orEmpty().startsWith("bytes 0-0/")
+            }
+        return object : RandomAccessRemoteStream {
+            override val totalLengthBytes = file.sizeBytes
+            override val isExactSeekSupported = seekable
+
+            override fun openAt(byteOffset: Long): InputStream {
+                require(byteOffset >= 0 && (byteOffset == 0L || seekable))
+                val get = if (seekable) request.newBuilder().header("Range", "bytes=$byteOffset-").build() else request
+                val response = execute(get, credentials)
+                if (!response.isSuccessful ||
+                    (
+                        byteOffset > 0 &&
+                            (response.code != 206 || !response.header("Content-Range").orEmpty().startsWith("bytes $byteOffset-"))
+                    )
+                ) {
+                    response.close()
+                    throw IOException("WebDAV 随机读取失败")
+                }
+                return response.body!!.byteStream()
+            }
+        }
+    }
+}
+
+private fun digestAuthorization(
+    request: Request,
+    credentials: LanCredentials,
+    params: Map<String?, String>,
+): String {
+    val realm = params["realm"] ?: throw AuthenticationRequired()
+    val nonce = params["nonce"] ?: throw AuthenticationRequired()
+    val algorithm = params["algorithm"] ?: "MD5"
+    val hashName = algorithm.uppercase().removeSuffix("-SESS")
+    if (hashName !in setOf("MD5", "SHA-256", "SHA-512-256")) throw IOException("服务器使用了不支持的 Digest 算法")
+    val cnonce = UUID.randomUUID().toString().replace("-", "")
+
+    fun hash(value: String) =
+        MessageDigest
+            .getInstance(if (hashName == "SHA-512-256") "SHA-512/256" else hashName)
+            .digest(value.toByteArray(if (params["charset"].equals("UTF-8", true)) Charsets.UTF_8 else Charsets.ISO_8859_1))
+            .joinToString("") {
+                "%02x".format(it)
+            }
+
+    fun quote(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    val uri = request.url.encodedPath + (request.url.encodedQuery?.let { "?$it" } ?: "")
+    val a1 = hash("${credentials.username}:$realm:${credentials.password}")
+    val ha1 = if (algorithm.endsWith("-sess", true)) hash("$a1:$nonce:$cnonce") else a1
+    val ha2 = hash("${request.method}:$uri")
+    val qop = params["qop"]
+    if (qop != null && qop.split(',').none { it.trim().equals("auth", true) }) throw IOException("不支持该 Digest 保护模式")
+    val answer = if (qop == null) hash("$ha1:$nonce:$ha2") else hash("$ha1:$nonce:00000001:$cnonce:auth:$ha2")
+    val fields =
+        mutableListOf(
+            "username=${quote(credentials.username)}",
+            "realm=${quote(realm)}",
+            "nonce=${quote(nonce)}",
+            "uri=${quote(uri)}",
+            "response=${quote(answer)}",
+            "algorithm=$algorithm",
+        )
+    if (qop != null) fields += listOf("qop=auth", "nc=00000001")
+    if (qop != null || algorithm.endsWith("-sess", true)) fields += "cnonce=${quote(cnonce)}"
+    params["opaque"]?.let { fields += "opaque=${quote(it)}" }
+    return fields.joinToString(", ", prefix = "Digest ")
+}
+
+/**
+ * 解析 WebDAV 多状态响应，只接受属于所请求目录的直接子项。
+ *
+ * @param base 请求目录的基准 URL。
+ * @param parent 该目录相对于配置根的路径。
+ * @param input 服务器返回的 WebDAV XML 响应。
+ * @return 校验并解析后的目录项。
+ */
+internal fun parseDav(
+    base: HttpUrl,
+    parent: String,
+    input: InputStream,
+): List<LanRemoteNode> {
+    val nodes = mutableListOf<LanRemoteNode>()
+    val parser =
+        SAXParserFactory
+            .newInstance()
+            .apply {
+                isNamespaceAware = true
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            }.newSAXParser()
+    val parentPath = base.pathSegments.filter(String::isNotEmpty)
+    parser.parse(
+        input,
+        object : DefaultHandler() {
+            var href = ""
+            var collection = false
+            var length = -1L
+            var modified = 0L
+            val value = StringBuilder()
+
+            override fun startElement(
+                uri: String,
+                local: String,
+                qualified: String,
+                attrs: Attributes,
+            ) {
+                value.clear()
+                if (uri != "DAV:") return
+                when (local) {
+                    "response" -> {
+                        href = ""
+                        collection = false
+                        length = -1
+                        modified = 0
+                    }
+
+                    "collection" -> {
+                        collection = true
+                    }
+                }
+            }
+
+            override fun characters(
+                chars: CharArray,
+                start: Int,
+                count: Int,
+            ) {
+                value.append(chars, start, count)
+            }
+
+            override fun endElement(
+                uri: String,
+                local: String,
+                qualified: String,
+            ) {
+                if (uri != "DAV:") return
+                val text = value.toString().trim()
+                when (local) {
+                    "href" -> {
+                        href = text
+                    }
+
+                    "getcontentlength" -> {
+                        length = text.toLongOrNull() ?: -1
+                    }
+
+                    "getlastmodified" -> {
+                        modified =
+                            runCatching {
+                                ZonedDateTime
+                                    .parse(
+                                        text,
+                                        DateTimeFormatter.RFC_1123_DATE_TIME,
+                                    ).toInstant()
+                                    .toEpochMilli()
+                            }.getOrDefault(0)
+                    }
+
+                    "response" -> {
+                        val resolved = base.resolve(href) ?: return
+                        val parts = resolved.pathSegments.filter(String::isNotEmpty)
+                        if (resolved.host != base.host || resolved.port != base.port || resolved.scheme != base.scheme ||
+                            parts.size != parentPath.size + 1 ||
+                            parts.dropLast(1) != parentPath
+                        ) {
+                            return
+                        }
+                        val name = parts.last()
+                        val path = childPath(parent, name) ?: return
+                        nodes += LanRemoteNode(path, name, collection, length, modified)
+                    }
+                }
+            }
+        },
+    )
+    return nodes
+}

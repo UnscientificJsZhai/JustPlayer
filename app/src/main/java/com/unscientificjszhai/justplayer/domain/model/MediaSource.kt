@@ -66,4 +66,23 @@ sealed interface MediaSource {
         val durationMs: Long?,
         val safParentDocumentId: String? = null,
     ) : MediaSource
+
+    /**
+     * 通过已保存服务器和共享内路径定位的远程视频。
+     *
+     * @property serverId 视频所在服务器的稳定标识。
+     * @property relativePath 视频相对共享根的路径。
+     * @property displayName 播放器显示的文件名。
+     * @property signature 用于识别内容替换的文件签名。
+     * @property mediaKey 由服务器和相对路径生成的稳定媒体键。
+     */
+    @Serializable
+    data class LanVideo(
+        val serverId: String,
+        val relativePath: String,
+        override val displayName: String,
+        override val signature: ContentSignature,
+    ) : MediaSource {
+        override val mediaKey: String get() = LanMediaKey(serverId, relativePath).encode()
+    }
 }

@@ -19,6 +19,9 @@ import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.home.HomeDestination
+import com.unscientificjszhai.justplayer.ui.lan.LanFolderDestination
+import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
+import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
 import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
@@ -42,13 +45,13 @@ fun AppNavHost(
     NavHost(navController = navController, startDestination = HomeRoute) {
         composable<HomeRoute> { HomeDestination(open) }
         composable<LocalFolderRoute> { LocalFolderDestination(open, back) }
-        folderDestination<LanFolderRoute>(navController) { folder -> FolderState(folder.title) }
+        composable<LanFolderRoute> { LanFolderDestination(open, back) }
         playerDestination(navController)
         composable<SettingsRoute> { entry ->
             SettingsScreen(settingsState, entry.toRoute<SettingsRoute>().initialCategory, onSettingsIntent, open, back)
         }
         composable<LocalDirectoriesManageRoute> { LocalDirectoriesDestination(back) }
-        composable<LanServersManageRoute> { EmptyPage(R.string.manage_lan, R.string.no_servers, back) }
+        composable<LanServersManageRoute> { LanServersHost(open) { state, dispatch -> LanServersManageScreen(state, dispatch, back) } }
         composable<OpenSourceLicensesRoute> { EmptyPage(R.string.licenses, R.string.no_licenses, back) }
     }
 }

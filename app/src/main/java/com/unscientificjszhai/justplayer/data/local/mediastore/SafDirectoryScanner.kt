@@ -9,6 +9,7 @@ import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.FileNotFoundException
@@ -74,7 +75,7 @@ internal class SafDirectoryScanner(
                             if (mime == Document.MIME_TYPE_DIR) {
                                 val path = listOf(folder.relativePath, name).filter(String::isNotEmpty).joinToString("/")
                                 queue.add(id to folder.copy(relativePath = path))
-                            } else if (mime.startsWith("video/") || name.substringAfterLast('.').lowercase() in videoExtensions) {
+                            } else if (mime.startsWith("video/") || isVideoFileName(name)) {
                                 val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
                                 val external = MediaDeduplicator.externalFolder(tree.authority, id)
                                 val identity =
@@ -109,7 +110,7 @@ internal class SafDirectoryScanner(
         return Result(files, roots)
     }
 
-    /** 集中声明枚举子文档所需的元数据列和用于识别视频的文件扩展名。 */
+    /** 集中声明枚举 SAF 子文档时查询的元数据列。 */
     companion object {
         private val projection =
             arrayOf(
@@ -118,27 +119,6 @@ internal class SafDirectoryScanner(
                 Document.COLUMN_MIME_TYPE,
                 Document.COLUMN_SIZE,
                 Document.COLUMN_LAST_MODIFIED,
-            )
-        private val videoExtensions =
-            setOf(
-                "mp4",
-                "m4v",
-                "mkv",
-                "webm",
-                "mov",
-                "avi",
-                "wmv",
-                "flv",
-                "mpeg",
-                "mpg",
-                "ts",
-                "m2ts",
-                "3gp",
-                "ogv",
-                "vob",
-                "m2v",
-                "asf",
-                "mxf",
             )
     }
 }

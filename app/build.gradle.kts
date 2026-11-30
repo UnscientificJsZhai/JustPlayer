@@ -12,6 +12,7 @@ ktlint {
 }
 
 android {
+    packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
     namespace = "com.unscientificjszhai.justplayer"
     compileSdk {
         version = release(37)
@@ -54,6 +55,12 @@ ksp {
 }
 
 dependencies {
+    implementation(libs.okhttp.asProvider())
+    implementation(libs.commons.net)
+    implementation(libs.smbj)
+    implementation(libs.slf4j.api)
+    testImplementation(libs.mockwebserver)
+    testImplementation(libs.okhttp.tls)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
