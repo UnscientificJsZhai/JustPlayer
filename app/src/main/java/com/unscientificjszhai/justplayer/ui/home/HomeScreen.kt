@@ -1,70 +1,157 @@
 package com.unscientificjszhai.justplayer.ui.home
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.isWideWindow
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalDirectoriesManageRoute
+import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.SettingsRoute
 
 /**
- * 展示本地与局域网两张来源卡片，提供设置以及两类来源的管理入口。
+ * 连接首页状态、系统媒体权限请求与导航，并在回到前台时重新检查访问范围。
  *
- * @param onOpen 打开用户选中的目的地。
+ * @param onOpen 打开设置、来源管理或媒体目录。
+ * @param model 观察本地媒体索引并处理权限变化的视图模型。
  */
 @Composable
-fun HomeScreen(onOpen: (AppDestination) -> Unit) {
-    AppPage(
-        stringResource(R.string.app_name),
-        actions = {
-            AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onOpen(SettingsRoute()) })
-        },
-    ) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(if (isWideWindow()) 2 else 1),
-            contentPadding = PaddingValues(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item {
-                SourceCard(R.string.local_media, R.string.no_folders, R.string.manage_local) { onOpen(LocalDirectoriesManageRoute) }
-            }
-            item {
-                SourceCard(R.string.lan_servers, R.string.no_servers, R.string.manage_lan) { onOpen(LanServersManageRoute) }
+fun HomeDestination(
+    onOpen: (AppDestination) -> Unit,
+    model: HomeViewModel = hiltViewModel(),
+) {
+    val state by model.uiState.collectAsStateWithLifecycle()
+    val navigate by rememberUpdatedState(onOpen)
+    val context = LocalContext.current
+    var requested by rememberSaveable { mutableStateOf(false) }
+    val launcher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            requested = true
+            model.dispatch(HomeIntent.Refresh)
+        }
+    LifecycleStartEffect(model) {
+        model.dispatch(HomeIntent.Refresh)
+        onStopOrDispose {}
+    }
+    LaunchedEffect(model, context) {
+        model.effect.collect { effect ->
+            when (effect) {
+                is HomeEffect.Navigate -> {
+                    navigate(effect.destination)
+                }
+
+                is HomeEffect.RequestPermission -> {
+                    launcher.launch(effect.permissions.toTypedArray())
+                }
+
+                HomeEffect.OpenSystemSettings -> {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+                    )
+                }
             }
         }
     }
+    HomeScreen(state, requested, model::dispatch)
 }
 
+/**
+ * 列出本地视频目录与媒体授权入口，并提供设置和局域网来源管理入口。
+ *
+ * @param state 本地目录列表、加载进度及媒体授权状态。
+ * @param requestedPermission 本页面是否已经收到过媒体权限申请结果，用于决定是否显示系统设置入口。
+ * @param onIntent 接收本地权限、目录选择或设置操作。
+ */
 @Composable
-private fun SourceCard(
-    title: Int,
-    summary: Int,
-    action: Int,
-    onClick: () -> Unit,
+fun HomeScreen(
+    state: HomeState,
+    requestedPermission: Boolean,
+    onIntent: (HomeIntent) -> Unit,
 ) {
-    ElevatedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(title), style = MaterialTheme.typography.titleLarge)
-            Text(stringResource(summary), style = MaterialTheme.typography.bodyMedium)
-            TextButton(onClick) { Text(stringResource(action)) }
+    AppPage(
+        stringResource(R.string.app_name),
+        actions = {
+            AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onIntent(HomeIntent.Open(SettingsRoute())) })
+        },
+    ) {
+        LazyVerticalGrid(
+            columns = if (isWideWindow()) GridCells.Adaptive(240.dp) else GridCells.Fixed(1),
+            contentPadding = PaddingValues(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.local_media), style = MaterialTheme.typography.titleLarge)
+                    if (state.permission != MediaPermissionState.FULL) {
+                        val partial = state.permission == MediaPermissionState.PARTIAL
+                        Text(stringResource(if (partial) R.string.partial_media else R.string.denied_media))
+                        OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
+                            Text(stringResource(if (partial) R.string.adjust_media else R.string.allow_media))
+                        }
+                        if (requestedPermission && !partial) {
+                            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) { Text(stringResource(R.string.system_app_settings)) }
+                        }
+                    }
+                    TextButton({ onIntent(HomeIntent.Open(LocalDirectoriesManageRoute)) }) { Text(stringResource(R.string.manage_local)) }
+                    if (state.loading || state.folders.isEmpty()) {
+                        Text(stringResource(if (state.loading) R.string.scanning_local else R.string.no_folders))
+                    }
+                }
+            }
+            items(state.folders, key = { listOf(it.id.bucketKey, it.id.relativePath) }) { folder ->
+                ElevatedCard(
+                    onClick = { onIntent(HomeIntent.Open(LocalFolderRoute(folder.id.bucketKey, folder.id.relativePath, folder.title))) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(folder.title, style = MaterialTheme.typography.titleMedium)
+                        Text(folder.subtitle, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.lan_servers), style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.no_servers))
+                    TextButton({ onIntent(HomeIntent.Open(LanServersManageRoute)) }) { Text(stringResource(R.string.manage_lan)) }
+                }
+            }
         }
     }
 }

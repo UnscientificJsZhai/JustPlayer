@@ -16,8 +16,10 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.FolderState
+import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
 import com.unscientificjszhai.justplayer.ui.components.AppPage
-import com.unscientificjszhai.justplayer.ui.home.HomeScreen
+import com.unscientificjszhai.justplayer.ui.home.HomeDestination
+import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
 import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsState
@@ -38,14 +40,14 @@ fun AppNavHost(
     val open: (AppDestination) -> Unit = { navController.navigate(it) }
     val back: () -> Unit = { navController.popBackStack() }
     NavHost(navController = navController, startDestination = HomeRoute) {
-        composable<HomeRoute> { HomeScreen(open) }
-        folderDestination<LocalFolderRoute>(navController) { folder -> FolderState(folder.title) }
+        composable<HomeRoute> { HomeDestination(open) }
+        composable<LocalFolderRoute> { LocalFolderDestination(open, back) }
         folderDestination<LanFolderRoute>(navController) { folder -> FolderState(folder.title) }
         playerDestination(navController)
         composable<SettingsRoute> { entry ->
             SettingsScreen(settingsState, entry.toRoute<SettingsRoute>().initialCategory, onSettingsIntent, open, back)
         }
-        composable<LocalDirectoriesManageRoute> { EmptyPage(R.string.manage_local, R.string.no_folders, back) }
+        composable<LocalDirectoriesManageRoute> { LocalDirectoriesDestination(back) }
         composable<LanServersManageRoute> { EmptyPage(R.string.manage_lan, R.string.no_servers, back) }
         composable<OpenSourceLicensesRoute> { EmptyPage(R.string.licenses, R.string.no_licenses, back) }
     }
@@ -65,6 +67,7 @@ inline fun <reified T : AppDestination> NavGraphBuilder.folderDestination(
         FolderScreen(state(entry.toRoute<T>())) { intent ->
             when (intent) {
                 FolderIntent.Back -> navController.popBackStack()
+                FolderIntent.Refresh -> Unit
                 is FolderIntent.Open -> navController.navigate(intent.destination)
             }
         }
@@ -72,7 +75,7 @@ inline fun <reified T : AppDestination> NavGraphBuilder.folderDestination(
 }
 
 /**
- * 注册播放路由的基础页面，允许用户从播放页返回来源。
+ * 注册从浏览列表进入的播放页面及返回操作。
  *
  * @param navController 管理播放器返回栈的控制器。
  */

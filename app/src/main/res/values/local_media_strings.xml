@@ -1,0 +1,14 @@
+<resources>
+    <string name="partial_media">仅显示已授权的部分视频</string>
+    <string name="denied_media">尚未获得系统视频库访问权限。仍可浏览手动授权的目录。</string>
+    <string name="allow_media">授权读取视频</string>
+    <string name="adjust_media">调整授权范围</string>
+    <string name="system_app_settings">打开系统应用设置</string>
+    <string name="scanning_local">正在读取本地视频…</string>
+    <string name="add_directory">添加本地目录</string>
+    <string name="no_grants">尚未添加已授权目录。</string>
+    <string name="directory_change_failed">目录授权更新失败，请重新选择可访问的目录。</string>
+    <string name="remove_directory">移除授权</string>
+    <string name="remove_directory_question">移除对“%1$s”的目录授权？设备上的文件将保留。</string>
+    <string name="cancel">取消</string>
+</resources>

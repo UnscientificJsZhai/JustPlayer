@@ -1,0 +1,85 @@
+package com.unscientificjszhai.justplayer.domain.model
+
+/**
+ * 由存储卷或授权文档树及相对路径确定的本地目录。
+ *
+ * @property bucketKey 区分存储卷或文档树的标识。
+ * @property relativePath 相对卷根或文档树根的目录路径。
+ * @property name 相对路径的最后一段。
+ * @property parent 上级目录标识，当前目录为根时为空。
+ */
+data class LocalFolderId(
+    val bucketKey: String,
+    val relativePath: String,
+) {
+    val name: String get() = relativePath.substringAfterLast('/')
+    val parent: LocalFolderId? get() = if (relativePath.isEmpty()) null else copy(relativePath = relativePath.substringBeforeLast('/', ""))
+}
+
+/**
+ * 本地目录列表中展示的单个目录入口。
+ *
+ * @property id 打开该目录的标识。
+ * @property title 显示给用户的目录名。
+ * @property subtitle 视频数量及必要的路径提示。
+ */
+data class LocalFolderSummary(
+    val id: LocalFolderId,
+    val title: String,
+    val subtitle: String,
+)
+
+/**
+ * 已持久授权的 SAF 目录。
+ *
+ * @property treeUri 用于访问文档树的 URI。
+ * @property displayName 授权目录的显示名称。
+ * @property displayPathHint 帮助区分同名目录的路径提示。
+ * @property addedAtEpochMs 添加授权的时间戳，单位为毫秒。
+ */
+data class AuthorizedDirectory(
+    val treeUri: String,
+    val displayName: String,
+    val displayPathHint: String,
+    val addedAtEpochMs: Long,
+)
+
+/**
+ * 本地目录中的直接子目录和视频。
+ *
+ * @property folders 可继续进入的子目录。
+ * @property videos 直接位于本目录的视频。
+ */
+data class LocalBrowserContents(
+    val folders: List<LocalFolderSummary> = emptyList(),
+    val videos: List<MediaSource.LocalVideo> = emptyList(),
+)
+
+/**
+ * 一次扫描生成的首页入口、目录内容和媒体标识索引。
+ *
+ * @property homeFolders 在首页显示的本地目录。
+ * @property byFolder 按目录标识索引的浏览内容。
+ * @property byMediaKey 按稳定标识索引的视频。
+ */
+data class LocalLibrary(
+    val homeFolders: List<LocalFolderSummary> = emptyList(),
+    private val byFolder: Map<LocalFolderId, LocalBrowserContents> = emptyMap(),
+    private val byMediaKey: Map<String, MediaSource.LocalVideo> = emptyMap(),
+) {
+    /**
+     * 读取指定目录在当前扫描快照中的内容。
+     *
+     * @param id 要浏览的目录标识。
+     * @return 该目录中的子目录和视频，无条目时返回空内容。
+     */
+    fun contents(id: LocalFolderId): LocalBrowserContents = byFolder[id] ?: LocalBrowserContents()
+
+    /**
+     * 在当前扫描快照中按稳定标识查找视频。
+     *
+     * @param mediaKey 目标视频的稳定标识。
+     * @return 对应的本地视频，当前不可见时为空。
+     */
+    fun video(mediaKey: String): MediaSource.LocalVideo? = byMediaKey[mediaKey]
+}
