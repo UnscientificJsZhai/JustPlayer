@@ -1,0 +1,70 @@
+package com.unscientificjszhai.justplayer.ui.navigation
+
+import kotlinx.serialization.Serializable
+
+/** 标识可由应用导航图解析的类型安全目的地。 */
+sealed interface AppDestination
+
+/** 进入本地视频与局域网媒体来源的首页。 */
+@Serializable
+data object HomeRoute : AppDestination
+
+/**
+ * 定位本地来源中的文件夹。
+ *
+ * @property bucketKey 本地媒体卷或授权目录对应的来源键。
+ * @property currentRelativePath 当前目录在来源中的相对路径。
+ * @property title 在文件夹页面显示的标题。
+ */
+@Serializable
+data class LocalFolderRoute(
+    val bucketKey: String,
+    val currentRelativePath: String,
+    val title: String,
+) : AppDestination
+
+/**
+ * 定位已配置服务器上的目录。
+ *
+ * @property serverId 已保存服务器的标识。
+ * @property remotePath 相对于共享根目录的路径。
+ * @property title 在浏览页显示的目录名称。
+ */
+@Serializable
+data class LanFolderRoute(
+    val serverId: String,
+    val remotePath: String,
+    val title: String,
+) : AppDestination
+
+/**
+ * 在路由中携带所选媒体键，进入播放页面。
+ *
+ * @property mediaKey 可解析为本地或局域网媒体来源的键。
+ */
+@Serializable
+data class PlayerRoute(
+    val mediaKey: String,
+) : AppDestination
+
+/**
+ * 进入全局设置并可预选分类。
+ *
+ * @property initialCategory 初次进入时显示的分类名称，为空时采用当前窗口的默认布局。
+ */
+@Serializable
+data class SettingsRoute(
+    val initialCategory: String? = null,
+) : AppDestination
+
+/** 进入本地目录授权管理页面。 */
+@Serializable
+data object LocalDirectoriesManageRoute : AppDestination
+
+/** 进入局域网服务器配置管理页面。 */
+@Serializable
+data object LanServersManageRoute : AppDestination
+
+/** 标识开源许可证页面的导航目的地。 */
+@Serializable
+data object OpenSourceLicensesRoute : AppDestination

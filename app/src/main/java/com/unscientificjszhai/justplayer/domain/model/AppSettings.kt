@@ -1,0 +1,145 @@
+package com.unscientificjszhai.justplayer.domain.model
+
+import kotlinx.serialization.Serializable
+
+/** 应用主题使用系统明暗设置或固定浅色、深色的策略。 */
+enum class ThemeMode { FOLLOW_SYSTEM, LIGHT, DARK }
+
+/** 选择视频解码与输出是否使用硬件加速。 */
+enum class HardwareAccelerationMode { AUTOMATIC, DISABLED, DECODING_ONLY, FULL }
+
+/** 播放器打开视频时采用的屏幕方向策略。 */
+enum class DefaultScreenOrientation { SENSOR_AUTO, LANDSCAPE, PORTRAIT, MATCH_VIDEO }
+
+/** 播放器离开前台时采用的暂停、画中画或后台音频策略。 */
+enum class BackgroundPlayAction { PAUSE_AND_SAVE, AUTO_PIP, BACKGROUND_AUDIO }
+
+/** 重新打开有观看进度的视频时如何开始播放。 */
+enum class ResumePolicy { DIRECT_RESUME, ASK_ON_OPEN, START_FROM_BEGINNING }
+
+/** 字幕文字背景框的透明程度。 */
+enum class SubtitleBackgroundStyle { NONE, SEMI_TRANSPARENT_BOX, OPAQUE_BOX }
+
+/** 连续播放时选用的视频输出后端。 */
+enum class VideoRendererOption { AUTO, OPENGL_ES2, ANDROID_SURFACE }
+
+/** 软件解码器处理去块滤波的级别。 */
+enum class DeblockingMode { AUTO, DISABLED, LOW, MEDIUM, FULL }
+
+/**
+ * 应用主题与系统动态配色偏好。
+ *
+ * @property themeMode 应用界面的明暗模式。
+ * @property useDynamicColor 设备支持时是否使用系统动态配色。
+ */
+@Serializable
+data class AppearanceSettings(
+    val themeMode: ThemeMode = ThemeMode.FOLLOW_SYSTEM,
+    val useDynamicColor: Boolean = true,
+)
+
+/**
+ * 打开视频、切换项目以及离开播放器时使用的全局播放偏好。
+ *
+ * @property hardwareAcceleration 视频解码及输出的硬件加速策略。
+ * @property defaultOrientation 打开视频时的屏幕方向。
+ * @property backgroundAction 离开前台时的播放行为。
+ * @property resumePolicy 存在历史进度时的起播策略。
+ * @property fastSeekEnabled 是否优先按关键帧快速定位。
+ * @property playlistTransitionToastEnabled 切换播放列表项目时是否显示提示。
+ * @property rememberAudioDelayPerMedia 是否为单个视频记住音轨延迟。
+ * @property rememberPlaybackSpeedPerMedia 是否为单个视频记住播放速度。
+ * @property rememberBrightness 是否保留播放器窗口的亮度设置。
+ * @property rememberedScreenBrightness 上次保存的播放器亮度比例，未设置时为空。
+ */
+@Serializable
+data class PlaybackSettings(
+    val hardwareAcceleration: HardwareAccelerationMode = HardwareAccelerationMode.AUTOMATIC,
+    val defaultOrientation: DefaultScreenOrientation = DefaultScreenOrientation.MATCH_VIDEO,
+    val backgroundAction: BackgroundPlayAction = BackgroundPlayAction.PAUSE_AND_SAVE,
+    val resumePolicy: ResumePolicy = ResumePolicy.DIRECT_RESUME,
+    val fastSeekEnabled: Boolean = false,
+    val playlistTransitionToastEnabled: Boolean = true,
+    val rememberAudioDelayPerMedia: Boolean = false,
+    val rememberPlaybackSpeedPerMedia: Boolean = false,
+    val rememberBrightness: Boolean = false,
+    val rememberedScreenBrightness: Float? = null,
+)
+
+/**
+ * 播放器手势、定位按钮及音量增益的全局开关。
+ *
+ * @property brightnessGestureEnabled 是否允许通过纵向手势调节亮度。
+ * @property volumeGestureEnabled 是否允许通过纵向手势调节音量。
+ * @property seekDragGestureEnabled 是否允许通过水平拖动定位。
+ * @property doubleTapGestureEnabled 是否启用播放器双击手势。
+ * @property showSeekStepButtons 是否显示定长快进和快退按钮。
+ * @property audioBoostEnabled 是否允许播放器音量超过正常上限。
+ */
+@Serializable
+data class ControlSettings(
+    val brightnessGestureEnabled: Boolean = true,
+    val volumeGestureEnabled: Boolean = true,
+    val seekDragGestureEnabled: Boolean = true,
+    val doubleTapGestureEnabled: Boolean = true,
+    val showSeekStepButtons: Boolean = true,
+    val audioBoostEnabled: Boolean = false,
+)
+
+/**
+ * 外挂字幕识别、文本解码与显示样式的默认设置。
+ *
+ * @property autoLoadExternalSubtitles 是否自动加载同目录匹配字幕。
+ * @property preferredLanguageTag 自动选轨时优先的语言标签。
+ * @property fontSizeSp 字幕文字大小，单位为 sp。
+ * @property textColorArgb 字幕文字的 ARGB 颜色值。
+ * @property backgroundStyle 字幕背景框样式。
+ * @property boldText 是否加粗字幕文字。
+ * @property defaultTextEncoding 字幕未标明编码时使用的文本编码。
+ */
+@Serializable
+data class SubtitleSettings(
+    val autoLoadExternalSubtitles: Boolean = true,
+    val preferredLanguageTag: String = "zh-Hans",
+    val fontSizeSp: Int = 20,
+    val textColorArgb: Long = 0xFFFFFFFF,
+    val backgroundStyle: SubtitleBackgroundStyle = SubtitleBackgroundStyle.NONE,
+    val boldText: Boolean = false,
+    val defaultTextEncoding: String = "UTF-8",
+)
+
+/**
+ * 配置局域网流缓存、音频变速及视频渲染和解码选项。
+ *
+ * @property networkCachingMs 局域网媒体流的缓冲时长，单位为毫秒。
+ * @property timeStretchingAudio 改变播放速度时是否保持原有音高。
+ * @property videoRenderer 视频输出后端的选择。
+ * @property deblockingMode 解码器的去块滤波策略。
+ * @property frameSkipEnabled 连续播放时是否允许解码器跳帧。
+ */
+@Serializable
+data class AdvancedPlaybackSettings(
+    val networkCachingMs: Int = 1500,
+    val timeStretchingAudio: Boolean = true,
+    val videoRenderer: VideoRendererOption = VideoRendererOption.AUTO,
+    val deblockingMode: DeblockingMode = DeblockingMode.AUTO,
+    val frameSkipEnabled: Boolean = false,
+)
+
+/**
+ * 全局偏好的可序列化快照，作为设置仓库的读写单位。
+ *
+ * @property appearance 主题与配色设置。
+ * @property playback 播放生命周期及续播偏好。
+ * @property control 手势和控制按钮设置。
+ * @property subtitle 字幕识别与显示设置。
+ * @property advanced 播放器缓存、音频及解码选项。
+ */
+@Serializable
+data class AppSettings(
+    val appearance: AppearanceSettings = AppearanceSettings(),
+    val playback: PlaybackSettings = PlaybackSettings(),
+    val control: ControlSettings = ControlSettings(),
+    val subtitle: SubtitleSettings = SubtitleSettings(),
+    val advanced: AdvancedPlaybackSettings = AdvancedPlaybackSettings(),
+)

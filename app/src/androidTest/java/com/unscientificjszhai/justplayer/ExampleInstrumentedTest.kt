@@ -7,12 +7,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Instrumented test, which will execute on an Android device.
+ * 验证设备插桩使用的是 JustPlayer 应用上下文。
  *
- * See [testing documentation](http://d.android.com/tools/testing).
+ * 参见 [Android 测试文档](http://d.android.com/tools/testing)。
  */
 @RunWith(AndroidJUnit4::class)
 class ExampleInstrumentedTest {
+    /** 读取被测应用的上下文，确认包名与 JustPlayer 的应用标识一致。 */
     @Test
     fun useAppContext() {
         // Context of the app under test.
