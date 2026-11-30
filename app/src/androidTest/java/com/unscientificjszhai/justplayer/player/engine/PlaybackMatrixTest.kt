@@ -1,0 +1,147 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.view.SurfaceView
+import android.widget.FrameLayout
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+/** 用设备上的 VLC 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
+class PlaybackMatrixTest {
+    /** 在媒体准备期间立即暂停，检查暂停意图得以保留；再定位到中点，确认已呈现位置要等解码输出后才推进。 */
+    @Test fun pauseDuringPreparation_isRetainedAndSeekWaitsForDecoderOutput() {
+        val env = PlaybackTestEnvironment()
+        assumeTrue(env.args.containsKey("matrix"))
+        val source = runBlocking { env.source("local/h264_1080p_multi_audio.mp4") }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            lateinit var engine: VlcPlayerEngine
+            activity.onActivity { host ->
+                val root = FrameLayout(host)
+                val video = SurfaceView(host)
+                val subtitles = SurfaceView(host)
+                root.addView(video)
+                root.addView(subtitles)
+                host.setContentView(root)
+                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine.attach(video, subtitles)
+            }
+            try {
+                runBlocking {
+                    withContext(Dispatchers.Main) {
+                        launch(start = CoroutineStart.UNDISPATCHED) { engine.open(source, AppSettings()) }
+                        engine.pause()
+                    }
+                    withTimeout(15_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    delay(400)
+                    assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
+                    withContext(Dispatchers.Main) { engine.play() }
+                    val playing = withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 400 && it.seekable } }
+                    withContext(Dispatchers.Main) { engine.pause() }
+                    withTimeout(5000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    val target = playing.durationMs / 2
+                    withContext(Dispatchers.Main) {
+                        val confirmed = engine.state.value.confirmedPositionMs
+                        engine.seek(target)
+                        assertEquals(confirmed, engine.state.value.confirmedPositionMs)
+                        engine.play()
+                    }
+                    withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) >= target } }
+                }
+            } finally {
+                activity.onActivity { engine.close() }
+            }
+        }
+    }
+
+    /** 从配置的来源逐一打开样片，检查起播进度、音轨或字幕轨、定位到中点以及系统合成画面的明暗变化。 */
+    @Test fun fixtureVideos_renderAdvanceAndSeekOnSelectedTransport() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.containsKey("matrix"))
+        val env = PlaybackTestEnvironment()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            lateinit var engine: VlcPlayerEngine
+            lateinit var video: SurfaceView
+            activity.onActivity { host ->
+                val frame = FrameLayout(host)
+                video = SurfaceView(host)
+                val sub = SurfaceView(host)
+                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine.attach(video, sub)
+                frame.addView(video)
+                frame.addView(sub)
+                host.setContentView(frame)
+            }
+            try {
+                val paths =
+                    args.getString("samples")?.split(",")
+                        ?: listOf(
+                            "local/h264_1080p_multi_audio.mp4",
+                            "subtitles/影片.mkv",
+                            "local/4k_hdr10_hevc_10bit.mkv",
+                            "local/1080p_av1_sdr.mp4",
+                            "local/4k_av1_sdr.mkv",
+                        )
+                runBlocking {
+                    for (path in paths) {
+                        val source = env.source(path)
+                        android.util.Log.i("JustPlayerMatrix", "打开 $path")
+                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        val started =
+                            withTimeout(30_000) {
+                                engine.state.first {
+                                    it.status == PlaybackStatus.ERROR ||
+                                        (it.positionMs > 400 && it.durationMs > 0 && it.seekable)
+                                }
+                            }
+                        assertTrue("$path 起播失败：$started", started.status != PlaybackStatus.ERROR)
+                        if (path.endsWith("multi_audio.mp4")) assertTrue(started.audioTracks.size >= 2)
+                        if (path.endsWith("影片.mkv")) assertTrue(started.subtitleTracks.size >= 2)
+                        args.getString("linearMs")?.toLong()?.let { delay(it) }
+                        val target = started.durationMs / 2
+                        withContext(Dispatchers.Main) { engine.seek(target) }
+                        val reached =
+                            kotlinx.coroutines.withTimeoutOrNull(20_000) {
+                                engine.state.first { it.positionMs in target - 300..target + 2000 }
+                            }
+                        assertTrue("$path 定位 $target 毫秒失败，当前为 ${engine.state.value}", reached != null)
+                        delay(300)
+                        val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
+                        if (diagnosticHold > 0) delay(diagnosticHold)
+                        // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面核对实际显示。
+                        val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                        val bitmap = Bitmap.createScaledBitmap(capture, 120, 100, true)
+                        val levels =
+                            buildSet {
+                                for (y in 30..70) {
+                                    for (x in 10..110) {
+                                        val pixel = bitmap.getPixel(x, y)
+                                        add(Color.red(pixel) + Color.green(pixel) + Color.blue(pixel))
+                                    }
+                                }
+                            }
+                        assertTrue("$path 渲染区域无有效明暗范围，亮度等级个数 ${levels.size}", levels.size >= 4 && levels.max() - levels.min() > 45)
+                        val hold = args.getString("holdMs")?.toLong() ?: 0
+                        if (hold > 0) delay(hold)
+                    }
+                }
+            } finally {
+                activity.onActivity { engine.close() }
+            }
+        }
+    }
+}

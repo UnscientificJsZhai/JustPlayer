@@ -1,4 +1,5 @@
 [versions]
+libvlc = "4.0.0-eap29"
 agp = "9.5.3"
 coreKtx = "1.10.1"
 junit = "4.13.2"
@@ -25,6 +26,7 @@ smbj = "0.15.0"
 slf4j = "2.0.18"
 
 [libraries]
+libvlc = { module = "org.videolan.android:libvlc-all", version.ref = "libvlc" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 mockwebserver = { module = "com.squareup.okhttp3:mockwebserver", version.ref = "okhttp" }
 okhttp-tls = { module = "com.squareup.okhttp3:okhttp-tls", version.ref = "okhttp" }

@@ -1,0 +1,36 @@
+package com.unscientificjszhai.justplayer.domain.usecase
+
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.SavedPosition
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** 验证续播策略如何结合已保存的位置、播完标记和文件签名决定起播位置。 */
+class ResolveResumeActionUseCaseTest {
+    private val signature = ContentSignature(8096, 1234)
+    private val saved = SavedPosition(2408, signature, completed = false)
+
+    /** 为同一已保存位置分别选择直接续播、打开时询问和从头开始，检查对应的决定与携带的位置。 */
+    @Test
+    fun directAskAndStartPolicies_applyToAnExistingPresentedPosition() {
+        assertEquals(ResumeDecision.AutoResume(2408), ResolveResumeActionUseCase.decide(saved, signature, ResumePolicy.DIRECT_RESUME))
+        assertEquals(ResumeDecision.AskUser(2408), ResolveResumeActionUseCase.decide(saved, signature, ResumePolicy.ASK_ON_OPEN))
+        assertEquals(ResumeDecision.StartFromZero, ResolveResumeActionUseCase.decide(saved, signature, ResumePolicy.START_FROM_BEGINNING))
+    }
+
+    /** 检查首次播放、已播完、零进度以及文件大小或时间变化时从头开始，并确认未知文件元数据不会抹去已有进度。 */
+    @Test
+    fun freshCompletedZeroAndReplacedFiles_startOver() {
+        for (entry in listOf(null, saved.copy(completed = true), saved.copy(positionMs = 0))) {
+            assertEquals(ResumeDecision.StartFromZero, ResolveResumeActionUseCase.decide(entry, signature, ResumePolicy.DIRECT_RESUME))
+        }
+        for (new in listOf(signature.copy(sizeBytes = 678), signature.copy(lastModifiedEpochMs = 1235))) {
+            assertEquals(ResumeDecision.StartFromZero, ResolveResumeActionUseCase.decide(saved, new, ResumePolicy.DIRECT_RESUME))
+        }
+        assertEquals(
+            ResumeDecision.AutoResume(2408),
+            ResolveResumeActionUseCase.decide(saved, ContentSignature(-1, 0), ResumePolicy.DIRECT_RESUME),
+        )
+    }
+}

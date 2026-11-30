@@ -6,10 +6,10 @@ import androidx.room.RoomDatabase
 
 /** 应用的 Room 数据库入口，提供持久化数据对应的 DAO。 */
 @Database(
-    entities = [AuthorizedDirectoryEntity::class, LanServerEntity::class],
-    version = 2,
+    entities = [AuthorizedDirectoryEntity::class, LanServerEntity::class, WatchProgressEntity::class, PerMediaMemoryEntity::class],
+    version = 3,
     exportSchema = true,
-    autoMigrations = [AutoMigration(from = 1, to = 2)],
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
 )
 abstract class JustPlayerDatabase : RoomDatabase() {
     /**
@@ -25,4 +25,11 @@ abstract class JustPlayerDatabase : RoomDatabase() {
      * @return 管理服务器配置记录的 DAO。
      */
     abstract fun lanServers(): LanServerDao
+
+    /**
+     * 取得观看进度和逐媒体设置的数据库访问接口。
+     *
+     * @return 当前数据库的观看历史 DAO。
+     */
+    abstract fun watchHistory(): WatchHistoryDao
 }

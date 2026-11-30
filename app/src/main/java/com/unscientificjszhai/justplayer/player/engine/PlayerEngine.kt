@@ -1,0 +1,126 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import android.net.Uri
+import android.view.SurfaceView
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import kotlinx.coroutines.flow.StateFlow
+import java.io.Closeable
+
+/** 描述播放会话从空闲、准备到播放结束或出错的状态。 */
+enum class PlaybackStatus { IDLE, OPENING, BUFFERING, PLAYING, PAUSED, COMPLETED, ERROR }
+
+/**
+ * 描述可供用户选择的一条音轨或字幕轨。
+ *
+ * @property id 引擎用于选择轨道的标识。
+ * @property label 展示给用户的轨道名称。
+ * @property selected 当前会话是否选中此轨。
+ * @property language 轨道声明的语言，未知时为空。
+ * @property external 是否为从外部文件加载的轨道。
+ */
+data class EngineTrack(
+    val id: String,
+    val label: String,
+    val selected: Boolean,
+    val language: String? = null,
+    val external: Boolean = false,
+)
+
+/**
+ * 播放器向界面发布的当前会话快照。
+ *
+ * @property status 当前播放状态。
+ * @property positionMs 界面展示的播放位置，单位为毫秒；暂停定位时可以先于已确认位置更新。
+ * @property durationMs 已知的媒体时长，单位为毫秒。
+ * @property seekable 当前输入是否支持时间定位。
+ * @property buffering 引擎报告的缓冲百分比。
+ * @property audioTracks 已发现的音频轨道。
+ * @property subtitleTracks 已发现的字幕轨道。
+ * @property message 引擎提供的提示或错误信息，可为空。
+ * @property videoWidth 当前视频画面的宽度，单位为像素。
+ * @property videoHeight 当前视频画面的高度，单位为像素。
+ * @property confirmedPositionMs 可供保存进度的已确认播放位置，单位为毫秒；尚未确认时为空。
+ */
+data class PlaybackSessionState(
+    val status: PlaybackStatus = PlaybackStatus.IDLE,
+    val positionMs: Long = 0,
+    val durationMs: Long = 0,
+    val seekable: Boolean = false,
+    val buffering: Float = 0f,
+    val audioTracks: List<EngineTrack> = emptyList(),
+    val subtitleTracks: List<EngineTrack> = emptyList(),
+    val message: String? = null,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val confirmedPositionMs: Long? = null,
+)
+
+/** 提供媒体打开、画面绑定、播放控制和音字幕轨选择，并公开会话状态。 */
+interface PlayerEngine : Closeable {
+    val state: StateFlow<PlaybackSessionState>
+
+    /**
+     * 在主线程准备新的播放会话；视频输出可在准备前后绑定。
+     *
+     * @param source 待打开的本地或共享视频。
+     * @param settings 应用于本次播放的全局设置。
+     * @param positionMs 开始播放的位置，单位为毫秒。
+     * @param startPaused 媒体准备完成后是否保持暂停。
+     */
+    suspend fun open(
+        source: MediaSource,
+        settings: AppSettings,
+        positionMs: Long = 0,
+        startPaused: Boolean = false,
+    )
+
+    /**
+     * 为当前会话绑定视频画面和字幕输出。
+     *
+     * @param video 接收解码画面的视频视图。
+     * @param subtitles 接收字幕叠加层的视图。
+     */
+    fun attach(
+        video: SurfaceView,
+        subtitles: SurfaceView,
+    )
+
+    /** 解除当前绑定的视频和字幕视图。 */
+    fun detach()
+
+    /** 开始或恢复当前媒体的播放。 */
+    fun play()
+
+    /** 请求暂停当前媒体。 */
+    fun pause()
+
+    /**
+     * 在输入可定位时请求跳至目标时刻；暂停时界面位置可能先于已确认的输出更新。
+     *
+     * @param positionMs 目标播放位置，单位为毫秒。
+     */
+    fun seek(positionMs: Long)
+
+    /**
+     * 切换当前音轨。
+     *
+     * @param id 目标音轨的引擎标识；传入 "-1" 时关闭音轨。
+     */
+    fun selectAudio(id: String)
+
+    /**
+     * 选择字幕轨，或关闭当前字幕。
+     *
+     * @param id 目标字幕轨的引擎标识，传入空值时关闭字幕。
+     */
+    fun selectSubtitle(id: String?)
+
+    /**
+     * 加载外挂字幕并选择对应的轨道。
+     *
+     * @param uri 字幕文件可供引擎读取的 URI。
+     * @return 已选字幕轨的标识；加载或选择失败时为空。
+     */
+    suspend fun addSubtitle(uri: Uri): String?
+}

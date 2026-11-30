@@ -4,6 +4,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
+import com.hierynomus.mssmb2.SMB2Dialect
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.SMBClient
@@ -62,9 +63,9 @@ class SmbProtocolClient
             require(path.isNotEmpty()) { "请输入 SMB 共享名" }
             if (server.anonymousAccess) {
                 return try {
-                    connectShare(server, path, AuthenticationContext.guest())
+                    connectShare(server, path, null)
                 } catch (_: AuthenticationRequired) {
-                    connectShare(server, path, AuthenticationContext.anonymous())
+                    connectShare(server, path, null, alternateGuestLogin = true)
                 }
             }
             credentials ?: throw AuthenticationRequired()
@@ -80,12 +81,16 @@ class SmbProtocolClient
         private fun connectShare(
             server: LanServerConfig,
             path: List<String>,
-            auth: AuthenticationContext,
+            auth: AuthenticationContext?,
+            alternateGuestLogin: Boolean = false,
         ): ShareConnection {
             val client = SMBClient(config)
             try {
                 val connection = client.connect(server.host, server.port)
-                val session = connection.authenticate(auth)
+                // Samba 的 SMB 2 来宾会话与 SMB 3 使用不同的身份协商，前者优先使用空身份。
+                val smb2 = connection.negotiatedProtocol.dialect in setOf(SMB2Dialect.SMB_2_0_2, SMB2Dialect.SMB_2_1)
+                val identity = auth ?: if (smb2 != alternateGuestLogin) AuthenticationContext.anonymous() else AuthenticationContext.guest()
+                val session = connection.authenticate(identity)
                 if (!server.anonymousAccess && (session.isGuest || session.isAnonymous)) throw AuthenticationRequired()
                 val disk = session.connectShare(path.first()) as? DiskShare ?: throw IOException("此共享不是磁盘目录")
                 return ShareConnection(client, disk, path.drop(1))

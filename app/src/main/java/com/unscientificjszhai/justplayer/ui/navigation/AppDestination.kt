@@ -38,7 +38,7 @@ data class LanFolderRoute(
 ) : AppDestination
 
 /**
- * 在路由中携带所选媒体键，进入播放页面。
+ * 使用媒体键打开播放器。
  *
  * @property mediaKey 可解析为本地或局域网媒体来源的键。
  */

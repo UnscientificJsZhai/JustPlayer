@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
 import android.os.Build
+import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -13,17 +14,19 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
+import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
+import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -78,7 +81,7 @@ class NavigationAndThemeTest {
 @RunWith(AndroidJUnit4::class)
 class FolderReturnTest {
     @get:Rule
-    val compose = createComposeRule()
+    val compose = createAndroidComposeRule<MainActivity>()
 
     /** 将目录滚到指定视频并额外偏移少量像素，进入播放器后返回，确认视频节点的完整边界与离开前相同。 */
     @Test
@@ -89,11 +92,21 @@ class FolderReturnTest {
                 folder.title,
                 (1..50).map { index -> BrowserEntry("video-$index", "视频 $index", PlayerRoute("local://test/$index")) },
             )
-        compose.setContent {
-            val controller = rememberNavController()
-            NavHost(controller, startDestination = folder) {
-                folderDestination<LocalFolderRoute>(controller) { state }
-                playerDestination(controller)
+        compose.activityRule.scenario.onActivity { activity ->
+            activity.setContent {
+                val controller = rememberNavController()
+                NavHost(controller, startDestination = folder) {
+                    composable<LocalFolderRoute> {
+                        FolderScreen(state) { action ->
+                            when (action) {
+                                is FolderIntent.Open -> controller.navigate(action.destination)
+                                FolderIntent.Back -> controller.popBackStack()
+                                FolderIntent.Refresh -> Unit
+                            }
+                        }
+                    }
+                    playerDestination(controller)
+                }
             }
         }
         val grid = compose.onNode(hasScrollAction())

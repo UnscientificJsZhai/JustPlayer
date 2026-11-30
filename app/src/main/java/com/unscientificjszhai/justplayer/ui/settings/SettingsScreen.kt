@@ -115,10 +115,13 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
-                    if (detail == SettingsCategory.APPEARANCE) {
-                        state.settings?.let { AppearanceControls(it.appearance, onIntent, onOpen) }
-                    } else {
-                        Text(stringResource(R.string.no_options), modifier = Modifier.padding(16.dp))
+                    state.settings?.let { settings ->
+                        when (detail) {
+                            SettingsCategory.APPEARANCE -> AppearanceControls(settings.appearance, onIntent, onOpen)
+                            SettingsCategory.PLAYBACK -> PlaybackPreferences(settings.playback, onIntent)
+                            SettingsCategory.SUBTITLES -> SubtitlePreferences(settings.subtitle, onIntent)
+                            else -> Text(stringResource(R.string.no_options), modifier = Modifier.padding(16.dp))
+                        }
                     }
                 }
             }

@@ -13,15 +13,13 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
-import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
-import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.home.HomeDestination
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderDestination
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
+import com.unscientificjszhai.justplayer.ui.player.PlayerDestination
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
 import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
@@ -57,36 +55,13 @@ fun AppNavHost(
 }
 
 /**
- * 将指定类型的文件夹路由接入浏览页，处理项目打开与返回。
- *
- * @param navController 执行进入子项或返回上一级的控制器。
- * @param state 根据已解析的路由构造目录页面状态。
- */
-inline fun <reified T : AppDestination> NavGraphBuilder.folderDestination(
-    navController: NavHostController,
-    crossinline state: @Composable (T) -> FolderState,
-) {
-    composable<T> { entry ->
-        FolderScreen(state(entry.toRoute<T>())) { intent ->
-            when (intent) {
-                FolderIntent.Back -> navController.popBackStack()
-                FolderIntent.Refresh -> Unit
-                is FolderIntent.Open -> navController.navigate(intent.destination)
-            }
-        }
-    }
-}
-
-/**
- * 注册从浏览列表进入的播放页面及返回操作。
+ * 向导航图注册播放目的地及其返回行为。
  *
  * @param navController 管理播放器返回栈的控制器。
  */
 fun NavGraphBuilder.playerDestination(navController: NavHostController) {
     composable<PlayerRoute> {
-        AppPage(stringResource(R.string.player), onBack = { navController.popBackStack() }) {
-            Text(stringResource(R.string.current_video_scope), Modifier.padding(16.dp))
-        }
+        PlayerDestination(onBack = { navController.popBackStack() })
     }
 }
 

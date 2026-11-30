@@ -1,0 +1,196 @@
+package com.unscientificjszhai.justplayer.data.subtitle
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.provider.OpenableColumns
+import com.unscientificjszhai.justplayer.data.local.mediastore.MediaDeduplicator
+import com.unscientificjszhai.justplayer.di.IoDispatcher
+import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
+import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
+import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.usecase.MatchExternalSubtitlesUseCase
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import javax.inject.Inject
+
+/**
+ * 扫描视频同目录的外挂字幕，并将选定文件转码为播放器可用的字幕缓存。
+ *
+ * @param context 提供内容解析器、持久目录授权和缓存目录的应用上下文。
+ * @param remote 列出和读取局域网字幕文件的仓库。
+ * @param io 执行文件和网络读写的协程调度器。
+ */
+class SubtitleLoader
+    @Inject
+    constructor(
+        @param:ApplicationContext private val context: Context,
+        private val remote: LanFileBrowserRepository,
+        @param:IoDispatcher private val io: CoroutineDispatcher,
+    ) {
+        /**
+         * 枚举当前视频所在目录的字幕并按文件名和首选语言匹配。
+         *
+         * @param source 用于确定目录和文件名的本地或局域网视频。
+         * @param preferredLanguageTag 优先匹配的字幕语言标签。
+         * @return 含排序后的候选、目录中的全部字幕及授权需求的扫描结果。
+         */
+        suspend fun scan(
+            source: MediaSource,
+            preferredLanguageTag: String,
+        ): SubtitleScan =
+            withContext(io) {
+                val all =
+                    when (source) {
+                        is MediaSource.LanVideo -> {
+                            remote.list(source.serverId, source.relativePath.substringBeforeLast('/', "")).mapNotNull {
+                                if (it.directory || !MatchExternalSubtitlesUseCase.supported(it.name)) return@mapNotNull null
+                                ExternalSubtitle(LanMediaKey(source.serverId, it.relativePath).encode(), it.name)
+                            }
+                        }
+
+                        is MediaSource.LocalVideo -> {
+                            val access = localDirectory(source) ?: return@withContext SubtitleScan(needsDirectoryPermission = true)
+                            try {
+                                localChildren(access.first, access.second)
+                            } catch (_: SecurityException) {
+                                return@withContext SubtitleScan(needsDirectoryPermission = true)
+                            }
+                        }
+                    }
+                SubtitleScan(MatchExternalSubtitlesUseCase.match(source.displayName, all, preferredLanguageTag), all)
+            }
+
+        /**
+         * 从持久读取授权中找到本地视频的父目录，优先使用来源记录的目录，否则按卷和相对路径匹配。
+         *
+         * @param source 需要扫描同目录字幕的本地视频。
+         * @return 已授权的文档树 URI 与父文档 ID，无法匹配时为 null。
+         */
+        private fun localDirectory(source: MediaSource.LocalVideo): Pair<Uri, String>? {
+            val trees =
+                context.contentResolver.persistedUriPermissions
+                    .filter {
+                        it.isReadPermission && DocumentsContract.isTreeUri(it.uri)
+                    }.map { it.uri }
+            val supplied = trees.firstOrNull { it.toString() == source.safParentTreeUri }
+            if (supplied != null && source.safParentDocumentId != null) return supplied to source.safParentDocumentId
+            val identity = source.canonicalIdentity ?: return null
+            val parent = identity.normalizedRelativeDir
+            val selected =
+                trees
+                    .mapNotNull { tree ->
+                        val rootId = DocumentsContract.getTreeDocumentId(tree)
+                        val folder = MediaDeduplicator.externalFolder(tree.authority, rootId) ?: return@mapNotNull null
+                        val path = folder.relativePath
+                        if (folder.bucketKey != identity.normalizedVolumeId ||
+                            !(path.isEmpty() || path == parent || parent.startsWith("$path/"))
+                        ) {
+                            return@mapNotNull null
+                        }
+                        Triple(tree, rootId.substringBefore(':'), path)
+                    }.maxByOrNull { it.third.length } ?: return null
+            return selected.first to "${selected.second}:$parent"
+        }
+
+        private suspend fun localChildren(
+            tree: Uri,
+            parentId: String,
+        ): List<ExternalSubtitle> {
+            val resolver = context.contentResolver
+            val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+            val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+            val children = mutableListOf<ExternalSubtitle>()
+            resolver.query(uri, columns, null, null, null)?.use { rows ->
+                while (rows.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    val name = rows.getString(1) ?: continue
+                    if (rows.getString(2) != Document.MIME_TYPE_DIR && MatchExternalSubtitlesUseCase.supported(name)) {
+                        val doc = DocumentsContract.buildDocumentUriUsingTree(tree, rows.getString(0))
+                        children += ExternalSubtitle(doc.toString(), name)
+                    }
+                }
+            }
+            return children
+        }
+
+        /**
+         * 读取指定字幕，校验格式并将 UTF-8 文本按内容摘要写入应用缓存。
+         *
+         * @param key 本地字幕的 content URI 或编码后的局域网文件键。
+         * @param displayName 内容提供者未返回文件名时使用的备用名称。
+         * @param encoding UTF-8 解码失败时尝试的后备字符集。
+         * @return 可直接传给播放器的 UTF-8 字幕缓存文件。
+         */
+        suspend fun load(
+            key: String,
+            displayName: String?,
+            encoding: String,
+        ): File =
+            withContext(io) {
+                val lanKey = LanMediaKey.parse(key)
+                val (name, bytes) =
+                    if (lanKey != null) {
+                        val parent = lanKey.relativePath.substringBeforeLast('/', "")
+                        val file =
+                            remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
+                                ?: throw IOException("所选共享字幕已移除")
+                        if (file.sizeBytes > MAX_BYTES) throw IOException("字幕文件过大")
+                        remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded() } }
+                    } else {
+                        val uri = Uri.parse(key)
+                        require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "所选字幕来源无效" }
+                        val resolver = context.contentResolver
+                        val actualName =
+                            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
+                                if (rows.moveToFirst()) rows.getString(0) else null
+                            } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
+                        actualName to (resolver.openInputStream(uri)?.use { it.readBounded() } ?: throw IOException("无法打开字幕"))
+                    }
+                val extension = name.substringAfterLast('.', "").lowercase()
+                val text = SubtitleEncodingConverter.decode(bytes, extension, encoding).toByteArray()
+                val cache = File(context.cacheDir, "subtitles")
+                if (!cache.isDirectory && !cache.mkdirs()) throw IOException("无法打开字幕缓存")
+                val hash = MessageDigest.getInstance("SHA-256").digest(text).joinToString("") { "%02x".format(it) }
+                val target = File(cache, "$hash.$extension")
+                if (!target.exists()) {
+                    val tmp = File.createTempFile("subtitle", ".tmp", cache)
+                    try {
+                        tmp.writeBytes(text)
+                        if (!tmp.renameTo(target) && !target.exists()) throw IOException("无法写入字幕缓存")
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+                target
+            }
+
+        private suspend fun InputStream.readBounded(): ByteArray {
+            val buffer = ByteArray(32 * 1024)
+            val data = ByteArrayOutputStream()
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = read(buffer)
+                if (count < 0) return data.toByteArray()
+                if (data.size() + count > MAX_BYTES) throw IOException("字幕文件过大")
+                data.write(buffer, 0, count)
+            }
+        }
+
+        /** 定义单个外挂字幕允许读取的最大字节数。 */
+        companion object {
+            private const val MAX_BYTES = 16 * 1024 * 1024
+        }
+    }

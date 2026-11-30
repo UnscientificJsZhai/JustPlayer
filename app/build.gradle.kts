@@ -55,6 +55,7 @@ ksp {
 }
 
 dependencies {
+    implementation(libs.libvlc)
     implementation(libs.okhttp.asProvider())
     implementation(libs.commons.net)
     implementation(libs.smbj)
