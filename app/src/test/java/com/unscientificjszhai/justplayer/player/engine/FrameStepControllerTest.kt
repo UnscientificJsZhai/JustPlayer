@@ -58,6 +58,19 @@ class FrameStepControllerTest {
             assertFalse(backend.seeks.any { it.second })
         }
 
+    /** 在长静帧的中途首次暂停，前后分别步进时均从仍在显示的长帧移至相邻帧。 */
+    @Test fun firstStepInsideLongHeldFrame_anchorsToDisplayedSampleInBothDirections() =
+        runTest {
+            val backend = Backend(listOf(0L, 100_000L, 1_100_000L, 1_200_000L, 2_000_000L))
+            backend.position = 900_000L
+            val controller = FrameStepController(backend)
+            val forward = controller.step(FrameStepDirection.FORWARD) as FrameStepResult.Success
+            assertEquals(1_100_000L, forward.presentedPtsUs)
+            controller.reset()
+            val backward = controller.step(FrameStepDirection.BACKWARD) as FrameStepResult.Success
+            assertEquals(0L, backward.presentedPtsUs)
+        }
+
     /** 让后端声明不支持步进，确认前后两个方向均报告流不可定位，且没有发出定位请求。 */
     @Test fun restrictedStream_blocksEachDirectionWithoutIssuingAnySeek() =
         runTest {

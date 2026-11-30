@@ -40,7 +40,14 @@ object ResolveResumeActionUseCase {
     fun replaced(
         saved: ContentSignature,
         current: ContentSignature,
-    ): Boolean = changed(saved.sizeBytes, current.sizeBytes) || changed(saved.lastModifiedEpochMs, current.lastModifiedEpochMs)
+    ): Boolean {
+        if (changed(saved.sizeBytes, current.sizeBytes)) return true
+        val old = saved.lastModifiedEpochMs
+        val new = current.lastModifiedEpochMs
+        if (!changed(old, new)) return false
+        // MediaStore 只记录整秒。旧版记录未标注来源，按双方都有的精度比较。
+        return old / 1000 != new / 1000 || (old % 1000 != 0L && new % 1000 != 0L)
+    }
 
     /**
      * 根据可用历史、内容签名和续播策略给出打开媒体时的动作。

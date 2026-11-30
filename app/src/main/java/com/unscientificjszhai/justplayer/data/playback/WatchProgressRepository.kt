@@ -79,16 +79,21 @@ class WatchProgressRepository
                                     System.currentTimeMillis(),
                                 ).also { dao.save(it) }
                             } else {
-                                previous.copy(
-                                    fileSizeBytes = source.signature.sizeBytes.takeIf { it > 0 } ?: previous.fileSizeBytes,
-                                    lastModifiedEpochMs =
-                                        source.signature.lastModifiedEpochMs.takeIf {
-                                            it > 0
-                                        } ?: previous.lastModifiedEpochMs,
-                                )
+                                // 两个已知时间不兼容时已走替换分支；同一秒保留更精细的时间戳。
+                                previous
+                                    .copy(
+                                        fileSizeBytes = source.signature.sizeBytes.takeIf { it > 0 } ?: previous.fileSizeBytes,
+                                        lastModifiedEpochMs = maxOf(previous.lastModifiedEpochMs, source.signature.lastModifiedEpochMs),
+                                    ).also { if (it != previous) dao.save(it) }
                             }
                         val decision = ResolveResumeActionUseCase.decide(saved, source.signature, policy)
-                        PlaybackRecord(source, decision, dao.memory(key)?.memory() ?: PerMediaMemory(), row)
+                        val signature = row.saved().signature
+                        val currentSource =
+                            when (source) {
+                                is MediaSource.LocalVideo -> source.copy(signature = signature)
+                                is MediaSource.LanVideo -> source.copy(signature = signature)
+                            }
+                        PlaybackRecord(currentSource, decision, dao.memory(key)?.memory() ?: PerMediaMemory(), row)
                     }.also { record ->
                         current.entries.removeAll { it.value.get() == null }
                         current[source.mediaKey] = WeakReference(record)
@@ -147,7 +152,10 @@ class WatchProgressRepository
         /** 清空所有媒体的观看进度，保留各媒体的播放设置。 */
         suspend fun clearProgress() {
             mutex.withLock {
-                dao.clearProgress()
+                db.withTransaction {
+                    dao.deleteWithoutMemory()
+                    dao.resetPositions()
+                }
             }
         }
     }

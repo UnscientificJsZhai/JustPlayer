@@ -6,6 +6,7 @@ import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -20,7 +21,7 @@ import java.io.File
 
 /** 在真实 VLC 会话中验证内置和外挂字幕轨道的互斥选择。 */
 class SubtitleTrackSelectionTest {
-    /** 依次选择外挂 ASS、WebVTT、内置字幕和关闭字幕，检查每次的原生选轨状态，并确认重选同一外挂会复用轨道。 */
+    /** 依次选择外挂 ASS、WebVTT、内置字幕和关闭字幕，检查每次的原生选轨状态，并在同一路径换片后检查旧外挂与静音均已清除。 */
     @Test
     fun externalAndEmbeddedChoicesSelectExactlyOneNativeTrack() {
         val env = PlaybackTestEnvironment()
@@ -69,6 +70,18 @@ class SubtitleTrackSelectionTest {
                             engine.state.value.subtitleTracks
                                 .count(EngineTrack::external),
                         )
+                        if (source is MediaSource.LocalVideo) {
+                            engine.selectAudio("-1")
+                            withTimeout(5000) { engine.state.first { it.audioTracks.none(EngineTrack::selected) } }
+                            val replacement = env.source("local/h264_1080p_multi_audio.mp4") as MediaSource.LocalVideo
+                            engine.open(replacement.copy(mediaKey = source.mediaKey), AppSettings())
+                            val playing =
+                                withTimeout(15000) {
+                                    engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0) > 500 }
+                                }
+                            assertTrue(playing.audioTracks.any(EngineTrack::selected))
+                            assertTrue(playing.subtitleTracks.none(EngineTrack::external))
+                        }
                     }
                 }
             } finally {

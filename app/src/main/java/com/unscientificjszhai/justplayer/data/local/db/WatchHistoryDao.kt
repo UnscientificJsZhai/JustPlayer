@@ -108,7 +108,11 @@ interface WatchHistoryDao {
     @Query("DELETE FROM per_media_memories WHERE mediaKey = :key")
     suspend fun forgetMedia(key: String)
 
-    /** 清空所有媒体的观看进度。 */
-    @Query("DELETE FROM watch_progress")
-    suspend fun clearProgress()
+    /** 删除未关联逐媒体设置的观看记录。 */
+    @Query("DELETE FROM watch_progress WHERE mediaKey NOT IN (SELECT mediaKey FROM per_media_memories)")
+    suspend fun deleteWithoutMemory()
+
+    /** 擦除观看信息，保留判断逐媒体设置是否失效所需的文件签名。 */
+    @Query("UPDATE watch_progress SET positionMs = 0, durationMs = 0, isCompleted = 0, updatedAtEpochMs = 0")
+    suspend fun resetPositions()
 }

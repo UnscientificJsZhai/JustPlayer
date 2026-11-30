@@ -7,7 +7,12 @@ import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -20,9 +25,72 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.File
+import java.io.InputStream
 
 /** 用设备上的 VLC 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
 class PlaybackMatrixTest {
+    /** 用只允许从零读取的共享打开已知长度 MP4 和漏报长度的 HDR MKV，验证首次确认的播放位置、HDR 元数据及逐帧降级。 */
+    @Test fun sequentialFilesResumeAtSavedTime_andDetectHdrWithoutDeclaredLength() {
+        val env = PlaybackTestEnvironment()
+        assumeTrue(env.args.containsKey("matrix") && !env.args.containsKey("lanProtocol"))
+        val directory = File(env.context.filesDir, "acceptance/local")
+        val remote =
+            object : LanFileBrowserRepository by env.remote {
+                override suspend fun open(
+                    serverId: String,
+                    file: LanRemoteNode,
+                ): RandomAccessRemoteStream {
+                    val fixture = File(directory, file.name)
+                    return object : RandomAccessRemoteStream {
+                        override val totalLengthBytes = file.sizeBytes
+                        override val isExactSeekSupported = false
+
+                        override fun openAt(byteOffset: Long): InputStream {
+                            check(byteOffset == 0L)
+                            return fixture.inputStream()
+                        }
+                    }
+                }
+            }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            lateinit var engine: VlcPlayerEngine
+            activity.onActivity { host ->
+                val frame = FrameLayout(host)
+                val video = SurfaceView(host)
+                val captions = SurfaceView(host)
+                frame.addView(video)
+                frame.addView(captions)
+                host.setContentView(frame)
+                engine = VlcPlayerEngine(env.context, Dispatchers.IO, remote)
+                engine.attach(video, captions)
+            }
+            try {
+                runBlocking {
+                    for (name in listOf("h264_1080p_multi_audio.mp4", "4k_hdr10_hevc_10bit.mkv")) {
+                        val fixture = File(directory, name)
+                        assertTrue("缺少顺序源样片 $name", fixture.isFile)
+                        val hdr = name.endsWith(".mkv")
+                        val source = MediaSource.LanVideo("sequential", name, name, ContentSignature(if (hdr) -1 else fixture.length(), 0))
+                        withContext(Dispatchers.Main) { engine.open(source, AppSettings(), positionMs = 4000) }
+                        val first =
+                            withTimeout(20_000) {
+                                engine.state.first {
+                                    it.confirmedPositionMs != null ||
+                                        it.status == PlaybackStatus.ERROR
+                                }
+                            }
+                        assertTrue("$name 首个确认位置错误：$first", (first.confirmedPositionMs ?: -1L) in 3750..6500)
+                        assertTrue(!first.seekable)
+                        if (hdr) withContext(Dispatchers.Main) { assertTrue(engine.mediaInfo().contains("HDR")) }
+                    }
+                }
+            } finally {
+                activity.onActivity { engine.close() }
+            }
+        }
+    }
+
     /** 准备期间暂停并等待起播，再于暂停状态定位到中点。检查界面先显示目标位置，解码输出确认后回报实际落点，恢复播放时进度继续推进。 */
     @Test fun pauseDuringPreparation_isRetainedAndSeekWaitsForDecoderOutput() {
         val env = PlaybackTestEnvironment()

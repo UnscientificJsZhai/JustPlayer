@@ -113,12 +113,14 @@ class WebDavProtocolClient(
      *
      * @param server 待验证的 WebDAV 配置。
      * @param credentials 验证时使用的登录凭据，可为空。
+     * @param relativePath 发出认证挑战的实际目录。
      */
     override fun verify(
         server: LanServerConfig,
         credentials: LanCredentials?,
+        relativePath: String,
     ) {
-        readDirectory(server, credentials, "", credentials != null)
+        readDirectory(server, credentials, relativePath, credentials != null)
     }
 
     private fun readDirectory(
@@ -138,8 +140,12 @@ class WebDavProtocolClient(
                 .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
                 .build()
         return execute(request, credentials, verifyIdentity).use { response ->
-            if (response.code != 207) throw IOException("服务器未返回 WebDAV 目录")
-            parseDav(directory, relativePath, response.body?.byteStream() ?: throw IOException("目录响应为空"))
+            if (response.code != 207) throw ShareUnavailable("服务器未返回 WebDAV 目录")
+            try {
+                parseDav(directory, relativePath, response.body?.byteStream() ?: throw ShareUnavailable("目录响应为空"))
+            } catch (_: org.xml.sax.SAXException) {
+                throw ShareUnavailable("服务器返回了无效的 WebDAV 目录")
+            }
         }
     }
 
@@ -163,13 +169,21 @@ class WebDavProtocolClient(
                 .url(target)
                 .header("Accept-Encoding", "identity")
                 .build()
-        val seekable =
+        val (seekable, length) =
             execute(request.newBuilder().header("Range", "bytes=0-0").build(), credentials).use {
                 if (!it.isSuccessful) throw IOException("无法打开 WebDAV 文件")
-                it.code == 206 && it.header("Content-Range").orEmpty().startsWith("bytes 0-0/")
+                val range = it.header("Content-Range").orEmpty()
+                val partial = it.code == 206 && range.startsWith("bytes 0-0/")
+                val size =
+                    when {
+                        partial -> range.substringAfter('/').toLongOrNull()?.takeIf { total -> total > 0 }
+                        it.code == 200 -> it.body?.contentLength()?.takeIf { total -> total >= 0 }
+                        else -> null
+                    } ?: file.sizeBytes
+                (partial && size > 0) to size
             }
         return object : RandomAccessRemoteStream {
-            override val totalLengthBytes = file.sizeBytes
+            override val totalLengthBytes = length
             override val isExactSeekSupported = seekable
 
             override fun openAt(byteOffset: Long): InputStream {

@@ -15,7 +15,6 @@ import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import java.io.Closeable
-import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -68,13 +67,14 @@ class SmbProtocolClient
                     connectShare(server, path, null, alternateGuestLogin = true)
                 }
             }
-            credentials ?: throw AuthenticationRequired()
             val auth =
-                AuthenticationContext(
-                    credentials.username.substringAfter('\\'),
-                    credentials.password.toCharArray(),
-                    credentials.username.substringBefore('\\', ""),
-                )
+                credentials?.let {
+                    AuthenticationContext(
+                        it.username.substringAfter('\\'),
+                        it.password.toCharArray(),
+                        it.username.substringBefore('\\', ""),
+                    )
+                }
             return connectShare(server, path, auth)
         }
 
@@ -87,12 +87,13 @@ class SmbProtocolClient
             val client = SMBClient(config)
             try {
                 val connection = client.connect(server.host, server.port)
+                if (!server.anonymousAccess && auth == null) throw AuthenticationRequired()
                 // Samba 的 SMB 2 来宾会话与 SMB 3 使用不同的身份协商，前者优先使用空身份。
                 val smb2 = connection.negotiatedProtocol.dialect in setOf(SMB2Dialect.SMB_2_0_2, SMB2Dialect.SMB_2_1)
                 val identity = auth ?: if (smb2 != alternateGuestLogin) AuthenticationContext.anonymous() else AuthenticationContext.guest()
                 val session = connection.authenticate(identity)
                 if (!server.anonymousAccess && (session.isGuest || session.isAnonymous)) throw AuthenticationRequired()
-                val disk = session.connectShare(path.first()) as? DiskShare ?: throw IOException("此共享不是磁盘目录")
+                val disk = session.connectShare(path.first()) as? DiskShare ?: throw ShareUnavailable("此共享不是磁盘目录")
                 return ShareConnection(client, disk, path.drop(1))
             } catch (e: Exception) {
                 client.close()
@@ -101,6 +102,7 @@ class SmbProtocolClient
                 ) {
                     throw AuthenticationRequired()
                 }
+                if (e is SMBApiException) throw ShareUnavailable("SMB 服务器无法打开此共享")
                 throw e
             }
         }
@@ -119,7 +121,14 @@ class SmbProtocolClient
             relativePath: String,
         ): List<LanRemoteNode> =
             connect(server, credentials).use { share ->
-                share.disk.list(share.path(relativePath)).mapNotNull { item ->
+                val entries =
+                    try {
+                        share.disk.list(share.path(relativePath))
+                    } catch (error: SMBApiException) {
+                        if (error.status == NtStatus.STATUS_ACCESS_DENIED) throw AuthenticationRequired()
+                        throw ShareUnavailable("SMB 服务器无法列出此目录")
+                    }
+                entries.mapNotNull { item ->
                     val path = childPath(relativePath, item.fileName) ?: return@mapNotNull null
                     LanRemoteNode(
                         path,

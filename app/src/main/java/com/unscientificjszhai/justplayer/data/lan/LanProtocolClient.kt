@@ -25,7 +25,7 @@ interface RandomAccessRemoteStream : Closeable {
 }
 
 /** 描述服务器在线时当前凭据的验证结果。 */
-enum class AuthStatus { AUTHENTICATED, REQUIRED, REJECTED }
+enum class AuthStatus { AUTHENTICATED, REQUIRED, REJECTED, SHARE_UNAVAILABLE }
 
 /** 对已添加共享服务器进行连通性及凭据探测的结果。 */
 sealed interface ProbeResult {
@@ -50,6 +50,11 @@ sealed interface ProbeResult {
 
 /** 标记服务器要求登录或拒绝当前凭据的 I/O 异常。 */
 class AuthenticationRequired : IOException("服务器需要有效凭据")
+
+/** 服务器已返回协议响应，但配置的共享路径或当前操作不可用。 */
+internal class ShareUnavailable(
+    message: String,
+) : IOException(message)
 
 /** 在 I/O 调度器中调用的共享协议接口。验证凭据、列目录和打开文件时遇到协议或网络错误会抛出异常。 */
 interface LanProtocolClient {
@@ -86,12 +91,14 @@ interface LanProtocolClient {
      *
      * @param server 需验证的共享配置。
      * @param credentials 用于验证的登录凭据，可为空。
+     * @param relativePath 实际要求认证的目录，相对共享根。
      */
     fun verify(
         server: LanServerConfig,
         credentials: LanCredentials?,
+        relativePath: String = "",
     ) {
-        list(server, credentials, "")
+        list(server, credentials, relativePath)
     }
 
     /**
@@ -110,6 +117,8 @@ interface LanProtocolClient {
             ProbeResult.Online(AuthStatus.AUTHENTICATED)
         } catch (_: AuthenticationRequired) {
             ProbeResult.Online(if (credentials == null) AuthStatus.REQUIRED else AuthStatus.REJECTED)
+        } catch (_: ShareUnavailable) {
+            ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE)
         } catch (_: javax.net.ssl.SSLException) {
             ProbeResult.Offline("证书不受信任或主机名不匹配")
         } catch (_: Exception) {

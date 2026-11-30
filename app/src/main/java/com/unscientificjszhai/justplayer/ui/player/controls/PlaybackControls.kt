@@ -13,6 +13,7 @@ import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
@@ -320,7 +321,9 @@ class PlaybackControls(
         val previous = source
         source = record.source
         settings = preferences
-        if (previous?.mediaKey == record.source.mediaKey && previous.signature == record.source.signature) {
+        if (previous?.mediaKey == record.source.mediaKey &&
+            !ResolveResumeActionUseCase.replaced(previous.signature, record.source.signature)
+        ) {
             change { it.copy(frame = null, stepping = false) }
             return
         }

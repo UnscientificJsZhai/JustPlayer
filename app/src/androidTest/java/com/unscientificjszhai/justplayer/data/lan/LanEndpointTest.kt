@@ -44,6 +44,11 @@ class LanEndpointTest {
         ) {
             assertEquals(ProbeResult.Online(AuthStatus.REJECTED), client.probe(server, LanCredentials(creds.username, "invalid")))
         }
+        val unavailable = server.copy(shareOrBasePath = server.shareOrBasePath.trimEnd('/') + "/missing-justplayer-acceptance")
+        assertEquals(ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE), client.probe(unavailable, creds))
+        if (protocol == LanProtocol.SMB && creds != null) {
+            assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), client.probe(server, null))
+        }
         val file = client.list(server, creds, "local").single { it.name == "frame_step_cfr_gop30.mp4" }
         client.open(server, creds, file).use { remote ->
             assertTrue(remote.isExactSeekSupported)

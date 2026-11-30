@@ -46,25 +46,37 @@ internal class SafDirectoryScanner(
                 .filter { it.isReadPermission }
                 .map { it.uri.toString() }
                 .toSet()
+        return scanGranted(directories.filter { it.treeUri in grants })
+    }
+
+    /**
+     * 枚举当前仍持有读权限的文档树。目录失效时继续访问同一树的兄弟目录。
+     *
+     * @param directories 已与当前持久权限取交集的目录。
+     * @return 仍能访问的根目录和实际读到的视频。
+     */
+    internal suspend fun scanGranted(directories: List<AuthorizedDirectory>): Result {
         val files = mutableListOf<LocatedVideo>()
         val roots = mutableMapOf<LocalFolderId, String>()
-        for (entry in directories.filter { it.treeUri in grants }) {
+        for (entry in directories) {
             val tree = Uri.parse(entry.treeUri)
             val rootId = DocumentsContract.getTreeDocumentId(tree)
             val rootFolder = MediaDeduplicator.externalFolder(tree.authority, rootId) ?: LocalFolderId(entry.treeUri, "")
+            val root = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
+            val exists =
+                readDirectory {
+                    resolver.query(root, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { it.moveToFirst() }
+                }
+            if (exists != true) continue
             val queue = ArrayDeque<Pair<String, LocalFolderId>>()
             val visited = mutableSetOf<String>()
             queue.add(rootId to rootFolder)
-            val found = mutableListOf<LocatedVideo>()
-            try {
-                val root = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
-                val exists = resolver.query(root, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { it.moveToFirst() } == true
-                if (!exists) continue
-                while (queue.isNotEmpty()) {
-                    currentCoroutineContext().ensureActive()
-                    val (parentId, folder) = queue.removeFirst()
-                    if (!visited.add(parentId)) continue
-                    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+            while (queue.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val (parentId, folder) = queue.removeFirst()
+                if (!visited.add(parentId)) continue
+                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+                readDirectory {
                     resolver.query(children, projection, null, null, null)?.use { rows ->
                         if (parentId == rootId) roots[rootFolder] = entry.displayName
                         while (rows.moveToNext()) {
@@ -93,22 +105,26 @@ internal class SafDirectoryScanner(
                                         durationMs = null,
                                         safParentDocumentId = parentId,
                                     )
-                                found += LocatedVideo(video, folder)
+                                files += LocatedVideo(video, folder)
                             }
                         }
                     }
                 }
-                files.addAll(found)
-            } catch (_: SecurityException) {
-                roots.remove(rootFolder)
-            } catch (_: FileNotFoundException) {
-                roots.remove(rootFolder)
-            } catch (_: IllegalArgumentException) {
-                roots.remove(rootFolder)
             }
         }
         return Result(files, roots)
     }
+
+    private inline fun <T> readDirectory(read: () -> T?): T? =
+        try {
+            read()
+        } catch (_: SecurityException) {
+            null
+        } catch (_: FileNotFoundException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
 
     /** 集中声明枚举 SAF 子文档时查询的元数据列。 */
     companion object {

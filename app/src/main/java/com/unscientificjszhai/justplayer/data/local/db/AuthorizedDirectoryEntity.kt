@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.data.local.db
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
+import com.unscientificjszhai.justplayer.domain.model.treeLocation
 
 /**
  * 持久保存 SAF 目录的授权入口及显示信息。
@@ -24,5 +25,11 @@ data class AuthorizedDirectoryEntity(
      *
      * @return 供媒体扫描及目录管理使用的授权目录。
      */
-    fun toDomain(): AuthorizedDirectory = AuthorizedDirectory(treeUri, displayName, displayPathHint, addedAtEpochMs)
+    fun toDomain(): AuthorizedDirectory =
+        AuthorizedDirectory(
+            treeUri,
+            displayName,
+            if (treeUri.startsWith("content://com.android.externalstorage.documents/")) displayPathHint else treeLocation(treeUri),
+            addedAtEpochMs,
+        )
 }

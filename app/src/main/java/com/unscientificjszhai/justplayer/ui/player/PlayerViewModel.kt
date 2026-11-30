@@ -21,6 +21,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.background.AudioSessionActions
 import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
@@ -230,6 +231,8 @@ class PlayerViewModel
         private var subtitleSurface: java.lang.ref.WeakReference<SurfaceView>? = null
         private var audioOnly = false
         private var manualSubtitle: String? = null
+        private var pendingManualSubtitle: Pair<String, String?>? = null
+        private var userRequestedSubtitle = false
         private var pendingTrack: String? = null
         private var preferredInternalLanguage: String? = null
         private var subtitleJob: Job? = null
@@ -378,7 +381,9 @@ class PlayerViewModel
                         val settings = repository.settings.first()
                         writeJob?.join()
                         val next = history.open(source, settings.playback.resumePolicy)
-                        val resumingError = retry && previous?.source?.signature == source.signature && hasPosition
+                        val resumingError =
+                            retry && previous != null && hasPosition &&
+                                !ResolveResumeActionUseCase.replaced(previous.source.signature, next.source.signature)
                         record = next
                         completed = false
                         val decision = next.decision
@@ -387,21 +392,23 @@ class PlayerViewModel
                         hasPosition = offset > 0
                         lastPosition = offset
                         manualSubtitle = next.memory.explicitSubtitleChoice
+                        if (!resumingError) pendingManualSubtitle = null
+                        userRequestedSubtitle = false
                         pendingTrack = null
                         preferredInternalLanguage = null
                         updateState {
                             PlayerUiState(
-                                source,
+                                next.source,
                                 settings,
                                 PlaybackSessionState(status = PlaybackStatus.OPENING),
                                 askResumeMs = ask,
                                 canRestart = offset > 0,
                             )
                         }
-                        engine.open(source, settings, offset, startPaused = ask != null || pauseForBackground())
+                        engine.open(next.source, settings, offset, startPaused = ask != null || pauseForBackground())
                         commands.opened(next, settings)
                         if (pauseForBackground()) engine.pause()
-                        scanSubtitles()
+                        startSubtitles()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -443,7 +450,7 @@ class PlayerViewModel
             }
             if (ready && playback.subtitleTracks.isNotEmpty()) preferredInternalLanguage?.let(::preferInternal)
             val pending = pendingTrack
-            if (pending != null && ready && (pending == "OFF" || playback.subtitleTracks.any { it.id == pending })) {
+            if (pending != null && ready && playback.subtitleTracks.any { pending == "OFF" || it.id == pending }) {
                 pendingTrack = null
                 engine.selectSubtitle(pending.takeUnless { it == "OFF" })
             }
@@ -578,17 +585,18 @@ class PlayerViewModel
 
         private fun resumeAt(position: Long) {
             val current = record ?: return
-            updateState { it.copy(askResumeMs = null, canRestart = false) }
+            updateState { it.copy(askResumeMs = null, canRestart = position > 0, error = null) }
             if (engine.state.value.seekable) {
                 seek(position)
                 engine.play()
             } else {
                 openJob?.cancel()
+                subtitleJob?.cancel()
                 openJob =
                     viewModelScope.launch {
                         try {
                             engine.open(current.source, uiState.value.settings, position, startPaused = pauseForBackground())
-                            scanSubtitles()
+                            startSubtitles()
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -649,6 +657,16 @@ class PlayerViewModel
             }
         }
 
+        private fun startSubtitles() {
+            val pending = pendingManualSubtitle
+            if (pending != null) {
+                selectSubtitle(pending.first, pending.second, persist = true)
+            } else {
+                manualSubtitle?.let { selectSubtitle(it, null, persist = false) }
+            }
+            scanSubtitles()
+        }
+
         private fun scanSubtitles() {
             val current = record ?: return
             val preferences = uiState.value.settings.subtitle
@@ -664,16 +682,17 @@ class PlayerViewModel
                                 needsDirectory = scan.needsDirectoryPermission,
                             )
                         }
-                        val saved = manualSubtitle
+                        if (manualSubtitle != null || userRequestedSubtitle) return@launch
                         val candidate = scan.matches.firstOrNull().takeIf { preferences.autoLoadExternalSubtitles }
-                        when {
-                            saved != null -> selectSubtitle(saved, scan.all.find { it.key == saved }?.displayName, false)
-                            candidate != null -> selectSubtitle(candidate.key, candidate.displayName, false)
-                            else -> preferInternal(preferences.preferredLanguageTag)
+                        if (candidate != null) {
+                            selectSubtitle(candidate.key, candidate.displayName, false)
+                        } else {
+                            preferInternal(preferences.preferredLanguageTag)
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
+                        if (manualSubtitle == null && !userRequestedSubtitle) preferInternal(preferences.preferredLanguageTag)
                         updateState { it.copy(notice = R.string.subtitle_load_failed) }
                     }
                 }
@@ -694,6 +713,10 @@ class PlayerViewModel
             persist: Boolean,
         ) {
             val current = record ?: return
+            if (persist) {
+                userRequestedSubtitle = true
+                pendingManualSubtitle = key to name
+            }
             subtitleJob?.cancel()
             subtitleJob =
                 viewModelScope.launch {
@@ -723,7 +746,10 @@ class PlayerViewModel
                                 externalId = checkNotNull(engine.addSubtitle(Uri.fromFile(file)))
                             }
                         }
-                        if (persist) manualSubtitle = key
+                        if (persist) {
+                            manualSubtitle = key
+                            pendingManualSubtitle = null
+                        }
                         updateState {
                             it.copy(
                                 chosenSubtitle = key,
@@ -736,6 +762,7 @@ class PlayerViewModel
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
+                        if (persist) pendingManualSubtitle = null
                         updateState { it.copy(notice = R.string.subtitle_load_failed) }
                     }
                 }

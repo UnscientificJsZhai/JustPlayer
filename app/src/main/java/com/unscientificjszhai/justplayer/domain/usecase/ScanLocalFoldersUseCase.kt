@@ -5,6 +5,7 @@ import com.unscientificjszhai.justplayer.domain.model.LocalBrowserContents
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
+import com.unscientificjszhai.justplayer.domain.model.treeLocation
 
 /** 将去重后的本地视频整理成可从首页和目录层级访问的索引。 */
 internal object ScanLocalFoldersUseCase {
@@ -31,7 +32,7 @@ internal object ScanLocalFoldersUseCase {
         fun volumeTitle(id: LocalFolderId): String =
             when {
                 id.bucketKey == "primary" -> "内置存储"
-                id.bucketKey.startsWith("content://") -> authorizedRoots[LocalFolderId(id.bucketKey, "")] ?: "授权目录"
+                id.bucketKey.startsWith("content://") -> treeLocation(id.bucketKey)
                 else -> "外部存储（${id.bucketKey.uppercase()}）"
             }
 

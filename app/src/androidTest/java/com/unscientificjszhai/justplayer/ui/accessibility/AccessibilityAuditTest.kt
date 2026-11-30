@@ -37,6 +37,7 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.FolderState
+import com.unscientificjszhai.justplayer.ui.home.HomeIntent
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
@@ -88,10 +89,11 @@ class AccessibilityAuditTest {
                 LanServerConfig(displayName = "共享", protocol = LanProtocol.SMB, host = "fixture.invalid", shareOrBasePath = "media"),
                 ProbeResult.Offline("无法连接"),
             )
+        var request: HomeIntent? = null
         var media by mutableStateOf(MediaPermissionState.FULL)
         var lan by mutableStateOf(LanPermissionState.GRANTED)
         compose.setContent {
-            HomeScreen(HomeState(permission = media, loading = false), true, {}, false, {}) {
+            HomeScreen(HomeState(permission = media, loading = false), false, { request = it }, false, {}) {
                 LanServersSection(ServersState(lan, listOf(offline))) {}
             }
         }
@@ -101,9 +103,11 @@ class AccessibilityAuditTest {
         audit("首页服务器")
         compose.runOnIdle {
             media = MediaPermissionState.PARTIAL
-            lan = LanPermissionState.DENIED_OR_REVOKED
         }
         compose.onNode(state("仅显示已授权的部分视频")).assertExists()
+        compose.onNodeWithText("打开系统应用设置").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        compose.runOnIdle { lan = LanPermissionState.DENIED_OR_REVOKED }
         compose.onNode(state("局域网访问权限已拒绝或撤销")).assertExists()
         audit("部分授权")
         compose.runOnIdle {

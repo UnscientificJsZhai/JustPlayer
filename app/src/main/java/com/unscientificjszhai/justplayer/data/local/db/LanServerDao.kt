@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.data.local.db
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -40,4 +41,19 @@ interface LanServerDao {
      */
     @Query("DELETE FROM lan_servers WHERE serverId = :id")
     suspend fun delete(id: String)
+
+    /**
+     * 在同一事务内切换媒体源，避免旧链接在中断后指向新的共享。
+     *
+     * @param oldId 原端点的配置标识。
+     * @param replacement 使用独立媒体源标识的新端点配置。
+     */
+    @Transaction
+    suspend fun replace(
+        oldId: String,
+        replacement: LanServerEntity,
+    ) {
+        upsert(replacement)
+        delete(oldId)
+    }
 }

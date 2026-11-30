@@ -196,7 +196,7 @@ class LoopbackRangeMediaServer(
         output: OutputStream,
     ) {
         val totalLen = remoteStream.totalLengthBytes
-        val seekable = remoteStream.isExactSeekSupported
+        val seekable = remoteStream.isExactSeekSupported && totalLen >= 0
 
         // 不支持随机定位的受限流（如无 REST 的 FTP）：返回 200 OK 且不附带 Accept-Ranges
         if (!seekable || rangeHeader.isNullOrBlank()) {

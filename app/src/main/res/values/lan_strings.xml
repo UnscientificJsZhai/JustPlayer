@@ -28,6 +28,8 @@
     <string name="lan_checking">正在检测连接…</string>
     <string name="lan_login_needed">在线 · 需要验证凭据</string>
     <string name="lan_online">在线 · 可访问</string>
+    <string name="lan_share_unavailable">在线 · 共享目录不可访问</string>
+    <string name="lan_credentials_rejected">在线 · 凭据被拒绝</string>
     <string name="lan_offline">离线 · %1$s</string>
     <string name="refresh_servers">刷新状态</string>
     <string name="retry_lan">重试连接</string>

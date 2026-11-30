@@ -1,0 +1,104 @@
+package com.unscientificjszhai.justplayer.data.local.mediastore
+
+import android.content.ContentProvider
+import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** 在 Android 文档 URI 与游标上验证单个子目录失效时的扫描结果。 */
+class SafDirectoryScannerTest {
+    /** 枚举同时含有已撤权目录与可读目录的树，仍列出根和兄弟目录中的视频，另一个失效根被排除。 */
+    @Test
+    fun unreadableSubtree_keepsRootAndReadableSiblings() =
+        runBlocking {
+            val provider = TreeProvider()
+            val authority = "fixture.documents"
+            provider.attachInfo(
+                InstrumentationRegistry.getInstrumentation().targetContext,
+                ProviderInfo().apply {
+                    this.authority =
+                        authority
+                },
+            )
+            val scanner = SafDirectoryScanner(ContentResolver.wrap(provider))
+            val grants =
+                listOf("root", "missing").map {
+                    AuthorizedDirectory(DocumentsContract.buildTreeDocumentUri(authority, it).toString(), it, it, 0)
+                }
+            val result = scanner.scanGranted(grants)
+            assertEquals(listOf("root"), result.roots.values.toList())
+            assertEquals(
+                mapOf("first.mp4" to "", "second.mp4" to "ok"),
+                result.videos.associate {
+                    it.video.displayName to
+                        it.folder.relativePath
+                },
+            )
+        }
+
+    /** 提供可读子树、权限拒绝和已消失的根，用于执行真实 ContentResolver 查询。 */
+    private class TreeProvider : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor {
+            val id = DocumentsContract.getDocumentId(uri)
+            val rows = MatrixCursor(requireNotNull(projection))
+            if (uri.lastPathSegment != "children") {
+                if (id == "root") rows.addRow(arrayOf<Any>(id))
+                return rows
+            }
+            when (id) {
+                "root" -> {
+                    rows.addRow(arrayOf<Any>("first", "first.mp4", "video/mp4", 20, 30))
+                    rows.addRow(arrayOf<Any>("blocked", "blocked", Document.MIME_TYPE_DIR, 0, 0))
+                    rows.addRow(arrayOf<Any>("ok", "ok", Document.MIME_TYPE_DIR, 0, 0))
+                }
+
+                "blocked" -> {
+                    throw SecurityException("子目录权限已撤销")
+                }
+
+                "ok" -> {
+                    rows.addRow(arrayOf<Any>("second", "second.mp4", "video/mp4", 10, 40))
+                }
+            }
+            return rows
+        }
+
+        override fun getType(uri: Uri): String? = null
+
+        override fun insert(
+            uri: Uri,
+            values: ContentValues?,
+        ): Uri? = throw UnsupportedOperationException()
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int = throw UnsupportedOperationException()
+
+        override fun delete(
+            uri: Uri,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int = throw UnsupportedOperationException()
+    }
+}

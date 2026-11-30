@@ -55,15 +55,30 @@ class SavedLanServers
          *
          * @param config 待保存的服务器配置。
          * @param password 用户新输入的密码，未输入时为空。
+         * @param verificationPath 需要认证的共享相对目录。
+         * @param requireExisting 是否拒绝已被删除或替换的旧配置。
+         * @return 供后续浏览使用的实际媒体源配置。
          */
         override suspend fun save(
             config: LanServerConfig,
             password: String?,
-        ) {
+            verificationPath: String,
+            requireExisting: Boolean,
+        ): LanServerConfig {
             validate(config)
-            withContext(io) {
+            cleanPath(verificationPath)
+            return withContext(io) {
                 lock.withLock {
-                    persist(config, dao.get(config.serverId), password)
+                    val old = dao.get(config.serverId)
+                    require(!requireExisting || old != null) { "服务器已移除" }
+                    val endpointChanged =
+                        old != null && (
+                            old.protocol != config.protocol.name || !old.host.equals(config.host, ignoreCase = true) ||
+                                old.port != config.port || cleanPath(old.shareOrBasePath) != cleanPath(config.shareOrBasePath)
+                        )
+                    val target = if (endpointChanged) config.copy(serverId = UUID.randomUUID().toString()) else config
+                    persist(target, old, password, verificationPath)
+                    target
                 }
             }
         }
@@ -105,6 +120,7 @@ class SavedLanServers
             config: LanServerConfig,
             old: LanServerEntity?,
             password: String?,
+            verificationPath: String = "",
         ) {
             val id = config.serverId
             val sameAccount = old?.config()?.credentialBinding() == config.credentialBinding()
@@ -117,18 +133,31 @@ class SavedLanServers
             val secret = password?.takeUnless { config.anonymousAccess }
             if (secret != null) {
                 permissions.requireAccess()
-                clients[config.protocol].verify(config, LanCredentials(config.username, secret))
+                clients[config.protocol].verify(config, LanCredentials(config.username, secret), verificationPath)
             }
             withContext(NonCancellable) {
                 val verified = secret ?: priorSession
                 // 在端点变更或停用保存时先擦除旧密文；任何中断均不能使旧密码流向新端点。
-                if (!sameAccount || !config.savePasswordEnabled || config.anonymousAccess) vault.delete(id)
+                val row = config.toEntity(old?.createdAtEpochMs ?: System.currentTimeMillis())
                 if (!sameAccount || config.anonymousAccess) session.remove(id)
-                dao.upsert(config.toEntity(old?.createdAtEpochMs ?: System.currentTimeMillis()))
-                if (verified != null && !config.anonymousAccess) {
-                    if (config.savePasswordEnabled) vault.put(config, verified)
-                    session[id] = verified
+                if (verified != null && config.savePasswordEnabled && !config.anonymousAccess) {
+                    vault.put(config, verified)
+                } else {
+                    vault.delete(id)
                 }
+                if (old != null && old.serverId != id) {
+                    try {
+                        vault.delete(old.serverId)
+                        dao.replace(old.serverId, row)
+                    } catch (failure: Exception) {
+                        vault.delete(id)
+                        throw failure
+                    }
+                    session.remove(old.serverId)
+                } else {
+                    dao.upsert(row)
+                }
+                if (verified != null && !config.anonymousAccess) session[id] = verified
                 changes.update { it + 1 }
             }
         }

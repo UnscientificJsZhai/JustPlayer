@@ -23,6 +23,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -74,6 +75,7 @@ class VlcPlayerEngine
         private var generation = 0
         private var openedSource: MediaSource? = null
         private var pendingStartMs = 0L
+        private var awaitingStartOutputMs: Long? = null
         private var playRequested = false
         private val previewScope = CoroutineScope(Dispatchers.Main.immediate)
         private var pausedSeekMs: Long? = null
@@ -117,7 +119,10 @@ class VlcPlayerEngine
             this.settings = settings
             frames.reset()
             showingSingleFrame = false
-            if (openedSource?.mediaKey != source.mediaKey) {
+            val previous = openedSource
+            if (previous == null || previous.mediaKey != source.mediaKey ||
+                ResolveResumeActionUseCase.replaced(previous.signature, source.signature)
+            ) {
                 externalSubtitles.clear()
                 selectedAudioId = null
                 selectedSubtitleId = null
@@ -133,7 +138,7 @@ class VlcPlayerEngine
             val prepared = PlaybackInput()
             try {
                 withContext(io) {
-                    prepared.prepare(context, source, browser) {
+                    prepared.prepare(context, source, browser, resume = positionMs > 0) {
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             if (generation == opening && input === prepared) {
                                 pause()
@@ -166,7 +171,12 @@ class VlcPlayerEngine
             playRequested = !paused
             lastDisplayedPictures = 0L
             lastPlayedAudioBuffers = 0L
-            pendingStartMs = if (input.exact) positionMs else 0L
+            pendingStartMs = positionMs
+            awaitingStartOutputMs = null
+            if (positionMs > 0 && !input.canResume) {
+                resumeUnavailable()
+                return
+            }
             releaseDecoder()
             if (reopening) input.fd?.let { android.system.Os.lseek(it.fileDescriptor, 0L, android.system.OsConstants.SEEK_SET) }
             val automaticDecoder =
@@ -183,7 +193,7 @@ class VlcPlayerEngine
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
                     precise = false,
-                    hdrContent = input.hdrSource,
+                    hdrContent = input.hdrSource || (!input.exact && input.videoMime == null),
                     automaticHardwareAvailable = automaticDecoder,
                 )
             val vlc = LibVLC(context, ArrayList(options.instanceOptions))
@@ -304,16 +314,24 @@ class VlcPlayerEngine
             event: MediaPlayer.Event,
         ) {
             val previous = current.value
+            if (previous.status == PlaybackStatus.ERROR) return
             if (pendingStartMs > 0 && session.isSeekable &&
                 (
                     event.type == MediaPlayer.Event.SeekableChanged || event.type == MediaPlayer.Event.Playing ||
-                        event.type == MediaPlayer.Event.Paused
+                        event.type == MediaPlayer.Event.Paused || event.type == MediaPlayer.Event.TimeChanged
                 )
             ) {
                 val target = pendingStartMs
                 pendingStartMs = 0
                 recordOutput(session)
-                session.setTime(target, false)
+                if (session.setTime(target, false) < 0) {
+                    resumeUnavailable()
+                    return
+                }
+                awaitingStartOutputMs = target
+            } else if (pendingStartMs > 0 && !session.isSeekable && event.type == MediaPlayer.Event.TimeChanged && session.time > 1000) {
+                resumeUnavailable()
+                return
             }
             val next =
                 when (event.type) {
@@ -385,7 +403,6 @@ class VlcPlayerEngine
                         return
                     }
                 }
-            if (previous.status == PlaybackStatus.ERROR) return
             // 暂停定位后，VLC 可能只上报旧时钟的 Buffering(100)，直到恢复播放。
             val preview = pausedSeekMs
             if (preview != null && !playRequested) {
@@ -397,11 +414,15 @@ class VlcPlayerEngine
             ) {
                 val time = session.time
                 if (time >= 0 && pendingStartMs == 0L && recordOutput(session)) {
-                    current.value = next.copy(positionMs = time, confirmedPositionMs = time)
-                    return
+                    val target = awaitingStartOutputMs
+                    if (target == null || time + 250 >= target) {
+                        awaitingStartOutputMs = null
+                        current.value = next.copy(positionMs = time, confirmedPositionMs = time)
+                        return
+                    }
                 }
             }
-            current.value = next
+            current.value = if (pendingStartMs > 0 || awaitingStartOutputMs != null) next.copy(positionMs = previous.positionMs) else next
         }
 
         /**
@@ -427,6 +448,11 @@ class VlcPlayerEngine
             lastDisplayedPictures = stats.displayedPictures
             lastPlayedAudioBuffers = stats.playedAbuffers
             return advanced
+        }
+
+        private fun resumeUnavailable() {
+            pause()
+            current.value = current.value.copy(status = PlaybackStatus.ERROR, message = "此文件无法恢复到已保存的位置，可选择从头播放。")
         }
 
         private fun failed() {
@@ -464,6 +490,8 @@ class VlcPlayerEngine
             frameRequest?.cancel()
             frames.reset()
             if (!current.value.seekable) return
+            pendingStartMs = 0
+            awaitingStartOutputMs = null
             val time = positionMs.coerceIn(0, current.value.durationMs.coerceAtLeast(0))
             val session = player
             if (session != null) {

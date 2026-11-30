@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.domain.usecase
 
+import com.unscientificjszhai.justplayer.data.local.db.AuthorizedDirectoryEntity
 import com.unscientificjszhai.justplayer.data.local.mediastore.LocatedVideo
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -55,6 +56,19 @@ class ScanLocalFoldersUseCaseTest {
         val library = ScanLocalFoldersUseCase.build(emptyList(), mapOf(empty to "Empty"))
         assertEquals(empty, library.homeFolders.single().id)
         assertTrue(library.contents(empty).videos.isEmpty())
+    }
+
+    /** 授权同服务商及不同服务商的三个同名目录，验证首页和已有授权记录都能区分各来源。 */
+    @Test
+    fun documentRoots_showProviderAndDecodedLocationForExistingGrants() {
+        val trees = listOf("content://cloud.one/tree/A%2FDemo", "content://cloud.one/tree/B%2FDemo", "content://cloud.two/tree/A%2FDemo")
+        val library = ScanLocalFoldersUseCase.build(emptyList(), trees.associate { LocalFolderId(it, "") to "Demo" })
+        for ((tree, location) in trees.zip(listOf("cloud.one · A/Demo", "cloud.one · B/Demo", "cloud.two · A/Demo"))) {
+            val folder = library.homeFolders.single { it.id.bucketKey == tree }
+            assertEquals("Demo", folder.title)
+            assertTrue(folder.subtitle.contains(location))
+            assertEquals(location, AuthorizedDirectoryEntity(tree, "Demo", "Demo", 0).toDomain().displayPathHint)
+        }
     }
 
     private fun video(

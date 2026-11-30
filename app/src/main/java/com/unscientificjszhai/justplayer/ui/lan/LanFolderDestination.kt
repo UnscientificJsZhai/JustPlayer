@@ -78,7 +78,7 @@ fun LanFolderDestination(
                         if (state.error == R.string.lan_login_failed) {
                             servers.servers.find { it.config.serverId == model.route.serverId }?.let {
                                 TextButton(
-                                    { handleServer(ServersIntent.Authenticate(it.config)) },
+                                    { handleServer(ServersIntent.Authenticate(it.config, model.route.remotePath)) },
                                 ) { Text(stringResource(R.string.login_server)) }
                             }
                         }

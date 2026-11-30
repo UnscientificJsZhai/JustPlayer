@@ -166,7 +166,7 @@ fun HomeScreen(
                             OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
                                 Text(stringResource(if (partial) R.string.adjust_media else R.string.allow_media))
                             }
-                            if (requestedPermission && !partial) {
+                            if (requestedPermission || partial) {
                                 TextButton(
                                     { onIntent(HomeIntent.OpenSystemSettings) },
                                 ) { Text(stringResource(R.string.system_app_settings)) }

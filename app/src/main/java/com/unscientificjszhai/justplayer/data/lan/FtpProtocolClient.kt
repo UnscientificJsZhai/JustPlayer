@@ -29,17 +29,22 @@ class FtpProtocolClient
                 }
             try {
                 ftp.connect(server.host, server.port)
-                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw IOException("FTP 服务不可用")
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw ShareUnavailable("FTP 服务暂不可用")
                 if (!server.anonymousAccess && credentials == null) throw AuthenticationRequired()
                 val user = credentials?.username ?: "anonymous"
                 val password = credentials?.password ?: "anonymous@"
-                if (!ftp.login(user, password)) throw AuthenticationRequired()
+                if (!ftp.login(user, password)) {
+                    if (ftp.replyCode == 530 || ftp.replyCode == 332) throw AuthenticationRequired()
+                    throw ShareUnavailable("FTP 服务器当前不能登录")
+                }
                 ftp.enterLocalPassiveMode()
                 ftp.sendCommand("OPTS", "UTF8 ON")
-                if (!ftp.setFileType(FTP.BINARY_FILE_TYPE)) throw IOException("FTP 不支持二进制传输")
+                if (!ftp.setFileType(FTP.BINARY_FILE_TYPE)) throw ShareUnavailable("FTP 不支持二进制传输")
                 return ftp
             } catch (e: Exception) {
+                val unavailable = ftp.replyCode == 421
                 if (ftp.isConnected) ftp.disconnect()
+                if (unavailable) throw ShareUnavailable("FTP 服务暂不可用")
                 throw e
             }
         }
@@ -65,8 +70,9 @@ class FtpProtocolClient
             val ftp = connect(server, credentials)
             try {
                 val target = path(server, relativePath)
-                val entries = if (ftp.hasFeature("MLST")) ftp.mlistDir(target) else ftp.listFiles(target)
-                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw IOException("无法列出 FTP 目录")
+                if (!ftp.changeWorkingDirectory(target)) throw ShareUnavailable("无法进入 FTP 目录")
+                val entries = if (ftp.hasFeature("MLST")) ftp.mlistDir() else ftp.listFiles()
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw ShareUnavailable("无法列出 FTP 目录")
                 return entries.mapNotNull { entry ->
                     val child = childPath(relativePath, entry.name) ?: return@mapNotNull null
                     LanRemoteNode(child, entry.name, entry.isDirectory, entry.size, entry.timestamp?.timeInMillis ?: 0)

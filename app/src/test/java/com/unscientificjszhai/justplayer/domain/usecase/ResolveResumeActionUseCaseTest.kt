@@ -19,6 +19,22 @@ class ResolveResumeActionUseCaseTest {
         assertEquals(ResumeDecision.StartFromZero, ResolveResumeActionUseCase.decide(saved, signature, ResumePolicy.START_FROM_BEGINNING))
     }
 
+    /** 在秒级 MediaStore 时间和毫秒级 SAF 时间间切换，保留同一秒的进度，并检测跨秒及精确时间变化。 */
+    @Test
+    fun switchingProviders_comparesSharedTimestampPrecision() {
+        val coarse = ContentSignature(8096, 1720000000000)
+        val fine = coarse.copy(lastModifiedEpochMs = coarse.lastModifiedEpochMs + 456)
+        for ((before, after) in listOf(coarse to fine, fine to coarse)) {
+            assertEquals(
+                ResumeDecision.AutoResume(2408),
+                ResolveResumeActionUseCase.decide(saved.copy(signature = before), after, ResumePolicy.DIRECT_RESUME),
+            )
+        }
+        assertEquals(true, ResolveResumeActionUseCase.replaced(coarse, fine.copy(lastModifiedEpochMs = coarse.lastModifiedEpochMs + 1000)))
+        assertEquals(true, ResolveResumeActionUseCase.replaced(fine, fine.copy(lastModifiedEpochMs = fine.lastModifiedEpochMs + 1)))
+        assertEquals(true, ResolveResumeActionUseCase.replaced(coarse, fine.copy(sizeBytes = 9000)))
+    }
+
     /** 检查首次播放、已播完、零进度以及文件大小或时间变化时从头开始，并确认未知文件元数据不会抹去已有进度。 */
     @Test
     fun freshCompletedZeroAndReplacedFiles_startOver() {

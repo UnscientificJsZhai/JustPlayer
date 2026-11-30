@@ -34,6 +34,7 @@ import javax.net.ssl.SSLException
  * @property servers 已配置服务器及各自的连通性检测结果。
  * @property editing 正在新增或编辑的服务器配置，未编辑时为空。
  * @property login 当前需要输入登录凭据的配置。
+ * @property loginPath 当前需要认证的相对目录。
  * @property remove 等待用户确认移除的配置。
  * @property busy 正在提交配置或登录操作时为真。
  * @property error 最近操作失败时显示的字符串资源，成功时为空。
@@ -44,6 +45,7 @@ data class ServersState(
     val servers: List<MonitoredServer> = emptyList(),
     val editing: LanServerConfig? = null,
     val login: LanServerConfig? = null,
+    val loginPath: String = "",
     val remove: LanServerConfig? = null,
     val busy: Boolean = false,
     val error: Int? = null,
@@ -82,9 +84,11 @@ sealed interface ServersIntent : UiIntent {
      * 为指定服务器显示登录表单。
      *
      * @property config 需要验证访问凭据的配置。
+     * @property relativePath 实际要求认证的目录。
      */
     data class Authenticate(
         val config: LanServerConfig,
+        val relativePath: String,
     ) : ServersIntent
 
     /**
@@ -102,11 +106,13 @@ sealed interface ServersIntent : UiIntent {
      * @param config 待保存或验证的服务器配置。
      * @param password 本次输入的密码，未输入时为空。
      * @param openAfter 验证通过后是否导航到该共享。
+     * @param existing 是否从已存在的配置打开本次表单。
      */
     class Save(
         val config: LanServerConfig,
         val password: String?,
-        val openAfter: Boolean = false,
+        val openAfter: Boolean,
+        val existing: Boolean,
     ) : ServersIntent
 
     /**
@@ -223,7 +229,7 @@ class LanServersViewModel
                 }
 
                 is ServersIntent.Authenticate -> {
-                    updateState { it.copy(login = intent.config, error = null) }
+                    updateState { it.copy(login = intent.config, loginPath = intent.relativePath, error = null) }
                 }
 
                 is ServersIntent.Edit -> {
@@ -234,23 +240,36 @@ class LanServersViewModel
                     val server = intent.server
                     if (uiState.value.permission != LanPermissionState.GRANTED) {
                         dispatch(ServersIntent.Authorize)
-                    } else if ((server.status as? ProbeResult.Online)?.authStatus == AuthStatus.AUTHENTICATED) {
-                        browse(server.config)
                     } else if (server.status is ProbeResult.Online) {
-                        updateState { it.copy(login = server.config, error = null) }
+                        when (server.status.authStatus) {
+                            AuthStatus.REQUIRED, AuthStatus.REJECTED -> {
+                                updateState {
+                                    it.copy(
+                                        login = server.config,
+                                        loginPath = "",
+                                        error = null,
+                                    )
+                                }
+                            }
+
+                            AuthStatus.AUTHENTICATED, AuthStatus.SHARE_UNAVAILABLE -> {
+                                browse(server.config)
+                            }
+                        }
                     }
                 }
 
                 is ServersIntent.Save -> {
                     mutate {
-                        repository.save(intent.config, intent.password)
+                        val verificationPath = if (intent.openAfter) uiState.value.loginPath else ""
+                        val saved = repository.save(intent.config, intent.password, verificationPath, requireExisting = intent.existing)
                         updateState { it.copy(editing = null, login = null) }
-                        if (intent.openAfter) browse(intent.config)
+                        if (intent.openAfter) browse(saved, verificationPath)
                     }
                 }
 
                 is ServersIntent.DisableSaving -> {
-                    mutate { repository.save(intent.config.copy(savePasswordEnabled = false)) }
+                    mutate { repository.save(intent.config.copy(savePasswordEnabled = false), requireExisting = true) }
                 }
 
                 is ServersIntent.Forget -> {
@@ -272,8 +291,13 @@ class LanServersViewModel
             }
         }
 
-        private fun browse(config: LanServerConfig) {
-            sendEffect(ServersEffect.Navigate(LanFolderRoute(config.serverId, "", config.displayName)))
+        private fun browse(
+            config: LanServerConfig,
+            path: String = "",
+        ) {
+            sendEffect(
+                ServersEffect.Navigate(LanFolderRoute(config.serverId, path, path.substringAfterLast('/').ifEmpty { config.displayName })),
+            )
         }
 
         private fun mutate(action: suspend () -> Unit) {

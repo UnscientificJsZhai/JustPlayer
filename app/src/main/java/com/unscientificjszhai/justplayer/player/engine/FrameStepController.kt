@@ -150,10 +150,11 @@ internal class FrameStepController(
                 if (frames.isEmpty() && start == 0L && end > duration) {
                     return@withLock FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
                 }
-                if (frames.isNotEmpty()) {
-                    val anchor =
-                        presented ?: frames.minBy { abs(it - position) }.takeIf { abs(it - position) <= 1_500 }
-                            ?: frames.lastOrNull { it <= position } ?: frames.first()
+                // 长静帧的起点可能在窗口之前；只看到未来样本时继续扩大搜索。
+                val anchor =
+                    presented ?: frames.minByOrNull { abs(it - position) }?.takeIf { abs(it - position) <= 1_500 }
+                        ?: frames.lastOrNull { it <= position } ?: frames.firstOrNull()?.takeIf { start == 0L }
+                if (anchor != null && frames.isNotEmpty()) {
                     val index =
                         if (direction ==
                             FrameStepDirection.FORWARD

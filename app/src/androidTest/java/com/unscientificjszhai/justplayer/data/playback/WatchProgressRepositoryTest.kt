@@ -48,8 +48,22 @@ class WatchProgressRepositoryTest {
                 assertEquals(ResumeDecision.StartFromZero, repo.open(replaced, policy).decision)
                 val other = repo.open(b, policy)
                 repo.save(other, 280, 700)
+                repo.remember(other) { it.copy(explicitSubtitleChoice = "OFF") }
                 repo.clearProgress()
-                assertEquals(ResumeDecision.StartFromZero, repo.open(b, policy).decision)
+                val cleared = repo.open(b, policy)
+                assertEquals(ResumeDecision.StartFromZero, cleared.decision)
+                assertEquals("OFF", cleared.memory.explicitSubtitleChoice)
+                val changed = b.copy(signature = ContentSignature(777, 123))
+                assertEquals(PerMediaMemory(), repo.open(changed, policy).memory)
+                val precise = b.copy(signature = ContentSignature(777, 40123))
+                val fine = repo.open(precise, policy)
+                repo.save(fine, 150, 700)
+                val coarse = b.copy(signature = ContentSignature(-1, 40000))
+                val reindexed = repo.open(coarse, policy)
+                assertEquals(ResumeDecision.AutoResume(150), reindexed.decision)
+                repo.save(reindexed, 200, 700)
+                val sameSecond = b.copy(signature = ContentSignature(777, 40456))
+                assertEquals(ResumeDecision.StartFromZero, repo.open(sameSecond, policy).decision)
             } finally {
                 db.close()
             }

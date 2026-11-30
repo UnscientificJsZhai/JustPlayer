@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -66,7 +67,7 @@ class FramePresentationTest {
         }
     }
 
-    /** 开启快速定位和跳帧后双向步进，对照参考帧确认跨关键帧与变帧率处仍逐帧相邻，并验证短片首尾边界与恢复播放。 */
+    /** 开启快速定位和跳帧后对照参考画面，验证长静帧中途首次步进、跨关键帧和变帧率处的相邻帧、首尾边界与恢复播放。 */
     @Test fun visibleFrames_matchDecodedSequenceAcrossGopRateChangeAndBothEnds() {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix"))
@@ -86,28 +87,26 @@ class FramePresentationTest {
             }
             val files =
                 env.args.getString("samples")?.split(",")
-                    ?: listOf("frame_step_cfr_gop30.mp4", "frame_step_vfr.mkv", "frame_step_short_15frames.mp4")
+                    ?: listOf("frame_step_cfr_gop30.mp4", "frame_step_vfr.mkv", "frame_step_short_15frames.mp4", "frame_step_long_hold.mkv")
             try {
                 runBlocking {
                     for (name in files) {
                         val reference = File(env.context.filesDir, "acceptance/reference/$name.rgb").readBytes()
                         val short = "short" in name
                         val vfr = "vfr" in name
+                        val longHold = "long_hold" in name
                         val start =
-                            if (short) {
-                                0
-                            } else if (vfr) {
-                                48
-                            } else {
-                                30
+                            when {
+                                short || longHold -> 0
+                                vfr -> 48
+                                else -> 30
                             }
                         val startMs =
-                            if (vfr) {
-                                2000L
-                            } else if (short) {
-                                0L
-                            } else {
-                                1000L
+                            when {
+                                vfr -> 2000L
+                                short -> 0L
+                                longHold -> 900L
+                                else -> 1000L
                             }
                         val source = env.source("local/$name")
                         withContext(Dispatchers.Main) {
@@ -123,10 +122,19 @@ class FramePresentationTest {
                         }
                         withTimeout(15000) { engine.state.first { it.seekable && it.status == PlaybackStatus.PAUSED && it.durationMs > 0 } }
                         val sequence =
-                            if (short) {
-                                (1..14).toList() + (13 downTo 0).toList()
-                            } else {
-                                (start + 1..start + 3).toList() + (start + 2 downTo start - 4).toList() + (start - 3..start + 1).toList()
+                            when {
+                                short -> {
+                                    (1..14).toList() + (13 downTo 0).toList()
+                                }
+
+                                longHold -> {
+                                    listOf(1, 2, 1, 0, 1)
+                                }
+
+                                else -> {
+                                    (start + 1..start + 3).toList() + (start + 2 downTo start - 4).toList() +
+                                        (start - 3..start + 1).toList()
+                                }
                             }
                         var index = start
                         if (short) {
@@ -155,7 +163,23 @@ class FramePresentationTest {
                             index = next
                         }
                         withContext(Dispatchers.Main) { engine.play() }
-                        withTimeout(12000) { engine.state.first { it.status == PlaybackStatus.PLAYING && it.positionMs >= startMs + 100 } }
+                        if (longHold) {
+                            // 稀疏视频可能在两次 VLC 时钟事件之间播完，直接检查恢复后合成的画面。
+                            val presented =
+                                withTimeoutOrNull(5000) {
+                                    var actual = captureClosest(video, reference)
+                                    while (actual <= index) {
+                                        delay(16)
+                                        actual = captureClosest(video, reference)
+                                    }
+                                    actual
+                                }
+                            assertTrue("$name 恢复后未呈现后续帧，最后状态 ${engine.state.value}", presented != null)
+                        } else {
+                            withTimeout(12000) {
+                                engine.state.first { it.status == PlaybackStatus.PLAYING && it.positionMs >= startMs + 100 }
+                            }
+                        }
                     }
                 }
             } finally {

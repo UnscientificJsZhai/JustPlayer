@@ -12,11 +12,16 @@ interface LanServerRepository {
      *
      * @param config 待验证的连接与认证设置。
      * @param password 用户本次输入的密码，可为空。
+     * @param verificationPath 需要用新凭据验证的实际相对目录。
+     * @param requireExisting 编辑或登录已有配置时为真，防止过期表单重新创建已移除的媒体源。
+     * @return 已保存的配置，更换端点或共享根后使用新的媒体源标识。
      */
     suspend fun save(
         config: LanServerConfig,
         password: String? = null,
-    )
+        verificationPath: String = "",
+        requireExisting: Boolean = false,
+    ): LanServerConfig
 
     /**
      * 为已保存的服务器验证新密码。

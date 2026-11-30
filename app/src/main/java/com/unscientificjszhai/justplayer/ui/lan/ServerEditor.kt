@@ -161,7 +161,7 @@ internal fun ServerEditor(
                             username = if (anonymous) "" else username.trim(),
                             savePasswordEnabled = !anonymous && rememberPassword,
                         )
-                    onIntent(ServersIntent.Save(config, password.takeIf { !anonymous && it.isNotEmpty() }, login))
+                    onIntent(ServersIntent.Save(config, password.takeIf { !anonymous && it.isNotEmpty() }, login, existing))
                 },
                 enabled = !busy && valid,
             ) { Text(stringResource(if (login) R.string.login_server else R.string.save_server)) }

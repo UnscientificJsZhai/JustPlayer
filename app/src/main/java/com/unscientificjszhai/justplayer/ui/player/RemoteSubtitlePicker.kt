@@ -161,6 +161,13 @@ fun RemoteSubtitlePicker(
                 Text(folder.remotePath.ifEmpty { folder.title })
                 state.error?.let {
                     Text(stringResource(it))
+                    if (it == R.string.lan_login_failed) {
+                        servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
+                            TextButton({ handle(ServersIntent.Authenticate(server.config, folder.remotePath)) }) {
+                                Text(stringResource(R.string.login_server))
+                            }
+                        }
+                    }
                     TextButton({ model.dispatch(SubtitleBrowserIntent.Enter(folder)) }) { Text(stringResource(R.string.retry_lan)) }
                 }
                 if (state.loading) Text(stringResource(R.string.loading_subtitle_folder))

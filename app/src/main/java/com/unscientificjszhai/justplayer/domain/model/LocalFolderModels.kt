@@ -1,5 +1,7 @@
 package com.unscientificjszhai.justplayer.domain.model
 
+import java.net.URI
+
 /**
  * 由存储卷或授权文档树及相对路径确定的本地目录。
  *
@@ -14,6 +16,19 @@ data class LocalFolderId(
 ) {
     val name: String get() = relativePath.substringAfterLast('/')
     val parent: LocalFolderId? get() = if (relativePath.isEmpty()) null else copy(relativePath = relativePath.substringBeforeLast('/', ""))
+}
+
+/**
+ * 从文档树 URI 提取提供方与已解码的根文档 ID，供同名目录显示来源。
+ *
+ * @param treeUri 系统文档选择器返回的树 URI。
+ * @return 提供方和根位置，旧记录无法解析时返回原标识。
+ */
+internal fun treeLocation(treeUri: String): String {
+    val uri = runCatching { URI(treeUri) }.getOrNull() ?: return treeUri
+    val provider = uri.authority ?: return treeUri
+    val root = uri.path?.substringAfter("/tree/", "")?.takeIf { it.isNotEmpty() } ?: return treeUri
+    return "$provider · $root"
 }
 
 /**

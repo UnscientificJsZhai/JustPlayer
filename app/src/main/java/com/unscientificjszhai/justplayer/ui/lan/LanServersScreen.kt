@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -91,9 +92,7 @@ fun LanServersHost(
         ServerEditor(
             config,
             state.login != null,
-            state.servers.any {
-                it.config.serverId == config.serverId
-            },
+            remember(config.serverId) { state.servers.any { it.config.serverId == config.serverId } },
             state.busy,
             state.error,
             model::dispatch,
@@ -146,11 +145,7 @@ fun LanServersSection(
         )
         Text(permissionText)
         if (state.permission != LanPermissionState.GRANTED) {
-            Text(stringResource(R.string.lan_permission_needed))
-            OutlinedButton({ onIntent(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
-            if (state.permission == LanPermissionState.DENIED_OR_REVOKED) {
-                TextButton({ onIntent(ServersIntent.OpenSettings) }) { Text(stringResource(R.string.system_app_settings)) }
-            }
+            LanPermissionActions(state.permission, onIntent)
         } else {
             if (state.servers.isEmpty()) Text(stringResource(R.string.no_servers))
             state.servers.filter { it.status !is ProbeResult.Offline }.forEach { server ->
@@ -187,30 +182,46 @@ fun LanServersSection(
 }
 
 @Composable
+private fun LanPermissionActions(
+    permission: LanPermissionState,
+    onIntent: (ServersIntent) -> Unit,
+) {
+    Text(stringResource(R.string.lan_permission_needed))
+    OutlinedButton({ onIntent(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
+    if (permission == LanPermissionState.DENIED_OR_REVOKED) {
+        TextButton({ onIntent(ServersIntent.OpenSettings) }) { Text(stringResource(R.string.system_app_settings)) }
+    }
+}
+
+@Composable
 private fun ServerRow(
     server: MonitoredServer,
     modifier: Modifier,
+    permission: LanPermissionState = LanPermissionState.GRANTED,
 ) {
     val status =
-        when (val probe = server.status) {
-            null -> {
-                stringResource(R.string.lan_checking)
-            }
+        if (permission != LanPermissionState.GRANTED) {
+            stringResource(if (permission == LanPermissionState.NOT_REQUESTED) R.string.lan_not_requested else R.string.lan_denied)
+        } else {
+            when (val probe = server.status) {
+                null -> {
+                    stringResource(R.string.lan_checking)
+                }
 
-            is ProbeResult.Online -> {
-                stringResource(
-                    if (probe.authStatus ==
-                        AuthStatus.AUTHENTICATED
-                    ) {
-                        R.string.lan_online
-                    } else {
-                        R.string.lan_login_needed
-                    },
-                )
-            }
+                is ProbeResult.Online -> {
+                    stringResource(
+                        when (probe.authStatus) {
+                            AuthStatus.AUTHENTICATED -> R.string.lan_online
+                            AuthStatus.SHARE_UNAVAILABLE -> R.string.lan_share_unavailable
+                            AuthStatus.REQUIRED -> R.string.lan_login_needed
+                            AuthStatus.REJECTED -> R.string.lan_credentials_rejected
+                        },
+                    )
+                }
 
-            is ProbeResult.Offline -> {
-                stringResource(R.string.lan_offline, probe.reason)
+                is ProbeResult.Offline -> {
+                    stringResource(R.string.lan_offline, probe.reason)
+                }
             }
         }
     ListItem(
@@ -235,9 +246,12 @@ fun LanServersManageScreen(
 ) {
     AppPage(stringResource(R.string.manage_lan), onBack) {
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.permission != LanPermissionState.GRANTED) {
+                item { Column { LanPermissionActions(state.permission, onIntent) } }
+            }
             item { Button({ onIntent(ServersIntent.Add) }) { Text(stringResource(R.string.add_server)) } }
             items(state.servers, key = { it.config.serverId }) { server ->
-                ServerRow(server, Modifier.fillMaxWidth().clickable { onIntent(ServersIntent.Edit(server.config)) })
+                ServerRow(server, Modifier.fillMaxWidth().clickable { onIntent(ServersIntent.Edit(server.config)) }, state.permission)
             }
             if (state.servers.isEmpty()) item { Text(stringResource(R.string.no_servers)) }
         }
