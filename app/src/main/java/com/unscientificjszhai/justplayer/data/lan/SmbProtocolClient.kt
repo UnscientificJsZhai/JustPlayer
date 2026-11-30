@@ -15,6 +15,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import java.io.Closeable
+import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -157,19 +158,46 @@ class SmbProtocolClient
                 override val isExactSeekSupported = true
                 override val totalLengthBytes = file.sizeBytes
 
+                private fun fileHandle(share: ShareConnection) =
+                    share.disk.openFile(
+                        share.path(file.relativePath),
+                        setOf(AccessMask.GENERIC_READ),
+                        null,
+                        SMB2ShareAccess.ALL,
+                        SMB2CreateDisposition.FILE_OPEN,
+                        null,
+                    )
+
+                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
+                    var share: ShareConnection? = null
+                    var handle: com.hierynomus.smbj.share.File? = null
+                    try {
+                        return block { position, count ->
+                            val disk = share ?: connect(server, credentials).also { share = it }
+                            val reader = handle ?: fileHandle(disk).also { handle = it }
+                            val bytes = ByteArray(count)
+                            var done = 0
+                            while (done < count) {
+                                val n = reader.read(bytes, position + done, done, count - done)
+                                if (n <= 0) throw IOException("SMB 索引提前结束")
+                                done += n
+                            }
+                            bytes
+                        }
+                    } finally {
+                        try {
+                            handle?.close()
+                        } finally {
+                            share?.close()
+                        }
+                    }
+                }
+
                 override fun openAt(byteOffset: Long): InputStream {
                     require(byteOffset >= 0)
                     val share = connect(server, credentials)
                     try {
-                        val handle =
-                            share.disk.openFile(
-                                share.path(file.relativePath),
-                                setOf(AccessMask.GENERIC_READ),
-                                null,
-                                SMB2ShareAccess.ALL,
-                                SMB2CreateDisposition.FILE_OPEN,
-                                null,
-                            )
+                        val handle = fileHandle(share)
                         return object : InputStream() {
                             private var position = byteOffset
                             private val one = ByteArray(1)

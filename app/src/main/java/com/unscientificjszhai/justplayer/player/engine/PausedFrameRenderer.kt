@@ -29,6 +29,8 @@ internal class PausedFrameRenderer(
     private val dispatcher = worker.asCoroutineDispatcher()
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
+    private lateinit var format: MediaFormat
+    private lateinit var codecName: String
 
     @Volatile private var closed = false
 
@@ -43,24 +45,26 @@ internal class PausedFrameRenderer(
             for (attempt in 0..1) {
                 if (closed || !surface.isValid) return@withContext false
                 try {
-                    val initialized = codec != null
-                    if (!initialized) initialize()
-                    if (decode(targetUs, flush = initialized)) return@withContext true
+                    // Surface 模式的 Codec2 仍可能异步回收上一帧的输出。每次定位使用独立解码器，
+                    // 保留已选轨的提取器，且只向同一 Surface 提交目标帧。
+                    releaseDecoder()
+                    if (extractor == null) initializeSource()
+                    val decoder = MediaCodec.createByCodecName(codecName)
+                    codec = decoder
+                    decoder.configure(format, surface, null, 0)
+                    decoder.start()
+                    if (decode(targetUs)) return@withContext true
                 } catch (failure: Exception) {
                     android.util.Log.w("FrameStep", "暂停解码失败：" + failure.javaClass.simpleName)
                 }
-                releaseCodec()
+                releaseResources()
             }
             false
         }
 
-    private fun decode(
-        targetUs: Long,
-        flush: Boolean,
-    ): Boolean {
+    private fun decode(targetUs: Long): Boolean {
         val source = checkNotNull(extractor)
         val decoder = checkNotNull(codec)
-        if (flush) decoder.flush()
         source.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         val presented = CountDownLatch(1)
         decoder.setOnFrameRenderedListener({ _, pts, _ -> if (pts == targetUs) presented.countDown() }, Handler(Looper.getMainLooper()))
@@ -92,7 +96,7 @@ internal class PausedFrameRenderer(
         return false
     }
 
-    private fun initialize() {
+    private fun initializeSource() {
         val source = MediaExtractor()
         extractor = source
         configureSource(source)
@@ -102,26 +106,27 @@ internal class PausedFrameRenderer(
                     true
             }
         source.selectTrack(video)
-        val format = source.getTrackFormat(video)
+        format = source.getTrackFormat(video)
         val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        val name =
+        codecName =
             codecs.codecInfos
                 .firstOrNull { candidate ->
                     !candidate.isEncoder && candidate.isSoftwareOnly && candidate.supportedTypes.any { it.equals(mime, true) } &&
                         candidate.getCapabilitiesForType(mime).isFormatSupported(format)
                 }?.name ?: checkNotNull(codecs.findDecoderForFormat(format))
-        val decoder = MediaCodec.createByCodecName(name)
-        codec = decoder
-        decoder.configure(format, surface, null, 0)
-        decoder.start()
     }
 
-    private fun releaseCodec() {
+    private fun releaseDecoder() {
+        val previous = codec
+        codec = null
+        previous?.release()
+    }
+
+    private fun releaseResources() {
         try {
-            codec?.release()
+            releaseDecoder()
         } finally {
-            codec = null
             extractor?.release()
             extractor = null
         }
@@ -131,7 +136,7 @@ internal class PausedFrameRenderer(
     override fun close() {
         if (closed) return
         closed = true
-        worker.execute(::releaseCodec)
+        worker.execute(::releaseResources)
         dispatcher.close()
     }
 }

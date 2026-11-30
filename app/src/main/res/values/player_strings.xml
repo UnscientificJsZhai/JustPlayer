@@ -1,7 +1,21 @@
 <resources>
+    <string name="custom_subtitle_language">其他字幕语言</string>
+    <string name="subtitle_language_tag">语言标签，如 pt-BR</string>
     <string name="player_open_failed">无法打开视频，请检查文件、共享连接和访问权限。</string>
     <string name="player_network_or_file_error">视频读取中断，恢复连接或文件访问权限后可重试。</string>
-    <string name="subtitle_load_failed">字幕读取失败或格式无效，视频将继续播放。</string>
+    <string name="subtitle_load_failed">无法读取本地字幕，请检查文件是否可访问。</string>
+    <string name="subtitle_lan_access_denied">未获得局域网访问权限，请在服务器页面授权。</string>
+    <string name="subtitle_tls_failed">字幕共享的 TLS 连接失败，请检查证书、主机名或服务器配置。</string>
+    <string name="subtitle_remote_scan_failed">无法列出共享目录中的字幕，请检查网络、共享路径或服务器状态。</string>
+    <string name="subtitle_local_scan_failed">系统未能列出目录中的字幕，可重新授权或手动选择文件。</string>
+    <string name="subtitle_remote_read_failed">无法读取共享字幕，请检查局域网连接和服务器状态。</string>
+    <string name="subtitle_access_denied">没有字幕读取权限，请重新授权或手动选择文件。</string>
+    <string name="subtitle_login_required">共享需要登录，请检查服务器凭据。</string>
+    <string name="subtitle_missing">字幕文件已移除，请重新选择。</string>
+    <string name="subtitle_encoding_failed">无法解码字幕文本，请检查字幕编码设置。</string>
+    <string name="subtitle_too_large">字幕文件超过 16 MiB，请选择较小的文件。</string>
+    <string name="subtitle_invalid_format">字幕内容损坏或格式无效，视频将继续播放。</string>
+    <string name="subtitle_engine_failed">播放器未能挂载所选字幕，请重试或选择其他字幕。</string>
     <string name="subtitle_grant_failed">无法读取所选目录，请重新授权。</string>
     <string name="retry_player">重试播放</string>
     <string name="opening_video">正在打开视频…</string>

@@ -10,13 +10,17 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
 import com.unscientificjszhai.justplayer.data.playback.MediaResolver
 import com.unscientificjszhai.justplayer.data.playback.PlaybackRecord
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
+import com.unscientificjszhai.justplayer.data.subtitle.InvalidSubtitleFormat
 import com.unscientificjszhai.justplayer.data.subtitle.SubtitleLoader
+import com.unscientificjszhai.justplayer.data.subtitle.SubtitleTooLarge
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
+import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
@@ -47,7 +51,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.FileNotFoundException
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.IllegalCharsetNameException
+import java.nio.charset.UnsupportedCharsetException
 import javax.inject.Inject
+import javax.net.ssl.SSLException
 
 /**
  * 描述当前视频、原生播放状态以及可供用户选择的字幕与续播操作。
@@ -171,6 +180,24 @@ sealed interface PlayerEffect : UiEffect {
     /** 在进度保存后退出播放器。 */
     data object Leave : PlayerEffect
 
+    /**
+     * 提示本次列表切换已成功打开目标视频。
+     *
+     * @property title 新视频的显示名称。
+     */
+    data class PlaylistChanged(
+        val title: String,
+    ) : PlayerEffect
+
+    /**
+     * 在控制层或选择面板已关闭时仍能向用户说明字幕操作失败的原因。
+     *
+     * @property reason 本次失败的提示文字资源。
+     */
+    data class SubtitleFailed(
+        val reason: Int,
+    ) : PlayerEffect
+
     /** 启动系统文件选择器以选择外挂字幕。 */
     data object PickFile : PlayerEffect
 
@@ -239,6 +266,7 @@ class PlayerViewModel
         private var scanJob: Job? = null
         private var writeJob: Job? = null
         private var openJob: Job? = null
+        private var announceSwitch = false
 
         private val commands =
             PlaybackControls(
@@ -247,12 +275,21 @@ class PlayerViewModel
                 playlists,
                 equalizers,
                 viewModelScope,
-                mediaChanged = { media ->
+                mediaChanged = { media, announce ->
                     save()
-                    engine.pause()
                     record = null
+                    announceSwitch = announce
                     mediaKey = media.mediaKey
                     savedState["activeMedia"] = mediaKey
+                    updateState {
+                        PlayerUiState(
+                            source = media,
+                            settings = it.settings,
+                            playback = PlaybackSessionState(PlaybackStatus.OPENING),
+                        )
+                    }
+                    engine.stop()
+                    backgroundAudio.changed(this)
                     open()
                 },
                 pauseAndSave = ::pauseAudio,
@@ -277,7 +314,7 @@ class PlayerViewModel
 
         /** 响应系统媒体会话的继续播放命令。 */
         override fun playAudio() {
-            if (!leaving) engine.play()
+            if (!leaving && record != null && uiState.value.error == null) engine.play()
         }
 
         /** 暂停引擎并保存当前位置，供系统通知或后台策略调用。 */
@@ -406,6 +443,7 @@ class PlayerViewModel
                             )
                         }
                         engine.open(next.source, settings, offset, startPaused = ask != null || pauseForBackground())
+                        if (engine.state.value.status == PlaybackStatus.ERROR) return@launch
                         commands.opened(next, settings)
                         if (pauseForBackground()) engine.pause()
                         startSubtitles()
@@ -413,7 +451,8 @@ class PlayerViewModel
                         throw cancelled
                     } catch (error: Exception) {
                         RedactingLogger.w("Player", "无法打开视频", error)
-                        updateState { it.copy(error = R.string.player_open_failed) }
+                        backgroundAudio.stop(this@PlayerViewModel)
+                        updateState { it.copy(playback = PlaybackSessionState(PlaybackStatus.ERROR), error = R.string.player_open_failed) }
                     }
                 }
         }
@@ -425,6 +464,11 @@ class PlayerViewModel
             val previous = previousPlayback.status
             if (previous != playback.status) backgroundAudio.changed(this)
             val ready = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED
+            if (ready && announceSwitch) {
+                announceSwitch = false
+                if (!inBackground) sendEffect(PlayerEffect.PlaylistChanged(mediaTitle))
+            }
+            if (playback.status == PlaybackStatus.ERROR) backgroundAudio.stop(this)
             val confirmed = playback.confirmedPositionMs
             if (confirmed != null && uiState.value.askResumeMs == null) {
                 lastPosition = confirmed
@@ -691,9 +735,9 @@ class PlayerViewModel
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
                         if (manualSubtitle == null && !userRequestedSubtitle) preferInternal(preferences.preferredLanguageTag)
-                        updateState { it.copy(notice = R.string.subtitle_load_failed) }
+                        subtitleNotice(subtitleFailure(error, remote = current.source is MediaSource.LanVideo, scanning = true))
                     }
                 }
         }
@@ -743,7 +787,12 @@ class PlayerViewModel
 
                             else -> {
                                 val file = subtitles.load(key, name, uiState.value.settings.subtitle.defaultTextEncoding)
-                                externalId = checkNotNull(engine.addSubtitle(Uri.fromFile(file)))
+                                externalId = engine.addSubtitle(Uri.fromFile(file))
+                                if (externalId == null) {
+                                    if (persist) pendingManualSubtitle = null
+                                    subtitleNotice(R.string.subtitle_engine_failed)
+                                    return@launch
+                                }
                             }
                         }
                         if (persist) {
@@ -761,12 +810,61 @@ class PlayerViewModel
                         if (persist) enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = key) } }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
                         if (persist) pendingManualSubtitle = null
-                        updateState { it.copy(notice = R.string.subtitle_load_failed) }
+                        subtitleNotice(subtitleFailure(error, remote = LanMediaKey.parse(key) != null))
                     }
                 }
         }
+
+        private fun subtitleNotice(reason: Int) {
+            updateState { it.copy(notice = reason) }
+            if (!inBackground) sendEffect(PlayerEffect.SubtitleFailed(reason))
+        }
+
+        private fun subtitleFailure(
+            error: Exception,
+            remote: Boolean,
+            scanning: Boolean = false,
+        ): Int =
+            when (error) {
+                is SecurityException -> {
+                    if (remote) R.string.subtitle_lan_access_denied else R.string.subtitle_access_denied
+                }
+
+                is AuthenticationRequired -> {
+                    R.string.subtitle_login_required
+                }
+
+                is SSLException -> {
+                    R.string.subtitle_tls_failed
+                }
+
+                is FileNotFoundException -> {
+                    R.string.subtitle_missing
+                }
+
+                is CharacterCodingException, is UnsupportedCharsetException, is IllegalCharsetNameException -> {
+                    R.string.subtitle_encoding_failed
+                }
+
+                is SubtitleTooLarge -> {
+                    R.string.subtitle_too_large
+                }
+
+                is InvalidSubtitleFormat -> {
+                    R.string.subtitle_invalid_format
+                }
+
+                else -> {
+                    when {
+                        remote && scanning -> R.string.subtitle_remote_scan_failed
+                        scanning -> R.string.subtitle_local_scan_failed
+                        remote -> R.string.subtitle_remote_read_failed
+                        else -> R.string.subtitle_load_failed
+                    }
+                }
+            }
 
         /**
          * 将视频与字幕的显示表面绑定到当前引擎。

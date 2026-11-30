@@ -12,7 +12,24 @@ object SubtitleLanguageMatcher {
             "sc" to "zh-Hans",
             "cht" to "zh-Hant",
             "tc" to "zh-Hant",
+            "alb" to "sq",
+            "arm" to "hy",
+            "baq" to "eu",
+            "bur" to "my",
             "chi" to "zh",
+            "cze" to "cs",
+            "dut" to "nl",
+            "geo" to "ka",
+            "gre" to "el",
+            "ice" to "is",
+            "mac" to "mk",
+            "mao" to "mi",
+            "may" to "ms",
+            "per" to "fa",
+            "rum" to "ro",
+            "slo" to "sk",
+            "tib" to "bo",
+            "wel" to "cy",
             "zho" to "zh",
             "jpn" to "ja",
             "kor" to "ko",
@@ -20,9 +37,17 @@ object SubtitleLanguageMatcher {
             "fre" to "fr",
             "ger" to "de",
         )
-    private val languages =
-        Locale.getISOLanguages().associateBy { it } +
-            Locale.getISOLanguages().associateBy { Locale.forLanguageTag(it).isO3Language }
+    private val languages by lazy {
+        val registry = requireNotNull(SubtitleLanguageMatcher::class.java.getResourceAsStream("/subtitle-languages.txt"))
+        buildMap {
+            registry.bufferedReader().useLines { lines ->
+                lines.filterNot { it.startsWith('#') }.forEach { line ->
+                    line.split(' ').forEach { entry -> put(entry.substringBefore('='), entry.substringAfter('=')) }
+                }
+            }
+            Locale.getISOLanguages().forEach { put(Locale.forLanguageTag(it).isO3Language, it) }
+        }
+    }
     private val flags = setOf("default", "forced", "sdh", "cc")
 
     /**
@@ -36,6 +61,7 @@ object SubtitleLanguageMatcher {
         if (parts.drop(1).any { it !in flags }) return null
         val raw = parts.first()
         aliases[raw]?.let { return it }
+        if ('-' in raw) languages[raw]?.let { return it }
         val first = raw.substringBefore('-')
         val language = aliases[first] ?: languages[first] ?: return null
         val remapped = language + raw.removePrefix(first)
@@ -112,6 +138,7 @@ object MatchExternalSubtitlesUseCase {
         explicitKey: String? = null,
     ): List<ExternalSubtitle> {
         val base = videoName.substringBeforeLast('.')
+        val preferred = SubtitleLanguageMatcher.parseLanguageSuffix(preferredLanguage)
         return candidates
             .filter { supported(it.displayName) }
             .mapNotNull { item ->
@@ -139,6 +166,7 @@ object MatchExternalSubtitlesUseCase {
                             else -> 2
                         }
                     },
+                    { if (preferred != null && it.languageTag == preferred) 0 else 1 },
                     { it.displayName.lowercase() },
                     { it.key },
                 ),

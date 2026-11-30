@@ -33,4 +33,15 @@ class MatchExternalSubtitlesUseCaseTest {
         assertEquals("zh-CN", SubtitleLanguageMatcher.parseLanguageSuffix("zh_CN.default"))
         assertEquals("ja", SubtitleLanguageMatcher.parseLanguageSuffix("jpn"))
     }
+
+    /** 匹配 IANA 三字母语言和威尔士语书目代码，确认首选语言排在同名字幕之前，而未注册后缀仍只能手选。 */
+    @Test
+    fun registeredThreeLetterLanguagesAndBibliographicAliasesParticipateInSelection() {
+        val choices = listOf("film.srt", "film.aai.srt", "film.wel.ass", "film.zzz.vtt").map { ExternalSubtitle(it, it) }
+        val rare = MatchExternalSubtitlesUseCase.match("film.mp4", choices, "aai")
+        assertEquals(listOf("film.aai.srt", "film.srt", "film.wel.ass"), rare.map { it.key })
+        assertEquals("film.wel.ass", MatchExternalSubtitlesUseCase.match("film.mp4", choices, "cy").first().key)
+        val regional = listOf("film.en-GB.vtt", "film.en-US.srt").map { ExternalSubtitle(it, it) }
+        assertEquals("film.en-US.srt", MatchExternalSubtitlesUseCase.match("film.mp4", regional, "en-US").first().key)
+    }
 }

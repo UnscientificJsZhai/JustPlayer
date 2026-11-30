@@ -1,0 +1,175 @@
+package com.unscientificjszhai.justplayer.ui.player.controls
+
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.player.engine.EngineTrack
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
+import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
+import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
+import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
+import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** 检查当前媒体播放选项的操作效果、设备回报与数据兼容性。 */
+class SessionOptionsTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    /** 对已打开的控制层提交连续倍率并模拟引擎拒绝下一次变速，只有已接受的倍率会更新到界面及记忆。 */
+    @Test fun speedFollowsConfirmedEngineRateAndOnlyRemembersSuccessfulChanges() =
+        runBlocking {
+            val env = PlaybackTestEnvironment()
+            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val engine =
+                object : PlayerEngine by actual {
+                    override suspend fun setSpeed(speed: Float) = speed < 2f
+                }
+            withContext(Dispatchers.Main) {
+                PlaybackControlsFixture(env.context, engine, this).use { fixture ->
+                    fixture.open(video("first"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
+                    fixture.controls.dispatch(ControlAction.Speed(1.37f))
+                    withTimeout(5_000) { fixture.controls.state.first { it.speed == 1.37f } }
+                    fixture.controls.dispatch(ControlAction.Speed(2.5f))
+                    withTimeout(5_000) { fixture.controls.state.first { it.message == R.string.rate_unavailable } }
+                    assertEquals(1.37f, fixture.controls.state.value.speed)
+                    assertEquals(listOf(1.37f), fixture.recordedSpeeds)
+                }
+                actual.close()
+            }
+        }
+
+    /** 在真实的双项目队列设置单片循环及片尾停止，确认片尾停止生效；取消或重新设置分钟倒计时后恢复普通换片规则。 */
+    @Test fun endOfVideoTimerPrecedesRepeatAndQueueAndCanBeCancelled() =
+        runBlocking {
+            val env = PlaybackTestEnvironment()
+            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            withContext(Dispatchers.Main) {
+                PlaybackControlsFixture(env.context, actual, this).use { fixture ->
+                    val first = video("first")
+                    val next = video("next")
+                    fixture.open(first)
+                    val controls = fixture.controls
+                    val id = fixture.library.createAndAdd("列表", first)
+                    fixture.library.add(id, next)
+                    controls.dispatch(ControlAction.Queue(id))
+                    withTimeout(5_000) { controls.state.first { it.itemId != null && it.queue.size == 2 } }
+                    controls.dispatch(ControlAction.ToggleLoop)
+                    controls.dispatch(ControlAction.Sleep(5))
+                    controls.dispatch(ControlAction.SleepAfterCurrent)
+                    assertEquals(null, controls.state.value.sleepUntil)
+                    assertFalse(controls.nextAtEnd())
+                    assertFalse(controls.state.value.stopAfterCurrent)
+                    assertTrue(fixture.switchedMedia.isEmpty())
+                    controls.dispatch(ControlAction.SleepAfterCurrent)
+                    controls.dispatch(ControlAction.Sleep(0))
+                    assertTrue(controls.nextAtEnd())
+                    assertEquals(listOf(first), fixture.switchedMedia)
+                    controls.dispatch(ControlAction.ToggleLoop)
+                    controls.dispatch(ControlAction.SleepAfterCurrent)
+                    controls.dispatch(ControlAction.Sleep(5))
+                    assertTrue(controls.nextAtEnd())
+                    assertEquals(listOf(first, next), fixture.switchedMedia)
+                }
+                actual.close()
+            }
+        }
+
+    /** 从面板无障碍滑块选择非预设倍率，并从同名原生与用户预设中分别选取，检查传给控制层的实际曲线及音调开关。 */
+    @Test fun timingSliderAndSameNameEqualizerEntriesDispatchDistinctActions() {
+        val custom = EqualizerPreset("Rock", EqualizerCurve(2f))
+        val native = EqualizerPreset("Rock", EqualizerCurve(-1f), builtIn = true)
+        val state =
+            PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))))
+        val clicks = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state,
+                ControlState(equalizer = EqualizerCurve(), presets = listOf(native, custom)),
+                { if (it is PlayerIntent.Control) clicks.add(it.action) },
+                {},
+                {},
+            )
+        }
+        compose.onNodeWithText("速度、定位与延迟").performClick()
+        compose
+            .onNodeWithContentDescription(
+                "播放速度 1.00×",
+            ).performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(1.37f) }
+        compose.onNodeWithText("倍速播放时保持音调").performScrollTo().performClick()
+        compose.onNodeWithText("返回").performScrollTo().performClick()
+        compose.onNodeWithText("均衡器").performScrollTo().performClick()
+        for (label in listOf("Rock（内置）", "Rock（自定义）")) {
+            compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
+            compose.onNodeWithText(label).performClick()
+        }
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    ControlAction.Speed(1.37f),
+                    ControlAction.TimeStretch(false),
+                    ControlAction.Equalize(native.curve, native),
+                    ControlAction.Equalize(custom.curve, custom),
+                ),
+                clicks,
+            )
+        }
+    }
+
+    /** 在真实 440 Hz 音轨上以 1.37 倍速依次保持、取消、恢复音调；每段持续到解码确认，供设备输出录音验证频率。 */
+    @Test fun realVlcConfirmsFractionalSpeedAndResumesAfterPitchSwitch() =
+        runBlocking {
+            val env = PlaybackTestEnvironment()
+            assumeTrue(env.args.containsKey("matrix"))
+            val source = env.source("local/h264_1080p_multi_audio.mp4")
+            val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            withContext(Dispatchers.Main) {
+                try {
+                    engine.setAudioOnly(true)
+                    engine.open(source, AppSettings())
+
+                    suspend fun holdSegment(position: Long) =
+                        withTimeout(15_000) {
+                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= position + 2_400 }
+                        }.positionMs
+
+                    val before = withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 500 } }
+                    assertTrue(engine.setSpeed(1.37f))
+                    val pitchHeld = holdSegment(before.positionMs)
+                    assertTrue(engine.setTimeStretching(false))
+                    val pitchRaised = holdSegment(pitchHeld)
+                    assertTrue(engine.setTimeStretching(true))
+                    holdSegment(pitchRaised)
+                    assertTrue(engine.setSpeed(1f))
+                } finally {
+                    engine.close()
+                }
+            }
+        }
+
+    private fun video(name: String) = MediaSource.LanVideo("test", name, name, ContentSignature(128, 1_000))
+}

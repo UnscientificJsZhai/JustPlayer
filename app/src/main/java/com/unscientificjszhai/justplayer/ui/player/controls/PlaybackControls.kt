@@ -39,7 +39,8 @@ import kotlin.math.roundToInt
  * @property hud 控制手势临时反馈的文本资源，未显示时为空。
  * @property orientationLocked 当前是否锁定屏幕方向。
  * @property scale 当前视频缩放或宽高比模式。
- * @property speed 正常速度的倍数。
+ * @property speed 当前媒体确认生效的播放倍率。
+ * @property timeStretching 倍速时是否保持原音调。
  * @property audioDelayUs 音轨相对于画面的延迟，单位为微秒。
  * @property subtitleDelayUs 字幕相对于画面的延迟，单位为微秒。
  * @property brightness 窗口亮度，范围为零到一，尚未设置时为空。
@@ -48,6 +49,8 @@ import kotlin.math.roundToInt
  * @property a A–B 循环的起点毫秒位置，未标记时为空。
  * @property b A–B 循环的终点毫秒位置，未标记时为空。
  * @property sleepUntil 定时暂停的 Unix 时间戳，单位为毫秒，未设定时为空。
+ * @property stopAfterCurrent 当前视频自然结束后是否停止。
+ * @property selectedPreset 当前选中的内置或自定义均衡器预设。
  * @property frame 最近一次逐帧操作的结果。
  * @property stepping 是否正在等待一次逐帧操作返回。
  * @property equalizer 当前均衡器曲线，为空表示关闭。
@@ -68,6 +71,7 @@ data class ControlState(
     val orientationLocked: Boolean = false,
     val scale: VideoScaleMode = VideoScaleMode.BEST_FIT,
     val speed: Float = 1f,
+    val timeStretching: Boolean = true,
     val audioDelayUs: Long = 0,
     val subtitleDelayUs: Long = 0,
     val brightness: Float? = null,
@@ -76,10 +80,12 @@ data class ControlState(
     val a: Long? = null,
     val b: Long? = null,
     val sleepUntil: Long? = null,
+    val stopAfterCurrent: Boolean = false,
     val frame: FrameStepResult? = null,
     val stepping: Boolean = false,
     val equalizer: EqualizerCurve? = null,
     val presets: List<EqualizerPreset> = emptyList(),
+    val selectedPreset: EqualizerPreset? = null,
     val frequencies: List<Float> = emptyList(),
     val playlists: List<PlaylistSummary> = emptyList(),
     val queue: List<PlaylistItem> = emptyList(),
@@ -165,6 +171,18 @@ sealed interface ControlAction {
         val persist: Boolean,
     ) : ControlAction
 
+    /**
+     * 切换此片倍速播放时的音调保持。
+     *
+     * @property enabled 是否保留原音调。
+     */
+    data class TimeStretch(
+        val enabled: Boolean,
+    ) : ControlAction
+
+    /** 当前视频自然结束时停止，优先于单片循环、A–B 循环和列表续播。 */
+    data object SleepAfterCurrent : ControlAction
+
     /** 切换当前视频的单片循环。 */
     data object ToggleLoop : ControlAction
 
@@ -187,9 +205,11 @@ sealed interface ControlAction {
      * 更新当前播放会话的均衡器曲线。
      *
      * @property curve 待应用的增益曲线，为空时关闭均衡器。
+     * @property preset 选择预设时的完整标识，手工调节时为空。
      */
     data class Equalize(
         val curve: EqualizerCurve?,
+        val preset: EqualizerPreset? = null,
     ) : ControlAction
 
     /**
@@ -275,7 +295,7 @@ class PlaybackControls(
     private val library: PlaylistRepository,
     private val equalizers: EqualizerManager,
     private val scope: CoroutineScope,
-    private val mediaChanged: (MediaSource) -> Unit,
+    private val mediaChanged: (MediaSource, Boolean) -> Unit,
     private val pauseAndSave: () -> Unit,
     private val rememberAudio: (Long) -> Unit,
     private val rememberSpeed: (Float) -> Unit,
@@ -292,6 +312,7 @@ class PlaybackControls(
     private var hideHud: Job? = null
     private var frameRequest = 0L
     private var sleep: Job? = null
+    private var speedChange: Job? = null
     private var queue: Job? = null
     private var hideUnlock: Job? = null
     private val ab = AbLoopController()
@@ -328,6 +349,7 @@ class PlaybackControls(
             return
         }
         ab.clear()
+        speedChange?.cancel()
         val memory = record.memory
         val speed = memory.playbackSpeed.takeIf { settings.playback.rememberPlaybackSpeedPerMedia } ?: 1f
         val audioDelay = memory.audioDelayUs.takeIf { settings.playback.rememberAudioDelayPerMedia } ?: 0
@@ -336,12 +358,16 @@ class PlaybackControls(
             preferences.playback.rememberedScreenBrightness.takeIf { preferences.playback.rememberBrightness } ?: systemBrightness()
         change {
             it.copy(
-                speed = speed,
+                speed = 1f,
+                timeStretching = preferences.advanced.timeStretchingAudio,
+                stopAfterCurrent = false,
+                selectedPreset = null,
                 audioDelayUs = audioDelay,
                 subtitleDelayUs = 0,
                 scale = VideoScaleMode.BEST_FIT,
                 brightness = brightness,
-                volume = systemVolume(),
+                orientationLocked = false,
+                volume = engine.softwareVolumePercent.takeIf { gain -> gain > 100 } ?: systemVolume(),
                 frame = null,
                 stepping = false,
                 equalizer = null,
@@ -352,7 +378,7 @@ class PlaybackControls(
                 loop = false,
             )
         }
-        engine.setSpeed(speed)
+        if (speed != 1f) applySpeed(speed, persist = false)
         engine.setAudioDelay(audioDelay)
     }
 
@@ -364,8 +390,8 @@ class PlaybackControls(
     fun onPlayback(playback: PlaybackSessionState) {
         val control = state.value
         if (control.frame != null && playback.status == PlaybackStatus.PLAYING && !control.stepping) resetFrame()
-        if (playback.status != PlaybackStatus.PLAYING) return
-        ab.seekTarget(playback.positionMs)?.let(engine::seek)
+        if (playback.status != PlaybackStatus.PLAYING || control.stopAfterCurrent) return
+        ab.seekTarget(playback.positionMs)?.let { engine.seek(it, precise = true) }
     }
 
     /**
@@ -374,8 +400,12 @@ class PlaybackControls(
      * @return 已安排单片循环或成功切换条目时为真。
      */
     fun nextAtEnd(): Boolean {
+        if (state.value.stopAfterCurrent) {
+            change { it.copy(stopAfterCurrent = false) }
+            return false
+        }
         if (state.value.loop) {
-            source?.let(mediaChanged)
+            source?.let { mediaChanged(it, false) }
             return true
         }
         return move(1)
@@ -431,10 +461,15 @@ class PlaybackControls(
             }
 
             is ControlAction.Speed -> {
-                val rate = action.value.coerceIn(0.25f, 4f)
-                engine.setSpeed(rate)
-                change { it.copy(speed = rate) }
-                if (settings.playback.rememberPlaybackSpeedPerMedia) rememberSpeed(rate)
+                applySpeed(action.value, settings.playback.rememberPlaybackSpeedPerMedia)
+            }
+
+            is ControlAction.TimeStretch -> {
+                if (engine.setTimeStretching(action.enabled)) {
+                    change { it.copy(timeStretching = action.enabled, message = null) }
+                } else {
+                    change { it.copy(message = R.string.time_stretch_unavailable) }
+                }
             }
 
             is ControlAction.AudioDelay -> {
@@ -473,9 +508,15 @@ class PlaybackControls(
                 change { it.copy(a = ab.start, b = ab.end, message = R.string.ab_order.takeUnless { marked }) }
             }
 
+            ControlAction.SleepAfterCurrent -> {
+                sleep?.cancel()
+                change { it.copy(stopAfterCurrent = true, sleepUntil = null) }
+            }
+
             is ControlAction.Sleep -> {
                 sleep?.cancel()
-                change { it.copy(sleepUntil = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null) }
+                val until = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null
+                change { it.copy(stopAfterCurrent = false, sleepUntil = until) }
                 if (action.minutes >
                     0
                 ) {
@@ -490,7 +531,7 @@ class PlaybackControls(
 
             is ControlAction.Equalize -> {
                 engine.setEqualizer(action.curve)
-                change { it.copy(equalizer = action.curve) }
+                change { it.copy(equalizer = action.curve, selectedPreset = action.preset) }
             }
 
             is ControlAction.SavePreset -> {
@@ -535,6 +576,25 @@ class PlaybackControls(
                 step(action.direction)
             }
         }
+    }
+
+    private fun applySpeed(
+        rate: Float,
+        persist: Boolean,
+    ) {
+        speedChange?.cancel()
+        val media = source
+        speedChange =
+            scope.launch {
+                val accepted = engine.setSpeed(rate)
+                if (source !== media) return@launch
+                if (accepted) {
+                    change { it.copy(speed = rate, message = null) }
+                    if (persist) rememberSpeed(rate)
+                } else {
+                    change { it.copy(message = R.string.rate_unavailable) }
+                }
+            }
     }
 
     private fun systemVolume(): Int {
@@ -622,13 +682,23 @@ class PlaybackControls(
 
     private fun playItem(item: PlaylistItem) {
         selectingQueueItem = item.itemId
+        source = null
+        frameRequest++
+        ab.clear()
+        hideHud?.cancel()
         change {
-            it.copy(
+            ControlState(
+                visible = it.visible,
+                inPip = it.inPip,
+                playlists = it.playlists,
+                queueId = it.queueId,
+                queue = it.queue,
                 itemId = item.itemId,
-                message = R.string.playlist_switched.takeIf { settings.playback.playlistTransitionToastEnabled },
+                sleepUntil = it.sleepUntil,
+                brightness = it.brightness,
             )
         }
-        mediaChanged(item.source)
+        mediaChanged(item.source, settings.playback.playlistTransitionToastEnabled)
     }
 
     private fun move(step: Int): Boolean {

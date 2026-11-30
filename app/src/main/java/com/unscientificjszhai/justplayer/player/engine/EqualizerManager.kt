@@ -45,6 +45,7 @@ class EqualizerManager
                 EqualizerPreset(
                     MediaPlayer.Equalizer.getPresetName(index),
                     EqualizerCurve(eq.preAmp, List(MediaPlayer.Equalizer.getBandCount(), eq::getAmp)),
+                    builtIn = true,
                 )
             }
 

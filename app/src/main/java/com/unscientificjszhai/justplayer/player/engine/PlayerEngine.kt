@@ -62,6 +62,9 @@ data class PlaybackSessionState(
 interface PlayerEngine : Closeable {
     val state: StateFlow<PlaybackSessionState>
 
+    /** 当前媒体的软件音量百分比，100 表示使用系统音量而不增加增益。 */
+    val softwareVolumePercent: Int
+
     /**
      * 在主线程准备新的播放会话；视频输出可在准备前后绑定。
      *
@@ -108,8 +111,12 @@ interface PlayerEngine : Closeable {
      * 在输入可定位时请求跳至目标时刻；暂停时界面位置可能先于已确认的输出更新。
      *
      * @param positionMs 目标播放位置，单位为毫秒。
+     * @param precise 是否强制精确定位，例如 A–B 循环回到用户标记的起点。
      */
-    fun seek(positionMs: Long)
+    fun seek(
+        positionMs: Long,
+        precise: Boolean = false,
+    )
 
     /**
      * 切换当前音轨。
@@ -137,8 +144,17 @@ interface PlayerEngine : Closeable {
      * 调整播放速率。
      *
      * @param speed 相对于原速的倍率，1 表示原速。
+     * @return 当前媒体的原生输入已确认该倍率时为真。
      */
-    fun setSpeed(speed: Float)
+    suspend fun setSpeed(speed: Float): Boolean
+
+    /**
+     * 以新的音调保持模式重建当前媒体的音频输出，并保持播放位置及暂停状态。
+     *
+     * @param enabled 倍速播放时是否保持原音调。
+     * @return 已应用设置或已为暂停帧保留设置时为真。
+     */
+    fun setTimeStretching(enabled: Boolean): Boolean
 
     /**
      * 调整播放器输出音量。
@@ -189,4 +205,7 @@ interface PlayerEngine : Closeable {
      * @return 已选字幕轨的标识；加载或选择失败时为空。
      */
     suspend fun addSubtitle(uri: Uri): String?
+
+    /** 停止当前输入并清空播放状态，保留页面表面供下一项媒体使用。 */
+    fun stop()
 }

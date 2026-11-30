@@ -11,7 +11,7 @@ import java.security.MessageDigest
 
 /** 按 VLC 4 外挂轨道 ID 中源 MRL 的 MD5 前缀区分外挂字幕与内置字幕。 */
 internal class VlcSubtitleSelector {
-    private val sources = mutableSetOf<String>()
+    private val sources = mutableMapOf<String, Uri>()
 
     /**
      * 检查轨道是否来自本次会话已登记的外挂字幕源。
@@ -20,6 +20,14 @@ internal class VlcSubtitleSelector {
      * @return 轨道前缀与已登记字幕源匹配时为真。
      */
     fun isExternal(id: String): Boolean = id.substringBefore('/') in sources
+
+    /**
+     * 返回已加载的外挂字幕地址，让暂停渲染按同一个源及轨道取字幕。
+     *
+     * @param id VLC 报告的轨道标识。
+     * @return 外挂字幕的原始地址，内置轨为空。
+     */
+    fun externalUri(id: String): Uri? = sources[id.substringBefore('/')]
 
     /** 清除上一次会话登记的字幕源前缀。 */
     fun reset() = sources.clear()
@@ -41,8 +49,8 @@ internal class VlcSubtitleSelector {
             val ready = state.first { it.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED, PlaybackStatus.ERROR) }
             if (ready.status == PlaybackStatus.ERROR) return@withTimeoutOrNull null
             val url = VLCUtil.encodeVLCUri(uri)
-            val prefix = MessageDigest.getInstance("MD5").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
-            sources.add(prefix)
+            val prefix = vlcSourcePrefix(url)
+            sources[prefix] = uri
 
             fun track() = session.getTracks(IMedia.Track.Type.Text).orEmpty().firstOrNull { it.id.substringBefore('/') == prefix }
             if (track() == null) {
@@ -58,3 +66,12 @@ internal class VlcSubtitleSelector {
             id.takeUnless { selected.status == PlaybackStatus.ERROR }
         }
 }
+
+/**
+ * 按 VLC 4 的输入 URI 推导附加轨道 ID 的来源前缀。
+ *
+ * @param mrl 交给 VLC 的编码后媒体地址。
+ * @return 轨道标识使用的小写十六进制前缀。
+ */
+internal fun vlcSourcePrefix(mrl: String): String =
+    MessageDigest.getInstance("MD5").digest(mrl.toByteArray()).joinToString("") { "%02x".format(it) }

@@ -23,9 +23,11 @@ data class EqualizerCurve(
  *
  * @property name 预设的显示名称。
  * @property curve 应用该预设时使用的前置增益和十个频段增益。
+ * @property builtIn 是否来自原生引擎，持久存储中的旧预设均为自定义。
  */
 @Serializable
 data class EqualizerPreset(
     val name: String,
     val curve: EqualizerCurve,
+    @kotlinx.serialization.Transient val builtIn: Boolean = false,
 )

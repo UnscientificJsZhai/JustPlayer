@@ -1,0 +1,183 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** 用内存中的微型 Matroska 容器验证明确的字幕时间区间和不能重建时的原生后备。 */
+class IndexedMatroskaCaptionsTest {
+    /** 在起止点前后各一微秒取字，检查两端包含规则、原始格式标记和索引读取的范围。 */
+    @Test
+    fun actualBlockBoundariesPreserveFormattingAndSkipUnrelatedPayload() {
+        val bytes = fixture()
+        val reads = mutableListOf<LongRange>()
+        val reader =
+            IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
+                reads += offset until (offset + count)
+                bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
+            }
+        assertTrue(reader.at("spu/4", 499_999)!!.text.contains("not indexed"))
+        val expected = requireNotNull(reader.at("spu/4", 500_000))
+        assertTrue(expected.text.contains("<i>English</i>"))
+        assertEquals("srt", expected.extension)
+        assertEquals(2_000_000L, expected.renderTimeUs)
+        assertEquals(expected, reader.at("spu/4", 4_499_999))
+        assertEquals("", reader.at("spu/4", 4_500_000)?.text)
+        assertTrue(reads.size <= 4)
+        assertTrue(reads.none { 400_000L in it })
+    }
+
+    /** 定位表缺少的字幕从实际块恢复；没有 CueDuration 时由块内时长确定显示终点。 */
+    @Test
+    fun unindexedActivePacketIsRecoveredAndBlockDurationBoundsAnIndexedPacket() {
+        val reader = reader(fixture(cueDuration = null))
+        assertTrue(reader.at("spu/4", 480_000)!!.text.contains("not indexed"))
+        assertNotNull(reader.at("spu/4", 500_000))
+        assertEquals("", reader.at("spu/4", 4_500_000)?.text)
+        assertNull(reader.at("spu/3", 500_000))
+        assertNull(reader(fixture(cueDuration = 2000)).at("spu/4", 500_000))
+    }
+
+    /** 两个索引项之间的未索引对白与相互重叠的包均通过实际块判定，空档与单微秒边界可反复查验。 */
+    @Test
+    fun verifiesMissingAndOverlappingEventsBetweenIndexedPacketsAndCachesTheProof() {
+        val data = fixture()
+        var reads = 0
+        val reader =
+            IndexedMatroskaCaptions(data.size.toLong()) { pos, count ->
+                reads++
+                data.copyOfRange(pos.toInt(), pos.toInt() + count)
+            }
+        assertEquals("", reader.at("spu/4", 4_500_000)?.text)
+        val cost = reads
+        assertEquals("", reader.at("spu/4", 4_599_999)?.text)
+        val both = requireNotNull(reader.at("spu/4", 4_650_000))
+        assertTrue(both.text.contains("hidden A") && both.text.contains("hidden B"))
+        assertTrue(reader.at("spu/4", 4_699_999)!!.text.contains("hidden B"))
+        assertEquals("", reader.at("spu/4", 4_700_000)?.text)
+        assertTrue(reader.at("spu/4", 5_000_000)!!.text.contains("second indexed"))
+        assertEquals(cost, reads)
+    }
+
+    /** 首次查询命中索引时同时显示未索引的重叠对白；无法核实所选轨的时长时不返回残缺的字幕。 */
+    @Test
+    fun firstIndexedHitIncludesTheUnindexedOverlapAndDefersIfProofFails() {
+        val source = reader(fixture(overlapAtStart = true))
+        val active = requireNotNull(source.at("spu/4", 1_000_000)).text
+        assertTrue(active.contains("<i>English</i>") && active.contains("overlap"))
+        assertTrue(!requireNotNull(source.at("spu/4", 1_100_000)).text.contains("overlap"))
+        assertNull(reader(fixture(overlapAtStart = true, unknownDuration = true)).at("spu/4", 1_000_000))
+    }
+
+    /** ASS 事件使用原始字体、位置、动画及原始时钟；遇到字体附件、编码变换或时间偏移交回原容器。 */
+    @Test
+    fun styledEventKeepsOriginalClockAndDefersWhenContextIsMissing() {
+        val styled = requireNotNull(reader(fixture(codec = "S_TEXT/ASS")).at("spu/4", 510_000))
+        assertTrue(styled.text.contains("[V4+ Styles]"))
+        val expected = "Dialogue: 1,0:00:00.50,0:00:04.50,Default,Name,0,0,0,,{\\fad(200,80)}A,B"
+        assertTrue(styled.text.contains(expected))
+        assertEquals(510_000L, styled.renderTimeUs)
+        assertNull(reader(fixture(codec = "S_TEXT/ASS", attachments = true)).at("spu/4", 510_000))
+        assertNull(reader(fixture(codec = "S_TEXT/ASS", customColumns = true)).at("spu/4", 510_000))
+        assertNull(reader(fixture(transformed = true)).at("spu/4", 510_000))
+        assertNull(reader(fixture(offset = true)).at("spu/4", 510_000))
+        assertNull(reader(fixture(withIndex = false)).at("spu/4", 510_000))
+        assertNull(reader(fixture(chainedHead = true)).at("spu/4", 510_000))
+        assertNull(reader(fixture(unknownDuration = true)).at("spu/4", 4_550_000))
+    }
+
+    private fun reader(bytes: ByteArray) =
+        IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
+            bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
+        }
+
+    private fun fixture(
+        codec: String = "S_TEXT/UTF8",
+        cueDuration: Int? = 4000,
+        attachments: Boolean = false,
+        transformed: Boolean = false,
+        offset: Boolean = false,
+        withIndex: Boolean = true,
+        customColumns: Boolean = false,
+        chainedHead: Boolean = false,
+        unknownDuration: Boolean = false,
+        overlapAtStart: Boolean = false,
+    ): ByteArray {
+        val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
+        val header =
+            "[Script Info]\n[V4+ Styles]\nStyle: Default,Serif\n[Events]\n" +
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        val codecPrivate = if (customColumns) header.replace("Style, Name", "Name, Style") else header
+        val track =
+            element(
+                0xae,
+                element(0xd7, uint(4)) + element(0x83, uint(17)) + element(0x86, codec.toByteArray()) +
+                    (if (codec == "S_TEXT/ASS") element(0x63a2, codecPrivate.toByteArray()) else byteArrayOf()) +
+                    (if (transformed) element(0x6d80, byteArrayOf()) else byteArrayOf()) +
+                    (if (offset) element(0x537f, uint(100)) else byteArrayOf()),
+            )
+        val tracks = element(0x1654ae6b, track)
+
+        fun packet(
+            start: Int,
+            duration: Int,
+            text: String,
+        ): ByteArray {
+            val prefix = byteArrayOf(0x84.toByte(), (start ushr 8).toByte(), start.toByte(), 0)
+            return element(
+                0xa0,
+                element(0xa1, prefix + text.toByteArray()) +
+                    if (unknownDuration && start == 4600) byteArrayOf() else element(0x9b, uint(duration)),
+            )
+        }
+        val lead = element(0xe7, uint(0)) + packet(450, 50, "not indexed") + element(0xec, ByteArray(600_000))
+        val text = if (codec == "S_TEXT/ASS") "0,1,Default,Name,0,0,0,,{\\fad(200,80)}A,B" else "<i>English</i>"
+        val overlap = if (overlapAtStart) packet(900, 200, "overlap") else byteArrayOf()
+        val beforeSecond = lead + packet(500, 4000, text) + overlap + packet(4600, 100, "hidden A") + packet(4650, 50, "hidden B")
+        val cluster = element(0x1f43b675, beforeSecond + packet(5000, 1000, "second indexed"))
+
+        fun cues(clusterAt: Int): ByteArray {
+            val location =
+                element(0xf7, uint(4)) + element(0xf1, uint(clusterAt)) + element(0xf0, uint(lead.size)) +
+                    (cueDuration?.let { element(0xb2, uint(it)) } ?: byteArrayOf())
+            val next =
+                element(0xf7, uint(4)) + element(0xf1, uint(clusterAt)) + element(0xf0, uint(beforeSecond.size)) +
+                    element(0xb2, uint(1000))
+            val first = element(0xbb, element(0xb3, uint(500)) + element(0xb7, location))
+            return element(0x1c53bb6b, first + element(0xbb, element(0xb3, uint(5000)) + element(0xb7, next)))
+        }
+        val files = if (attachments) element(0x1941a469, byteArrayOf()) else byteArrayOf()
+
+        fun directory(infoAt: Int): ByteArray {
+            fun entry(
+                id: Int,
+                at: Int,
+            ) = element(0x4dbb, element(0x53ab, uint(id)) + element(0x53ac, uint(at)))
+            val cueAt = infoAt + info.size + tracks.size + cluster.size
+            return element(
+                0x114d9b74,
+                entry(0x1549a966, infoAt) + entry(0x1654ae6b, infoAt + info.size) +
+                    (if (withIndex) entry(0x1c53bb6b, cueAt) else byteArrayOf()) +
+                    (if (chainedHead) entry(0x114d9b74, cueAt) else byteArrayOf()) +
+                    (if (attachments) entry(0x1941a469, cueAt + cues(0).size) else byteArrayOf()),
+            )
+        }
+        val head = directory(directory(0).size)
+        val index = if (withIndex) cues(head.size + info.size + tracks.size) else byteArrayOf()
+        return element(0x1a45dfa3, byteArrayOf()) + element(0x18538067, head + info + tracks + cluster + index + files)
+    }
+
+    private fun uint(n: Int) = ByteArray(4) { (n ushr (24 - 8 * it)).toByte() }
+
+    private fun element(
+        id: Int,
+        body: ByteArray,
+    ): ByteArray {
+        val name = uint(id).dropWhile { it == 0.toByte() }.toByteArray()
+        val size = uint(body.size)
+        size[0] = (size[0].toInt() or 0x10).toByte()
+        return name + size + body
+    }
+}

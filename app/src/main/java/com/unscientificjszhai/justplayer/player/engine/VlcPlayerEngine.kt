@@ -45,8 +45,36 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import javax.inject.Inject
+import kotlin.math.roundToInt
+
+/**
+ * 将编码尺寸转换为竖横方向、画中画与暂停帧共用的显示尺寸。
+ *
+ * @param width 视频轨编码宽度。
+ * @param height 视频轨编码高度。
+ * @param sarNum 像素宽高比分子。
+ * @param sarDen 像素宽高比分母。
+ * @param orientation VLC 报告的八种旋转和镜像方向之一。
+ * @return 计入非方形像素与旋转后的显示宽高，尺寸不可用时为空。
+ */
+internal fun displaySize(
+    width: Int,
+    height: Int,
+    sarNum: Int,
+    sarDen: Int,
+    orientation: Int,
+): Pair<Int, Int>? {
+    if (width <= 0 || height <= 0) return null
+    val displayWidth = if (sarNum > 0 && sarDen > 0) (width.toDouble() * sarNum / sarDen).roundToInt().coerceAtLeast(1) else width
+    return if (orientation in IMedia.VideoTrack.Orientation.LeftTop..IMedia.VideoTrack.Orientation.RightBottom) {
+        height to displayWidth
+    } else {
+        displayWidth to height
+    }
+}
 
 /**
  * 管理单个 VLC 播放会话，将本地与共享视频的播放事件转成可观察状态。
@@ -67,6 +95,7 @@ class VlcPlayerEngine
         private val current = MutableStateFlow(PlaybackSessionState())
         override val state = current.asStateFlow()
         private var lib: LibVLC? = null
+        private var instanceOptions: List<String> = emptyList()
         private var player: MediaPlayer? = null
         private var input: PlaybackInput? = null
         private var videoView: SurfaceView? = null
@@ -85,12 +114,18 @@ class VlcPlayerEngine
         private val frames = FrameStepController(this)
         private var frameRequest: Job? = null
         private var pausedRenderer: PausedFrameRenderer? = null
+        private var pausedLayer: PausedVideoLayer? = null
+        private var captionCapture: Job? = null
+        private var pausedTargetUs: Long? = null
         private var showingSingleFrame = false
-        private var lastMediaInfo = ""
         private var sampleWindow: LongRange = LongRange.EMPTY
         private var windowPts: List<Long> = emptyList()
         private var speed = 1f
-        private var volume = 100
+        private var requestedSpeed: Float? = null
+        private var speedRequest = 0L
+        private var timeStretchOverride: Boolean? = null
+        override var softwareVolumePercent = 100
+            private set
         private var audioDelay = 0L
         private var subtitleDelay = 0L
         private var videoScale = VideoScaleMode.BEST_FIT
@@ -111,7 +146,6 @@ class VlcPlayerEngine
             subtitleSelector.reset()
             sampleWindow = LongRange.EMPTY
             windowPts = emptyList()
-            lastMediaInfo = ""
             val opening = ++generation
             releaseSession()
             pausedSeekMs = null
@@ -127,7 +161,10 @@ class VlcPlayerEngine
                 selectedAudioId = null
                 selectedSubtitleId = null
                 explicitSubtitle = false
+                softwareVolumePercent = 100
                 speed = 1f
+                requestedSpeed = null
+                timeStretchOverride = null
                 audioDelay = 0L
                 subtitleDelay = 0L
                 videoScale = VideoScaleMode.BEST_FIT
@@ -165,8 +202,7 @@ class VlcPlayerEngine
         ) {
             val input = checkNotNull(input)
             val reopening = player != null || showingSingleFrame
-            pausedRenderer?.close()
-            pausedRenderer = null
+            releasePreview()
             showingSingleFrame = false
             playRequested = !paused
             lastDisplayedPictures = 0L
@@ -189,14 +225,16 @@ class VlcPlayerEngine
                 } ?: true
             val options =
                 VlcEngineOptionsMapper.map(
-                    settings = settings,
+                    settings =
+                        timeStretchOverride?.let { settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = it)) } ?: settings,
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
                     precise = false,
                     hdrContent = input.hdrSource || (!input.exact && input.videoMime == null),
                     automaticHardwareAvailable = automaticDecoder,
                 )
-            val vlc = LibVLC(context, ArrayList(options.instanceOptions))
+            instanceOptions = options.instanceOptions
+            val vlc = LibVLC(context, ArrayList(instanceOptions))
             lib = vlc
             val session = MediaPlayer(vlc)
             player = session
@@ -271,7 +309,10 @@ class VlcPlayerEngine
 
         private fun resize() {
             val view = videoView ?: return
-            if (view.width > 0 && view.height > 0) player?.vlcVout?.setWindowSize(view.width, view.height)
+            if (view.width > 0 && view.height > 0) {
+                player?.vlcVout?.setWindowSize(view.width, view.height)
+                setScale(videoScale)
+            }
         }
 
         override fun setAudioOnly(enabled: Boolean) {
@@ -285,8 +326,7 @@ class VlcPlayerEngine
 
         override fun detach() {
             frameRequest?.cancel()
-            pausedRenderer?.close()
-            pausedRenderer = null
+            releasePreview()
             videoView?.removeOnLayoutChangeListener(onLayout)
             player?.vlcVout?.let { if (it.areViewsAttached()) it.detachViews() }
             videoView = null
@@ -315,6 +355,19 @@ class VlcPlayerEngine
         ) {
             val previous = current.value
             if (previous.status == PlaybackStatus.ERROR) return
+            // VLC 在暂停帧底层继续按时间绘制字幕；画面与进度由精确解码器确认。
+            if (showingSingleFrame && event.type in
+                setOf(
+                    MediaPlayer.Event.TimeChanged,
+                    MediaPlayer.Event.PositionChanged,
+                    MediaPlayer.Event.Buffering,
+                    MediaPlayer.Event.Playing,
+                    MediaPlayer.Event.Paused,
+                    MediaPlayer.Event.EndReached,
+                )
+            ) {
+                return
+            }
             if (pendingStartMs > 0 && session.isSeekable &&
                 (
                     event.type == MediaPlayer.Event.SeekableChanged || event.type == MediaPlayer.Event.Playing ||
@@ -380,13 +433,13 @@ class VlcPlayerEngine
                     }
 
                     MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
+                        val video = session.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
+                        val size = video?.let { displaySize(it.width, it.height, it.sarNum, it.sarDen, it.orientation) }
                         previous.copy(
                             audioTracks = tracks(session, IMedia.Track.Type.Audio),
                             subtitleTracks = tracks(session, IMedia.Track.Type.Text),
-                            videoWidth =
-                                (session.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack)?.width ?: previous.videoWidth,
-                            videoHeight =
-                                (session.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack)?.height ?: previous.videoHeight,
+                            videoWidth = size?.first ?: previous.videoWidth,
+                            videoHeight = size?.second ?: previous.videoHeight,
                         )
                     }
 
@@ -432,6 +485,7 @@ class VlcPlayerEngine
          * @return 自上次采样以来是否有新的媒体输出。
          */
         private fun recordOutput(session: MediaPlayer): Boolean {
+            if (showingSingleFrame) return false
             val media = session.media ?: return false
             val stats =
                 try {
@@ -485,8 +539,12 @@ class VlcPlayerEngine
          * 取消在途逐帧请求，然后执行定位；暂停且有视频输出时，尝试显示覆盖目标时刻的实际帧，成功后确认其呈现时间。
          *
          * @param positionMs 请求定位的媒体时刻，单位为毫秒。
+         * @param precise 为真时忽略当前快速定位设置。
          */
-        override fun seek(positionMs: Long) {
+        override fun seek(
+            positionMs: Long,
+            precise: Boolean,
+        ) {
             frameRequest?.cancel()
             frames.reset()
             if (!current.value.seekable) return
@@ -496,7 +554,7 @@ class VlcPlayerEngine
             val session = player
             if (session != null) {
                 recordOutput(session)
-                if (session.setTime(time, settings.playback.fastSeekEnabled) < 0) return
+                if (session.setTime(time, !precise && settings.playback.fastSeekEnabled) < 0) return
             }
             if (current.value.status != PlaybackStatus.PAUSED) return
             pausedSeekMs = time
@@ -524,15 +582,14 @@ class VlcPlayerEngine
 
         override fun selectAudio(id: String) {
             selectedAudioId = id
-            restorePausedPlayer()
             if (id == "-1") player?.unselectTrackType(IMedia.Track.Type.Audio) else player?.selectTrack(id)
         }
 
         override fun selectSubtitle(id: String?) {
             explicitSubtitle = true
             selectedSubtitleId = id
-            restorePausedPlayer()
             player?.selectTracks(IMedia.Track.Type.Text, id.orEmpty())
+            refreshPausedSubtitles()
         }
 
         private fun restorePausedPlayer() {
@@ -545,13 +602,12 @@ class VlcPlayerEngine
         }
 
         override suspend fun addSubtitle(uri: Uri): String? {
-            restorePausedPlayer()
             val session = player ?: return null
             val id = subtitleSelector.add(session, state, uri) ?: return null
-            externalSubtitles.clear()
-            externalSubtitles.add(uri)
+            if (uri !in externalSubtitles) externalSubtitles.add(uri)
             explicitSubtitle = true
             selectedSubtitleId = id
+            refreshPausedSubtitles()
             return id
         }
 
@@ -610,14 +666,23 @@ class VlcPlayerEngine
             fast: Boolean,
         ): Boolean {
             val source = openedSource ?: return false
-            val surface = videoView?.holder?.surface ?: return false
+            val view = videoView ?: return false
+            if (!view.holder.surface.isValid) return false
             val url = input?.location
             val renderer =
                 pausedRenderer ?: run {
-                    if (player != null) lastMediaInfo = mediaInfo()
-                    releaseDecoder()
+                    val track = player?.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
+                    val raw = track?.let { displaySize(it.width, it.height, 1, 1, it.orientation) }
+                    val layer =
+                        PausedVideoLayer(
+                            subtitleView ?: view,
+                            raw?.first ?: current.value.videoWidth,
+                            raw?.second ?: current.value.videoHeight,
+                        )
+                    layer.layout(current.value.videoWidth, current.value.videoHeight, videoScale)
+                    pausedLayer = layer
                     showingSingleFrame = true
-                    PausedFrameRenderer(surface) { extractor ->
+                    PausedFrameRenderer(layer.surface) { extractor ->
                         if (url != null) {
                             extractor.setDataSource(url.toString())
                         } else {
@@ -628,7 +693,19 @@ class VlcPlayerEngine
                     }.also { pausedRenderer = it }
                 }
             val success = renderer.show(target)
-            if (!success || renderer !== pausedRenderer) return false
+            if (renderer !== pausedRenderer) return false
+            if (!success) {
+                if (frames.presented == null) {
+                    releasePreview()
+                    showingSingleFrame = false
+                }
+                return false
+            }
+            pausedTargetUs = target
+            refreshPausedSubtitles()
+            captionCapture?.join()
+            if (renderer !== pausedRenderer) return false
+            pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale)
             current.value =
                 current.value.copy(positionMs = target / 1000, confirmedPositionMs = target / 1000, status = PlaybackStatus.PAUSED)
             return true
@@ -651,8 +728,8 @@ class VlcPlayerEngine
             }
 
         private fun restoreControls(session: MediaPlayer) {
-            session.rate = speed
-            session.volume = volume
+            session.rate = requestedSpeed ?: speed
+            session.volume = softwareVolumePercent
             session.setAudioDelay(audioDelay)
             session.setSpuDelay(subtitleDelay)
             setScale(videoScale)
@@ -661,14 +738,63 @@ class VlcPlayerEngine
             if (explicitSubtitle) selectSubtitle(selectedSubtitleId)
         }
 
-        override fun setSpeed(speed: Float) {
-            this.speed = speed.coerceIn(0.25f, 4f)
-            player?.rate = this.speed
+        override suspend fun setSpeed(speed: Float): Boolean {
+            if (speed !in 0.25f..4f) return false
+            val session = player ?: return false
+            val request = ++speedRequest
+            val ready =
+                withTimeoutOrNull(5_000) {
+                    state.first { it.status !in setOf(PlaybackStatus.OPENING, PlaybackStatus.BUFFERING) }
+                }
+            if (request != speedRequest || session !== player ||
+                ready?.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED)
+            ) {
+                return false
+            }
+            requestedSpeed = speed
+            try {
+                session.rate = speed
+                // VLC 4 把变速命令提交给输入线程；立即读取通常仍是旧速率。
+                val accepted =
+                    withTimeoutOrNull(1_500) {
+                        while (request == speedRequest && player === session && kotlin.math.abs(session.rate - speed) > .005f) delay(25)
+                        request == speedRequest && player === session && kotlin.math.abs(session.rate - speed) <= .005f
+                    } == true
+                if (accepted) this.speed = speed
+                return accepted
+            } finally {
+                if (request == speedRequest) {
+                    requestedSpeed = null
+                    if (player === session && this.speed != speed) session.rate = this.speed
+                }
+            }
+        }
+
+        override fun setTimeStretching(enabled: Boolean): Boolean {
+            val data = input ?: return false
+            val previous = timeStretchOverride
+            if ((previous ?: settings.advanced.timeStretchingAudio) == enabled) return true
+            if (current.value.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED)) return false
+            val position = current.value.confirmedPositionMs ?: current.value.positionMs
+            if (!showingSingleFrame && !data.canResume && position > 0) return false
+            timeStretchOverride = enabled
+            if (showingSingleFrame) return true
+            val paused = !playRequested
+            frameRequest?.cancel()
+            current.value = current.value.copy(status = PlaybackStatus.OPENING)
+            return try {
+                startPlayer(position, paused)
+                current.value.status != PlaybackStatus.ERROR
+            } catch (_: Exception) {
+                timeStretchOverride = previous
+                runCatching { startPlayer(position, paused) }.onFailure { failed() }
+                false
+            }
         }
 
         override fun setVolume(percent: Int) {
-            volume = percent.coerceIn(0, 200)
-            player?.volume = volume
+            softwareVolumePercent = percent.coerceIn(0, 200)
+            player?.volume = softwareVolumePercent
         }
 
         override fun setAudioDelay(delayUs: Long) {
@@ -679,6 +805,104 @@ class VlcPlayerEngine
         override fun setSubtitleDelay(delayUs: Long) {
             subtitleDelay = delayUs
             player?.setSpuDelay(delayUs)
+            refreshPausedSubtitles()
+        }
+
+        private fun refreshPausedSubtitles() {
+            captionCapture?.cancel()
+            captionCapture = null
+            val target = pausedTargetUs ?: return
+            val view = videoView ?: return
+            val layer = pausedLayer ?: return
+            val track =
+                if (explicitSubtitle) {
+                    selectedSubtitleId
+                } else {
+                    current.value.subtitleTracks
+                        .firstOrNull { it.selected }
+                        ?.id
+                }
+            layer.showCaptions(null)
+            if (track == null) return
+            val native = lib ?: return
+            val external = subtitleSelector.externalUri(track)
+            val sourceInput = input
+            val uri = external ?: sourceInput?.location ?: (openedSource as? MediaSource.LocalVideo)?.playbackUri?.toUri()
+            if (uri == null) return
+            val state = current.value
+            val timeUs = target - subtitleDelay
+            if (timeUs < 0 || (external == null && state.durationMs > 0 && timeUs >= state.durationMs * 1000)) return
+            val factor =
+                minOf(
+                    1.0,
+                    view.width.toDouble() / state.videoWidth,
+                    view.height.toDouble() / state.videoHeight,
+                    1920.0 / maxOf(state.videoWidth, state.videoHeight),
+                )
+            val w = (state.videoWidth * factor).roundToInt().coerceAtLeast(1)
+            val h = (state.videoHeight * factor).roundToInt().coerceAtLeast(1)
+            val job =
+                previewScope.launch {
+                    var sidecarFile: File? = null
+                    val mask =
+                        try {
+                            val indexed = if (external == null) withContext(io) { sourceInput?.indexedCaption(track, timeUs) } else null
+
+                            // 当前任务创建前已清除上一次字幕；完整核实的空档不再触发原生时钟采样。
+                            if (indexed?.text?.isEmpty() == true) return@launch
+
+                            suspend fun capture(
+                                uri: Uri,
+                                id: String?,
+                                embedded: Boolean,
+                                position: Long,
+                            ) = PausedCaptionMask.capture(
+                                context,
+                                view.surfaceControl,
+                                native,
+                                instanceOptions,
+                                uri,
+                                id,
+                                embedded,
+                                position,
+                                w,
+                                h,
+                            )
+
+                            val fromIndex =
+                                if (indexed == null) {
+                                    null
+                                } else {
+                                    try {
+                                        withContext(io) {
+                                            val file = File.createTempFile("paused-indexed-", "." + indexed.extension, context.cacheDir)
+                                            sidecarFile = file
+                                            file.writeText(indexed.text)
+                                        }
+                                        capture(Uri.fromFile(checkNotNull(sidecarFile)), null, false, indexed.renderTimeUs)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                }
+                            fromIndex ?: capture(uri, track, external == null, timeUs)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.w("FrameStep", "无法绘制当前字幕：" + e.javaClass.simpleName)
+                            null
+                        } finally {
+                            sidecarFile?.delete()
+                        }
+                    try {
+                        if (pausedLayer === layer) layer.showCaptions(mask)
+                    } finally {
+                        mask?.recycle()
+                    }
+                }
+            captionCapture = job
+            job.invokeOnCompletion { if (captionCapture === job) captionCapture = null }
         }
 
         override fun setEqualizer(curve: EqualizerCurve?) {
@@ -688,6 +912,7 @@ class VlcPlayerEngine
 
         override fun setScale(mode: VideoScaleMode) {
             videoScale = mode
+            pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, mode)
             val session = player ?: return
             session.aspectRatio =
                 when (mode) {
@@ -725,16 +950,11 @@ class VlcPlayerEngine
         }
 
         override fun mediaInfo(): String {
-            val session = player ?: return lastMediaInfo
-            val media = session.media ?: return lastMediaInfo
+            val session = player ?: return ""
+            val media = session.media ?: return ""
             try {
-                val container =
-                    openedSource
-                        ?.displayName
-                        ?.substringAfterLast('.', "")
-                        ?.uppercase()
-                        .orEmpty()
-                val format = listOfNotNull(container.takeIf { it.isNotBlank() }, "HDR10 · BT.2020 / PQ".takeIf { input?.hdrSource == true })
+                val container = input?.containerMime?.takeIf(String::isNotBlank) ?: "未知"
+                val format = listOfNotNull("容器：$container", input?.colorDescription)
                 val tracks =
                     media.tracks.orEmpty().map { track ->
                         when (track) {
@@ -769,9 +989,18 @@ class VlcPlayerEngine
             lib = null
         }
 
-        private fun releaseSession() {
+        private fun releasePreview() {
+            pausedTargetUs = null
+            captionCapture?.cancel()
+            captionCapture = null
             pausedRenderer?.close()
             pausedRenderer = null
+            pausedLayer?.close()
+            pausedLayer = null
+        }
+
+        private fun releaseSession() {
+            releasePreview()
             input?.stopBridge()
             releaseDecoder()
             input?.close()
@@ -779,10 +1008,18 @@ class VlcPlayerEngine
             playRequested = false
         }
 
-        override fun close() {
+        override fun stop() {
             generation++
+            frameRequest?.cancel()
+            frames.reset()
+            showingSingleFrame = false
+            releaseSession()
+            current.value = PlaybackSessionState()
+        }
+
+        override fun close() {
+            stop()
             previewScope.cancel()
             detach()
-            releaseSession()
         }
     }

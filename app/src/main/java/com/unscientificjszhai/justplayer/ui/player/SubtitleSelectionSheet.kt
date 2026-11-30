@@ -43,7 +43,7 @@ fun SubtitleSelectionSheet(
     var showRemote by rememberSaveable { mutableStateOf(false) }
     ModalBottomSheet(onDismiss, sheetMaxWidth = 640.dp, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(stringResource(R.string.current_video_scope), style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.track_selection_scope), style = MaterialTheme.typography.labelMedium)
             if (showRemote) {
                 RemoteSubtitlePicker(
                     onSelect = { key, name ->

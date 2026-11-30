@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.ui.settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -10,6 +11,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -24,6 +26,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
@@ -32,6 +35,8 @@ import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
+import com.unscientificjszhai.justplayer.domain.usecase.SubtitleLanguageMatcher
+import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 
 /**
  * 显示全局播放偏好，并将用户更改发送给设置视图模型。
@@ -64,6 +69,9 @@ internal fun PlaybackPreferences(
             },
         )
     }) { value -> dispatch(SettingsIntent.Playback { it.copy(defaultOrientation = value) }) }
+    if (!canRequestPlayerOrientation()) {
+        Text(stringResource(R.string.orientation_managed_by_system), Modifier.padding(horizontal = 16.dp))
+    }
     ChoiceSetting(
         stringResource(R.string.resume_policy),
         playback.resumePolicy,
@@ -139,16 +147,53 @@ internal fun SubtitlePreferences(
     ToggleSetting(stringResource(R.string.auto_subtitles), subtitles.autoLoadExternalSubtitles) { value ->
         dispatch(SettingsIntent.Subtitles { it.copy(autoLoadExternalSubtitles = value) })
     }
-    ChoiceSetting(
+    var customLanguage by rememberSaveable { mutableStateOf<String?>(null) }
+    val languages = listOf("zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es", subtitles.preferredLanguageTag).distinct()
+    ChoiceSetting<String?>(
         stringResource(R.string.subtitle_language),
         subtitles.preferredLanguageTag,
-        listOf("zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es"),
+        languages + listOf(null),
         label = {
-            java.util.Locale
-                .forLanguageTag(it)
-                .getDisplayName(java.util.Locale.getDefault())
+            if (it == null) {
+                stringResource(R.string.custom_subtitle_language)
+            } else {
+                java.util.Locale
+                    .forLanguageTag(it)
+                    .displayName
+            }
         },
-    ) { value -> dispatch(SettingsIntent.Subtitles { it.copy(preferredLanguageTag = value) }) }
+    ) { value ->
+        if (value ==
+            null
+        ) {
+            customLanguage = subtitles.preferredLanguageTag
+        } else {
+            dispatch(SettingsIntent.Subtitles { it.copy(preferredLanguageTag = value) })
+        }
+    }
+    customLanguage?.let { raw ->
+        val tag = raw.trim().takeUnless { '.' in it }?.let(SubtitleLanguageMatcher::parseLanguageSuffix)
+        AlertDialog(
+            onDismissRequest = { customLanguage = null },
+            title = { Text(stringResource(R.string.custom_subtitle_language)) },
+            text = {
+                OutlinedTextField(
+                    raw,
+                    { customLanguage = it },
+                    singleLine = true,
+                    isError = raw.isNotBlank() && tag == null,
+                    label = { Text(stringResource(R.string.subtitle_language_tag)) },
+                )
+            },
+            confirmButton = {
+                TextButton({
+                    tag?.let { value -> dispatch(SettingsIntent.Subtitles { it.copy(preferredLanguageTag = value) }) }
+                    customLanguage = null
+                }, enabled = tag != null) { Text(stringResource(R.string.save_setting)) }
+            },
+            dismissButton = { TextButton({ customLanguage = null }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     ChoiceSetting(stringResource(R.string.subtitle_font_size), subtitles.fontSizeSp, listOf(12, 16, 20, 24, 28, 32, 40, 48), label = {
         "$it sp"
     }) { value ->

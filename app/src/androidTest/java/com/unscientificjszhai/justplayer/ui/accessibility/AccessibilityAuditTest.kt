@@ -220,10 +220,27 @@ class AccessibilityAuditTest {
             compose.onNodeWithText("更多操作").performClick()
             compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
             audit("更多操作")
-            val inSheet = hasScrollAction() and hasAnyDescendant(hasText("当前视频生效"))
+            val inSheet = hasScrollAction() and hasAnyDescendant(hasText("单片循环"))
             val panelButton = hasAnyAncestor(inSheet) and hasClickAction() and hasText(panel)
             compose.onNode(panelButton).performScrollTo().performClick()
-            val sheet = compose.onNode(inSheet).fetchSemanticsNode().boundsInWindow
+            val sheet =
+                compose
+                    .onNode(
+                        hasScrollAction() and
+                            hasAnyDescendant(
+                                hasText(
+                                    if (panel ==
+                                        "音轨与字幕"
+                                    ) {
+                                        "音轨"
+                                    } else {
+                                        panel
+                                    },
+                                ),
+                            ),
+                        useUnmergedTree = false,
+                    ).fetchSemanticsNode()
+                    .boundsInWindow
             val viewport =
                 compose
                     .onAllNodes(isRoot())
@@ -235,6 +252,15 @@ class AccessibilityAuditTest {
             assertEquals("$panel 面板水平居中", viewport.center.x, sheet.center.x, 1f)
             if (panel == "均衡器") compose.onNode(state("已开启") and hasText(panel)).assertExists()
             audit(panel)
+            val scope =
+                when (panel) {
+                    "画面、亮度与音量" -> "音量调节使用设备媒体音量。软件增益、画面比例和方向锁仅用于当前视频。"
+                    "均衡器" -> "曲线应用于当前视频。保存的自定义预设可供其他视频使用。"
+                    "播放列表" -> "列表和条目会保存，退出播放后仍可使用。"
+                    "音轨与字幕" -> "音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。"
+                    else -> null
+                }
+            if (scope != null) compose.onNodeWithText(scope).assertExists()
             if (panel == "画面、亮度与音量") {
                 compose.runOnIdle { settings = settings.copy(rememberBrightness = true) }
                 compose.onNodeWithText("亮度会保存为下次播放的默认值").assertExists()

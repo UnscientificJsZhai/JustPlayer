@@ -1,6 +1,8 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +22,18 @@ import java.io.File
 class EqualizerManagerTest {
     @get:Rule
     val temp = TemporaryFolder()
+
+    /** 从旧版无来源字段的预设 JSON 读取与内置同名的曲线，确认它仍属于用户并能单独更新。 */
+    @Test fun legacyPresetKeepsItsCustomOriginWhenNamedLikeABuiltIn() =
+        runTest {
+            val store = PreferenceDataStoreFactory.create(scope = backgroundScope) { File(temp.root, "legacy.preferences_pb") }
+            val key = stringPreferencesKey("custom_equalizer_presets")
+            store.edit { it[key] = """[{"name":"Rock","curve":{"preAmp":3.0}}]""" }
+            val manager = EqualizerManager(store)
+            assertEquals(EqualizerPreset("Rock", EqualizerCurve(3f)), manager.customPresets.first().single())
+            manager.saveCustom("Rock", EqualizerCurve(4f))
+            assertEquals(EqualizerPreset("Rock", EqualizerCurve(4f)), manager.customPresets.first().single())
+        }
 
     /** 写入两个预设后用带首尾空格的名称更新其中一个，重开存储核对曲线，并验证错误频段数量与非法前级增益均被拒绝。 */
     @Test

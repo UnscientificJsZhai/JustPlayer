@@ -1,0 +1,162 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.Rect
+import android.view.Surface
+import android.view.SurfaceControl
+import android.view.SurfaceView
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import java.io.Closeable
+import kotlin.math.roundToInt
+
+/**
+ * 将精确解码的暂停帧叠在 VLC 的视频层上，保留其独立字幕层，并用黑底遮住画幅以外的旧帧。
+ *
+ * @param view 当前绑定给 VLC 的视频输出视图。
+ * @param width 画面缓冲区的初始宽度。
+ * @param height 画面缓冲区的初始高度。
+ */
+internal class PausedVideoLayer(
+    private val view: SurfaceView,
+    width: Int,
+    height: Int,
+) : Closeable {
+    private val backdrop = layer("JustPlayer 暂停底色", 1, 1)
+    private val picture = layer("JustPlayer 暂停画面", width.coerceAtLeast(1), height.coerceAtLeast(1))
+    private val frameBounds = Rect(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    private var captions: SurfaceControl? = null
+    private var captionBounds = Rect()
+    private var targetBounds = Rect()
+    val surface = Surface(picture)
+
+    init {
+        val background = Surface(backdrop)
+        try {
+            val canvas = background.lockCanvas(null)
+            canvas.drawColor(Color.BLACK)
+            background.unlockCanvasAndPost(canvas)
+        } finally {
+            background.release()
+        }
+        SurfaceControl.Transaction().use {
+            it
+                .setLayer(backdrop, 1)
+                .setLayer(picture, 2)
+                .setVisibility(picture, true)
+                .apply()
+        }
+    }
+
+    private fun layer(
+        name: String,
+        width: Int,
+        height: Int,
+    ): SurfaceControl =
+        SurfaceControl
+            .Builder()
+            .setName(name)
+            .setParent(view.surfaceControl)
+            .setBufferSize(width, height)
+            .setFormat(PixelFormat.RGBA_8888)
+            .setOpaque(true)
+            .build()
+
+    /**
+     * 按当前窗口、视频显示尺寸和用户选择立即调整已呈现的暂停帧。
+     *
+     * @param width 计入旋转和像素宽高比后的视频宽度。
+     * @param height 计入旋转和像素宽高比后的视频高度。
+     * @param mode 当前画面比例或缩放方式。
+     */
+    @Suppress("DEPRECATION")
+    fun layout(
+        width: Int,
+        height: Int,
+        mode: VideoScaleMode,
+    ) {
+        if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0) return
+        val ratio =
+            when (mode) {
+                VideoScaleMode.RATIO_16_9 -> 16f / 9
+                VideoScaleMode.RATIO_4_3 -> 4f / 3
+                else -> width.toFloat() / height
+            }
+        val fitHeight = minOf(view.height.toFloat(), view.width / ratio)
+        val displayHeight =
+            when (mode) {
+                VideoScaleMode.ORIGINAL_CENTER -> height.toFloat()
+                VideoScaleMode.FILL_CROP -> maxOf(view.height.toFloat(), view.width / ratio)
+                else -> fitHeight
+            }
+        val viewport = view.holder.surfaceFrame
+        val targetWidth = (displayHeight * ratio * viewport.width() / view.width).roundToInt().coerceAtLeast(1)
+        val targetHeight = (displayHeight * viewport.height() / view.height).roundToInt().coerceAtLeast(1)
+        val left = (viewport.width() - targetWidth) / 2
+        val top = (viewport.height() - targetHeight) / 2
+        val destination = Rect(left, top, left + targetWidth, top + targetHeight)
+        targetBounds = destination
+        SurfaceControl.Transaction().use {
+            it
+                .setGeometry(backdrop, Rect(0, 0, 1, 1), viewport, Surface.ROTATION_0)
+                .setVisibility(backdrop, true)
+                .setGeometry(picture, frameBounds, destination, Surface.ROTATION_0)
+            captions?.let { overlay -> it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0) }
+            it.apply()
+        }
+    }
+
+    /**
+     * 将带原生透明度的字幕绘制在精确帧上。整个暂停预览位于原播放器字幕层上方。
+     *
+     * @param bitmap 当前暂停位置的透明字幕图，为空时隐藏额外覆盖层。
+     */
+    @Suppress("DEPRECATION")
+    fun showCaptions(bitmap: Bitmap?) {
+        if (bitmap == null) {
+            captions?.let { overlay -> SurfaceControl.Transaction().use { it.setVisibility(overlay, false).apply() } }
+            return
+        }
+        val overlay =
+            captions ?: SurfaceControl
+                .Builder()
+                .setName("JustPlayer 暂停字幕")
+                .setParent(view.surfaceControl)
+                .setBufferSize(bitmap.width, bitmap.height)
+                .setFormat(PixelFormat.RGBA_8888)
+                .build()
+                .also { captions = it }
+        val output = Surface(overlay)
+        try {
+            val canvas = output.lockCanvas(null)
+            captionBounds = Rect(0, 0, canvas.width, canvas.height)
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            canvas.drawBitmap(bitmap, null, Rect(0, 0, canvas.width, canvas.height), Paint(Paint.FILTER_BITMAP_FLAG))
+            output.unlockCanvasAndPost(canvas)
+        } finally {
+            output.release()
+        }
+        SurfaceControl.Transaction().use {
+            it
+                .setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
+                .setLayer(overlay, 3)
+                .setVisibility(overlay, true)
+                .apply()
+        }
+    }
+
+    /** 从视频视图移除覆盖层并释放其缓冲区。 */
+    override fun close() {
+        SurfaceControl.Transaction().use {
+            captions?.let { overlay -> it.reparent(overlay, null) }
+            it.reparent(picture, null).reparent(backdrop, null).apply()
+        }
+        captions?.release()
+        surface.release()
+        picture.release()
+        backdrop.release()
+    }
+}

@@ -17,6 +17,7 @@ internal fun preferredInternalSubtitle(
 ): EngineTrack? {
     val language = SubtitleLanguageMatcher.parseLanguageSuffix(preferred) ?: return null
     val internal = tracks.filterNot { it.external }
+    internal.firstOrNull { SubtitleLanguageMatcher.parseLanguageSuffix(it.language.orEmpty()) == language }?.let { return it }
     internal.firstOrNull { SubtitleLanguageMatcher.matches(it.language, language) }?.let { return it }
 
     val locale = Locale.forLanguageTag(language)

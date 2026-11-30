@@ -7,6 +7,7 @@ import android.view.Gravity
 import android.view.SurfaceView
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -80,6 +82,7 @@ fun PlayerDestination(
     val state by model.uiState.collectAsStateWithLifecycle()
     val back by rememberUpdatedState(onBack)
     val context = LocalContext.current
+    val resources = LocalResources.current
     val localFile =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -101,12 +104,28 @@ fun PlayerDestination(
     val activity =
         remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<MainActivity>().first() }
     val window = rememberPlayerWindow(activity, model, state, controls)
-    LaunchedEffect(model) {
+    LaunchedEffect(model, resources) {
         model.effect.collect { effect ->
             when (effect) {
-                PlayerEffect.Leave -> back()
-                PlayerEffect.PickFile -> localFile.launch(arrayOf("*/*"))
-                is PlayerEffect.PickTree -> folder.launch(effect.initialUri)
+                PlayerEffect.Leave -> {
+                    back()
+                }
+
+                is PlayerEffect.PlaylistChanged -> {
+                    Toast.makeText(context, resources.getString(R.string.playlist_switched, effect.title), Toast.LENGTH_SHORT).show()
+                }
+
+                is PlayerEffect.SubtitleFailed -> {
+                    Toast.makeText(context, effect.reason, Toast.LENGTH_SHORT).show()
+                }
+
+                PlayerEffect.PickFile -> {
+                    localFile.launch(arrayOf("*/*"))
+                }
+
+                is PlayerEffect.PickTree -> {
+                    folder.launch(effect.initialUri)
+                }
             }
         }
     }
@@ -172,6 +191,9 @@ fun PlayerScreen(
         val needsCaptionSpace = controlsShown && playback.subtitleTracks.any { it.selected }
         val bottomInset = if (needsCaptionSpace) controlsHeight + WindowInsets.safeDrawing.getBottom(density) else 0
         Box(Modifier.fillMaxSize().padding(bottom = with(density) { bottomInset.toDp() })) { video() }
+        if (playback.status == PlaybackStatus.ERROR || playback.status == PlaybackStatus.OPENING) {
+            Box(Modifier.fillMaxSize().background(Color.Black))
+        }
         if (!control.inPip) {
             PlayerGestures(state.settings.control, control, playback.positionMs, playback.durationMs, playback.seekable, onIntent)
             control.hud?.let { label ->

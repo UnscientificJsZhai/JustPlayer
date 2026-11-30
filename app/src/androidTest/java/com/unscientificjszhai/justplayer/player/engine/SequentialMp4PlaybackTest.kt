@@ -64,12 +64,39 @@ class SequentialMp4PlaybackTest {
                                 (state.confirmedPositionMs ?: -1) in (position - 250).coerceAtLeast(0)..position + 2_500,
                             )
                             assertFalse(state.seekable)
-                            assertEquals(name == hdrFile, engine.mediaInfo().contains("HDR10"))
+                            val details = engine.mediaInfo()
+                            assertEquals(details, name == hdrFile, details.contains("HDR10"))
+                            if (name == hdrFile) {
+                                assertTrue(details, details.contains("MaxCLL 1000 cd/m²"))
+                                assertTrue(details, details.contains("MaxFALL 400 cd/m²"))
+                            }
                             assertEquals(1, opens.get())
                         }
                     }
                 } finally {
                     engine.close()
+                }
+            }
+        }
+
+    /** 从实际 HEVC 的传递函数和静态信息区分 HDR10、仅 PQ 和 HLG。 */
+    @Test fun colorTransferWithoutStaticMetadataIsNotLabelledHdr10() =
+        runBlocking {
+            val env = PlaybackTestEnvironment()
+            assumeTrue(env.args.containsKey("colorMatrix"))
+            val cases =
+                listOf(
+                    "local/4k_hdr10_tail.mp4" to "HDR10",
+                    "local/hdr_pq_only.mp4" to "PQ / ST 2084",
+                    "local/hdr_hlg.mp4" to "HLG",
+                )
+            for ((path, transfer) in cases) {
+                PlaybackInput().use { input ->
+                    input.prepare(env.context, env.source(path), env.remote, false) {}
+                    val description = input.colorDescription.orEmpty()
+                    assertTrue("$path：$description", description.contains(transfer))
+                    assertEquals(description, transfer == "HDR10", description.contains("HDR10"))
+                    assertEquals(description, transfer == "HDR10", description.contains("MaxCLL"))
                 }
             }
         }

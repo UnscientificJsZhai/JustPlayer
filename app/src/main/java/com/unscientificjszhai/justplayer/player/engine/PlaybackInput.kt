@@ -37,6 +37,10 @@ internal class PlaybackInput : Closeable {
         private set
     var videoMime: String? = null
         private set
+    var containerMime: String? = null
+        private set
+    var colorDescription: String? = null
+        private set
     private var bridge: LoopbackRangeMediaServer? = null
     private var stream: RandomAccessRemoteStream? = null
 
@@ -107,6 +111,56 @@ internal class PlaybackInput : Closeable {
             bind(data, onFailure)
             fd?.close()
             fd = null
+        }
+    }
+
+    private var captionIndex: IndexedMatroskaCaptions? = null
+    private var activeCaptionReader: ((Long, Int) -> ByteArray)? = null
+
+    /**
+     * 从独立读取位置核对 Matroska 文本字幕索引；不改变原生主播放的文件偏移。
+     *
+     * @param trackId VLC 当前选择的内置字幕轨。
+     * @param timeUs 已扣除字幕延迟的媒体时间，单位微秒。
+     * @return 可交给 VLC 绘制的原始字幕文本，不能可靠地据索引取字时为空。
+     */
+    @Synchronized
+    fun indexedCaption(
+        trackId: String,
+        timeUs: Long,
+    ): IndexedMatroskaCaptions.Sidecar? {
+        val descriptor = fd
+        val remote = stream
+        if (descriptor == null && (!exact || remote?.isExactSeekSupported != true)) return null
+        val size = descriptor?.statSize ?: remote?.totalLengthBytes ?: return null
+        if (size <= 0) return null
+        val index =
+            captionIndex ?: IndexedMatroskaCaptions(size) { offset, count ->
+                if (descriptor != null) {
+                    val data = ByteArray(count)
+                    var copied = 0
+                    while (copied < count) {
+                        val n = Os.pread(descriptor.fileDescriptor, data, copied, count - copied, offset + copied)
+                        if (n <= 0) throw IOException("字幕索引提前结束")
+                        copied += n
+                    }
+                    data
+                } else {
+                    checkNotNull(activeCaptionReader)(offset, count)
+                }
+            }.also { captionIndex = it }
+        if (descriptor != null) return index.at(trackId, timeUs)
+        return try {
+            checkNotNull(remote).withRangeReader { reader ->
+                activeCaptionReader = reader
+                try {
+                    index.at(trackId, timeUs)
+                } finally {
+                    activeCaptionReader = null
+                }
+            }
+        } catch (_: IOException) {
+            null
         }
     }
 
@@ -258,14 +312,74 @@ internal class PlaybackInput : Closeable {
             } else {
                 extractor.setDataSource(checkNotNull(location).toString())
             }
-            (0 until extractor.trackCount).map(extractor::getTrackFormat).firstOrNull {
-                it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            containerMime = extractor.metrics.getString(MediaExtractor.MetricsConstants.MIME_TYPE)
+            for (index in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(index)
+                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    colorDescription = describeColor(format, extractor, index)
+                    return format
+                }
             }
+            null
         } catch (_: Exception) {
             null
         } finally {
             extractor.release()
         }
+    }
+
+    private fun describeColor(
+        format: MediaFormat,
+        extractor: MediaExtractor,
+        trackIndex: Int,
+    ): String? {
+        val colorStandard = format.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0)
+        val transferFunction = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0)
+        val standard =
+            when (colorStandard) {
+                MediaFormat.COLOR_STANDARD_BT2020 -> "BT.2020"
+                MediaFormat.COLOR_STANDARD_BT709 -> "BT.709"
+                MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC -> "BT.601"
+                else -> null
+            }
+        val transfer =
+            when (transferFunction) {
+                MediaFormat.COLOR_TRANSFER_ST2084 -> "PQ / ST 2084"
+                MediaFormat.COLOR_TRANSFER_HLG -> "HLG"
+                MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> "SDR"
+                MediaFormat.COLOR_TRANSFER_LINEAR -> "线性"
+                else -> null
+            }
+        val range =
+            when (format.getInteger(MediaFormat.KEY_COLOR_RANGE, 0)) {
+                MediaFormat.COLOR_RANGE_FULL -> "全范围"
+                MediaFormat.COLOR_RANGE_LIMITED -> "有限范围"
+                else -> null
+            }
+        val info = HdrStaticMetadata()
+        info.readAndroid(format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO))
+        val pq2020 = colorStandard == MediaFormat.COLOR_STANDARD_BT2020 && transferFunction == MediaFormat.COLOR_TRANSFER_ST2084
+        if (pq2020 && !info.complete && format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+            // 部分 MP4 解复用器只给出 BT.2020/PQ，静态亮度随码流的首个视频同步样本传输。
+            try {
+                format.getByteBuffer("csd-0")?.takeIf { it.remaining() <= MAX_HDR_SAMPLE_BYTES }?.let(info::readHevc)
+                if (!info.complete) {
+                    extractor.selectTrack(trackIndex)
+                    val size = extractor.sampleSize
+                    if (size in 1L..MAX_HDR_SAMPLE_BYTES.toLong() && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                        val sample = ByteBuffer.allocate(size.toInt())
+                        if (extractor.readSampleData(sample, 0) > 0) info.readHevc(sample)
+                    }
+                }
+            } catch (_: Exception) {
+                // 短前缀或不支持读取样本的来源仍保留解复用器返回的色域与传递函数。
+            }
+        }
+        val fields = mutableListOf<String>()
+        if (pq2020 && info.known) fields.add("HDR10")
+        fields.addAll(listOfNotNull(standard, transfer, range))
+        fields.addAll(info.descriptions())
+        return fields.joinToString(" · ").ifEmpty { null }
     }
 
     private fun readHeaderPatch(input: InputStream): MatroskaHeaderPatch? {
@@ -357,5 +471,10 @@ internal class PlaybackInput : Closeable {
         stopBridge()
         stream?.close()
         fd?.close()
+    }
+
+    /** 限制读取单个 HEVC 同步样本与配置数据的容量。 */
+    private companion object {
+        const val MAX_HDR_SAMPLE_BYTES = 4 * 1024 * 1024
     }
 }

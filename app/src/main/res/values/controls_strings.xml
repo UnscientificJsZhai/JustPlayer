@@ -1,4 +1,6 @@
 <resources>
+    <string name="orientation_managed_by_system">系统管理当前窗口的横竖屏，固定方向和匹配视频可能受限。</string>
+    <string name="orientation_lock_multi_window">多窗口模式下由系统控制方向，退出多窗口后可锁定。</string>
     <string name="background_audio">后台音频</string>
     <string name="finish_video">结束播放</string>
     <string name="unlock_controls">解锁控制层</string>
@@ -31,6 +33,12 @@
     <string name="set_timer">设置定时</string>
     <string name="cancel_timer">取消定时</string>
     <string name="sleep_until">%1$s 暂停播放</string>
+    <string name="sleep_after_current">播完当前视频后停止</string>
+    <string name="rate_unavailable">当前媒体未能应用此播放速度。</string>
+    <string name="time_stretch_unavailable">当前媒体无法在此位置切换音调保持。</string>
+    <string name="rate_value">播放速度 %1$.2f×</string>
+    <string name="eq_builtin_name">%1$s（内置）</string>
+    <string name="eq_custom_name">%1$s（自定义）</string>
     <string name="picture_scale">画面比例与缩放</string>
     <string name="lock_orientation">锁定当前屏幕方向</string>
     <string name="brightness_value">亮度 %1$d%%</string>
@@ -53,7 +61,7 @@
     <string name="playlist_name">列表名称</string>
     <string name="create_and_add">新建列表并加入</string>
     <string name="add_current">加入当前视频</string>
-    <string name="playlist_switched">已切换列表视频</string>
+    <string name="playlist_switched">已切换至「%1$s」</string>
     <string name="player_operation_failed">操作失败，请重试。</string>
     <string name="duration_info">媒体时长：%1$s</string>
     <string name="scale_best">最佳适配</string>

@@ -18,6 +18,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -28,9 +29,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
+import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
 import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
@@ -78,8 +81,8 @@ fun PlayerOptionsSheet(
             val memory = state.settings.playback
             val scopeLabel =
                 when {
-                    panel == Panel.PICTURE && memory.rememberBrightness -> {
-                        R.string.brightness_memory_scope
+                    panel == Panel.PICTURE -> {
+                        R.string.picture_scope
                     }
 
                     panel == Panel.TIMING && memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
@@ -94,11 +97,23 @@ fun PlayerOptionsSheet(
                         R.string.delay_memory_scope
                     }
 
+                    panel == Panel.EQUALIZER -> {
+                        R.string.equalizer_scope
+                    }
+
+                    panel == Panel.LISTS -> {
+                        R.string.playlist_scope
+                    }
+
+                    panel == Panel.MEDIA || panel == Panel.OPTIONS -> {
+                        null
+                    }
+
                     else -> {
                         R.string.current_video_scope
                     }
                 }
-            Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
+            if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
             if (panel != Panel.OPTIONS) TextButton({ panel = Panel.OPTIONS }) { Text(stringResource(R.string.back)) }
             Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
             when (panel) {
@@ -146,11 +161,12 @@ fun PlayerOptionsSheet(
                         TextButton({
                             send(ControlAction.Sleep(sleep.toInt()))
                         }, enabled = sleep.toIntOrNull() in 1..1440) { Text(stringResource(R.string.set_timer)) }
-                        if (control.sleepUntil !=
-                            null
-                        ) {
+                        if (control.sleepUntil != null || control.stopAfterCurrent) {
                             TextButton({ send(ControlAction.Sleep(0)) }) { Text(stringResource(R.string.cancel_timer)) }
                         }
+                    }
+                    ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
+                        send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
                     }
                     control.sleepUntil?.let {
                         Text(
@@ -165,6 +181,7 @@ fun PlayerOptionsSheet(
                 }
 
                 Panel.PICTURE -> {
+                    if (memory.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
                     ChoiceSetting(
                         stringResource(R.string.picture_scale),
                         control.scale,
@@ -173,10 +190,14 @@ fun PlayerOptionsSheet(
                     ) {
                         send(ControlAction.Scale(it))
                     }
-                    ToggleSetting(
-                        stringResource(R.string.lock_orientation),
-                        control.orientationLocked,
-                    ) { send(ControlAction.ToggleOrientation) }
+                    if (canRequestPlayerOrientation(lockCurrent = true)) {
+                        ToggleSetting(
+                            stringResource(R.string.lock_orientation),
+                            control.orientationLocked,
+                        ) { send(ControlAction.ToggleOrientation) }
+                    } else {
+                        Text(stringResource(R.string.orientation_lock_multi_window))
+                    }
                     val brightness = control.brightness ?: .5f
                     val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
                     Text(brightnessLabel)
@@ -220,6 +241,26 @@ fun PlayerOptionsSheet(
                         },
                     ) {
                         send(ControlAction.Speed(it))
+                    }
+                    var draggedRate by remember { mutableStateOf<Float?>(null) }
+                    val rate = draggedRate ?: control.speed
+                    val rateLabel = stringResource(R.string.rate_value, rate)
+                    Text(rateLabel)
+                    Slider(
+                        value = rate,
+                        onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
+                        onValueChangeFinished = {
+                            draggedRate?.let { send(ControlAction.Speed(it)) }
+                            draggedRate = null
+                        },
+                        valueRange = .25f..4f,
+                        modifier = Modifier.semantics { contentDescription = rateLabel },
+                    )
+                    if (hasAudio) {
+                        ToggleSetting(
+                            stringResource(R.string.preserve_audio_pitch),
+                            control.timeStretching,
+                        ) { send(ControlAction.TimeStretch(it)) }
                     }
                     if (state.playback.seekable) {
                         var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
@@ -308,15 +349,19 @@ private fun EqualizerPanel(
     ToggleSetting(stringResource(R.string.equalizer), curve != null) { send(ControlAction.Equalize(if (it) EqualizerCurve() else null)) }
     if (curve == null) return
     if (control.presets.isNotEmpty()) {
-        var selected by rememberSaveable { mutableStateOf("") }
-        ChoiceSetting(
+        ChoiceSetting<EqualizerPreset?>(
             stringResource(R.string.eq_presets),
-            selected.ifEmpty { stringResource(R.string.eq_custom) },
-            control.presets.map { it.name }.distinct(),
-            label = { it },
-        ) { name ->
-            selected = name
-            send(ControlAction.Equalize(control.presets.last { it.name == name }.curve))
+            control.selectedPreset,
+            control.presets,
+            label = {
+                when {
+                    it == null -> stringResource(R.string.eq_custom)
+                    it.builtIn -> stringResource(R.string.eq_builtin_name, it.name)
+                    else -> stringResource(R.string.eq_custom_name, it.name)
+                }
+            },
+        ) { preset ->
+            if (preset != null) send(ControlAction.Equalize(preset.curve, preset))
         }
     }
     val preamp = stringResource(R.string.preamp, curve.preAmp)

@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Process
 import android.util.Rational
 import android.view.WindowManager
@@ -12,12 +13,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.PlayerWindowEvents
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+
+/**
+ * 根据多窗口状态、系统版本和显示屏最小宽度判断方向控制能力。
+ *
+ * @param lockCurrent 是否请求锁定当前方向；大屏仍支持该请求。
+ * @return 当前窗口允许这种方向请求时为真。
+ */
+@Composable
+internal fun canRequestPlayerOrientation(lockCurrent: Boolean = false): Boolean {
+    val configuration = LocalConfiguration.current
+    val context = LocalContext.current
+    val activity =
+        generateSequence(context) {
+            (it as? android.content.ContextWrapper)?.baseContext
+        }.filterIsInstance<MainActivity>().firstOrNull()
+    if (activity?.isInMultiWindowMode == true) return false
+    if (lockCurrent || Build.VERSION.SDK_INT < 36 || activity == null) return true
+    val bounds = activity.windowManager.maximumWindowMetrics.bounds
+    val smallestDp = minOf(bounds.width(), bounds.height()) / LocalDensity.current.density
+    return configuration.smallestScreenWidthDp < 600 && smallestDp < 600
+}
 
 /**
  * 协调播放页与 Android 窗口生命周期、系统画中画和锁屏策略。
@@ -129,21 +154,30 @@ fun rememberPlayerWindow(
     LaunchedEffect(controls.brightness) {
         controls.brightness?.let { level -> activity.window.attributes = activity.window.attributes.apply { screenBrightness = level } }
     }
+    val allowOrientation = canRequestPlayerOrientation()
+    val allowLock = canRequestPlayerOrientation(lockCurrent = true)
+    val orientation = state.settings.playback.defaultOrientation
     LaunchedEffect(
+        allowOrientation,
+        allowLock,
         controls.orientationLocked,
-        state.settings.playback.defaultOrientation,
+        orientation,
         state.playback.videoWidth,
         state.playback.videoHeight,
     ) {
         if (!activity.isInPictureInPictureMode) {
             activity.requestedOrientation =
                 when {
-                    controls.orientationLocked -> {
+                    controls.orientationLocked && allowLock -> {
                         ActivityInfo.SCREEN_ORIENTATION_LOCKED
                     }
 
+                    !allowOrientation && (!allowLock || orientation != DefaultScreenOrientation.SENSOR_AUTO) -> {
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+
                     else -> {
-                        when (state.settings.playback.defaultOrientation) {
+                        when (orientation) {
                             DefaultScreenOrientation.PORTRAIT -> {
                                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                             }

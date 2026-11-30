@@ -21,10 +21,14 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import javax.inject.Inject
+
+/** 字幕内容超过读取上限，拒绝继续分配内存。 */
+internal class SubtitleTooLarge : IOException("字幕文件过大")
 
 /**
  * 扫描视频同目录的外挂字幕，并将选定文件转码为播放器可用的字幕缓存。
@@ -113,7 +117,8 @@ class SubtitleLoader
             val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
             val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
             val children = mutableListOf<ExternalSubtitle>()
-            resolver.query(uri, columns, null, null, null)?.use { rows ->
+            val cursor = resolver.query(uri, columns, null, null, null) ?: throw IOException("系统目录提供方未返回字幕列表")
+            cursor.use { rows ->
                 while (rows.moveToNext()) {
                     currentCoroutineContext().ensureActive()
                     val name = rows.getString(1) ?: continue
@@ -146,8 +151,8 @@ class SubtitleLoader
                         val parent = lanKey.relativePath.substringBeforeLast('/', "")
                         val file =
                             remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
-                                ?: throw IOException("所选共享字幕已移除")
-                        if (file.sizeBytes > MAX_BYTES) throw IOException("字幕文件过大")
+                                ?: throw FileNotFoundException("所选共享字幕已移除")
+                        if (file.sizeBytes > MAX_BYTES) throw SubtitleTooLarge()
                         remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded() } }
                     } else {
                         val uri = Uri.parse(key)
@@ -157,7 +162,7 @@ class SubtitleLoader
                             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
                                 if (rows.moveToFirst()) rows.getString(0) else null
                             } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
-                        actualName to (resolver.openInputStream(uri)?.use { it.readBounded() } ?: throw IOException("无法打开字幕"))
+                        actualName to (resolver.openInputStream(uri)?.use { it.readBounded() } ?: throw FileNotFoundException("无法打开字幕"))
                     }
                 val extension = name.substringAfterLast('.', "").lowercase()
                 val text = SubtitleEncodingConverter.decode(bytes, extension, encoding).toByteArray()
@@ -184,7 +189,7 @@ class SubtitleLoader
                 currentCoroutineContext().ensureActive()
                 val count = read(buffer)
                 if (count < 0) return data.toByteArray()
-                if (data.size() + count > MAX_BYTES) throw IOException("字幕文件过大")
+                if (data.size() + count > MAX_BYTES) throw SubtitleTooLarge()
                 data.write(buffer, 0, count)
             }
         }

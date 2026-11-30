@@ -6,6 +6,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPReply
+import java.io.DataInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -106,6 +107,49 @@ class FtpProtocolClient
             return object : RandomAccessRemoteStream {
                 override val totalLengthBytes = file.sizeBytes
                 override val isExactSeekSupported = canSeek
+
+                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
+                    var ftp: FTPClient? = null
+                    var input: DataInputStream? = null
+                    var position = 0L
+                    var skipBudget = 5L * 1024 * 1024
+                    try {
+                        return block { offset, count ->
+                            val session = ftp ?: connect(server, credentials).also { ftp = it }
+                            val ahead = offset - position
+                            if (input == null || ahead !in 0L..minOf(48 * 1024L, skipBudget)) {
+                                if (input != null) {
+                                    input?.close()
+                                    session.completePendingCommand()
+                                    // 提前关闭 RETR 后部分服务会同时返回 426 和 226；等到 NOOP 的 200 后才能复用控制流。
+                                    var reply = session.noop()
+                                    if (reply == 226) reply = session.reply
+                                    if (reply != 200) throw IOException("FTP 无法继续按区间读取")
+                                }
+                                session.restartOffset = offset
+                                input = DataInputStream(session.retrieveFileStream(target) ?: throw IOException("FTP 无法读取索引"))
+                            } else {
+                                var left = ahead
+                                while (left > 0) {
+                                    val skipped = checkNotNull(input).skip(left)
+                                    if (skipped <= 0) throw IOException("FTP 索引提前结束")
+                                    left -= skipped
+                                }
+                                skipBudget -= ahead
+                            }
+                            ByteArray(count).also {
+                                checkNotNull(input).readFully(it)
+                                position = offset + count
+                            }
+                        }
+                    } finally {
+                        try {
+                            input?.close()
+                        } finally {
+                            ftp?.disconnect()
+                        }
+                    }
+                }
 
                 override fun openAt(byteOffset: Long): InputStream {
                     require(byteOffset >= 0 && (byteOffset == 0L || canSeek))

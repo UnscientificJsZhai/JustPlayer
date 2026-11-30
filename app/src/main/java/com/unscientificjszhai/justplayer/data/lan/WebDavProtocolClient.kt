@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.xml.sax.Attributes
 import org.xml.sax.helpers.DefaultHandler
+import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
@@ -185,6 +186,21 @@ class WebDavProtocolClient(
         return object : RandomAccessRemoteStream {
             override val totalLengthBytes = length
             override val isExactSeekSupported = seekable
+
+            override fun readRange(
+                byteOffset: Long,
+                count: Int,
+            ): ByteArray {
+                require(seekable && count > 0 && byteOffset in 0..length - count)
+                val end = byteOffset + count - 1
+                val get = request.newBuilder().header("Range", "bytes=$byteOffset-$end").build()
+                return execute(get, credentials).use { response ->
+                    if (response.code != 206 || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
+                        throw IOException("WebDAV 未返回请求的字幕索引区间")
+                    }
+                    ByteArray(count).also { DataInputStream(response.body!!.byteStream()).readFully(it) }
+                }
+            }
 
             override fun openAt(byteOffset: Long): InputStream {
                 require(byteOffset >= 0 && (byteOffset == 0L || seekable))

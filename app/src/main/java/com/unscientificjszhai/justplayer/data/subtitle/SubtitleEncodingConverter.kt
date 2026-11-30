@@ -6,6 +6,9 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
+/** 字幕语法或文件扩展名无效。 */
+internal class InvalidSubtitleFormat : IOException("字幕内容损坏或格式无效")
+
 /** 识别字幕编码并检查 SRT、WebVTT、ASS 或 SSA 的基本文件结构。 */
 internal object SubtitleEncodingConverter {
     private val timestamp = Regex("""(?m)^\s*(?:\d+:)?\d{2}:\d{2}[.,]\d{3}\s+-->\s+(?:\d+:)?\d{2}:\d{2}[.,]\d{3}""")
@@ -30,7 +33,7 @@ internal object SubtitleEncodingConverter {
         val text =
             when {
                 prefix(0xff, 0xfe, 0x00, 0x00) || prefix(0x00, 0x00, 0xfe, 0xff) -> {
-                    throw IOException("不支持 UTF-32 字幕编码")
+                    throw CharacterCodingException()
                 }
 
                 prefix(0xef, 0xbb, 0xbf) -> {
@@ -61,7 +64,7 @@ internal object SubtitleEncodingConverter {
                 "ass", "ssa" -> text.contains("[Events]", ignoreCase = true) && dialogue.containsMatchIn(text)
                 else -> false
             }
-        if (!valid || text.any { it.isISOControl() && it !in "\r\n\t" }) throw IOException("字幕内容损坏或格式无效")
+        if (!valid || text.any { it.isISOControl() && it !in "\r\n\t" }) throw InvalidSubtitleFormat()
         return text
     }
 

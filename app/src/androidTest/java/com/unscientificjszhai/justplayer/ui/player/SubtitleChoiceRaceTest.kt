@@ -6,6 +6,8 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.data.local.datastore.SettingsDataStore
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
@@ -25,8 +27,11 @@ import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserReposit
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +39,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -43,23 +49,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.videolan.libvlc.LibVLC
 import java.io.File
+import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLHandshakeException
 
-/** 验证播放会话的字幕恢复与手动选择能独立于目录扫描完成。 */
+/** 在受控的慢速与失效共享上验证字幕选择和播放列表切换。 */
 class SubtitleChoiceRaceTest {
     /** 续播曾关闭字幕的视频，在目录扫描期间手选异目录字幕，随后从头重开，检查新会话重新加载手选字幕。 */
     @Test fun savedChoiceAndPendingManualSelectionSurviveSlowDirectoryScan() =
         runBlocking {
-            val context = InstrumentationRegistry.getInstrumentation().targetContext
-            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
-            val job = SupervisorJob()
-            val scope = CoroutineScope(job + Dispatchers.IO)
-            val prefsFile = File(context.cacheDir, "${UUID.randomUUID()}.preferences_pb")
-            val prefs = PreferenceDataStoreFactory.create(scope = scope) { prefsFile }
-            val video = MediaSource.LanVideo("test-server", "film.mkv", "film.mkv", ContentSignature(120, 1000))
             val manualKey = LanMediaKey(video.serverId, "other/chosen.srt").encode()
-            val history = WatchProgressRepository(db)
             val listingStarted = CompletableDeferred<Unit>()
             val releaseListing = CompletableDeferred<Unit>()
             val loadingStarted = CompletableDeferred<Unit>()
@@ -74,6 +74,21 @@ class SubtitleChoiceRaceTest {
                         relativePath: String,
                     ): List<LanRemoteNode> {
                         if (relativePath == "other") return listOf(LanRemoteNode("other/chosen.srt", "chosen.srt", false, 100, 0))
+                        when (relativePath) {
+                            "offline" -> throw SocketTimeoutException()
+
+                            "denied" -> throw SecurityException()
+
+                            "login" -> throw AuthenticationRequired()
+
+                            "tls" -> throw SSLHandshakeException("test")
+
+                            "bad" -> return listOf(
+                                LanRemoteNode("bad/encoding.srt", "encoding.srt", false, 16, 0),
+                                LanRemoteNode("bad/format.srt", "format.srt", false, 16, 0),
+                                LanRemoteNode("bad/large.srt", "large.srt", false, 20_000_000, 0),
+                            )
+                        }
                         if (rootReads.incrementAndGet() > 1) {
                             listingStarted.complete(Unit)
                             releaseListing.await()
@@ -88,88 +103,210 @@ class SubtitleChoiceRaceTest {
                         serverId: String,
                         file: LanRemoteNode,
                     ): RandomAccessRemoteStream {
-                        check(file.relativePath == "other/chosen.srt")
-                        loadingStarted.complete(Unit)
-                        releaseLoad.await()
+                        val bytes =
+                            when (file.relativePath) {
+                                "other/chosen.srt" -> {
+                                    loadingStarted.complete(Unit)
+                                    releaseLoad.await()
+                                    "1\n00:00:00,000 --> 00:00:01,000\n手选字幕\n".toByteArray()
+                                }
+
+                                "bad/encoding.srt" -> {
+                                    byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0, 0)
+                                }
+
+                                "bad/format.srt" -> {
+                                    "未包含时间轴".toByteArray()
+                                }
+
+                                else -> {
+                                    error("不应读取超大文件或不可访问的共享")
+                                }
+                            }
                         return object : RandomAccessRemoteStream {
                             override val totalLengthBytes = -1L
                             override val isExactSeekSupported = false
 
-                            override fun openAt(byteOffset: Long) = "1\n00:00:00,000 --> 00:00:01,000\n手选字幕\n".byteInputStream()
+                            override fun openAt(byteOffset: Long) = bytes.inputStream()
                         }
                     }
                 }
-            val local =
-                object : LocalMediaRepository {
-                    override val library = emptyFlow<LocalLibrary>()
-
-                    override fun refresh() = Unit
+            withPlayer(remote, onSelect = {
+                if (selections.incrementAndGet() == 1) {
+                    selectingTrack.complete(Unit)
+                    awaitCancellation()
                 }
-            val native = LibVLC(context, arrayListOf())
-            val engine =
-                object : PlayerEngine by VlcPlayerEngine(context, Dispatchers.IO, remote) {
-                    override suspend fun open(
-                        source: MediaSource,
-                        settings: AppSettings,
-                        positionMs: Long,
-                        startPaused: Boolean,
-                    ) = Unit
-
-                    override suspend fun addSubtitle(uri: Uri): String {
-                        if (selections.incrementAndGet() == 1) {
-                            selectingTrack.complete(Unit)
-                            awaitCancellation()
-                        }
-                        return "manual-track"
-                    }
+                "manual-track"
+            }) { player, _ ->
+                listingStarted.await()
+                player.uiState.first { it.chosenSubtitle == "OFF" }
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(manualKey)) }
+                loadingStarted.await()
+                releaseListing.complete(Unit)
+                player.uiState.first { it.matches.isNotEmpty() }
+                releaseLoad.complete(Unit)
+                selectingTrack.await()
+                check(player.uiState.value.canRestart)
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Resume(0)) }
+                val selected = player.uiState.first { it.chosenSubtitle == manualKey }
+                assertEquals("manual-track", selected.chosenExternalTrackId)
+                assertEquals(2, selections.get())
+                val errors =
+                    mapOf(
+                        "other/removed.srt" to R.string.subtitle_missing,
+                        "offline/sub.srt" to R.string.subtitle_remote_read_failed,
+                        "denied/sub.srt" to R.string.subtitle_lan_access_denied,
+                        "login/sub.srt" to R.string.subtitle_login_required,
+                        "tls/sub.srt" to R.string.subtitle_tls_failed,
+                        "bad/encoding.srt" to R.string.subtitle_encoding_failed,
+                        "bad/format.srt" to R.string.subtitle_invalid_format,
+                        "bad/large.srt" to R.string.subtitle_too_large,
+                    )
+                for ((path, reason) in errors) {
+                    val key = LanMediaKey(video.serverId, path).encode()
+                    withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(key)) }
+                    val failed = player.uiState.first { it.notice == reason }
+                    assertEquals(manualKey, failed.chosenSubtitle)
+                    assertEquals(PlaybackStatus.PLAYING, failed.playback.status)
+                    assertEquals(PlayerEffect.SubtitleFailed(reason), player.effect.first())
                 }
-            var model: PlayerViewModel? = null
-            try {
-                val saved = history.open(video, ResumePolicy.DIRECT_RESUME)
-                history.save(saved, 5_000, 30_000)
-                history.remember(saved) { it.copy(explicitSubtitleChoice = "OFF") }
-                val player =
-                    withContext(Dispatchers.Main) {
-                        PlayerViewModel(
-                            SavedStateHandle(mapOf("activeMedia" to video.mediaKey)),
-                            context,
-                            BackgroundAudioSession(context),
-                            PlaylistRepositoryImpl(db),
-                            EqualizerManager(prefs),
-                            engine,
-                            MediaResolver(local, remote),
-                            history,
-                            SettingsDataStore(prefs),
-                            SubtitleLoader(context, remote, Dispatchers.IO),
-                            PersistedDirectoryRepository(context, db.authorizedDirectories(), Dispatchers.IO),
-                            scope,
-                        )
-                    }
-                model = player
-                withTimeout(10_000) {
-                    listingStarted.await()
-                    player.uiState.first { it.chosenSubtitle == "OFF" }
-                    withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(manualKey)) }
-                    loadingStarted.await()
-                    releaseListing.complete(Unit)
-                    player.uiState.first { it.matches.isNotEmpty() }
-                    releaseLoad.complete(Unit)
-                    selectingTrack.await()
-                    check(player.uiState.value.canRestart)
-                    withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Resume(0)) }
-                    val selected = player.uiState.first { it.chosenSubtitle == manualKey }
-                    assertEquals("manual-track", selected.chosenExternalTrackId)
-                    assertEquals(2, selections.get())
-                }
-            } finally {
-                withContext(Dispatchers.Main) {
-                    model?.viewModelScope?.cancel()
-                    engine.close()
-                    native.release()
-                }
-                job.cancelAndJoin()
-                db.close()
-                prefsFile.delete()
             }
         }
+
+    /** 已关闭字幕的视频起播后共享目录列举超时，验证提示来自扫描失败，显式关闭字幕生效且播放继续。 */
+    @Test fun directoryFailureReportsScanCauseAndKeepsSavedSelection() =
+        runBlocking {
+            val reads = AtomicInteger()
+            val remote =
+                object : LanFileBrowserRepository {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ): List<LanRemoteNode> {
+                        if (reads.incrementAndGet() > 1) throw SocketTimeoutException()
+                        return listOf(LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000))
+                    }
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream = error("无外挂字幕")
+                }
+            withPlayer(remote) { player, _ ->
+                val state = player.uiState.first { it.chosenSubtitle == "OFF" && it.notice == R.string.subtitle_remote_scan_failed }
+                assertEquals(PlaybackStatus.PLAYING, state.playback.status)
+                assertEquals(PlayerEffect.SubtitleFailed(R.string.subtitle_remote_scan_failed), player.effect.first())
+            }
+        }
+
+    /** 从可播放的列表项切至已移除文件，核对标题、轨道与播放状态，再返回有效项并检查切换成功的一次性提示。 */
+    @Test fun switchingToDeletedFileClearsPreviousStateAndSuccessfulRetryNotifies() =
+        runBlocking {
+            val remote =
+                object : LanFileBrowserRepository {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ) = listOf(LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000))
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream = error("无外挂字幕")
+                }
+            withPlayer(remote) { player, playlists ->
+                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
+                val missing = video.copy(relativePath = "gone.mkv", displayName = "gone.mkv")
+                val list = playlists.createAndAdd("测试", video)
+                playlists.add(list, missing)
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Control(ControlAction.Queue(list))) }
+                player.controlState.first { it.queue.size == 2 && it.itemId == it.queue.first().itemId }
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Control(ControlAction.Move(1))) }
+                val failed = player.uiState.first { it.error == R.string.player_open_failed }
+                assertEquals(missing.mediaKey, failed.source?.mediaKey)
+                assertEquals(PlaybackStatus.ERROR, failed.playback.status)
+                assertEquals(0L, failed.playback.durationMs)
+                assertEquals(null, failed.chosenSubtitle)
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Control(ControlAction.Move(-1))) }
+                player.uiState.first { it.source?.mediaKey == video.mediaKey && it.playback.status == PlaybackStatus.PLAYING }
+                assertEquals(PlayerEffect.PlaylistChanged(video.displayName), player.effect.first())
+            }
+        }
+
+    private val video = MediaSource.LanVideo("test-server", "film.mkv", "film.mkv", ContentSignature(120, 1000))
+
+    private suspend fun withPlayer(
+        remote: LanFileBrowserRepository,
+        onSelect: suspend () -> String = { "manual-track" },
+        scenario: suspend (PlayerViewModel, PlaylistRepositoryImpl) -> Unit,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val prefsFile = File(context.cacheDir, "${UUID.randomUUID()}.preferences_pb")
+        val prefs = PreferenceDataStoreFactory.create(scope = scope) { prefsFile }
+        val history = WatchProgressRepository(db)
+        val local =
+            object : LocalMediaRepository {
+                override val library = emptyFlow<LocalLibrary>()
+
+                override fun refresh() = Unit
+            }
+        val native = LibVLC(context, arrayListOf())
+        val playlists = PlaylistRepositoryImpl(db)
+        val engine =
+            object : PlayerEngine by VlcPlayerEngine(context, Dispatchers.IO, remote) {
+                override val state = MutableStateFlow(PlaybackSessionState())
+
+                override suspend fun open(
+                    source: MediaSource,
+                    settings: AppSettings,
+                    positionMs: Long,
+                    startPaused: Boolean,
+                ) {
+                    state.value = PlaybackSessionState(PlaybackStatus.PLAYING, durationMs = 4000)
+                }
+
+                override fun stop() {
+                    state.value = PlaybackSessionState()
+                }
+
+                override suspend fun addSubtitle(uri: Uri): String = onSelect()
+            }
+        var model: PlayerViewModel? = null
+        try {
+            val saved = history.open(video, ResumePolicy.DIRECT_RESUME)
+            history.save(saved, 5_000, 30_000)
+            history.remember(saved) { it.copy(explicitSubtitleChoice = "OFF") }
+            val player =
+                withContext(Dispatchers.Main) {
+                    PlayerViewModel(
+                        SavedStateHandle(mapOf("activeMedia" to video.mediaKey)),
+                        context,
+                        BackgroundAudioSession(context),
+                        playlists,
+                        EqualizerManager(prefs),
+                        engine,
+                        MediaResolver(local, remote),
+                        history,
+                        SettingsDataStore(prefs),
+                        SubtitleLoader(context, remote, Dispatchers.IO),
+                        PersistedDirectoryRepository(context, db.authorizedDirectories(), Dispatchers.IO),
+                        scope,
+                    )
+                }
+            model = player
+            withTimeout(10_000) { scenario(player, playlists) }
+        } finally {
+            withContext(Dispatchers.Main) {
+                model?.viewModelScope?.cancel()
+                engine.close()
+                native.release()
+            }
+            job.cancelAndJoin()
+            db.close()
+            prefsFile.delete()
+        }
+    }
 }
