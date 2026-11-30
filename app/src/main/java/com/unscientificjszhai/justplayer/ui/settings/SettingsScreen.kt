@@ -120,7 +120,8 @@ fun SettingsScreen(
                             SettingsCategory.APPEARANCE -> AppearanceControls(settings.appearance, onIntent, onOpen)
                             SettingsCategory.PLAYBACK -> PlaybackPreferences(settings.playback, onIntent)
                             SettingsCategory.SUBTITLES -> SubtitlePreferences(settings.subtitle, onIntent)
-                            else -> Text(stringResource(R.string.no_options), modifier = Modifier.padding(16.dp))
+                            SettingsCategory.CONTROLS -> ControlPreferences(settings.control, onIntent)
+                            SettingsCategory.ADVANCED -> AdvancedPreferences(settings.advanced, onIntent)
                         }
                     }
                 }

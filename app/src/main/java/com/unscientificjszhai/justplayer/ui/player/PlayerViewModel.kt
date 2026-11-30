@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.view.SurfaceView
@@ -18,8 +19,15 @@ import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
+import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
+import com.unscientificjszhai.justplayer.player.background.AudioSessionActions
+import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
+import com.unscientificjszhai.justplayer.player.background.BackgroundDecision
+import com.unscientificjszhai.justplayer.player.background.PipAndBackgroundCoordinator
+import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
+import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
@@ -28,7 +36,10 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControls
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -84,6 +95,15 @@ sealed interface PlayerIntent : UiIntent {
 
     /** 标记播放器已离开前台并保存观看位置。 */
     data object Background : PlayerIntent
+
+    /**
+     * 将控制面板或手势产生的操作交给当前播放会话。
+     *
+     * @property action 待执行的播放控制命令。
+     */
+    data class Control(
+        val action: ControlAction,
+    ) : PlayerIntent
 
     /** 标记播放器再次进入前台，处理尚未完成的选择器返回。 */
     data object Foreground : PlayerIntent
@@ -167,6 +187,10 @@ sealed interface PlayerEffect : UiEffect {
  * 协调媒体打开、引擎状态、进度写入与字幕选择，并使一次播放会话跨页面重组持续存在。
  *
  * @param savedState 保存播放路由及需要恢复的媒体键。
+ * @param context 供播放器控制层读取音量、亮度等系统设置。
+ * @param backgroundAudio 连接后台音频服务及媒体会话的桥接对象。
+ * @param playlists 提供播放列表、队列和条目存取。
+ * @param equalizers 应用均衡器曲线并管理预设。
  * @param engine 解码媒体并发布播放状态的引擎。
  * @param resolver 将媒体键还原为可读的本地或远程来源。
  * @param history 管理观看记录、续播策略及逐片偏好。
@@ -179,7 +203,11 @@ sealed interface PlayerEffect : UiEffect {
 class PlayerViewModel
     @Inject
     constructor(
-        savedState: SavedStateHandle,
+        private val savedState: SavedStateHandle,
+        @ApplicationContext context: Context,
+        private val backgroundAudio: BackgroundAudioSession,
+        playlists: PlaylistRepository,
+        equalizers: EqualizerManager,
         private val engine: PlayerEngine,
         private val resolver: MediaResolver,
         private val history: WatchProgressRepository,
@@ -187,8 +215,9 @@ class PlayerViewModel
         private val subtitles: SubtitleLoader,
         private val directories: AuthorizedDirectoryRepository,
         @param:ApplicationScope private val appScope: CoroutineScope,
-    ) : MviViewModel<PlayerUiState, PlayerIntent, PlayerEffect>(PlayerUiState()) {
-        private val mediaKey = savedState.toRoute<PlayerRoute>().mediaKey
+    ) : MviViewModel<PlayerUiState, PlayerIntent, PlayerEffect>(PlayerUiState()),
+        AudioSessionActions {
+        private var mediaKey = savedState.get<String>("activeMedia") ?: savedState.toRoute<PlayerRoute>().mediaKey
         private var record: PlaybackRecord? = null
         private var lastPosition = 0L
         private var hasPosition = false
@@ -197,6 +226,9 @@ class PlayerViewModel
         private var inBackground = false
         private var pickerWasPlaying: Boolean? = null
         private var pickerReturned = false
+        private var videoSurface: java.lang.ref.WeakReference<SurfaceView>? = null
+        private var subtitleSurface: java.lang.ref.WeakReference<SurfaceView>? = null
+        private var audioOnly = false
         private var manualSubtitle: String? = null
         private var pendingTrack: String? = null
         private var preferredInternalLanguage: String? = null
@@ -204,6 +236,122 @@ class PlayerViewModel
         private var scanJob: Job? = null
         private var writeJob: Job? = null
         private var openJob: Job? = null
+
+        private val commands =
+            PlaybackControls(
+                context,
+                engine,
+                playlists,
+                equalizers,
+                viewModelScope,
+                mediaChanged = { media ->
+                    save()
+                    engine.pause()
+                    record = null
+                    mediaKey = media.mediaKey
+                    savedState["activeMedia"] = mediaKey
+                    open()
+                },
+                pauseAndSave = ::pauseAudio,
+                rememberAudio = { delay ->
+                    record?.let { current -> enqueueWrite { history.remember(current) { it.copy(audioDelayUs = delay) } } }
+                },
+                rememberSpeed = { speed ->
+                    record?.let { current -> enqueueWrite { history.remember(current) { it.copy(playbackSpeed = speed) } } }
+                },
+                rememberBrightness = { brightness ->
+                    enqueueWrite {
+                        repository.update { it.copy(playback = it.playback.copy(rememberedScreenBrightness = brightness)) }
+                    }
+                },
+            )
+        val controlState = commands.state
+        override val mediaTitle: String get() =
+            uiState.value.source
+                ?.displayName
+                .orEmpty()
+        override val isPlaying: Boolean get() = engine.state.value.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
+
+        /** 响应系统媒体会话的继续播放命令。 */
+        override fun playAudio() {
+            if (!leaving) engine.play()
+        }
+
+        /** 暂停引擎并保存当前位置，供系统通知或后台策略调用。 */
+        override fun pauseAudio() {
+            engine.pause()
+            save()
+        }
+
+        /** 响应系统媒体会话的结束命令，保存进度并退出当前媒体。 */
+        override fun closeAudio() = leave()
+
+        /**
+         * 结合锁屏、系统画中画和用户策略，决定暂停、继续音频或申请小窗。
+         *
+         * @param locked 设备当前是否处于锁屏状态。
+         * @param inPip 当前或即将生效的窗口是否为画中画。
+         * @param allowPip 这一生命周期回调是否允许发起新的画中画请求。
+         * @param enter 尝试进入系统画中画并报告系统是否接受。
+         */
+        fun background(
+            locked: Boolean,
+            inPip: Boolean,
+            allowPip: Boolean,
+            enter: () -> Boolean,
+        ) {
+            if (pickerWasPlaying != null) return
+            if (leaving) return
+            val choice =
+                PipAndBackgroundCoordinator.leaving(
+                    uiState.value.settings.playback.backgroundAction,
+                    isPlaying,
+                    locked,
+                    inPip,
+                    allowPip,
+                )
+            when (choice) {
+                BackgroundDecision.PAUSE -> {
+                    backgroundAudio.stop(this)
+                    pauseAudio()
+                }
+
+                BackgroundDecision.REQUEST_PIP -> {
+                    if (!enter()) pauseAudio()
+                }
+
+                BackgroundDecision.CONTINUE_AUDIO -> {
+                    if (backgroundAudio.actions !== this && !backgroundAudio.start(this)) {
+                        pauseAudio()
+                    } else if (!audioOnly) {
+                        audioOnly = true
+                        engine.setAudioOnly(true)
+                    }
+                }
+
+                BackgroundDecision.KEEP_PLAYING -> {
+                    Unit
+                }
+
+                BackgroundDecision.END_SESSION -> {
+                    leave()
+                }
+            }
+        }
+
+        /**
+         * 同步系统小窗状态，并在用户关闭小窗时结束会话。
+         *
+         * @param active 切换后是否处于画中画。
+         * @param started 宿主 Activity 是否仍至少处于已启动状态，用于区分展开与关闭。
+         */
+        fun pipChanged(
+            active: Boolean,
+            started: Boolean,
+        ) {
+            commands.pip(active)
+            if (PipAndBackgroundCoordinator.pipChanged(active, started) == BackgroundDecision.END_SESSION) leave()
+        }
 
         init {
             viewModelScope.launch { engine.state.collect(::onPlayback) }
@@ -215,6 +363,8 @@ class PlayerViewModel
             }
             open()
         }
+
+        private fun pauseForBackground(): Boolean = inBackground && backgroundAudio.actions !== this && !controlState.value.inPip
 
         private fun open(retry: Boolean = false) {
             openJob?.cancel()
@@ -248,8 +398,9 @@ class PlayerViewModel
                                 canRestart = offset > 0,
                             )
                         }
-                        engine.open(source, settings, offset, startPaused = ask != null || inBackground)
-                        if (inBackground) engine.pause()
+                        engine.open(source, settings, offset, startPaused = ask != null || pauseForBackground())
+                        commands.opened(next, settings)
+                        if (pauseForBackground()) engine.pause()
                         scanSubtitles()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -262,7 +413,9 @@ class PlayerViewModel
 
         private fun onPlayback(playback: PlaybackSessionState) {
             if (leaving || record == null) return
+            commands.onPlayback(playback)
             val previous = uiState.value.playback.status
+            if (previous != playback.status) backgroundAudio.changed(this)
             val ready = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED
             val confirmed = playback.confirmedPositionMs
             if (confirmed != null && uiState.value.askResumeMs == null) {
@@ -278,6 +431,7 @@ class PlayerViewModel
             if (playback.status == PlaybackStatus.COMPLETED && !completed) {
                 completed = true
                 save()
+                if (commands.nextAtEnd()) return
             } else if (previous != playback.status &&
                 (playback.status == PlaybackStatus.ERROR || playback.status == PlaybackStatus.PAUSED)
             ) {
@@ -298,6 +452,10 @@ class PlayerViewModel
          */
         override fun dispatch(intent: PlayerIntent) {
             when (intent) {
+                is PlayerIntent.Control -> {
+                    commands.dispatch(intent.action)
+                }
+
                 PlayerIntent.TogglePlay -> {
                     when (engine.state.value.status) {
                         PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING -> {
@@ -334,17 +492,22 @@ class PlayerViewModel
 
                 PlayerIntent.Background -> {
                     inBackground = true
-                    engine.pause()
                     save()
                 }
 
                 PlayerIntent.Foreground -> {
                     inBackground = false
                     finishPickerIfForeground()
+                    backgroundAudio.stop(this)
+                    if (audioOnly) {
+                        audioOnly = false
+                        engine.setAudioOnly(false)
+                        videoSurface?.get()?.let { video -> subtitleSurface?.get()?.let { captions -> engine.attach(video, captions) } }
+                    }
                 }
 
                 PlayerIntent.Leave -> {
-                    leave()
+                    if (controlState.value.locked) commands.dispatch(ControlAction.ShowLocked) else leave()
                 }
 
                 is PlayerIntent.Audio -> {
@@ -420,7 +583,7 @@ class PlayerViewModel
                 openJob =
                     viewModelScope.launch {
                         try {
-                            engine.open(current.source, uiState.value.settings, position, startPaused = inBackground)
+                            engine.open(current.source, uiState.value.settings, position, startPaused = pauseForBackground())
                             scanSubtitles()
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -439,6 +602,7 @@ class PlayerViewModel
                         engine.state.value.durationMs
                             .coerceAtLeast(0),
                     )
+                commands.resetFrame()
                 engine.seek(position)
                 completed = false
             }
@@ -447,7 +611,7 @@ class PlayerViewModel
         private fun save(): Job? {
             val current = record ?: return null
             if ((!hasPosition && !completed) || uiState.value.askResumeMs != null) return null
-            val position = lastPosition
+            val position = (controlState.value.frame as? FrameStepResult.Success)?.presentedPtsUs?.div(1000) ?: lastPosition
             val duration = uiState.value.playback.durationMs
             val finished = completed
             return enqueueWrite { history.save(current, position, duration, finished) }
@@ -471,6 +635,7 @@ class PlayerViewModel
         private fun leave() {
             if (leaving) return
             leaving = true
+            backgroundAudio.stop(this)
             openJob?.cancel()
             engine.pause()
             val finalWrite = save() ?: writeJob
@@ -581,14 +746,23 @@ class PlayerViewModel
         fun attach(
             video: SurfaceView,
             subtitles: SurfaceView,
-        ) = engine.attach(video, subtitles)
+        ) {
+            videoSurface = java.lang.ref.WeakReference(video)
+            subtitleSurface = java.lang.ref.WeakReference(subtitles)
+            if (!audioOnly) engine.attach(video, subtitles)
+        }
 
         /** 解绑当前页面的显示表面，保留视图模型持有的会话。 */
-        fun detach() = engine.detach()
+        fun detach() {
+            videoSurface = null
+            subtitleSurface = null
+            engine.detach()
+        }
 
         /** 保存尚未提交的播放进度并释放引擎和当前会话资源。 */
         override fun onCleared() {
             if (!leaving) save()
+            backgroundAudio.stop(this)
             engine.close()
             super.onCleared()
         }

@@ -23,15 +23,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 
 /**
- * 显示续播策略，并在用户确认后清除已保存的观看进度。
+ * 显示全局播放偏好，并将用户更改发送给设置视图模型。
  *
  * @param playback 当前播放偏好。
- * @param dispatch 接收续播策略变更及清除观看进度的请求。
+ * @param dispatch 接收续播、后台播放和逐片记忆等偏好变更。
  */
 @Composable
 internal fun PlaybackPreferences(
@@ -52,6 +53,35 @@ internal fun PlaybackPreferences(
             )
         },
     ) { value -> dispatch(SettingsIntent.Playback { it.copy(resumePolicy = value) }) }
+    ChoiceSetting(
+        stringResource(R.string.background_action),
+        playback.backgroundAction,
+        BackgroundPlayAction.entries,
+        label = { mode ->
+            stringResource(
+                when (mode) {
+                    BackgroundPlayAction.PAUSE_AND_SAVE -> R.string.pause_and_save
+                    BackgroundPlayAction.AUTO_PIP -> R.string.automatic_pip
+                    BackgroundPlayAction.BACKGROUND_AUDIO -> R.string.continue_audio
+                },
+            )
+        },
+    ) { value -> dispatch(SettingsIntent.Playback { it.copy(backgroundAction = value) }) }
+    ToggleSetting(stringResource(R.string.fast_seek), playback.fastSeekEnabled) { value ->
+        dispatch(SettingsIntent.Playback { it.copy(fastSeekEnabled = value) })
+    }
+    ToggleSetting(stringResource(R.string.show_playlist_transition), playback.playlistTransitionToastEnabled) { value ->
+        dispatch(SettingsIntent.Playback { it.copy(playlistTransitionToastEnabled = value) })
+    }
+    ToggleSetting(stringResource(R.string.remember_audio_delay), playback.rememberAudioDelayPerMedia) { value ->
+        dispatch(SettingsIntent.Playback { it.copy(rememberAudioDelayPerMedia = value) })
+    }
+    ToggleSetting(stringResource(R.string.remember_playback_speed), playback.rememberPlaybackSpeedPerMedia) { value ->
+        dispatch(SettingsIntent.Playback { it.copy(rememberPlaybackSpeedPerMedia = value) })
+    }
+    ToggleSetting(stringResource(R.string.remember_brightness), playback.rememberBrightness) { value ->
+        dispatch(SettingsIntent.Playback { it.copy(rememberBrightness = value) })
+    }
     var confirming by rememberSaveable { mutableStateOf(false) }
     ListItem(headlineContent = { Text(stringResource(R.string.clear_progress)) }, modifier = Modifier.clickable { confirming = true })
     if (confirming) {

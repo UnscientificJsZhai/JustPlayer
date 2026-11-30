@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.view.Gravity
@@ -10,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +41,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -47,11 +51,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.FrameControls
+import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
+import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
 import java.util.Locale
 
 /**
@@ -85,10 +94,10 @@ fun PlayerDestination(
             if (uri != null) model.dispatch(PlayerIntent.GrantDirectory(uri.toString()))
             model.dispatch(PlayerIntent.PickerReturned)
         }
-    LifecycleStartEffect(model) {
-        model.dispatch(PlayerIntent.Foreground)
-        onStopOrDispose { model.dispatch(PlayerIntent.Background) }
-    }
+    val controls by model.controlState.collectAsStateWithLifecycle()
+    val activity =
+        remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<MainActivity>().first() }
+    val window = rememberPlayerWindow(activity, model, state, controls)
     LaunchedEffect(model) {
         model.effect.collect { effect ->
             when (effect) {
@@ -99,7 +108,7 @@ fun PlayerDestination(
         }
     }
     BackHandler { model.dispatch(PlayerIntent.Leave) }
-    PlayerScreen(state, model::dispatch) {
+    PlayerScreen(state, controls, window.pipAvailable, { if (!window.enterPip()) model.pauseAudio() }, model::dispatch) {
         VideoSurface(model::attach, model::detach)
     }
 }
@@ -134,112 +143,211 @@ private fun VideoSurface(
  * 显示播放画面、进度和轨道选择入口，并将用户操作交给播放会话处理。
  *
  * @param state 当前媒体、播放进度和字幕选择状态。
+ * @param control 播放控制层、逐帧、循环和列表的会话状态。
+ * @param pipAvailable 当前设备是否提供系统画中画。
+ * @param enterPip 主动请求将当前视频切入系统画中画。
  * @param onIntent 接收定位、轨道切换等播放操作。
  * @param video 绘制引擎输出的视频和字幕画面。
  */
 @Composable
 fun PlayerScreen(
     state: PlayerUiState,
+    control: ControlState,
+    pipAvailable: Boolean,
+    enterPip: () -> Unit,
     onIntent: (PlayerIntent) -> Unit,
     video: @Composable () -> Unit,
 ) {
     var tracks by rememberSaveable { mutableStateOf(false) }
+    var options by rememberSaveable { mutableStateOf(false) }
     var controlsHeight by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val playback = state.playback
+    val gradients = listOf(Color.Black.copy(alpha = 0.82f), Color.Transparent)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
+        val controlsShown = !control.inPip && !control.locked && (control.visible || state.error != null)
         val density = LocalDensity.current
-        val bottomInset = controlsHeight + WindowInsets.safeDrawing.getBottom(density)
+        val needsCaptionSpace = controlsShown && playback.subtitleTracks.any { it.selected }
+        val bottomInset = if (needsCaptionSpace) controlsHeight + WindowInsets.safeDrawing.getBottom(density) else 0
         Box(Modifier.fillMaxSize().padding(bottom = with(density) { bottomInset.toDp() })) { video() }
-        Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AccessibleIconButton(R.drawable.ic_back, stringResource(R.string.back), { onIntent(PlayerIntent.Leave) })
-                    Text(state.source?.displayName ?: stringResource(R.string.player), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!control.inPip) {
+            PlayerGestures(state.settings.control, control, playback.positionMs, playback.durationMs, playback.seekable, onIntent)
+            control.hud?.let { label ->
+                Surface(Modifier.align(Alignment.Center), shape = MaterialTheme.shapes.medium) {
+                    Text(
+                        stringResource(
+                            label,
+                            if (label ==
+                                R.string.brightness_value
+                            ) {
+                                ((control.brightness ?: .5f) * 100).toInt()
+                            } else {
+                                control.volume
+                            },
+                        ),
+                        modifier = Modifier.padding(16.dp),
+                        color =
+                            if (label ==
+                                R.string.volume_boost_value
+                            ) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                    )
                 }
             }
-            if (state.error != null) {
-                Surface(Modifier.align(Alignment.CenterHorizontally)) {
-                    Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(stringResource(state.error))
-                        Button({ onIntent(PlayerIntent.Retry) }) { Text(stringResource(R.string.retry_player)) }
+            if (control.locked) {
+                if (control.visible) {
+                    Button({ onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }, Modifier.align(Alignment.Center)) {
+                        Text(stringResource(R.string.unlock_controls))
                     }
                 }
-            }
-            Surface(Modifier.onSizeChanged { controlsHeight = it.height }, color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Text(
-                        when (playback.status) {
-                            PlaybackStatus.IDLE, PlaybackStatus.OPENING -> stringResource(R.string.opening_video)
-                            PlaybackStatus.BUFFERING -> stringResource(R.string.buffering_video, playback.buffering.toInt())
-                            PlaybackStatus.PLAYING -> stringResource(R.string.playing_video)
-                            PlaybackStatus.PAUSED -> stringResource(R.string.paused_video)
-                            PlaybackStatus.COMPLETED -> stringResource(R.string.completed_video)
-                            PlaybackStatus.ERROR -> stringResource(R.string.player_network_or_file_error)
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    state.notice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-                    var drag by remember { mutableStateOf<Float?>(null) }
-                    val duration = playback.durationMs.coerceAtLeast(0)
-                    val shown = drag?.let { (it * duration).toLong() } ?: playback.positionMs
-                    Text("${playbackTime(shown)} / ${playbackTime(duration)}", style = MaterialTheme.typography.labelMedium)
-                    Slider(
-                        value = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f,
-                        onValueChange = { drag = it },
-                        onValueChangeFinished = {
-                            drag?.let { onIntent(PlayerIntent.Seek((it * duration).toLong())) }
-                            drag = null
-                        },
-                        enabled = playback.seekable && duration > 0,
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Button(
-                            { onIntent(PlayerIntent.TogglePlay) },
-                            enabled =
-                                playback.status in
-                                    setOf(
-                                        PlaybackStatus.PLAYING,
-                                        PlaybackStatus.PAUSED,
-                                        PlaybackStatus.BUFFERING,
-                                        PlaybackStatus.COMPLETED,
-                                    ),
+            } else if (control.visible || state.error != null) {
+                Column(
+                    Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Surface(color = Color.Transparent, contentColor = Color.White) {
+                        Row(
+                            Modifier.fillMaxWidth().background(Brush.verticalGradient(gradients)),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            AccessibleIconButton(R.drawable.ic_back, stringResource(R.string.back), { onIntent(PlayerIntent.Leave) })
                             Text(
-                                stringResource(
-                                    if (playback.status in
-                                        setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
-                                    ) {
-                                        R.string.pause_video
-                                    } else {
-                                        R.string.play_video
-                                    },
-                                ),
+                                state.source?.displayName ?: stringResource(R.string.player),
+                                Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            if (pipAvailable) {
+                                TextButton(enterPip) { Text(stringResource(R.string.enter_pip), color = Color.White) }
+                            }
+                            TextButton({
+                                onIntent(PlayerIntent.Control(ControlAction.MediaInfo))
+                                options = true
+                            }) {
+                                Text(stringResource(R.string.more_player), color = Color.White)
+                            }
                         }
-                        TextButton({ tracks = true }) { Text(stringResource(R.string.audio_subtitles)) }
-                        if (state.canRestart) {
-                            TextButton(
-                                { onIntent(PlayerIntent.Resume(0)) },
-                            ) { Text(stringResource(R.string.restart_video)) }
+                    }
+                    state.error?.let { error ->
+                        Surface(Modifier.align(Alignment.CenterHorizontally)) {
+                            Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(playback.message ?: stringResource(error))
+                                Button({ onIntent(PlayerIntent.Retry) }) { Text(stringResource(R.string.retry_player)) }
+                            }
+                        }
+                    }
+                    Surface(Modifier.onSizeChanged { controlsHeight = it.height }, color = Color.Transparent, contentColor = Color.White) {
+                        Column(
+                            Modifier.fillMaxWidth().background(Brush.verticalGradient(gradients.reversed())).padding(horizontal = 12.dp),
+                        ) {
+                            val label =
+                                when (playback.status) {
+                                    PlaybackStatus.IDLE, PlaybackStatus.OPENING -> stringResource(R.string.opening_video)
+                                    PlaybackStatus.BUFFERING -> stringResource(R.string.buffering_video, playback.buffering.toInt())
+                                    PlaybackStatus.PLAYING -> stringResource(R.string.playing_video)
+                                    PlaybackStatus.PAUSED -> stringResource(R.string.paused_video)
+                                    PlaybackStatus.COMPLETED -> stringResource(R.string.completed_video)
+                                    PlaybackStatus.ERROR -> stringResource(R.string.player_network_or_file_error)
+                                }
+                            if (playback.status == PlaybackStatus.PAUSED) FrameControls(playback, control, onIntent)
+                            val message = state.notice ?: control.message
+                            var drag by remember(state.source?.mediaKey) { mutableStateOf<Float?>(null) }
+                            val duration = playback.durationMs.coerceAtLeast(0)
+                            val shown = drag?.let { (it * duration).toLong() } ?: playback.positionMs
+                            Text(
+                                "$label   ${playbackTime(shown)} / ${playbackTime(duration)}" +
+                                    (message?.let { "   " + stringResource(it) }.orEmpty()),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Slider(
+                                value = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                                onValueChange = { drag = it },
+                                onValueChangeFinished = {
+                                    drag?.let { onIntent(PlayerIntent.Seek((it * duration).toLong())) }
+                                    drag = null
+                                },
+                                enabled = playback.seekable && duration > 0,
+                            )
+                            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                                OverlayButton(R.string.lock_controls) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
+                                if (control.itemId != null) {
+                                    val index = control.queue.indexOfFirst { it.itemId == control.itemId }
+                                    OverlayButton(
+                                        R.string.previous_video,
+                                        index > 0,
+                                    ) { onIntent(PlayerIntent.Control(ControlAction.Move(-1))) }
+                                    OverlayButton(
+                                        R.string.next_video,
+                                        index >= 0 && index < control.queue.lastIndex,
+                                    ) { onIntent(PlayerIntent.Control(ControlAction.Move(1))) }
+                                }
+                                if (playback.seekable && state.settings.control.showSeekStepButtons) {
+                                    OverlayButton(R.string.rewind_video) { onIntent(PlayerIntent.Seek(playback.positionMs - 10000)) }
+                                }
+                                Button(
+                                    { onIntent(PlayerIntent.TogglePlay) },
+                                    enabled =
+                                        playback.status in
+                                            setOf(
+                                                PlaybackStatus.PLAYING,
+                                                PlaybackStatus.PAUSED,
+                                                PlaybackStatus.BUFFERING,
+                                                PlaybackStatus.COMPLETED,
+                                            ),
+                                ) {
+                                    Text(
+                                        stringResource(
+                                            if (playback.status in
+                                                setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
+                                            ) {
+                                                R.string.pause_video
+                                            } else {
+                                                R.string.play_video
+                                            },
+                                        ),
+                                    )
+                                }
+                                if (playback.seekable && state.settings.control.showSeekStepButtons) {
+                                    OverlayButton(R.string.forward_video) { onIntent(PlayerIntent.Seek(playback.positionMs + 10000)) }
+                                }
+                                OverlayButton(R.string.audio_subtitles) { tracks = true }
+                                if (state.canRestart) OverlayButton(R.string.restart_video) { onIntent(PlayerIntent.Resume(0)) }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    if (tracks) SubtitleSelectionSheet(state, onIntent, onDismiss = { tracks = false })
-    state.askResumeMs?.let { saved ->
-        AlertDialog(
-            onDismissRequest = { onIntent(PlayerIntent.Leave) },
-            title = { Text(stringResource(R.string.resume_question)) },
-            text = { Text(stringResource(R.string.resume_position, playbackTime(saved))) },
-            confirmButton = { TextButton({ onIntent(PlayerIntent.Resume(saved)) }) { Text(stringResource(R.string.continue_video)) } },
-            dismissButton = { TextButton({ onIntent(PlayerIntent.Resume(0)) }) { Text(stringResource(R.string.restart_video)) } },
-        )
+    if (!control.inPip && !control.locked) {
+        if (options) {
+            PlayerOptionsSheet(state, control, onIntent, {
+                options = false
+                tracks = true
+            }, { options = false })
+        }
+        if (tracks) SubtitleSelectionSheet(state, onIntent, onDismiss = { tracks = false })
+        state.askResumeMs?.let { saved ->
+            AlertDialog(
+                onDismissRequest = { onIntent(PlayerIntent.Leave) },
+                title = { Text(stringResource(R.string.resume_question)) },
+                text = { Text(stringResource(R.string.resume_position, playbackTime(saved))) },
+                confirmButton = { TextButton({ onIntent(PlayerIntent.Resume(saved)) }) { Text(stringResource(R.string.continue_video)) } },
+                dismissButton = { TextButton({ onIntent(PlayerIntent.Resume(0)) }) { Text(stringResource(R.string.restart_video)) } },
+            )
+        }
     }
+}
+
+@Composable
+private fun OverlayButton(
+    label: Int,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    TextButton(onClick, enabled = enabled) { Text(stringResource(label), color = Color.White.copy(alpha = if (enabled) 1f else .5f)) }
 }
 
 /**

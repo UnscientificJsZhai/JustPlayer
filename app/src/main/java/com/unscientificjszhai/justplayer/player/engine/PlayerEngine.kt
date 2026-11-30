@@ -3,7 +3,9 @@ package com.unscientificjszhai.justplayer.player.engine
 import android.net.Uri
 import android.view.SurfaceView
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import kotlinx.coroutines.flow.StateFlow
 import java.io.Closeable
 
@@ -89,6 +91,13 @@ interface PlayerEngine : Closeable {
     /** 解除当前绑定的视频和字幕视图。 */
     fun detach()
 
+    /**
+     * 切换仅音频播放。启用后解绑视频和字幕，恢复画面时需要再次调用 [attach]。
+     *
+     * @param enabled 是否只保留音频播放。
+     */
+    fun setAudioOnly(enabled: Boolean)
+
     /** 开始或恢复当前媒体的播放。 */
     fun play()
 
@@ -115,6 +124,63 @@ interface PlayerEngine : Closeable {
      * @param id 目标字幕轨的引擎标识，传入空值时关闭字幕。
      */
     fun selectSubtitle(id: String?)
+
+    /**
+     * 暂停播放并呈现相邻帧；播放、定位或解绑视图可取消进行中的逐帧请求。
+     *
+     * @param direction 按呈现顺序前进或后退一帧。
+     * @return 已呈现帧的信息或无法移动的原因；请求取消时传播协程取消异常。
+     */
+    suspend fun step(direction: FrameStepDirection): FrameStepResult
+
+    /**
+     * 调整播放速率。
+     *
+     * @param speed 相对于原速的倍率，1 表示原速。
+     */
+    fun setSpeed(speed: Float)
+
+    /**
+     * 调整播放器输出音量。
+     *
+     * @param percent 音量百分比，100 表示原始音量。
+     */
+    fun setVolume(percent: Int)
+
+    /**
+     * 设置音频相对于画面的时间偏移。
+     *
+     * @param delayUs 音频延迟，单位为微秒。
+     */
+    fun setAudioDelay(delayUs: Long)
+
+    /**
+     * 设置字幕相对于画面的时间偏移。
+     *
+     * @param delayUs 字幕延迟，单位为微秒。
+     */
+    fun setSubtitleDelay(delayUs: Long)
+
+    /**
+     * 调整视频画面的缩放方式。
+     *
+     * @param mode 用于布局视频画面的缩放模式。
+     */
+    fun setScale(mode: VideoScaleMode)
+
+    /**
+     * 将均衡器曲线应用于音频输出。
+     *
+     * @param curve 包含前置增益和各频段增益的曲线，空值关闭均衡器。
+     */
+    fun setEqualizer(curve: EqualizerCurve?)
+
+    /**
+     * 汇总当前会话可用的媒体信息。
+     *
+     * @return 适合在媒体信息面板展示的文本。
+     */
+    fun mediaInfo(): String
 
     /**
      * 加载外挂字幕并选择对应的轨道。

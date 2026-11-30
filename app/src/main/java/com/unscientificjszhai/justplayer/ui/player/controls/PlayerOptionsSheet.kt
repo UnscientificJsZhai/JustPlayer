@@ -1,0 +1,356 @@
+package com.unscientificjszhai.justplayer.ui.player.controls
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
+import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
+import com.unscientificjszhai.justplayer.ui.player.playbackTime
+import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
+import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
+import kotlin.math.roundToInt
+
+/**
+ * 标识更多操作面板中可切换的子页面。
+ *
+ * @param label 子页面标题的字符串资源。
+ */
+private enum class Panel(
+    val label: Int,
+) {
+    OPTIONS(R.string.more_player),
+    PICTURE(R.string.picture_controls),
+    TIMING(R.string.timing_controls),
+    EQUALIZER(R.string.equalizer),
+    LISTS(R.string.playlists),
+    MEDIA(R.string.media_info),
+}
+
+/**
+ * 显示当前视频的画面、时间、均衡器、列表及媒体信息操作。
+ *
+ * @param state 当前媒体信息及可用轨道和全局设置。
+ * @param control 控制面板显示的播放参数和队列。
+ * @param dispatch 处理用户选择或调节产生的播放操作。
+ * @param tracks 从更多操作切换至音轨及字幕面板。
+ * @param close 关闭当前操作面板。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PlayerOptionsSheet(
+    state: PlayerUiState,
+    control: ControlState,
+    dispatch: (PlayerIntent) -> Unit,
+    tracks: () -> Unit,
+    close: () -> Unit,
+) {
+    var panel by rememberSaveable { mutableStateOf(Panel.OPTIONS) }
+    val send: (ControlAction) -> Unit = { dispatch(PlayerIntent.Control(it)) }
+    val hasAudio = state.playback.audioTracks.any { it.id != "-1" }
+    ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), sheetMaxWidth = 640.dp) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(stringResource(R.string.current_video_scope), style = MaterialTheme.typography.labelMedium)
+            if (panel != Panel.OPTIONS) TextButton({ panel = Panel.OPTIONS }) { Text(stringResource(R.string.back)) }
+            Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
+            when (panel) {
+                Panel.OPTIONS -> {
+                    TextButton(tracks) { Text(stringResource(R.string.audio_subtitles)) }
+                    Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
+                        TextButton(
+                            { panel = target },
+                            enabled = target != Panel.EQUALIZER || hasAudio,
+                        ) { Text(stringResource(target.label)) }
+                    }
+                    if (!hasAudio) Text(stringResource(R.string.no_audio))
+                    ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
+                    if (state.playback.seekable) {
+                        val a = control.a
+                        val b = control.b
+                        when {
+                            b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
+                            a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
+                        }
+                        Row {
+                            if (b ==
+                                null
+                            ) {
+                                TextButton({ send(ControlAction.LoopMarker) }) {
+                                    Text(
+                                        stringResource(
+                                            if (a ==
+                                                null
+                                            ) {
+                                                R.string.set_a
+                                            } else {
+                                                R.string.set_b
+                                            },
+                                        ),
+                                    )
+                                }
+                            }
+                            if (a != null) TextButton({ send(ControlAction.ClearMarkers) }) { Text(stringResource(R.string.clear_ab)) }
+                        }
+                    }
+                    var sleep by rememberSaveable { mutableStateOf("30") }
+                    NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
+                    Row {
+                        TextButton({
+                            send(ControlAction.Sleep(sleep.toInt()))
+                        }, enabled = sleep.toIntOrNull() in 1..1440) { Text(stringResource(R.string.set_timer)) }
+                        if (control.sleepUntil !=
+                            null
+                        ) {
+                            TextButton({ send(ControlAction.Sleep(0)) }) { Text(stringResource(R.string.cancel_timer)) }
+                        }
+                    }
+                    control.sleepUntil?.let {
+                        Text(
+                            stringResource(
+                                R.string.sleep_until,
+                                java.text.DateFormat
+                                    .getTimeInstance(java.text.DateFormat.SHORT)
+                                    .format(java.util.Date(it)),
+                            ),
+                        )
+                    }
+                }
+
+                Panel.PICTURE -> {
+                    ChoiceSetting(
+                        stringResource(R.string.picture_scale),
+                        control.scale,
+                        VideoScaleMode.entries,
+                        label = { stringResource(scaleLabel(it)) },
+                    ) {
+                        send(ControlAction.Scale(it))
+                    }
+                    ToggleSetting(
+                        stringResource(R.string.lock_orientation),
+                        control.orientationLocked,
+                    ) { send(ControlAction.ToggleOrientation) }
+                    val brightness = control.brightness ?: .5f
+                    Text(stringResource(R.string.brightness_value, (brightness * 100).roundToInt()))
+                    Slider(
+                        brightness,
+                        { send(ControlAction.Brightness(it, false)) },
+                        valueRange = .01f..1f,
+                        onValueChangeFinished = { send(ControlAction.Brightness(control.brightness ?: brightness, true)) },
+                    )
+                    Text(stringResource(if (control.volume > 100) R.string.volume_boost_value else R.string.volume_value, control.volume))
+                    Slider(
+                        control.volume.toFloat(),
+                        { send(ControlAction.Volume(it.roundToInt())) },
+                        valueRange =
+                            0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
+                    )
+                }
+
+                Panel.TIMING -> {
+                    if (state.settings.playback.rememberPlaybackSpeedPerMedia ||
+                        state.settings.playback.rememberAudioDelayPerMedia
+                    ) {
+                        Text(stringResource(R.string.remembered_for_video))
+                    }
+                    ChoiceSetting(
+                        stringResource(
+                            R.string.speed,
+                        ),
+                        control.speed,
+                        listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f),
+                        label = {
+                            "$it×"
+                        },
+                    ) {
+                        send(ControlAction.Speed(it))
+                    }
+                    if (state.playback.seekable) {
+                        var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
+                        NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
+                        val parsed = parsePlaybackTime(time)
+                        TextButton(
+                            {
+                                parsed?.let {
+                                    dispatch(PlayerIntent.Seek(it))
+                                    close()
+                                }
+                            },
+                            enabled =
+                                parsed != null && parsed <= state.playback.durationMs,
+                        ) {
+                            Text(stringResource(R.string.jump))
+                        }
+                    }
+                    if (hasAudio) {
+                        DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
+                    } else {
+                        Text(stringResource(R.string.no_audio))
+                    }
+                    DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
+                }
+
+                Panel.EQUALIZER -> {
+                    EqualizerPanel(control, send)
+                }
+
+                Panel.LISTS -> {
+                    PlaylistPanel(control, send)
+                }
+
+                Panel.MEDIA -> {
+                    Text(state.source?.displayName.orEmpty(), style = MaterialTheme.typography.titleMedium)
+                    Text(control.info)
+                    Text(stringResource(R.string.duration_info, playbackTime(state.playback.durationMs)))
+                }
+            }
+            control.message?.let { Text(stringResource(it)) }
+        }
+    }
+}
+
+@Composable
+private fun NumberInput(
+    value: String,
+    change: (String) -> Unit,
+    label: Int,
+    keyboard: KeyboardType = KeyboardType.Number,
+) {
+    OutlinedTextField(
+        value,
+        change,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(label)) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboard),
+    )
+}
+
+@Composable
+private fun DelayEditor(
+    title: Int,
+    valueUs: Long,
+    set: (Long) -> Unit,
+) {
+    var value by rememberSaveable(valueUs) { mutableStateOf((valueUs / 1000).toString()) }
+    NumberInput(value, { value = it }, title, KeyboardType.Text)
+    Row {
+        TextButton({ set(valueUs - 50000) }) { Text("−50 ms") }
+        TextButton({ set(valueUs + 50000) }) { Text("+50 ms") }
+        val parsed = value.toLongOrNull()?.takeIf { it in -3_600_000L..3_600_000L }
+        TextButton({ parsed?.let { set(it * 1000) } }, enabled = parsed != null) { Text(stringResource(R.string.apply_value)) }
+        TextButton({ set(0) }) { Text(stringResource(R.string.reset_value)) }
+    }
+}
+
+@Composable
+private fun EqualizerPanel(
+    control: ControlState,
+    send: (ControlAction) -> Unit,
+) {
+    val curve = control.equalizer
+    ToggleSetting(stringResource(R.string.equalizer), curve != null) { send(ControlAction.Equalize(if (it) EqualizerCurve() else null)) }
+    if (curve == null) return
+    if (control.presets.isNotEmpty()) {
+        var selected by rememberSaveable { mutableStateOf("") }
+        ChoiceSetting(
+            stringResource(R.string.eq_presets),
+            selected.ifEmpty { stringResource(R.string.eq_custom) },
+            control.presets.map { it.name }.distinct(),
+            label = { it },
+        ) { name ->
+            selected = name
+            send(ControlAction.Equalize(control.presets.last { it.name == name }.curve))
+        }
+    }
+    Text(stringResource(R.string.preamp, curve.preAmp))
+    Slider(curve.preAmp, { send(ControlAction.Equalize(curve.copy(preAmp = it))) }, valueRange = -20f..20f)
+    curve.bands.forEachIndexed { index, gain ->
+        Text(stringResource(R.string.band_gain, control.frequencies.getOrNull(index)?.roundToInt() ?: index, gain))
+        Slider(
+            gain,
+            { value -> send(ControlAction.Equalize(curve.copy(bands = curve.bands.toMutableList().apply { set(index, value) }))) },
+            valueRange =
+                -20f..20f,
+        )
+    }
+    var name by rememberSaveable { mutableStateOf("") }
+    NumberInput(name, { name = it }, R.string.eq_preset_name, KeyboardType.Text)
+    TextButton({ send(ControlAction.SavePreset(name, curve)) }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save_preset)) }
+}
+
+@Composable
+private fun PlaylistPanel(
+    control: ControlState,
+    send: (ControlAction) -> Unit,
+) {
+    var name by rememberSaveable { mutableStateOf("") }
+    NumberInput(name, { name = it }, R.string.playlist_name, KeyboardType.Text)
+    TextButton({
+        send(ControlAction.NewPlaylist(name))
+        name = ""
+    }, enabled = name.isNotBlank()) { Text(stringResource(R.string.create_and_add)) }
+    control.playlists.forEach { list ->
+        Row {
+            TextButton({ send(ControlAction.Queue(list.playlistId)) }) { Text(list.name) }
+            TextButton({ send(ControlAction.AddToPlaylist(list.playlistId)) }) { Text(stringResource(R.string.add_current)) }
+        }
+    }
+    if (control.queueId != null) {
+        val selected = control.playlists.find { it.playlistId == control.queueId }
+        selected?.let { Text(it.name, style = MaterialTheme.typography.titleMedium) }
+        control.queue.forEach { item ->
+            TextButton({ send(ControlAction.PlayItem(item)) }) { Text(item.source.displayName) }
+        }
+    }
+}
+
+/**
+ * 将输入的秒、分秒或时分秒转换为媒体定位时间。
+ *
+ * @param raw 用户输入的非负时间文本，可用冒号分隔。
+ * @return 对应的毫秒数，字段数量、字符或数值范围无效时为空。
+ */
+internal fun parsePlaybackTime(raw: String): Long? {
+    val parts = raw.trim().split(':')
+    if (parts.size !in 1..3 || parts.any { it.isEmpty() || !it.all(Char::isDigit) }) return null
+    var seconds = 0L
+    for ((index, part) in parts.withIndex()) {
+        val n = part.toLongOrNull() ?: return null
+        if ((index > 0 && n >= 60) || n > 359999L) return null
+        seconds = seconds * 60 + n
+    }
+    return seconds * 1000
+}
+
+private fun scaleLabel(mode: VideoScaleMode): Int =
+    when (mode) {
+        VideoScaleMode.BEST_FIT -> R.string.scale_best
+        VideoScaleMode.FIT_SCREEN -> R.string.scale_fit
+        VideoScaleMode.FILL_CROP -> R.string.scale_fill
+        VideoScaleMode.ORIGINAL_CENTER -> R.string.scale_original
+        VideoScaleMode.RATIO_16_9 -> R.string.scale_16_9
+        VideoScaleMode.RATIO_4_3 -> R.string.scale_4_3
+    }

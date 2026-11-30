@@ -6,10 +6,17 @@ import androidx.room.RoomDatabase
 
 /** 应用的 Room 数据库入口，提供持久化数据对应的 DAO。 */
 @Database(
-    entities = [AuthorizedDirectoryEntity::class, LanServerEntity::class, WatchProgressEntity::class, PerMediaMemoryEntity::class],
-    version = 3,
+    entities = [
+        AuthorizedDirectoryEntity::class,
+        LanServerEntity::class,
+        WatchProgressEntity::class,
+        PerMediaMemoryEntity::class,
+        PlaylistEntity::class,
+        PlaylistItemEntity::class,
+    ],
+    version = 4,
     exportSchema = true,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4)],
 )
 abstract class JustPlayerDatabase : RoomDatabase() {
     /**
@@ -32,4 +39,11 @@ abstract class JustPlayerDatabase : RoomDatabase() {
      * @return 当前数据库的观看历史 DAO。
      */
     abstract fun watchHistory(): WatchHistoryDao
+
+    /**
+     * 取得维护播放列表和列表内媒体顺序的 DAO。
+     *
+     * @return 当前数据库的播放列表访问接口。
+     */
+    abstract fun playlists(): PlaylistDao
 }

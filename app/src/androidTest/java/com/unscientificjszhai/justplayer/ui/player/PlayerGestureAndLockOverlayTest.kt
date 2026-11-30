@@ -1,0 +1,124 @@
+package com.unscientificjszhai.justplayer.ui.player
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.ControlSettings
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** 在 Compose 播放界面中验证手势开关、单击显隐与控制层锁定。 */
+@RunWith(AndroidJUnit4::class)
+class PlayerGestureAndLockOverlayTest {
+    @get:Rule val compose = createComposeRule()
+
+    /** 禁用调节手势后检查滑动不发送命令、单击仍能显隐控件，锁定时播放按钮不可见，解锁后点击只发送一次播放命令。 */
+    @Test
+    fun disabledGesturesPreserveTapAndLockPreventsPlaybackButtons() {
+        val transmitted = mutableListOf<PlayerIntent>()
+        val preferences =
+            ControlSettings(
+                brightnessGestureEnabled = false,
+                volumeGestureEnabled = false,
+                seekDragGestureEnabled = false,
+                doubleTapGestureEnabled = false,
+            )
+        compose.setContent {
+            var controls by remember { mutableStateOf(ControlState()) }
+            PlayerScreen(
+                PlayerUiState(
+                    settings = AppSettings(control = preferences),
+                    playback = PlaybackSessionState(PlaybackStatus.PAUSED, 1000, 60000, true),
+                ),
+                controls,
+                false,
+                {},
+                { action ->
+                    when ((action as? PlayerIntent.Control)?.action) {
+                        ControlAction.ToggleVisible -> controls = controls.copy(visible = !controls.visible)
+                        ControlAction.ToggleLock -> controls = controls.copy(locked = !controls.locked, visible = controls.locked)
+                        else -> transmitted.add(action)
+                    }
+                },
+            ) {}
+        }
+        val canvas = compose.onNodeWithTag("player-gestures")
+        canvas.performTouchInput {
+            val mid = Offset(centerX, height * .35f)
+            swipe(mid.copy(x = width * .2f), mid.copy(x = width * .75f))
+            swipe(mid.copy(x = width * .2f), Offset(width * .2f, height * .15f))
+            swipe(mid.copy(x = width * .8f), Offset(width * .8f, height * .15f))
+        }
+        compose.runOnIdle { assertEquals(emptyList<PlayerIntent>(), transmitted) }
+        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
+        compose.onNodeWithText("锁定控制层").assertDoesNotExist()
+        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
+        compose.onNodeWithText("锁定控制层").performClick()
+        compose.onNodeWithText("播放").assertDoesNotExist()
+        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
+        compose.onNodeWithText("解锁控制层").assertIsDisplayed().performClick()
+        compose.onNodeWithText("播放").performClick()
+        compose.runOnIdle { assertEquals(listOf(PlayerIntent.TogglePlay), transmitted) }
+    }
+
+    /** 逐个关闭亮度、音量、拖动定位和双击开关，执行相同触摸序列，确认只屏蔽对应操作并保留其他手势。 */
+    @Test
+    fun eachGestureSwitchOnlyDisablesItsOwnGesture() {
+        var preferences by mutableStateOf(ControlSettings())
+        val sent = mutableListOf<PlayerIntent>()
+        compose.setContent {
+            PlayerGestures(preferences, ControlState(brightness = .4f), 20000, 120000, true, sent::add)
+        }
+        val canvas = compose.onNodeWithTag("player-gestures")
+
+        fun exercise() {
+            canvas.performTouchInput {
+                swipe(Offset(width * .2f, height * .75f), Offset(width * .2f, height * .25f))
+                swipe(Offset(width * .8f, height * .75f), Offset(width * .8f, height * .25f))
+                swipe(Offset(width * .2f, centerY), Offset(width * .8f, centerY))
+                doubleClick(Offset(centerX, centerY))
+            }
+        }
+
+        fun verify(settings: ControlSettings) {
+            compose.runOnIdle {
+                sent.clear()
+                preferences = settings
+            }
+            exercise()
+            compose.runOnIdle {
+                val commands = sent.filterIsInstance<PlayerIntent.Control>().map { it.action }
+                assertEquals(settings.brightnessGestureEnabled, commands.any { it is ControlAction.Brightness })
+                assertEquals(settings.volumeGestureEnabled, commands.any { it is ControlAction.Volume })
+                assertEquals(settings.seekDragGestureEnabled, sent.any { it is PlayerIntent.Seek })
+                assertEquals(settings.doubleTapGestureEnabled, PlayerIntent.TogglePlay in sent)
+                if (!settings.doubleTapGestureEnabled) assertTrue(ControlAction.ToggleVisible in commands)
+            }
+        }
+        verify(ControlSettings(brightnessGestureEnabled = false))
+        verify(ControlSettings(volumeGestureEnabled = false))
+        verify(ControlSettings(seekDragGestureEnabled = false))
+        verify(ControlSettings(doubleTapGestureEnabled = false))
+    }
+}

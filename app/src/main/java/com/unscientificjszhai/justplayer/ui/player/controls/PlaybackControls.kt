@@ -1,0 +1,639 @@
+package com.unscientificjszhai.justplayer.ui.player.controls
+
+import android.content.Context
+import android.media.AudioManager
+import android.provider.Settings
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.data.playback.PlaybackRecord
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
+import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
+import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
+import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
+import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * 保存当前播放会话的控制层、音画调节、循环及队列状态。
+ *
+ * @property locked 是否锁住控制层以防误触。
+ * @property visible 当前是否显示控制层或解锁入口。
+ * @property inPip 是否正在系统画中画中显示。
+ * @property hud 控制手势临时反馈的文本资源，未显示时为空。
+ * @property orientationLocked 当前是否锁定屏幕方向。
+ * @property scale 当前视频缩放或宽高比模式。
+ * @property speed 正常速度的倍数。
+ * @property audioDelayUs 音轨相对于画面的延迟，单位为微秒。
+ * @property subtitleDelayUs 字幕相对于画面的延迟，单位为微秒。
+ * @property brightness 窗口亮度，范围为零到一，尚未设置时为空。
+ * @property volume 音量百分比，超过 100 表示软件增益。
+ * @property loop 是否在当前媒体结束时重复播放。
+ * @property a A–B 循环的起点毫秒位置，未标记时为空。
+ * @property b A–B 循环的终点毫秒位置，未标记时为空。
+ * @property sleepUntil 定时暂停的 Unix 时间戳，单位为毫秒，未设定时为空。
+ * @property frame 最近一次逐帧操作的结果。
+ * @property stepping 是否正在等待一次逐帧操作返回。
+ * @property equalizer 当前均衡器曲线，为空表示关闭。
+ * @property presets 可选择的引擎内置及自定义均衡器预设。
+ * @property frequencies 均衡器各频段的中心频率，单位为 Hz。
+ * @property playlists 已保存的播放列表摘要。
+ * @property queue 当前选中列表中的有序条目。
+ * @property itemId 当前条目标识，未在列表中选播时可为空。
+ * @property queueId 当前选中的列表标识，未选列表时为空。
+ * @property message 控制操作反馈的字符串资源，无消息时为空。
+ * @property info 当前媒体的信息面板文本。
+ */
+data class ControlState(
+    val locked: Boolean = false,
+    val visible: Boolean = true,
+    val inPip: Boolean = false,
+    val hud: Int? = null,
+    val orientationLocked: Boolean = false,
+    val scale: VideoScaleMode = VideoScaleMode.BEST_FIT,
+    val speed: Float = 1f,
+    val audioDelayUs: Long = 0,
+    val subtitleDelayUs: Long = 0,
+    val brightness: Float? = null,
+    val volume: Int = 100,
+    val loop: Boolean = false,
+    val a: Long? = null,
+    val b: Long? = null,
+    val sleepUntil: Long? = null,
+    val frame: FrameStepResult? = null,
+    val stepping: Boolean = false,
+    val equalizer: EqualizerCurve? = null,
+    val presets: List<EqualizerPreset> = emptyList(),
+    val frequencies: List<Float> = emptyList(),
+    val playlists: List<PlaylistSummary> = emptyList(),
+    val queue: List<PlaylistItem> = emptyList(),
+    val itemId: Long? = null,
+    val queueId: Long? = null,
+    val message: Int? = null,
+    val info: String = "",
+)
+
+/** 表示当前媒体控制层、手势或选项面板提交的命令。 */
+sealed interface ControlAction {
+    /** 切换控制层的可见性，锁定时仅临时显示解锁入口。 */
+    data object ToggleVisible : ControlAction
+
+    /** 锁定或解锁当前媒体的触控操作。 */
+    data object ToggleLock : ControlAction
+
+    /** 切换对当前屏幕方向的锁定。 */
+    data object ToggleOrientation : ControlAction
+
+    /**
+     * 选择视频的缩放或固定宽高比。
+     *
+     * @property mode 要应用的画面显示模式。
+     */
+    data class Scale(
+        val mode: VideoScaleMode,
+    ) : ControlAction
+
+    /**
+     * 在暂停的媒体上向前或向后移动一帧。
+     *
+     * @property direction 相对当前呈现帧的步进方向。
+     */
+    data class Step(
+        val direction: FrameStepDirection,
+    ) : ControlAction
+
+    /**
+     * 改变当前媒体的播放速率。
+     *
+     * @property value 相对于原速的倍率。
+     */
+    data class Speed(
+        val value: Float,
+    ) : ControlAction
+
+    /**
+     * 设置音轨和画面的时间偏移。
+     *
+     * @property us 音频延迟，单位为微秒，零表示清除偏移。
+     */
+    data class AudioDelay(
+        val us: Long,
+    ) : ControlAction
+
+    /**
+     * 设置字幕相对于画面的时间偏移。
+     *
+     * @property us 字幕延迟，单位为微秒，零表示清除偏移。
+     */
+    data class SubtitleDelay(
+        val us: Long,
+    ) : ControlAction
+
+    /**
+     * 调整系统音量及超过原始音量的软件增益。
+     *
+     * @property percent 目标音量百分比，超过 100 时需允许音量增益。
+     */
+    data class Volume(
+        val percent: Int,
+    ) : ControlAction
+
+    /**
+     * 调整当前窗口亮度，可在手势完成时记住该值。
+     *
+     * @property value 目标相对亮度，零最暗，一最亮。
+     * @property persist 是否在允许记忆亮度时持久化本次调节。
+     */
+    data class Brightness(
+        val value: Float,
+        val persist: Boolean,
+    ) : ControlAction
+
+    /** 切换当前视频的单片循环。 */
+    data object ToggleLoop : ControlAction
+
+    /** 将当前进度标记为 A 点，已有 A 点时尝试标记 B 点。 */
+    data object LoopMarker : ControlAction
+
+    /** 移除已设置的 A–B 循环区间。 */
+    data object ClearMarkers : ControlAction
+
+    /**
+     * 设置定时暂停或取消正在等待的定时器。
+     *
+     * @property minutes 距离暂停的分钟数，非正值表示取消。
+     */
+    data class Sleep(
+        val minutes: Int,
+    ) : ControlAction
+
+    /**
+     * 更新当前播放会话的均衡器曲线。
+     *
+     * @property curve 待应用的增益曲线，为空时关闭均衡器。
+     */
+    data class Equalize(
+        val curve: EqualizerCurve?,
+    ) : ControlAction
+
+    /**
+     * 保存可供以后再次选择的均衡器预设。
+     *
+     * @property name 用户提供的预设名称。
+     * @property curve 要保存的前置增益与各频段增益。
+     */
+    data class SavePreset(
+        val name: String,
+        val curve: EqualizerCurve,
+    ) : ControlAction
+
+    /**
+     * 创建播放列表并将当前媒体作为首个条目加入。
+     *
+     * @property name 用户输入的列表名称。
+     */
+    data class NewPlaylist(
+        val name: String,
+    ) : ControlAction
+
+    /**
+     * 将当前媒体追加到已有列表。
+     *
+     * @property id 目标播放列表的标识。
+     */
+    data class AddToPlaylist(
+        val id: Long,
+    ) : ControlAction
+
+    /**
+     * 载入指定播放列表的条目供选择播放。
+     *
+     * @property id 需要观察的播放列表标识。
+     */
+    data class Queue(
+        val id: Long,
+    ) : ControlAction
+
+    /**
+     * 切换到当前队列中的指定条目。
+     *
+     * @property item 包含媒体来源及顺序信息的条目。
+     */
+    data class PlayItem(
+        val item: PlaylistItem,
+    ) : ControlAction
+
+    /**
+     * 相对于当前队列条目切换视频。
+     *
+     * @property step 有符号的条目偏移，上一项为 -1，下一项为 1。
+     */
+    data class Move(
+        val step: Int,
+    ) : ControlAction
+
+    /** 从引擎刷新当前媒体的格式和轨道说明。 */
+    data object MediaInfo : ControlAction
+
+    /** 临时显示解锁入口以响应锁定状态下的操作。 */
+    data object ShowLocked : ControlAction
+}
+
+/**
+ * 将当前会话的设置面板和手势操作应用到引擎，并协调循环、定时器及播放列表。
+ *
+ * @param context 用于读取系统媒体音量和屏幕亮度的上下文。
+ * @param engine 接受音画调节、定位及逐帧命令的引擎。
+ * @param library 存取播放列表和条目的仓库。
+ * @param equalizers 管理原生及自定义均衡器预设。
+ * @param scope 绑定当前播放会话的异步任务与定时器。
+ * @param mediaChanged 向播放器请求切换到指定媒体来源。
+ * @param pauseAndSave 定时结束时暂停并保存观看位置。
+ * @param rememberAudio 保存当前媒体的音频延迟微秒值。
+ * @param rememberSpeed 保存当前媒体的播放倍率。
+ * @param rememberBrightness 保存用户选择的窗口亮度。
+ */
+class PlaybackControls(
+    context: Context,
+    private val engine: PlayerEngine,
+    private val library: PlaylistRepository,
+    private val equalizers: EqualizerManager,
+    private val scope: CoroutineScope,
+    private val mediaChanged: (MediaSource) -> Unit,
+    private val pauseAndSave: () -> Unit,
+    private val rememberAudio: (Long) -> Unit,
+    private val rememberSpeed: (Float) -> Unit,
+    private val rememberBrightness: (Float) -> Unit,
+) {
+    private val audio = context.getSystemService(AudioManager::class.java)
+    private val systemBrightness = { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f }
+    private val mutable = MutableStateFlow(ControlState())
+    val state = mutable.asStateFlow()
+    private var settings = AppSettings()
+    private var source: MediaSource? = null
+    private var builtIns: List<EqualizerPreset> = emptyList()
+    private var custom: List<EqualizerPreset> = emptyList()
+    private var hideHud: Job? = null
+    private var frameRequest = 0L
+    private var sleep: Job? = null
+    private var queue: Job? = null
+    private var hideUnlock: Job? = null
+    private val ab = AbLoopController()
+    private var selectingQueueItem: Long? = null
+
+    init {
+        scope.launch { library.playlists.collect { rows -> change { it.copy(playlists = rows) } } }
+        scope.launch {
+            equalizers.customPresets.collect { rows ->
+                custom = rows
+                change { it.copy(presets = builtIns + rows) }
+            }
+        }
+    }
+
+    /**
+     * 打开媒体时应用已记住的控制偏好，重新打开同一版本时保留当前会话的临时设置。
+     *
+     * @param record 当前媒体对应的观看记录、签名和逐片偏好。
+     * @param preferences 此次打开媒体采用的全局偏好。
+     */
+    fun opened(
+        record: PlaybackRecord,
+        preferences: AppSettings,
+    ) {
+        frameRequest++
+        val previous = source
+        source = record.source
+        settings = preferences
+        if (previous?.mediaKey == record.source.mediaKey && previous.signature == record.source.signature) {
+            change { it.copy(frame = null, stepping = false) }
+            return
+        }
+        ab.clear()
+        val memory = record.memory
+        val speed = memory.playbackSpeed.takeIf { settings.playback.rememberPlaybackSpeedPerMedia } ?: 1f
+        val audioDelay = memory.audioDelayUs.takeIf { settings.playback.rememberAudioDelayPerMedia } ?: 0
+        builtIns = equalizers.builtInPresets()
+        val brightness =
+            preferences.playback.rememberedScreenBrightness.takeIf { preferences.playback.rememberBrightness } ?: systemBrightness()
+        change {
+            it.copy(
+                speed = speed,
+                audioDelayUs = audioDelay,
+                subtitleDelayUs = 0,
+                scale = VideoScaleMode.BEST_FIT,
+                brightness = brightness,
+                volume = systemVolume(),
+                frame = null,
+                stepping = false,
+                equalizer = null,
+                presets = builtIns + custom,
+                frequencies = equalizers.bandFrequenciesHz(),
+                a = null,
+                b = null,
+                loop = false,
+            )
+        }
+        engine.setSpeed(speed)
+        engine.setAudioDelay(audioDelay)
+    }
+
+    /**
+     * 根据引擎回报的状态更新逐帧显示，并在 A–B 区间结尾触发回跳。
+     *
+     * @param playback 最新播放状态及当前位置。
+     */
+    fun onPlayback(playback: PlaybackSessionState) {
+        val control = state.value
+        if (control.frame != null && playback.status == PlaybackStatus.PLAYING && !control.stepping) resetFrame()
+        if (playback.status != PlaybackStatus.PLAYING) return
+        ab.seekTarget(playback.positionMs)?.let(engine::seek)
+    }
+
+    /**
+     * 在文件播放结束时重新打开当前媒体或进入播放列表下一项。
+     *
+     * @return 已安排单片循环或成功切换条目时为真。
+     */
+    fun nextAtEnd(): Boolean {
+        if (state.value.loop) {
+            source?.let(mediaChanged)
+            return true
+        }
+        return move(1)
+    }
+
+    /** 清除上次逐帧操作留下的结果显示。 */
+    fun resetFrame() {
+        frameRequest++
+        change { it.copy(frame = null, stepping = false) }
+    }
+
+    /**
+     * 更新控制层对系统画中画状态的记录。
+     *
+     * @param active 当前是否处于画中画。
+     */
+    fun pip(active: Boolean) = change { it.copy(inPip = active) }
+
+    private fun change(block: (ControlState) -> ControlState) = mutable.update(block)
+
+    /**
+     * 根据屏幕锁定状态及用户偏好执行当前会话的控制命令。
+     *
+     * @param action 要执行的面板或手势操作。
+     */
+    fun dispatch(action: ControlAction) {
+        if (state.value.locked && action !in listOf(ControlAction.ToggleLock, ControlAction.ToggleVisible, ControlAction.ShowLocked)) return
+        when (action) {
+            ControlAction.ToggleVisible -> {
+                if (state.value.locked) {
+                    showUnlock()
+                } else {
+                    change { it.copy(visible = !it.visible) }
+                }
+            }
+
+            ControlAction.ToggleLock -> {
+                hideUnlock?.cancel()
+                change { it.copy(locked = !it.locked, visible = it.locked, message = null) }
+            }
+
+            ControlAction.ShowLocked -> {
+                showUnlock()
+            }
+
+            ControlAction.ToggleOrientation -> {
+                change { it.copy(orientationLocked = !it.orientationLocked) }
+            }
+
+            is ControlAction.Scale -> {
+                engine.setScale(action.mode)
+                change { it.copy(scale = action.mode) }
+            }
+
+            is ControlAction.Speed -> {
+                val rate = action.value.coerceIn(0.25f, 4f)
+                engine.setSpeed(rate)
+                change { it.copy(speed = rate) }
+                if (settings.playback.rememberPlaybackSpeedPerMedia) rememberSpeed(rate)
+            }
+
+            is ControlAction.AudioDelay -> {
+                engine.setAudioDelay(action.us)
+                change { it.copy(audioDelayUs = action.us) }
+                if (settings.playback.rememberAudioDelayPerMedia) rememberAudio(action.us)
+            }
+
+            is ControlAction.SubtitleDelay -> {
+                engine.setSubtitleDelay(action.us)
+                change { it.copy(subtitleDelayUs = action.us) }
+            }
+
+            is ControlAction.Volume -> {
+                volume(action.percent)
+            }
+
+            is ControlAction.Brightness -> {
+                val level = action.value.coerceIn(0.01f, 1f)
+                change { it.copy(brightness = level) }
+                feedback(R.string.brightness_value)
+                if (action.persist && settings.playback.rememberBrightness) rememberBrightness(level)
+            }
+
+            ControlAction.ToggleLoop -> {
+                change { it.copy(loop = !it.loop) }
+            }
+
+            ControlAction.ClearMarkers -> {
+                ab.clear()
+                change { it.copy(a = null, b = null, message = null) }
+            }
+
+            ControlAction.LoopMarker -> {
+                val marked = ab.mark(engine.state.value.positionMs)
+                change { it.copy(a = ab.start, b = ab.end, message = R.string.ab_order.takeUnless { marked }) }
+            }
+
+            is ControlAction.Sleep -> {
+                sleep?.cancel()
+                change { it.copy(sleepUntil = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null) }
+                if (action.minutes >
+                    0
+                ) {
+                    sleep =
+                        scope.launch {
+                            delay(action.minutes * 60_000L)
+                            pauseAndSave()
+                            change { it.copy(sleepUntil = null) }
+                        }
+                }
+            }
+
+            is ControlAction.Equalize -> {
+                engine.setEqualizer(action.curve)
+                change { it.copy(equalizer = action.curve) }
+            }
+
+            is ControlAction.SavePreset -> {
+                edit { equalizers.saveCustom(action.name, action.curve) }
+            }
+
+            is ControlAction.NewPlaylist -> {
+                source?.let { media ->
+                    edit {
+                        val id = library.createAndAdd(action.name, media)
+                        observeQueue(id, null)
+                    }
+                }
+            }
+
+            is ControlAction.AddToPlaylist -> {
+                source?.let { media ->
+                    edit {
+                        val item = library.add(action.id, media)
+                        observeQueue(action.id, item)
+                    }
+                }
+            }
+
+            is ControlAction.Queue -> {
+                observeQueue(action.id, null)
+            }
+
+            is ControlAction.PlayItem -> {
+                playItem(action.item)
+            }
+
+            is ControlAction.Move -> {
+                move(action.step)
+            }
+
+            ControlAction.MediaInfo -> {
+                change { it.copy(info = engine.mediaInfo()) }
+            }
+
+            is ControlAction.Step -> {
+                step(action.direction)
+            }
+        }
+    }
+
+    private fun systemVolume(): Int {
+        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        return audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / maximum
+    }
+
+    private fun volume(request: Int) {
+        val level = request.coerceIn(0, if (settings.control.audioBoostEnabled) 200 else 100)
+        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (!audio.isVolumeFixed) {
+            audio.setStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                (level.coerceAtMost(100) * maximum / 100f).roundToInt(),
+                0,
+            )
+        }
+        engine.setVolume(level.coerceAtLeast(100))
+        change { it.copy(volume = if (level > 100) level else systemVolume()) }
+        feedback(if (level > 100) R.string.volume_boost_value else R.string.volume_value)
+    }
+
+    private fun feedback(label: Int) {
+        hideHud?.cancel()
+        change { it.copy(hud = label) }
+        hideHud =
+            scope.launch {
+                delay(1200)
+                change { it.copy(hud = null) }
+            }
+    }
+
+    private fun showUnlock() {
+        change { it.copy(visible = true) }
+        hideUnlock?.cancel()
+        hideUnlock =
+            scope.launch {
+                delay(3000)
+                change { if (it.locked) it.copy(visible = false) else it }
+            }
+    }
+
+    private fun step(direction: FrameStepDirection) {
+        if (state.value.stepping || engine.state.value.status != PlaybackStatus.PAUSED) return
+        val request = ++frameRequest
+        change { it.copy(stepping = true) }
+        scope.launch {
+            try {
+                val result = engine.step(direction)
+                if (request == frameRequest) change { it.copy(frame = result) }
+            } finally {
+                if (request == frameRequest) change { it.copy(stepping = false) }
+            }
+        }
+    }
+
+    private fun edit(operation: suspend () -> Unit) {
+        scope.launch {
+            try {
+                operation()
+            } catch (
+                cancelled: CancellationException,
+            ) {
+                throw cancelled
+            } catch (_: Exception) {
+                change { it.copy(message = R.string.player_operation_failed) }
+            }
+        }
+    }
+
+    private fun observeQueue(
+        id: Long,
+        selectedItem: Long?,
+    ) {
+        queue?.cancel()
+        selectingQueueItem = selectedItem
+        queue =
+            scope.launch {
+                library.items(id).collect { items ->
+                    val selected = selectingQueueItem ?: items.firstOrNull { it.source.mediaKey == source?.mediaKey }?.itemId
+                    change { it.copy(queue = items, queueId = id, itemId = selected) }
+                }
+            }
+    }
+
+    private fun playItem(item: PlaylistItem) {
+        selectingQueueItem = item.itemId
+        change {
+            it.copy(
+                itemId = item.itemId,
+                message = R.string.playlist_switched.takeIf { settings.playback.playlistTransitionToastEnabled },
+            )
+        }
+        mediaChanged(item.source)
+    }
+
+    private fun move(step: Int): Boolean {
+        val control = state.value
+        val current = control.queue.indexOfFirst { it.itemId == control.itemId }
+        if (current < 0) return false
+        val item = control.queue.getOrNull(current + step) ?: return false
+        playItem(item)
+        return true
+    }
+}

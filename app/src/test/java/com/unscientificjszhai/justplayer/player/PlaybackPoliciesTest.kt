@@ -1,0 +1,57 @@
+package com.unscientificjszhai.justplayer.player
+
+import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
+import com.unscientificjszhai.justplayer.player.background.BackgroundDecision
+import com.unscientificjszhai.justplayer.player.background.PipAndBackgroundCoordinator
+import com.unscientificjszhai.justplayer.ui.player.controls.AbLoopController
+import com.unscientificjszhai.justplayer.ui.player.controls.parsePlaybackTime
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** 验证 A–B 循环、后台及画中画策略和跳转时间的解析边界。 */
+class PlaybackPoliciesTest {
+    /** 先设置无效终点再指定有效区间，确认每次跨过 B 点只返回一次 A 点，清除区间后停止循环。 */
+    @Test
+    fun abLoop_returnsOncePerCrossingAndOnlyAfterValidEnd() {
+        val loop = AbLoopController()
+        assertTrue(loop.mark(6000))
+        assertFalse(loop.mark(5000))
+        assertNull(loop.seekTarget(7000))
+        assertTrue(loop.mark(10000))
+        assertNull(loop.seekTarget(9999))
+        assertEquals(6000L, loop.seekTarget(10000))
+        assertNull(loop.seekTarget(10040))
+        assertNull(loop.seekTarget(6050))
+        assertEquals(6000L, loop.seekTarget(10100))
+        loop.clear()
+        assertNull(loop.seekTarget(12000))
+    }
+
+    /** 组合用户的后台偏好、锁屏和画中画状态，检查暂停、申请画中画、继续音频，以及退出画中画时保留或结束会话的决定。 */
+    @Test
+    fun homeScreenLockAndPipClosureRespectExplicitBackgroundPolicy() {
+        val policy = PipAndBackgroundCoordinator
+        val auto = BackgroundPlayAction.AUTO_PIP
+        assertEquals(BackgroundDecision.PAUSE, policy.leaving(BackgroundPlayAction.PAUSE_AND_SAVE, true, false, false, true))
+        assertEquals(BackgroundDecision.REQUEST_PIP, policy.leaving(auto, true, false, false, true))
+        assertEquals(BackgroundDecision.PAUSE, policy.leaving(auto, true, false, false, false))
+        assertEquals(BackgroundDecision.PAUSE, policy.leaving(auto, true, true, false, true))
+        assertEquals(BackgroundDecision.KEEP_PLAYING, policy.leaving(auto, true, false, true, false))
+        assertEquals(BackgroundDecision.CONTINUE_AUDIO, policy.leaving(BackgroundPlayAction.BACKGROUND_AUDIO, true, true, false, false))
+        assertEquals(BackgroundDecision.END_SESSION, policy.pipChanged(false, false))
+        assertEquals(BackgroundDecision.KEEP_PLAYING, policy.pipChanged(false, true))
+    }
+
+    /** 检查时分秒和单独秒数能换算成毫秒，非法分秒、负数与溢出的输入无法解析。 */
+    @Test
+    fun jumpTime_rejectsOutOfRangeAndAcceptsHours() {
+        assertEquals(3723000L, parsePlaybackTime("1:02:03"))
+        assertEquals(30000L, parsePlaybackTime("30"))
+        assertNull(parsePlaybackTime("3:62"))
+        assertNull(parsePlaybackTime("-1"))
+        assertNull(parsePlaybackTime("99999999999999999999999999"))
+    }
+}

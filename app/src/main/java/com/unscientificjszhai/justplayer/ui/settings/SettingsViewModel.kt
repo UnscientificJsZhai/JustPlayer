@@ -3,7 +3,9 @@ package com.unscientificjszhai.justplayer.ui.settings
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
+import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.ControlSettings
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
@@ -30,6 +32,24 @@ data class SettingsState(
 
 /** 描述用户希望修改或清理的全局设置。 */
 sealed interface SettingsIntent : UiIntent {
+    /**
+     * 更新播放器手势及控制入口的全局偏好。
+     *
+     * @param change 根据当前控制设置构造替换值的变换。
+     */
+    class Controls(
+        val change: (ControlSettings) -> ControlSettings,
+    ) : SettingsIntent
+
+    /**
+     * 更新影响解码、音频处理或网络读取的高级选项。
+     *
+     * @param change 根据当前高级设置构造替换值的变换。
+     */
+    class Advanced(
+        val change: (AdvancedPlaybackSettings) -> AdvancedPlaybackSettings,
+    ) : SettingsIntent
+
     /**
      * 在最新全局设置上更新播放偏好。
      *
@@ -110,6 +130,14 @@ class SettingsViewModel
                                     current.copy(
                                         appearance = current.appearance.copy(useDynamicColor = intent.enabled),
                                     )
+                                }
+
+                                is SettingsIntent.Controls -> {
+                                    current.copy(control = intent.change(current.control))
+                                }
+
+                                is SettingsIntent.Advanced -> {
+                                    current.copy(advanced = intent.change(current.advanced))
                                 }
 
                                 is SettingsIntent.Playback -> {
