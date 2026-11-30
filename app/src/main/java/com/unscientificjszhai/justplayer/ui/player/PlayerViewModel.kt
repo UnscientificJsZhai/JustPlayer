@@ -414,7 +414,8 @@ class PlayerViewModel
         private fun onPlayback(playback: PlaybackSessionState) {
             if (leaving || record == null) return
             commands.onPlayback(playback)
-            val previous = uiState.value.playback.status
+            val previousPlayback = uiState.value.playback
+            val previous = previousPlayback.status
             if (previous != playback.status) backgroundAudio.changed(this)
             val ready = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED
             val confirmed = playback.confirmedPositionMs
@@ -432,8 +433,11 @@ class PlayerViewModel
                 completed = true
                 save()
                 if (commands.nextAtEnd()) return
-            } else if (previous != playback.status &&
-                (playback.status == PlaybackStatus.ERROR || playback.status == PlaybackStatus.PAUSED)
+            } else if ((playback.status == PlaybackStatus.ERROR && previous != PlaybackStatus.ERROR) ||
+                (
+                    playback.status == PlaybackStatus.PAUSED &&
+                        (previous != PlaybackStatus.PAUSED || confirmed != previousPlayback.confirmedPositionMs)
+                )
             ) {
                 save()
             }

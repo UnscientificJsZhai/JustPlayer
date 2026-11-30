@@ -31,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -141,7 +143,23 @@ fun HomeScreen(
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(stringResource(R.string.local_media), style = MaterialTheme.typography.titleLarge)
+                        val permissionText =
+                            stringResource(
+                                when (state.permission) {
+                                    MediaPermissionState.FULL -> R.string.all_media_granted
+                                    MediaPermissionState.PARTIAL -> R.string.partial_media
+                                    MediaPermissionState.DENIED -> R.string.denied_media
+                                },
+                            )
+                        Text(
+                            stringResource(R.string.local_media),
+                            modifier =
+                                Modifier.semantics {
+                                    stateDescription = permissionText
+                                },
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        if (state.permission == MediaPermissionState.FULL) Text(permissionText)
                         if (state.permission != MediaPermissionState.FULL) {
                             val partial = state.permission == MediaPermissionState.PARTIAL
                             Text(stringResource(if (partial) R.string.partial_media else R.string.denied_media))

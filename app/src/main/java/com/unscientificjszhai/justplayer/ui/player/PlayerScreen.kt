@@ -47,6 +47,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -198,7 +201,14 @@ fun PlayerScreen(
             }
             if (control.locked) {
                 if (control.visible) {
-                    Button({ onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }, Modifier.align(Alignment.Center)) {
+                    val locked = stringResource(R.string.controls_locked)
+                    Button(
+                        { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) },
+                        Modifier.align(Alignment.Center).semantics {
+                            stateDescription =
+                                locked
+                        },
+                    ) {
                         Text(stringResource(R.string.unlock_controls))
                     }
                 }
@@ -261,7 +271,9 @@ fun PlayerScreen(
                                     (message?.let { "   " + stringResource(it) }.orEmpty()),
                                 style = MaterialTheme.typography.labelMedium,
                             )
+                            val progress = stringResource(R.string.video_progress)
                             Slider(
+                                modifier = Modifier.semantics { contentDescription = progress },
                                 value = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f,
                                 onValueChange = { drag = it },
                                 onValueChangeFinished = {
@@ -271,7 +283,14 @@ fun PlayerScreen(
                                 enabled = playback.seekable && duration > 0,
                             )
                             Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                                OverlayButton(R.string.lock_controls) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
+                                val unlocked = stringResource(R.string.controls_unlocked)
+                                OverlayButton(
+                                    R.string.lock_controls,
+                                    modifier =
+                                        Modifier.semantics {
+                                            stateDescription = unlocked
+                                        },
+                                ) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
                                 if (control.itemId != null) {
                                     val index = control.queue.indexOfFirst { it.itemId == control.itemId }
                                     OverlayButton(
@@ -345,9 +364,12 @@ fun PlayerScreen(
 private fun OverlayButton(
     label: Int,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    TextButton(onClick, enabled = enabled) { Text(stringResource(label), color = Color.White.copy(alpha = if (enabled) 1f else .5f)) }
+    TextButton(onClick, modifier = modifier, enabled = enabled) {
+        Text(stringResource(label), color = Color.White.copy(alpha = if (enabled) 1f else .5f))
+    }
 }
 
 /**

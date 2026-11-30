@@ -65,6 +65,6 @@ data object LocalDirectoriesManageRoute : AppDestination
 @Serializable
 data object LanServersManageRoute : AppDestination
 
-/** 标识开源许可证页面的导航目的地。 */
+/** 进入开放源代码组件及许可证页面。 */
 @Serializable
 data object OpenSourceLicensesRoute : AppDestination

@@ -1,0 +1,248 @@
+package com.unscientificjszhai.justplayer.ui.accessibility
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.data.lan.MonitoredServer
+import com.unscientificjszhai.justplayer.data.lan.ProbeResult
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.player.engine.EngineTrack
+import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
+import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
+import com.unscientificjszhai.justplayer.ui.browser.FolderState
+import com.unscientificjszhai.justplayer.ui.home.HomeScreen
+import com.unscientificjszhai.justplayer.ui.home.HomeState
+import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
+import com.unscientificjszhai.justplayer.ui.lan.LanServersSection
+import com.unscientificjszhai.justplayer.ui.lan.ServerEditor
+import com.unscientificjszhai.justplayer.ui.lan.ServersState
+import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
+import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
+import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.settings.DirectoryState
+import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesManageScreen
+import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
+import com.unscientificjszhai.justplayer.ui.settings.SettingsCategory
+import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
+import com.unscientificjszhai.justplayer.ui.settings.SettingsState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** 检查 Compose 合并语义树中操作控件的读屏名称、状态说明及播放器面板布局。 */
+class AccessibilityAuditTest {
+    @get:Rule val compose = createComposeRule()
+
+    /**
+     * 遍历当前页面的可点击节点和可调进度节点，检查页面确有可操作控件，且每个控件都具有可朗读的文字或内容描述。
+     *
+     * @param screen 断言失败时用于定位问题的页面或状态名称。
+     */
+    private fun audit(screen: String) {
+        val action = hasClickAction() or SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress)
+        val nodes = compose.onAllNodes(action).fetchSemanticsNodes()
+        assertTrue("$screen 缺少可操作节点", nodes.isNotEmpty())
+        for (node in nodes) {
+            val values = node.config
+            val text = values.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.isNotBlank() }
+            val description = values.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it.isNotBlank() }
+            assertTrue("$screen 存在未命名的可操作节点，id=${node.id} $values", text || description)
+        }
+    }
+
+    private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
+
+    /** 依次模拟全部、部分及未授权的视频访问状态和不同局域网权限，检查首页读屏说明、离线区展开状态与操作名称。 */
+    @Test fun homePermissionsAndOfflineFoldExposeAllStates() {
+        val offline =
+            MonitoredServer(
+                LanServerConfig(displayName = "共享", protocol = LanProtocol.SMB, host = "fixture.invalid", shareOrBasePath = "media"),
+                ProbeResult.Offline("无法连接"),
+            )
+        var media by mutableStateOf(MediaPermissionState.FULL)
+        var lan by mutableStateOf(LanPermissionState.GRANTED)
+        compose.setContent {
+            HomeScreen(HomeState(permission = media, loading = false), true, {}, false, {}) {
+                LanServersSection(ServersState(lan, listOf(offline))) {}
+            }
+        }
+        compose.onNode(state("已授予全部视频访问权限")).assertExists()
+        compose.onNode(state("已折叠，包含 1 台离线服务器")).performClick()
+        compose.onNode(state("已展开，包含 1 台离线服务器")).assertExists()
+        audit("首页服务器")
+        compose.runOnIdle {
+            media = MediaPermissionState.PARTIAL
+            lan = LanPermissionState.DENIED_OR_REVOKED
+        }
+        compose.onNode(state("仅显示已授权的部分视频")).assertExists()
+        compose.onNode(state("局域网访问权限已拒绝或撤销")).assertExists()
+        audit("部分授权")
+        compose.runOnIdle {
+            media = MediaPermissionState.DENIED
+            lan = LanPermissionState.NOT_REQUESTED
+        }
+        compose.onNode(state("尚未获得系统视频库访问权限。仍可浏览手动授权的目录。")).assertExists()
+        compose.onNode(state("尚未申请局域网访问权限")).assertExists()
+        audit("尚未授权")
+    }
+
+    /** 依次显示本地和远程目录、目录授权、服务器管理与编辑、各设置页和展开的许可证，检查所有可操作节点都有可读名称。 */
+    @Test fun foldersManagementSettingsAndLicensesHaveReadableActions() {
+        var screen by mutableStateOf("local")
+        compose.setContent {
+            key(screen) {
+                when (screen) {
+                    "local", "lan" -> {
+                        FolderScreen(FolderState(screen, listOf(BrowserEntry("movie", "影片", PlayerRoute("fixture"))))) {}
+                    }
+
+                    "directories" -> {
+                        LocalDirectoriesManageScreen(DirectoryState(listOf(AuthorizedDirectory("tree", "电影", "Movies", 0)))) {}
+                    }
+
+                    "edit" -> {
+                        ServerEditor(
+                            LanServerConfig(
+                                displayName = "共享",
+                                protocol = LanProtocol.SMB,
+                                host = "fixture.invalid",
+                                shareOrBasePath = "media",
+                            ),
+                            false,
+                            false,
+                            false,
+                            null,
+                        ) {
+                        }
+                    }
+
+                    "servers" -> {
+                        LanServersManageScreen(ServersState(LanPermissionState.GRANTED), {}, {})
+                    }
+
+                    "licenses" -> {
+                        OpenSourceLicensesScreen {}
+                    }
+
+                    else -> {
+                        SettingsScreen(SettingsState(settings = AppSettings()), screen, {}, {}, {})
+                    }
+                }
+            }
+        }
+        for (page in listOf("local", "lan", "directories", "servers", "edit", "settings") + SettingsCategory.entries.map { it.name } +
+            "licenses") {
+            compose.runOnIdle { screen = page }
+            if (page == "licenses") {
+                compose.waitUntil(5_000) { compose.onAllNodes(hasText("LibVLC for Android")).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText("LibVLC for Android").performClick()
+            }
+            audit(page)
+        }
+    }
+
+    /** 模拟播放暂停于首尾帧及锁定控制层，确认越界的逐帧按钮不可用并说明原因，解锁入口能报告锁定状态。 */
+    @Test fun playerControlsLockedStateAndBothFrameBoundariesAreAnnounced() {
+        var control by mutableStateOf(ControlState())
+        val playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, durationMs = 9_000, seekable = true)
+        compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, true, {}, {}) {} }
+        compose.onNode(state("已到达首帧") and hasText("上一帧")).assertIsNotEnabled()
+        audit("播放器与首帧")
+        compose.runOnIdle { control = control.copy(frame = FrameStepResult.Success(9_000_000, false, true)) }
+        compose.onNode(state("已到达尾帧") and hasText("下一帧")).assertIsNotEnabled()
+        compose.runOnIdle { control = control.copy(locked = true) }
+        compose.onNode(state("控制层已锁定") and hasText("解锁控制层")).assertExists()
+        audit("播放器已锁定")
+    }
+
+    /** 逐一打开六个播放器面板，检查操作与开关的读屏语义、居中且不超过 640 dp 的面板宽度，以及亮度、速度和音轨延迟的记忆范围提示。 */
+    @Test fun everyPlayerPanelHasReadableControlsAndSwitchState() {
+        val playback =
+            PlaybackSessionState(
+                status = PlaybackStatus.PLAYING,
+                audioTracks = listOf(EngineTrack("audio", "中文", true)),
+                seekable = true,
+                durationMs = 12_000,
+            )
+        var active by mutableStateOf(0)
+        var settings by mutableStateOf(PlaybackSettings())
+        compose.setContent {
+            key(active) {
+                PlayerScreen(
+                    PlayerUiState(
+                        playback = playback,
+                        settings = AppSettings(playback = settings),
+                    ),
+                    ControlState(equalizer = EqualizerCurve()),
+                    true,
+                    {
+                    },
+                    {},
+                ) {}
+            }
+        }
+        val panels = listOf("音轨与字幕", "画面、亮度与音量", "速度、定位与延迟", "均衡器", "播放列表", "媒体信息")
+        panels.forEachIndexed { index, panel ->
+            compose.runOnIdle { active = index }
+            compose.onNodeWithText("更多操作").performClick()
+            compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
+            audit("更多操作")
+            val inSheet = hasScrollAction() and hasAnyDescendant(hasText("当前视频生效"))
+            val panelButton = hasAnyAncestor(inSheet) and hasClickAction() and hasText(panel)
+            compose.onNode(panelButton).performScrollTo().performClick()
+            val sheet = compose.onNode(inSheet).fetchSemanticsNode().boundsInWindow
+            val viewport =
+                compose
+                    .onAllNodes(isRoot())
+                    .fetchSemanticsNodes()
+                    .maxBy { it.boundsInWindow.width }
+                    .boundsInWindow
+            val width = minOf(viewport.width, with(compose.density) { 640.dp.toPx() })
+            assertEquals("$panel 面板宽度", width, sheet.width, 1f)
+            assertEquals("$panel 面板水平居中", viewport.center.x, sheet.center.x, 1f)
+            if (panel == "均衡器") compose.onNode(state("已开启") and hasText(panel)).assertExists()
+            audit(panel)
+            if (panel == "画面、亮度与音量") {
+                compose.runOnIdle { settings = settings.copy(rememberBrightness = true) }
+                compose.onNodeWithText("亮度会保存为下次播放的默认值").assertExists()
+            }
+            if (panel == "速度、定位与延迟") {
+                compose.runOnIdle { settings = settings.copy(rememberPlaybackSpeedPerMedia = true) }
+                compose.onNodeWithText("已为当前视频记忆播放速度").assertExists()
+                compose.runOnIdle { settings = settings.copy(rememberAudioDelayPerMedia = true) }
+                compose.onNodeWithText("已为当前视频记忆播放速度和音轨延迟").assertExists()
+                compose.runOnIdle { settings = settings.copy(rememberPlaybackSpeedPerMedia = false) }
+                compose.onNodeWithText("已为当前视频记忆音轨延迟").assertExists()
+            }
+        }
+    }
+}

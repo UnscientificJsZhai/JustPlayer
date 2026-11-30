@@ -1,26 +1,19 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
-import androidx.annotation.StringRes
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
-import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
-import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.home.HomeDestination
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderDestination
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerDestination
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
+import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
 import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsState
@@ -50,7 +43,7 @@ fun AppNavHost(
         }
         composable<LocalDirectoriesManageRoute> { LocalDirectoriesDestination(back) }
         composable<LanServersManageRoute> { LanServersHost(open) { state, dispatch -> LanServersManageScreen(state, dispatch, back) } }
-        composable<OpenSourceLicensesRoute> { EmptyPage(R.string.licenses, R.string.no_licenses, back) }
+        composable<OpenSourceLicensesRoute> { OpenSourceLicensesScreen(back) }
     }
 }
 
@@ -62,16 +55,5 @@ fun AppNavHost(
 fun NavGraphBuilder.playerDestination(navController: NavHostController) {
     composable<PlayerRoute> {
         PlayerDestination(onBack = { navController.popBackStack() })
-    }
-}
-
-@Composable
-private fun EmptyPage(
-    @StringRes title: Int,
-    @StringRes description: Int,
-    onBack: () -> Unit,
-) {
-    AppPage(stringResource(title), onBack = onBack) {
-        Text(stringResource(description), Modifier.padding(16.dp))
     }
 }

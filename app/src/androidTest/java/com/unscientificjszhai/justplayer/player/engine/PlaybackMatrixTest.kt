@@ -23,7 +23,7 @@ import org.junit.Test
 
 /** 用设备上的 VLC 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
 class PlaybackMatrixTest {
-    /** 在媒体准备期间立即暂停，检查暂停意图得以保留；再定位到中点，确认已呈现位置要等解码输出后才推进。 */
+    /** 准备期间暂停并等待起播，再于暂停状态定位到中点。检查界面先显示目标位置，解码输出确认后回报实际落点，恢复播放时进度继续推进。 */
     @Test fun pauseDuringPreparation_isRetainedAndSeekWaitsForDecoderOutput() {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix"))
@@ -58,8 +58,16 @@ class PlaybackMatrixTest {
                         val confirmed = engine.state.value.confirmedPositionMs
                         engine.seek(target)
                         assertEquals(confirmed, engine.state.value.confirmedPositionMs)
-                        engine.play()
+                        assertEquals(target, engine.state.value.positionMs)
                     }
+                    val landed =
+                        withTimeout(15_000) {
+                            engine.state.first {
+                                it.status == PlaybackStatus.PAUSED && (it.confirmedPositionMs ?: -1L) in (target - 50)..target
+                            }
+                        }
+                    assertEquals(landed.confirmedPositionMs, landed.positionMs)
+                    withContext(Dispatchers.Main) { engine.play() }
                     withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) >= target } }
                 }
             } finally {

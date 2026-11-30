@@ -10,6 +10,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
@@ -58,7 +60,18 @@ fun FrameControls(
                 !session.seekable || control.stepping || unavailable?.direction == direction ||
                     (direction == FrameStepDirection.FORWARD && success?.atLastFrame == true) ||
                     (direction == FrameStepDirection.BACKWARD && (success?.atFirstFrame == true || (at == 0L && unavailable == null)))
-            TextButton({ send(PlayerIntent.Control(ControlAction.Step(direction))) }, enabled = !disabled) {
+            val label = if (control.stepping) stringResource(R.string.frame_seeking) else status
+            TextButton(
+                { send(PlayerIntent.Control(ControlAction.Step(direction))) },
+                modifier =
+                    Modifier.semantics {
+                        if (disabled) {
+                            stateDescription =
+                                label
+                        }
+                    },
+                enabled = !disabled,
+            ) {
                 Text(
                     stringResource(if (direction == FrameStepDirection.FORWARD) R.string.next_frame else R.string.previous_frame),
                     color = Color.White.copy(alpha = if (disabled) 0.5f else 1f),

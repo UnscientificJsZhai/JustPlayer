@@ -22,6 +22,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
@@ -73,7 +75,30 @@ fun PlayerOptionsSheet(
     val hasAudio = state.playback.audioTracks.any { it.id != "-1" }
     ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), sheetMaxWidth = 640.dp) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(stringResource(R.string.current_video_scope), style = MaterialTheme.typography.labelMedium)
+            val memory = state.settings.playback
+            val scopeLabel =
+                when {
+                    panel == Panel.PICTURE && memory.rememberBrightness -> {
+                        R.string.brightness_memory_scope
+                    }
+
+                    panel == Panel.TIMING && memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
+                        R.string.speed_delay_memory_scope
+                    }
+
+                    panel == Panel.TIMING && memory.rememberPlaybackSpeedPerMedia -> {
+                        R.string.speed_memory_scope
+                    }
+
+                    panel == Panel.TIMING && memory.rememberAudioDelayPerMedia -> {
+                        R.string.delay_memory_scope
+                    }
+
+                    else -> {
+                        R.string.current_video_scope
+                    }
+                }
+            Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
             if (panel != Panel.OPTIONS) TextButton({ panel = Panel.OPTIONS }) { Text(stringResource(R.string.back)) }
             Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
             when (panel) {
@@ -153,28 +178,37 @@ fun PlayerOptionsSheet(
                         control.orientationLocked,
                     ) { send(ControlAction.ToggleOrientation) }
                     val brightness = control.brightness ?: .5f
-                    Text(stringResource(R.string.brightness_value, (brightness * 100).roundToInt()))
+                    val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
+                    Text(brightnessLabel)
                     Slider(
                         brightness,
                         { send(ControlAction.Brightness(it, false)) },
+                        modifier = Modifier.semantics { contentDescription = brightnessLabel },
                         valueRange = .01f..1f,
                         onValueChangeFinished = { send(ControlAction.Brightness(control.brightness ?: brightness, true)) },
                     )
-                    Text(stringResource(if (control.volume > 100) R.string.volume_boost_value else R.string.volume_value, control.volume))
+                    val volumeLabel =
+                        stringResource(
+                            if (control.volume >
+                                100
+                            ) {
+                                R.string.volume_boost_value
+                            } else {
+                                R.string.volume_value
+                            },
+                            control.volume,
+                        )
+                    Text(volumeLabel)
                     Slider(
                         control.volume.toFloat(),
                         { send(ControlAction.Volume(it.roundToInt())) },
+                        modifier = Modifier.semantics { contentDescription = volumeLabel },
                         valueRange =
                             0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
                     )
                 }
 
                 Panel.TIMING -> {
-                    if (state.settings.playback.rememberPlaybackSpeedPerMedia ||
-                        state.settings.playback.rememberAudioDelayPerMedia
-                    ) {
-                        Text(stringResource(R.string.remembered_for_video))
-                    }
                     ChoiceSetting(
                         stringResource(
                             R.string.speed,
@@ -285,13 +319,25 @@ private fun EqualizerPanel(
             send(ControlAction.Equalize(control.presets.last { it.name == name }.curve))
         }
     }
-    Text(stringResource(R.string.preamp, curve.preAmp))
-    Slider(curve.preAmp, { send(ControlAction.Equalize(curve.copy(preAmp = it))) }, valueRange = -20f..20f)
+    val preamp = stringResource(R.string.preamp, curve.preAmp)
+    Text(preamp)
+    Slider(
+        curve.preAmp,
+        { send(ControlAction.Equalize(curve.copy(preAmp = it))) },
+        modifier =
+            Modifier.semantics {
+                contentDescription =
+                    preamp
+            },
+        valueRange = -20f..20f,
+    )
     curve.bands.forEachIndexed { index, gain ->
-        Text(stringResource(R.string.band_gain, control.frequencies.getOrNull(index)?.roundToInt() ?: index, gain))
+        val band = stringResource(R.string.band_gain, control.frequencies.getOrNull(index)?.roundToInt() ?: index, gain)
+        Text(band)
         Slider(
             gain,
             { value -> send(ControlAction.Equalize(curve.copy(bands = curve.bands.toMutableList().apply { set(index, value) }))) },
+            modifier = Modifier.semantics { contentDescription = band },
             valueRange =
                 -20f..20f,
         )

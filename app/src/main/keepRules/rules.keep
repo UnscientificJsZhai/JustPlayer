@@ -1,12 +1,30 @@
-# Add project specific R8 rules here.
-# AGP will combine all keep rule files in src/main/keepRules to pass to R8
-#
-# For more details, see
-#   https://d.android.com/r/tools/r8/keep-rules
+# JNI 通过类名与签名回调 Java 层，包括事件、轨道、Surface 和均衡器。
+-keep class org.videolan.libvlc.** { *; }
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# SMBJ 通过 MBassador 的运行时注解注册响应及断连事件。
+-keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,InnerClasses,EnclosingMethod,Signature
+-keepclassmembers class * {
+    @net.engio.mbassy.listener.Handler <methods>;
+}
+
+# SLF4J 在 META-INF/services 中查找日志适配器。
+-keep class * implements org.slf4j.spi.SLF4JServiceProvider { public <init>(); }
+
+# Bouncy Castle 在 Provider 注册表中按字符串加载算法和 Mappings。
+-keep class org.bouncycastle.jcajce.provider.**$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.** extends javax.crypto.CipherSpi { public <init>(...); }
+-keep class org.bouncycastle.jcajce.provider.** extends javax.crypto.MacSpi { public <init>(...); }
+-keep class org.bouncycastle.jcajce.provider.** extends java.security.MessageDigestSpi { public <init>(...); }
+-keep class org.bouncycastle.jce.provider.BouncyCastleProvider { public <init>(); }
+
+# Hilt 的 Manifest 入口和 Kotlin Serialization 的具名工厂同时适用于旧数据及媒体源多态序列化。
+-keep @dagger.hilt.android.HiltAndroidApp class * { public <init>(); }
+-keep,includedescriptorclasses class com.unscientificjszhai.justplayer.domain.model.**$$serializer { *; }
+
+# SMBJ 只在非 Android JVM 反射加载 Kerberos/SPNEGO 工厂；Android 使用 NTLM。
+-dontwarn org.ietf.jgss.GSSContext
+-dontwarn org.ietf.jgss.GSSCredential
+-dontwarn org.ietf.jgss.GSSException
+-dontwarn org.ietf.jgss.GSSManager
+-dontwarn org.ietf.jgss.GSSName
+-dontwarn org.ietf.jgss.Oid

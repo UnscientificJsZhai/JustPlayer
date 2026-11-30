@@ -102,6 +102,35 @@ internal class FrameStepController(
     }
 
     /**
+     * 显示覆盖指定时刻的画面；可变帧率视频中的长静帧可能早于目标时刻开始。
+     *
+     * @param positionUs 需要显示的媒体时刻，单位为微秒。
+     * @return 是否找到并成功呈现覆盖该时刻的画面。
+     */
+    suspend fun showAt(positionUs: Long): Boolean =
+        mutex.withLock {
+            val duration = backend.durationUs
+            if (!backend.canStep || duration <= 0) return@withLock false
+            val position = positionUs.coerceIn(0, duration)
+            var window = 500_000L
+            while (true) {
+                val start = (position - window).coerceAtLeast(0)
+                val end = (position + window).coerceAtMost(duration + 1)
+                val samples = backend.samples(start, end)
+                val target = samples.filter { it <= position }.maxOrNull() ?: samples.minOrNull()?.takeIf { start == 0L }
+                if (target != null) {
+                    val rendered = backend.render(target, null, false)
+                    if (rendered) presented = target
+                    return@withLock rendered
+                }
+                if (start == 0L && end > duration) return@withLock false
+                window = (window * 2).coerceAtMost(duration + 1)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        }
+
+    /**
      * 从已呈现帧或当前播放位置出发，扩展搜索窗口并显示指定方向的相邻帧。
      *
      * @param direction 相对于当前帧的移动方向。

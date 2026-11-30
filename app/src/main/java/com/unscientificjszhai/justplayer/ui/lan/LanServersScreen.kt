@@ -30,6 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -126,7 +128,23 @@ fun LanServersSection(
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(stringResource(R.string.lan_servers), style = MaterialTheme.typography.titleLarge)
+        val permissionText =
+            stringResource(
+                when (state.permission) {
+                    LanPermissionState.GRANTED -> R.string.lan_granted
+                    LanPermissionState.NOT_REQUESTED -> R.string.lan_not_requested
+                    LanPermissionState.DENIED_OR_REVOKED -> R.string.lan_denied
+                },
+            )
+        Text(
+            stringResource(R.string.lan_servers),
+            modifier =
+                Modifier.semantics {
+                    stateDescription = permissionText
+                },
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Text(permissionText)
         if (state.permission != LanPermissionState.GRANTED) {
             Text(stringResource(R.string.lan_permission_needed))
             OutlinedButton({ onIntent(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
@@ -140,7 +158,8 @@ fun LanServersSection(
             }
             val offline = state.servers.filter { it.status is ProbeResult.Offline }
             if (offline.isNotEmpty()) {
-                TextButton({ expanded = !expanded }) {
+                val expansion = stringResource(if (expanded) R.string.offline_expanded else R.string.offline_collapsed, offline.size)
+                TextButton({ expanded = !expanded }, Modifier.semantics { stateDescription = expansion }) {
                     Text(stringResource(if (expanded) R.string.hide_offline else R.string.show_offline, offline.size))
                 }
                 if (expanded) {

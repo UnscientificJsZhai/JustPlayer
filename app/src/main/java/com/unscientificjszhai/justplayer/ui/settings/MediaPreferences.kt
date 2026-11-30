@@ -22,23 +22,48 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
+import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
+import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 
 /**
  * 显示全局播放偏好，并将用户更改发送给设置视图模型。
  *
  * @param playback 当前播放偏好。
- * @param dispatch 接收续播、后台播放和逐片记忆等偏好变更。
+ * @param dispatch 处理续播、解码、后台策略等设置操作。
  */
 @Composable
 internal fun PlaybackPreferences(
     playback: PlaybackSettings,
     dispatch: (SettingsIntent) -> Unit,
 ) {
+    ChoiceSetting(stringResource(R.string.hardware_mode), playback.hardwareAcceleration, HardwareAccelerationMode.entries, label = {
+        stringResource(
+            when (it) {
+                HardwareAccelerationMode.AUTOMATIC -> R.string.option_auto
+                HardwareAccelerationMode.DISABLED -> R.string.option_disabled
+                HardwareAccelerationMode.DECODING_ONLY -> R.string.option_decode_only
+                HardwareAccelerationMode.FULL -> R.string.option_full_acceleration
+            },
+        )
+    }) { value -> dispatch(SettingsIntent.Playback { it.copy(hardwareAcceleration = value) }) }
+    ChoiceSetting(stringResource(R.string.default_orientation), playback.defaultOrientation, DefaultScreenOrientation.entries, label = {
+        stringResource(
+            when (it) {
+                DefaultScreenOrientation.SENSOR_AUTO -> R.string.follow_sensor
+                DefaultScreenOrientation.LANDSCAPE -> R.string.lock_landscape
+                DefaultScreenOrientation.PORTRAIT -> R.string.lock_portrait
+                DefaultScreenOrientation.MATCH_VIDEO -> R.string.match_video
+            },
+        )
+    }) { value -> dispatch(SettingsIntent.Playback { it.copy(defaultOrientation = value) }) }
     ChoiceSetting(
         stringResource(R.string.resume_policy),
         playback.resumePolicy,
@@ -101,7 +126,7 @@ internal fun PlaybackPreferences(
 }
 
 /**
- * 显示自动加载外挂字幕、首选语言和文本编码设置。
+ * 显示外挂字幕自动加载、字幕语言及文本相关偏好。
  *
  * @param subtitles 当前全局字幕设置。
  * @param dispatch 处理用户选中的字幕偏好。
@@ -124,6 +149,36 @@ internal fun SubtitlePreferences(
                 .getDisplayName(java.util.Locale.getDefault())
         },
     ) { value -> dispatch(SettingsIntent.Subtitles { it.copy(preferredLanguageTag = value) }) }
+    ChoiceSetting(stringResource(R.string.subtitle_font_size), subtitles.fontSizeSp, listOf(12, 16, 20, 24, 28, 32, 40, 48), label = {
+        "$it sp"
+    }) { value ->
+        dispatch(SettingsIntent.Subtitles { it.copy(fontSizeSp = value) })
+    }
+    val colors =
+        mapOf(
+            0xffffffffL to R.string.color_white,
+            0xffffff00L to R.string.color_yellow,
+            0xff808080L to R.string.color_gray,
+            0xffff80abL to R.string.color_pink,
+            0xff0000ffL to R.string.color_blue,
+            0xff00ff00L to R.string.color_green,
+            0xff000000L to R.string.color_black,
+        )
+    ChoiceSetting(stringResource(R.string.subtitle_text_color), subtitles.textColorArgb, colors.keys.toList(), label = {
+        colors[it]?.let { label -> stringResource(label) } ?: "#%08X".format(it)
+    }) { value -> dispatch(SettingsIntent.Subtitles { it.copy(textColorArgb = value) }) }
+    ChoiceSetting(stringResource(R.string.subtitle_background), subtitles.backgroundStyle, SubtitleBackgroundStyle.entries, label = {
+        stringResource(
+            when (it) {
+                SubtitleBackgroundStyle.NONE -> R.string.no_box
+                SubtitleBackgroundStyle.SEMI_TRANSPARENT_BOX -> R.string.translucent_box
+                SubtitleBackgroundStyle.OPAQUE_BOX -> R.string.opaque_box
+            },
+        )
+    }) { value -> dispatch(SettingsIntent.Subtitles { it.copy(backgroundStyle = value) }) }
+    ToggleSetting(stringResource(R.string.bold_subtitle), subtitles.boldText) { value ->
+        dispatch(SettingsIntent.Subtitles { it.copy(boldText = value) })
+    }
     ChoiceSetting(
         stringResource(R.string.subtitle_encoding),
         subtitles.defaultTextEncoding,
@@ -145,10 +200,11 @@ internal fun ToggleSetting(
     checked: Boolean,
     change: (Boolean) -> Unit,
 ) {
+    val toggleState = stringResource(if (checked) R.string.setting_enabled else R.string.setting_disabled)
     ListItem(
         headlineContent = { Text(title) },
         trailingContent = { Switch(checked, onCheckedChange = null) },
-        modifier = Modifier.toggleable(checked, role = Role.Switch, onValueChange = change),
+        modifier = Modifier.semantics { stateDescription = toggleState }.toggleable(checked, role = Role.Switch, onValueChange = change),
     )
 }
 

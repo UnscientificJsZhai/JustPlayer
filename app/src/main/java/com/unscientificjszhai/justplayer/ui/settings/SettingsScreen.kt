@@ -39,6 +39,7 @@ import com.unscientificjszhai.justplayer.ui.components.isWideWindow
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalDirectoriesManageRoute
+import com.unscientificjszhai.justplayer.ui.navigation.OpenSourceLicensesRoute
 
 /**
  * 定义全局设置分类及用于显示分类名称的字符串资源。
@@ -61,7 +62,7 @@ enum class SettingsCategory(
  * @param state 全局设置快照及操作反馈。
  * @param initialCategory 导航要求预选的分类名称，可为空。
  * @param onIntent 接收设置项目的修改操作。
- * @param onOpen 前往本地目录或局域网服务器管理页面。
+ * @param onOpen 打开目录、服务器或许可证等关联页面。
  * @param onBack 退出整个设置页面的回调。
  */
 @Composable
@@ -103,6 +104,11 @@ fun SettingsScreen(
                             modifier = Modifier.selectable(category == detail, role = Role.Tab) { selected = category },
                         )
                     }
+                    HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text(stringResource(R.string.licenses)) },
+                        modifier = Modifier.clickable { onOpen(OpenSourceLicensesRoute) },
+                    )
                 }
             }
             if (wide) VerticalDivider(Modifier.fillMaxHeight())

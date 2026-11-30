@@ -26,13 +26,17 @@ import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserReposit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.videolan.libvlc.LibVLC
@@ -71,6 +75,8 @@ class VlcPlayerEngine
         private var openedSource: MediaSource? = null
         private var pendingStartMs = 0L
         private var playRequested = false
+        private val previewScope = CoroutineScope(Dispatchers.Main.immediate)
+        private var pausedSeekMs: Long? = null
         private var audioOnly = false
         private var lastDisplayedPictures = 0L
         private var lastPlayedAudioBuffers = 0L
@@ -106,6 +112,7 @@ class VlcPlayerEngine
             lastMediaInfo = ""
             val opening = ++generation
             releaseSession()
+            pausedSeekMs = null
             playRequested = !startPaused
             this.settings = settings
             frames.reset()
@@ -162,45 +169,32 @@ class VlcPlayerEngine
             pendingStartMs = if (input.exact) positionMs else 0L
             releaseDecoder()
             if (reopening) input.fd?.let { android.system.Os.lseek(it.fileDescriptor, 0L, android.system.OsConstants.SEEK_SET) }
-            val useGles =
-                when (settings.advanced.videoRenderer) {
-                    VideoRendererOption.AUTO -> input.hdrSource && !hdrDisplay()
-                    VideoRendererOption.OPENGL_ES2 -> true
-                    VideoRendererOption.ANDROID_SURFACE -> false
-                }
+            val automaticDecoder =
+                input.videoMime?.let { mime ->
+                    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                        !codec.isEncoder && codec.isHardwareAccelerated &&
+                            !codec.name.contains("goldfish", true) && !codec.name.contains("ranchu", true) &&
+                            codec.supportedTypes.any { it.equals(mime, true) }
+                    }
+                } ?: true
             val options =
-                arrayListOf(
-                    "--avcodec-threads=1",
-                    "--no-video-title-show",
-                    if (settings.advanced.timeStretchingAudio) "--audio-time-stretch" else "--no-audio-time-stretch",
-                    "--avcodec-skip-frame=${if (settings.advanced.frameSkipEnabled) 2 else 0}",
-                    "--subsdec-encoding=UTF-8",
-                    if (useGles) "--vout=gles2,android_display" else "--vout=android_display,gles2",
+                VlcEngineOptionsMapper.map(
+                    settings = settings,
+                    isLan = openedSource is MediaSource.LanVideo,
+                    hdrDisplay = hdrDisplay(),
+                    precise = false,
+                    hdrContent = input.hdrSource,
+                    automaticHardwareAvailable = automaticDecoder,
                 )
-            val vlc = LibVLC(context, options)
+            val vlc = LibVLC(context, ArrayList(options.instanceOptions))
             lib = vlc
             val session = MediaPlayer(vlc)
             player = session
             session.setEventListener { event -> if (player === session) onEvent(session, event) }
             val media = input.fd?.let { Media(vlc, it.fileDescriptor) } ?: Media(vlc, checkNotNull(input.location))
             try {
-                val automaticDecoder =
-                    input.videoMime?.let { mime ->
-                        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                            !codec.isEncoder && codec.isHardwareAccelerated &&
-                                !codec.name.contains("goldfish", true) && !codec.name.contains("ranchu", true) &&
-                                codec.supportedTypes.any { it.equals(mime, true) }
-                        }
-                    } ?: true
-                val hardware =
-                    when (settings.playback.hardwareAcceleration) {
-                        HardwareAccelerationMode.DISABLED -> false
-                        HardwareAccelerationMode.AUTOMATIC -> automaticDecoder
-                        else -> true
-                    }
-                media.setHWDecoderEnabled(hardware, false)
-                media.addOption(":network-caching=${settings.advanced.networkCachingMs}")
-                media.addOption(":no-sub-autodetect-file")
+                media.setHWDecoderEnabled(options.hardwareEnabled, options.forceHardware)
+                options.mediaOptions.forEach(media::addOption)
                 if (paused) media.addOption(":start-paused")
                 externalSubtitles.forEach { uri ->
                     media.addSlave(
@@ -392,6 +386,12 @@ class VlcPlayerEngine
                     }
                 }
             if (previous.status == PlaybackStatus.ERROR) return
+            // 暂停定位后，VLC 可能只上报旧时钟的 Buffering(100)，直到恢复播放。
+            val preview = pausedSeekMs
+            if (preview != null && !playRequested) {
+                current.value = next.copy(positionMs = preview)
+                return
+            }
             if (event.type == MediaPlayer.Event.TimeChanged || event.type == MediaPlayer.Event.Paused ||
                 (event.type == MediaPlayer.Event.Buffering && event.buffering >= 100f)
             ) {
@@ -437,6 +437,7 @@ class VlcPlayerEngine
         override fun play() {
             frameRequest?.cancel()
             val displayed = frames.presented
+            pausedSeekMs = null
             if (showingSingleFrame) {
                 frames.reset()
                 val resume = displayed?.let { (it + 999) / 1000 } ?: current.value.positionMs
@@ -455,26 +456,42 @@ class VlcPlayerEngine
         }
 
         /**
-         * 取消正在进行的逐帧请求，然后执行定位；单帧预览中定位会重新打开暂停的播放会话。
+         * 取消在途逐帧请求，然后执行定位；暂停且有视频输出时，尝试显示覆盖目标时刻的实际帧，成功后确认其呈现时间。
          *
          * @param positionMs 请求定位的媒体时刻，单位为毫秒。
          */
         override fun seek(positionMs: Long) {
             frameRequest?.cancel()
             frames.reset()
-            if (showingSingleFrame && current.value.seekable) {
-                startPlayer(positionMs, paused = true)
-                return
-            }
-            if (current.value.seekable) {
-                val time = positionMs.coerceIn(0, current.value.durationMs.coerceAtLeast(0))
-                val session = player ?: return
+            if (!current.value.seekable) return
+            val time = positionMs.coerceIn(0, current.value.durationMs.coerceAtLeast(0))
+            val session = player
+            if (session != null) {
                 recordOutput(session)
-                val accepted = session.setTime(time, settings.playback.fastSeekEnabled)
-                if (accepted >= 0 && current.value.status == PlaybackStatus.PAUSED) {
-                    current.value = current.value.copy(positionMs = time)
-                }
+                if (session.setTime(time, settings.playback.fastSeekEnabled) < 0) return
             }
+            if (current.value.status != PlaybackStatus.PAUSED) return
+            pausedSeekMs = time
+            current.value = current.value.copy(positionMs = time)
+            if (videoView == null || audioOnly) return
+            val job =
+                previewScope.launch {
+                    val rendered =
+                        try {
+                            frames.showAt(time * 1000)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            false
+                        }
+                    if (rendered) {
+                        pausedSeekMs = null
+                    } else if (showingSingleFrame) {
+                        startPlayer(time, paused = true)
+                    }
+                }
+            frameRequest = job
+            job.invokeOnCompletion { if (frameRequest === job) frameRequest = null }
         }
 
         override fun selectAudio(id: String) {
@@ -736,6 +753,7 @@ class VlcPlayerEngine
 
         override fun close() {
             generation++
+            previewScope.cancel()
             detach()
             releaseSession()
         }

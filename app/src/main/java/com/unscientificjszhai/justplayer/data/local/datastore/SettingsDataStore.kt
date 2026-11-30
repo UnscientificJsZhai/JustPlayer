@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.SettingsValues
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -35,22 +36,22 @@ class SettingsDataStore
         override val settings: Flow<AppSettings> = store.data.map(::decode).distinctUntilChanged()
 
         /**
-         * 在 DataStore 的同一次编辑事务中读取当前设置并保存变换结果。
+         * 在 DataStore 的同一次编辑事务中读取最新设置，应用变换并校正取值后保存。
          *
          * @param transform 根据最新已提交设置生成新值的变换。
          */
         override suspend fun update(transform: (AppSettings) -> AppSettings) {
             store.edit { preferences ->
-                preferences[settingsKey] = json.encodeToString(transform(decode(preferences)))
+                preferences[settingsKey] = json.encodeToString(SettingsValues.normalize(transform(decode(preferences))))
             }
         }
 
         /**
-         * 从偏好快照还原全局设置，首次读取时使用默认值。
+         * 解码并校正已保存的设置值，首次读取时使用默认值。
          *
          * @param preferences 本次读取的偏好快照。
          * @return 快照对应的应用设置。
          */
         private fun decode(preferences: Preferences): AppSettings =
-            preferences[settingsKey]?.let { json.decodeFromString(it) } ?: AppSettings()
+            preferences[settingsKey]?.let { SettingsValues.normalize(json.decodeFromString(it)) } ?: AppSettings()
     }

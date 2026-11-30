@@ -1,0 +1,18 @@
+<resources>
+    <string name="all_media_granted">已授予全部视频访问权限</string>
+    <string name="lan_granted">已允许访问局域网</string>
+    <string name="lan_not_requested">尚未申请局域网访问权限</string>
+    <string name="lan_denied">局域网访问权限已拒绝或撤销</string>
+    <string name="offline_expanded">已展开，包含 %1$d 台离线服务器</string>
+    <string name="offline_collapsed">已折叠，包含 %1$d 台离线服务器</string>
+    <string name="controls_locked">控制层已锁定</string>
+    <string name="controls_unlocked">控制层已解锁</string>
+    <string name="video_progress">播放进度</string>
+    <string name="frame_seeking">正在定位相邻帧</string>
+    <string name="setting_enabled">已开启</string>
+    <string name="setting_disabled">已关闭</string>
+    <string name="brightness_memory_scope">亮度会保存为下次播放的默认值</string>
+    <string name="speed_memory_scope">已为当前视频记忆播放速度</string>
+    <string name="delay_memory_scope">已为当前视频记忆音轨延迟</string>
+    <string name="speed_delay_memory_scope">已为当前视频记忆播放速度和音轨延迟</string>
+</resources>

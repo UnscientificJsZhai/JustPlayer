@@ -32,7 +32,17 @@ android {
         release {
             optimization {
                 enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
+                packageScope =
+                    setOf(
+                        "androidx.**",
+                        "kotlin.**",
+                        "kotlinx.**",
+                        "dagger.hilt.**",
+                        "com.hierynomus.**",
+                        "org.bouncycastle.**",
+                        "org.apache.commons.net.**",
+                        "okhttp3.**",
+                    )
             }
         }
     }
