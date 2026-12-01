@@ -1,10 +1,15 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.view.SurfaceView
+import android.widget.FrameLayout
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
@@ -14,14 +19,25 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
+import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
+import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReason
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControlsFixture
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -175,6 +191,135 @@ class PlayerGestureAndLockOverlayTest {
             val previews = sent.mapNotNull { (it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview }
             assertEquals(null, previews.last().targetMs)
             assertTrue(sent.any { it is PlayerIntent.Seek })
+        }
+    }
+
+    /** 接入真实控制层状态机锁定界面，验证仅显示解锁入口；解锁后快进和快退 10 秒按钮立即恢复并提交精确的定位目标。 */
+    @Test
+    fun unlockControls_restoresSkipButtonsAndDispatchesExpectedSeekOffsets() {
+        val seeks = mutableListOf<Long>()
+        val engineState =
+            MutableStateFlow(
+                PlaybackSessionState(
+                    status = PlaybackStatus.PLAYING,
+                    positionMs = 49_000L,
+                    durationMs = 150_000L,
+                    seekable = true,
+                ),
+            )
+        val stubEngine =
+            object : PlayerEngine {
+                override val state = engineState.asStateFlow()
+                override val softwareVolumePercent = 100
+
+                override suspend fun open(
+                    source: MediaSource,
+                    settings: AppSettings,
+                    positionMs: Long,
+                    startPaused: Boolean,
+                ) = Unit
+
+                override fun attach(
+                    video: SurfaceView,
+                    subtitles: SurfaceView,
+                ) = Unit
+
+                override fun detach() = Unit
+
+                override fun setAudioOnly(enabled: Boolean) = Unit
+
+                override fun play() = Unit
+
+                override fun restart() = true
+
+                override fun pause() = Unit
+
+                override fun seek(
+                    positionMs: Long,
+                    precise: Boolean,
+                ) {
+                    seeks += positionMs
+                    engineState.value = engineState.value.copy(positionMs = positionMs)
+                }
+
+                override fun selectAudio(id: String) = Unit
+
+                override fun selectSubtitle(id: String?) = Unit
+
+                override suspend fun step(direction: FrameStepDirection) =
+                    FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+
+                override suspend fun setSpeed(speed: Float) = true
+
+                override fun setTimeStretching(enabled: Boolean) = true
+
+                override fun setVolume(percent: Int) = Unit
+
+                override fun setAudioDelay(delayUs: Long) = Unit
+
+                override fun setSubtitleDelay(delayUs: Long) = Unit
+
+                override fun setScale(mode: VideoScaleMode) = Unit
+
+                override fun setEqualizer(curve: EqualizerCurve?) = Unit
+
+                override fun mediaInfo() = ""
+
+                override suspend fun addSubtitle(uri: android.net.Uri): String? = null
+
+                override fun stop() = Unit
+
+                override fun close() = Unit
+            }
+        var fixture: PlaybackControlsFixture? = null
+        try {
+            compose.setContent {
+                val context = LocalContext.current
+                val scope = rememberCoroutineScope()
+                val holder = remember { PlaybackControlsFixture(context, stubEngine, scope).also { fixture = it } }
+                val control by holder.controls.state.collectAsState()
+                val playback by stubEngine.state.collectAsState()
+                PlayerScreen(
+                    PlayerUiState(
+                        settings = AppSettings(control = ControlSettings(showSeekStepButtons = true)),
+                        playback = playback,
+                    ),
+                    control,
+                    false,
+                    {},
+                    { intent ->
+                        when (intent) {
+                            is PlayerIntent.Control -> holder.controls.dispatch(intent.action)
+                            is PlayerIntent.Seek -> stubEngine.seek(intent.position)
+                            else -> Unit
+                        }
+                    },
+                ) {}
+            }
+
+            compose.onNodeWithText("锁定控制层").assertIsDisplayed()
+            compose.onNodeWithText("快退 10 秒").assertIsDisplayed()
+            compose.onNodeWithText("快进 10 秒").assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(listOf(59_000L), seeks) }
+
+            compose.onNodeWithText("锁定控制层").performClick()
+            compose.onNodeWithText("快退 10 秒").assertDoesNotExist()
+            compose.onNodeWithText("快进 10 秒").assertDoesNotExist()
+            compose.onNodeWithText("播放进度").assertDoesNotExist()
+
+            compose.onNodeWithTag("player-gestures").performTouchInput {
+                click(Offset(centerX, height * .35f))
+            }
+            compose.onNodeWithText("解锁控制层").assertIsDisplayed()
+            compose.onNodeWithText("快进 10 秒").assertDoesNotExist()
+            compose.onNodeWithText("解锁控制层").performClick()
+
+            compose.onNodeWithText("锁定控制层").assertIsDisplayed()
+            compose.onNodeWithText("快进 10 秒").assertIsDisplayed()
+            compose.onNodeWithText("快退 10 秒").assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(listOf(59_000L, 49_000L), seeks) }
+        } finally {
+            compose.runOnUiThread { fixture?.close() }
         }
     }
 }

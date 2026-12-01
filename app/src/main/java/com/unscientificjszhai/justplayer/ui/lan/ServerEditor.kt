@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.unscientificjszhai.justplayer.R
@@ -96,7 +97,7 @@ internal fun ServerEditor(
                 if (login) {
                     Text(initial.displayName, style = MaterialTheme.typography.titleMedium)
                 } else {
-                    ServerTextField(name, { name = it }, R.string.server_name)
+                    ServerTextField(name, { name = it }, R.string.server_name, KeyboardOptions(autoCorrectEnabled = false))
                     TextButton({ options = true }) { Text(stringResource(R.string.protocol_selection, protocolLabel(protocol))) }
                     DropdownMenu(options, { options = false }) {
                         LanProtocol.entries.forEach { option ->
@@ -110,17 +111,44 @@ internal fun ServerEditor(
                             )
                         }
                     }
-                    ServerTextField(host, { host = it }, R.string.server_host)
+                    ServerTextField(
+                        host,
+                        { host = it },
+                        R.string.server_host,
+                        KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            capitalization = KeyboardCapitalization.None,
+                        ),
+                    )
                     OutlinedTextField(port, {
                         port = it
                     }, label = {
                         Text(stringResource(R.string.server_port))
                     }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    ServerTextField(base, { base = it }, if (protocol == LanProtocol.SMB) R.string.smb_share else R.string.server_path)
+                    ServerTextField(
+                        base,
+                        { base = it },
+                        if (protocol == LanProtocol.SMB) R.string.smb_share else R.string.server_path,
+                        KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            autoCorrectEnabled = false,
+                            capitalization = KeyboardCapitalization.None,
+                        ),
+                    )
                     CheckRow(R.string.anonymous_access, anonymous) { anonymous = it }
                 }
                 if (!anonymous) {
-                    ServerTextField(username, { username = it }, R.string.server_user)
+                    ServerTextField(
+                        username,
+                        { username = it },
+                        R.string.server_user,
+                        KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            autoCorrectEnabled = false,
+                            capitalization = KeyboardCapitalization.None,
+                        ),
+                    )
                     OutlinedTextField(
                         password,
                         { password = it },
@@ -175,8 +203,16 @@ private fun ServerTextField(
     value: String,
     change: (String) -> Unit,
     label: Int,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
 ) {
-    OutlinedTextField(value, change, label = { Text(stringResource(label)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(
+        value,
+        change,
+        label = { Text(stringResource(label)) },
+        singleLine = true,
+        keyboardOptions = keyboardOptions,
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable

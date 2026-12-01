@@ -30,4 +30,24 @@ class SubtitleEncodingConverterTest {
         assertThrows(IOException::class.java) { SubtitleEncodingConverter.decode("无字幕时间轴".toByteArray(), "srt", "UTF-8") }
         assertThrows(IOException::class.java) { SubtitleEncodingConverter.decode(cue.toByteArray(), "unknown", "UTF-8") }
     }
+
+    /** 使用 UTF-8 和 GB18030 编码的旧式 SubStation Alpha v4.00 文本均能通过结构校验与解码。 */
+    @Test
+    fun legacySsaV4_decodesUtf8AndGb18030Text() {
+        val ssa =
+            """
+            [Script Info]
+            ScriptType: v4.00
+
+            [V4 Styles]
+            Format: Name, Fontname, Fontsize
+            Style: Default,sans-serif,48
+
+            [Events]
+            Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: Marked=0,0:00:00.50,0:00:04.50,Default,,0000,0000,0000,,旧式 SSA 中文对白
+            """.trimIndent()
+        assertEquals(ssa, SubtitleEncodingConverter.decode(ssa.toByteArray(Charsets.UTF_8), "ssa", "UTF-8"))
+        assertEquals(ssa, SubtitleEncodingConverter.decode(ssa.toByteArray(Charset.forName("GB18030")), "ssa", "GB18030"))
+    }
 }

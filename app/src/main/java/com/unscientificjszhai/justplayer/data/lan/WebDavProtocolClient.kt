@@ -36,11 +36,11 @@ class WebDavProtocolClient(
     /**
      * 缓存同一服务器和账号已协商通过的 HTTP 认证策略，减少分段读取时的重复质询往返。
      *
-     * @property basicHeader 预生成的 Basic 认证请求头，Digest 认证时为空。
+     * @property useBasic 已确认可使用 Basic 认证，每次请求仍使用当前凭据实时编码。
      * @property digestParams 最近一次成功的 Digest 质询参数，Basic 认证时为空。
      */
     private data class CachedAuth(
-        val basicHeader: String? = null,
+        val useBasic: Boolean = false,
         val digestParams: Map<String?, String>? = null,
     )
 
@@ -84,7 +84,12 @@ class WebDavProtocolClient(
         val key = credentials?.let { cacheKey(request, it) }
         val cached = if (!verifyIdentity && key != null) authCache[key] else null
         if (cached != null && credentials != null) {
-            val header = cached.basicHeader ?: cached.digestParams?.let { digestAuthorization(request, credentials, it) }
+            val header =
+                when {
+                    cached.useBasic -> Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+                    cached.digestParams != null -> digestAuthorization(request, credentials, cached.digestParams)
+                    else -> null
+                }
             if (header != null) {
                 val preemptive = http.newCall(request.newBuilder().header("Authorization", header).build()).execute()
                 if (preemptive.code != 401 && preemptive.code != 403) return preemptive
@@ -114,9 +119,8 @@ class WebDavProtocolClient(
                     updatedAuth = CachedAuth(digestParams = digest.authParams)
                     digestAuthorization(request, credentials, digest.authParams)
                 } else if (options.any { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
-                    val basic = Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
-                    updatedAuth = CachedAuth(basicHeader = basic)
-                    basic
+                    updatedAuth = CachedAuth(useBasic = true)
+                    Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
                 } else {
                     throw AuthenticationRequired()
                 }

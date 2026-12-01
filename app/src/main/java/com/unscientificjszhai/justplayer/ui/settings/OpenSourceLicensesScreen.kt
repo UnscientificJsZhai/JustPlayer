@@ -1,11 +1,11 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +31,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+
+/**
+ * 进程级缓存离线解析后的开源许可目录，避免 Activity 重建或旋转时首帧退回加载态而丢失展开状态与滚动位置。
+ */
+private object LicenseCatalogCache {
+    @Volatile
+    var cached: Result<LicenseCatalog>? = null
+        private set
+
+    /**
+     * 读取并解析打包的开源许可目录资产，成功解析后写入进程缓存以供后续重组直接读取。
+     *
+     * @param context 用于访问打包资产目录的应用上下文。
+     * @return 解析成功的许可目录或捕获的读取异常。
+     */
+    fun load(context: Context): Result<LicenseCatalog> {
+        cached?.let { return it }
+        val loaded =
+            runCatching {
+                context.assets.open("open_source_licenses.json").bufferedReader().use {
+                    Json.decodeFromString<LicenseCatalog>(it.readText())
+                }
+            }
+        if (loaded.isSuccess) cached = loaded
+        return loaded
+    }
+}
 
 /**
  * 描述随应用打包的第三方组件清单及可复用的许可证正文。
@@ -74,15 +101,10 @@ private data class LicenseComponent(
 @Composable
 fun OpenSourceLicensesScreen(onBack: () -> Unit) {
     val context = LocalContext.current.applicationContext
-    val result by produceState<Result<LicenseCatalog>?>(null, context) {
-        value =
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    context.assets.open("open_source_licenses.json").bufferedReader().use {
-                        Json.decodeFromString<LicenseCatalog>(it.readText())
-                    }
-                }
-            }
+    val result by produceState(LicenseCatalogCache.cached, context) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) { LicenseCatalogCache.load(context) }
+        }
     }
     var expandedName by rememberSaveable { mutableStateOf<String?>(null) }
     AppPage(stringResource(R.string.licenses), onBack) {
@@ -106,38 +128,49 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                         HorizontalDivider()
                     }
                     if (expanded) {
-                        item { LicenseText(component.artifacts.joinToString("\n")) }
-                        item { LicenseText(component.spdx.joinToString(" · ")) }
-                        for (notice in component.notices) {
-                            items(
+                        item(key = "${component.name}:artifacts") { LicenseText(component.artifacts.joinToString("\n")) }
+                        item(key = "${component.name}:spdx") { LicenseText(component.spdx.joinToString(" · ")) }
+                        component.notices.forEachIndexed { noticeIndex, notice ->
+                            val chunks =
                                 notice
                                     .lineSequence()
                                     .chunked(18)
                                     .map { it.joinToString("\n") }
-                                    .toList(),
-                            ) { LicenseText(it) }
+                                    .toList()
+                            itemsIndexed(
+                                chunks,
+                                key = { chunkIndex, _ -> "${component.name}:notice:$noticeIndex:$chunkIndex" },
+                            ) { _, chunk -> LicenseText(chunk) }
                         }
                         if (component.links.isNotEmpty()) {
-                            item {
+                            item(key = "${component.name}:links-header") {
                                 Text(
                                     stringResource(R.string.component_sources),
                                     Modifier.padding(16.dp),
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                             }
-                            items(component.links) { url ->
+                            itemsIndexed(
+                                component.links,
+                                key = { linkIndex, _ -> "${component.name}:link:$linkIndex" },
+                            ) { _, url ->
                                 val link = buildAnnotatedString { withLink(LinkAnnotation.Url(url)) { append(url) } }
                                 Text(link, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary)
                             }
                         }
                         for (license in component.licenses) {
-                            item { Text(license, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium) }
-                            items(
+                            item(key = "${component.name}:license-header:$license") {
+                                Text(license, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
+                            }
+                            val parts =
                                 catalog.licenses
                                     .getValue(license)
                                     .trim()
-                                    .split("\n\n"),
-                            ) { LicenseText(it) }
+                                    .split("\n\n")
+                            itemsIndexed(
+                                parts,
+                                key = { partIndex, _ -> "${component.name}:license:$license:$partIndex" },
+                            ) { _, part -> LicenseText(part) }
                         }
                     }
                 }
@@ -148,5 +181,5 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
 
 @Composable
 private fun LicenseText(text: String) {
-    SelectionContainer { Text(text, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall) }
+    Text(text, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
 }

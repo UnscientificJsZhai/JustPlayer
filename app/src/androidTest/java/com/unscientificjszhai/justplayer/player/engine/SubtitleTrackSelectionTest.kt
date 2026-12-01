@@ -39,6 +39,25 @@ class SubtitleTrackSelectionTest {
                 engine.attach(video, captions)
             }
             try {
+                val legacySsa =
+                    File(env.context.cacheDir, "legacy-v4-test.ssa").apply {
+                        writeText(
+                            """
+                            [Script Info]
+                            ScriptType: v4.00
+                            PlayResX: 1920
+                            PlayResY: 1080
+
+                            [V4 Styles]
+                            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+                            Style: Default,sans-serif,56,65535,16777215,0,-2147483648,-1,0,1,3,1,2,20,20,40,0,1
+
+                            [Events]
+                            Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+                            Dialogue: Marked=0,0:00:00.50,0:00:04.50,Default,,0000,0000,0000,,经典 SubStation Alpha v4.00
+                            """.trimIndent(),
+                        )
+                    }
                 runBlocking {
                     val source = env.source("subtitles/影片.mkv")
                     withContext(Dispatchers.Main) {
@@ -46,8 +65,8 @@ class SubtitleTrackSelectionTest {
                         val internal = withTimeout(15000) { engine.state.first { it.subtitleTracks.size >= 2 } }.subtitleTracks.first()
                         val directory = File(env.context.filesDir, "acceptance/subtitles")
 
-                        suspend fun choose(name: String): String {
-                            val id = engine.addSubtitle(Uri.fromFile(File(directory, name)))
+                        suspend fun chooseFile(file: File): String {
+                            val id = engine.addSubtitle(Uri.fromFile(file))
                             assertNotNull("原生外挂轨道未选中，当前轨道 ${engine.state.value.subtitleTracks}", id)
                             val active =
                                 engine.state.value.subtitleTracks
@@ -56,8 +75,12 @@ class SubtitleTrackSelectionTest {
                             assertEquals(id, active.id)
                             return active.id
                         }
+
+                        suspend fun choose(name: String): String = chooseFile(File(directory, name))
+
                         val ass = choose("影片.zh-Hans.ass")
                         choose("影片.en.vtt")
+                        chooseFile(legacySsa)
                         engine.selectSubtitle(internal.id)
                         withTimeout(5000) {
                             engine.state.first { state -> state.subtitleTracks.singleOrNull(EngineTrack::selected)?.id == internal.id }
@@ -66,7 +89,7 @@ class SubtitleTrackSelectionTest {
                         withTimeout(5000) { engine.state.first { it.subtitleTracks.none(EngineTrack::selected) } }
                         assertEquals(ass, choose("影片.zh-Hans.ass"))
                         assertEquals(
-                            2,
+                            3,
                             engine.state.value.subtitleTracks
                                 .count(EngineTrack::external),
                         )

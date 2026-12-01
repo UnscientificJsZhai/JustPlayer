@@ -66,6 +66,8 @@ class PlayerWindow(
     private val model: PlayerViewModel,
 ) : PlayerWindowEvents {
     private var pendingPip = false
+    private var inPipSession = false
+    private var awaitingPipExitResolution = false
     val pipAvailable: Boolean get() = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     /**
@@ -169,12 +171,23 @@ class PlayerWindow(
         }
     }
 
+    /** 在页面恢复交互时清除未决的画中画退出过渡标记。 */
+    fun onResume() {
+        awaitingPipExitResolution = false
+    }
+
     /** 在非配置变更导致的窗口停止时，根据锁屏与画中画状态应用后台策略。 */
     fun onStop() {
         if (activity.isChangingConfigurations) return
+        if (awaitingPipExitResolution) {
+            awaitingPipExitResolution = false
+            model.dispatch(PlayerIntent.Background)
+            model.pipChanged(active = false, started = false)
+            return
+        }
         val locked = activity.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         model.dispatch(PlayerIntent.Background)
-        model.background(locked, activity.isInPictureInPictureMode || pendingPip, false, ::enterPip)
+        model.background(locked, activity.isInPictureInPictureMode || pendingPip || inPipSession, false, ::enterPip)
     }
 
     /** 响应用户主动离开窗口，视当前偏好尝试画中画或延续后台音频。 */
@@ -190,7 +203,30 @@ class PlayerWindow(
      */
     override fun onPipChanged(inPip: Boolean) {
         pendingPip = false
-        model.pipChanged(inPip, activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        if (inPip) {
+            inPipSession = true
+            awaitingPipExitResolution = false
+            model.pipChanged(true, activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            return
+        }
+        inPipSession = false
+        val lifecycleState = activity.lifecycle.currentState
+        when {
+            !lifecycleState.isAtLeast(Lifecycle.State.STARTED) -> {
+                awaitingPipExitResolution = false
+                model.pipChanged(false, started = false)
+            }
+
+            lifecycleState.isAtLeast(Lifecycle.State.RESUMED) -> {
+                awaitingPipExitResolution = false
+                model.pipChanged(false, started = true)
+            }
+
+            else -> {
+                awaitingPipExitResolution = true
+                model.pipChanged(false, started = true)
+            }
+        }
     }
 
     /** 定义画中画广播控制动作常量。 */
@@ -224,6 +260,7 @@ fun rememberPlayerWindow(
                 when (event) {
                     Lifecycle.Event.ON_STOP -> window.onStop()
                     Lifecycle.Event.ON_START -> model.dispatch(PlayerIntent.Foreground)
+                    Lifecycle.Event.ON_RESUME -> window.onResume()
                     else -> Unit
                 }
             }

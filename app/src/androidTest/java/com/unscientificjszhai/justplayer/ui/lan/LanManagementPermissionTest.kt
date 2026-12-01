@@ -1,12 +1,46 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
+import android.content.Context
+import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.SavedStateHandle
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.security.CredentialStore
+import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
+import com.unscientificjszhai.justplayer.data.lan.LanClientRegistry
+import com.unscientificjszhai.justplayer.data.lan.LanProtocolClient
 import com.unscientificjszhai.justplayer.data.lan.MonitoredServer
+import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
+import com.unscientificjszhai.justplayer.data.lan.RemoteFiles
+import com.unscientificjszhai.justplayer.data.lan.SavedLanServers
+import com.unscientificjszhai.justplayer.data.lan.ServerStatusMonitor
+import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
+import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
+import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
+import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -32,5 +66,190 @@ class LanManagementPermissionTest {
         compose.onNodeWithText("授权访问局域网").performClick()
         compose.onNodeWithText("打开系统应用设置").performClick()
         compose.runOnIdle { assertEquals(listOf(ServersIntent.Authorize, ServersIntent.OpenSettings), intents) }
+    }
+
+    /** 在真实端到端界面链路中拒绝错误密码、保存正确密码打开目录，重建仓库和界面模拟冷重启后无需重新登录即可直接浏览目录。 */
+    @Test fun authenticatedServer_persistsVerifiedPasswordAndReopensDirectoryAfterRestart() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (Build.VERSION.SDK_INT >= 37) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName,
+                LanPermissionManager.PERMISSION,
+            )
+        }
+        val database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+        val vault = CredentialStore(context)
+        val validPassword = "verified-secret"
+        val protocolClient =
+            object : LanProtocolClient {
+                override fun list(
+                    server: LanServerConfig,
+                    credentials: LanCredentials?,
+                    relativePath: String,
+                ): List<LanRemoteNode> {
+                    if (credentials?.username != "reader" || credentials.password != validPassword) {
+                        throw AuthenticationRequired()
+                    }
+                    return listOf(LanRemoteNode("movie.mp4", "movie.mp4", false, 4096L, 1_700_000_000_000L))
+                }
+
+                override fun open(
+                    server: LanServerConfig,
+                    credentials: LanCredentials?,
+                    file: LanRemoteNode,
+                ): RandomAccessRemoteStream = error("本测试仅验证登录持久化与目录枚举")
+            }
+        val permissions = LanPermissionManager(context)
+        val registry = LanClientRegistry(mapOf(LanProtocol.WEBDAV_HTTP to protocolClient))
+        val serverConfig =
+            LanServerConfig(
+                displayName = "认证测试共享",
+                protocol = LanProtocol.WEBDAV_HTTP,
+                host = "fixture.lan",
+                port = 8080,
+                shareOrBasePath = "dav",
+                anonymousAccess = false,
+                username = "reader",
+                savePasswordEnabled = true,
+            )
+        val thumbnails =
+            object : LanThumbnailRepository {
+                override suspend fun load(
+                    serverId: String,
+                    file: LanRemoteNode,
+                    visible: Boolean,
+                ) = null
+            }
+
+        val scopeOne = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val scopeTwo = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val savedOne = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
+            runBlocking { savedOne.save(serverConfig) }
+            val monitorOne = ServerStatusMonitor(context, savedOne, registry, permissions, Dispatchers.IO, scopeOne)
+
+            var sessionGeneration by mutableStateOf(1)
+            var currentFolder by mutableStateOf<LanFolderRoute?>(null)
+
+            compose.setContent {
+                if (sessionGeneration == 1) {
+                    val serversModel = remember { LanServersViewModel(monitorOne, savedOne, permissions) }
+                    val route = currentFolder
+                    if (route == null) {
+                        LanServersHost(
+                            onOpen = { dest: AppDestination ->
+                                if (dest is LanFolderRoute) currentFolder = dest
+                            },
+                            model = serversModel,
+                        ) { state, dispatch ->
+                            LanServersSection(state, dispatch)
+                        }
+                    } else {
+                        val folderModel =
+                            remember(route) {
+                                LanFolderViewModel(
+                                    SavedStateHandle(
+                                        mapOf(
+                                            "serverId" to route.serverId,
+                                            "remotePath" to route.remotePath,
+                                            "title" to route.title,
+                                        ),
+                                    ),
+                                    RemoteFiles(savedOne, registry, permissions, Dispatchers.IO),
+                                    permissions,
+                                    thumbnails,
+                                )
+                            }
+                        LanFolderDestination(
+                            onOpen = {},
+                            onBack = { currentFolder = null },
+                            model = folderModel,
+                            serversModel = serversModel,
+                        )
+                    }
+                } else {
+                    val savedTwo =
+                        remember {
+                            SavedLanServers(database.lanServers(), CredentialStore(context), registry, permissions, Dispatchers.IO)
+                        }
+                    val monitorTwo =
+                        remember {
+                            ServerStatusMonitor(context, savedTwo, registry, permissions, Dispatchers.IO, scopeTwo)
+                        }
+                    val serversModelTwo = remember { LanServersViewModel(monitorTwo, savedTwo, permissions) }
+                    val route = currentFolder
+                    if (route == null) {
+                        LanServersHost(
+                            onOpen = { dest: AppDestination ->
+                                if (dest is LanFolderRoute) currentFolder = dest
+                            },
+                            model = serversModelTwo,
+                        ) { state, dispatch ->
+                            LanServersSection(state, dispatch)
+                        }
+                    } else {
+                        val folderModelTwo =
+                            remember(route) {
+                                LanFolderViewModel(
+                                    SavedStateHandle(
+                                        mapOf(
+                                            "serverId" to route.serverId,
+                                            "remotePath" to route.remotePath,
+                                            "title" to route.title,
+                                        ),
+                                    ),
+                                    RemoteFiles(savedTwo, registry, permissions, Dispatchers.IO),
+                                    permissions,
+                                    thumbnails,
+                                )
+                            }
+                        LanFolderDestination(
+                            onOpen = {},
+                            onBack = { currentFolder = null },
+                            model = folderModelTwo,
+                            serversModel = serversModelTwo,
+                        )
+                    }
+                }
+            }
+
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("在线 · 需要验证凭据")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("认证测试共享").performClick()
+            compose.onNodeWithText("密码").performTextReplacement("wrong-secret")
+            compose.onNode(hasClickAction() and hasText("登录服务器")).performClick()
+
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("服务器未接受登录凭据，请检查用户名和密码。")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("密码").performTextReplacement(validPassword)
+            compose.onNode(hasClickAction() and hasText("登录服务器")).performClick()
+
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("movie.mp4")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("movie.mp4").assertIsDisplayed()
+
+            compose.runOnIdle {
+                currentFolder = null
+                sessionGeneration = 2
+            }
+
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("在线 · 可访问")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("认证测试共享").performClick()
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("movie.mp4")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("movie.mp4").assertIsDisplayed()
+            compose.onNodeWithText("密码").assertDoesNotExist()
+        } finally {
+            scopeOne.cancel()
+            scopeTwo.cancel()
+            vault.delete(serverConfig.serverId)
+            database.close()
+        }
     }
 }

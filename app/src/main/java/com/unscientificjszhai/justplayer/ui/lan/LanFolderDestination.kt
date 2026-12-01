@@ -41,12 +41,14 @@ import kotlinx.coroutines.flow.filterNotNull
  * @param onOpen 打开共享子目录或播放器。
  * @param onBack 返回上一级。
  * @param model 此服务器和目录对应的视图模型。
+ * @param serversModel 提供局域网权限检查与登录交互的服务器宿主视图模型。
  */
 @Composable
 fun LanFolderDestination(
     onOpen: (AppDestination) -> Unit,
     onBack: () -> Unit,
     model: LanFolderViewModel = hiltViewModel(),
+    serversModel: LanServersViewModel = hiltViewModel(),
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
@@ -61,6 +63,7 @@ fun LanFolderDestination(
     }
     LanServersHost(
         onOpen = { destination -> if (destination is LanFolderRoute) model.dispatch(FolderIntent.Refresh) else navigate(destination) },
+        model = serversModel,
     ) { servers, handleServer ->
         LifecycleStartEffect(model, servers.permission) {
             model.dispatch(FolderIntent.EnsureLoaded)

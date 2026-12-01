@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.ui.player.controls
 import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
@@ -368,6 +369,7 @@ class PlaybackControls(
     private val rememberBrightness: (Float) -> Unit,
 ) {
     private val audio = context.getSystemService(AudioManager::class.java)
+    private val accessibility = context.getSystemService(AccessibilityManager::class.java)
     private val systemBrightness = { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f }
     private val mutable = MutableStateFlow(ControlState())
     val state = mutable.asStateFlow()
@@ -746,9 +748,15 @@ class PlaybackControls(
     private fun showUnlock() {
         change { it.copy(visible = true) }
         hideUnlock?.cancel()
+        val timeoutMs =
+            accessibility
+                ?.getRecommendedTimeoutMillis(5_000, AccessibilityManager.FLAG_CONTENT_CONTROLS)
+                ?.toLong()
+                ?.coerceAtLeast(5_000L)
+                ?: 5_000L
         hideUnlock =
             scope.launch {
-                delay(3000)
+                delay(timeoutMs)
                 change { if (it.locked) it.copy(visible = false) else it }
             }
     }

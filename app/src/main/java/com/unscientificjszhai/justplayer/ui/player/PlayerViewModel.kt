@@ -717,6 +717,7 @@ class PlayerViewModel
             openJob?.cancel()
             engine.pause()
             val finalWrite = save() ?: writeJob
+            engine.stop()
             viewModelScope.launch {
                 finalWrite?.join()
                 sendEffect(PlayerEffect.Leave)

@@ -69,4 +69,27 @@ class ExternalSubtitleTimelineTest {
         assertTrue(timeline.hasActiveCue(6_499_999L))
         assertFalse(timeline.hasActiveCue(6_500_000L))
     }
+
+    /** 解析旧式 SubStation Alpha v4.00 事件格式，核对 `Marked=0` 对白区间命中与空白间隙。 */
+    @Test
+    fun legacySsaV4Timeline_detectsMarkedDialogueIntervals() {
+        val ssa =
+            """
+            [Script Info]
+            ScriptType: v4.00
+
+            [V4 Styles]
+            Format: Name, Fontname, Fontsize
+            Style: Default,sans-serif,48
+
+            [Events]
+            Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: Marked=0,0:00:00.50,0:00:02.00,Default,,0000,0000,0000,,经典 SSA 文本
+            """.trimIndent()
+        val timeline = checkNotNull(ExternalSubtitleTimeline.parse(ssa, extension = "ssa"))
+        assertFalse(timeline.hasActiveCue(499_999L))
+        assertTrue(timeline.hasActiveCue(500_000L))
+        assertTrue(timeline.hasActiveCue(1_999_999L))
+        assertFalse(timeline.hasActiveCue(2_000_000L))
+    }
 }

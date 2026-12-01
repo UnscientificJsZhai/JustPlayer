@@ -88,6 +88,16 @@ class IndexedMatroskaCaptionsTest {
         assertNull(reader(fixture(unknownDuration = true)).at("spu/4", 4_550_000))
     }
 
+    /** 旧式 `S_TEXT/SSA` 轨在保留 `[V4 Styles]` 与 `Marked=` 字段重建独立字幕后按原始时钟采样。 */
+    @Test
+    fun legacySsaV4Track_reconstructsMarkedDialogueWithStyles() {
+        val styled = requireNotNull(reader(fixture(codec = "S_TEXT/SSA")).at("spu/4", 510_000))
+        assertEquals("ssa", styled.extension)
+        assertTrue(styled.text.contains("[V4 Styles]"))
+        assertTrue(styled.text.contains("Dialogue: Marked=1,0:00:00.50,0:00:04.50,Default,Name,0,0,0,,A,B"))
+        assertEquals(510_000L, styled.renderTimeUs)
+    }
+
     private fun reader(bytes: ByteArray) =
         IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
             bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
@@ -107,14 +117,19 @@ class IndexedMatroskaCaptionsTest {
     ): ByteArray {
         val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
         val header =
-            "[Script Info]\n[V4+ Styles]\nStyle: Default,Serif\n[Events]\n" +
-                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            if (codec == "S_TEXT/SSA") {
+                "[Script Info]\n[V4 Styles]\nStyle: Default,Serif\n[Events]\n" +
+                    "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            } else {
+                "[Script Info]\n[V4+ Styles]\nStyle: Default,Serif\n[Events]\n" +
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            }
         val codecPrivate = if (customColumns) header.replace("Style, Name", "Name, Style") else header
         val track =
             element(
                 0xae,
                 element(0xd7, uint(4)) + element(0x83, uint(17)) + element(0x86, codec.toByteArray()) +
-                    (if (codec == "S_TEXT/ASS") element(0x63a2, codecPrivate.toByteArray()) else byteArrayOf()) +
+                    (if (codec in setOf("S_TEXT/ASS", "S_TEXT/SSA")) element(0x63a2, codecPrivate.toByteArray()) else byteArrayOf()) +
                     (if (transformed) element(0x6d80, byteArrayOf()) else byteArrayOf()) +
                     (if (offset) element(0x537f, uint(100)) else byteArrayOf()),
             )
@@ -133,7 +148,12 @@ class IndexedMatroskaCaptionsTest {
             )
         }
         val lead = element(0xe7, uint(0)) + packet(450, 50, "not indexed") + element(0xec, ByteArray(600_000))
-        val text = if (codec == "S_TEXT/ASS") "0,1,Default,Name,0,0,0,,{\\fad(200,80)}A,B" else "<i>English</i>"
+        val text =
+            when (codec) {
+                "S_TEXT/ASS" -> "0,1,Default,Name,0,0,0,,{\\fad(200,80)}A,B"
+                "S_TEXT/SSA" -> "0,Marked=1,Default,Name,0,0,0,,A,B"
+                else -> "<i>English</i>"
+            }
         val overlap = if (overlapAtStart) packet(900, 200, "overlap") else byteArrayOf()
         val beforeSecond = lead + packet(500, 4000, text) + overlap + packet(4600, 100, "hidden A") + packet(4650, 50, "hidden B")
         val cluster = element(0x1f43b675, beforeSecond + packet(5000, 1000, "second indexed"))

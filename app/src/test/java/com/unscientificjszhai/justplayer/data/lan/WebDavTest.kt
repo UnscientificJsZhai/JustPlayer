@@ -1,15 +1,22 @@
 package com.unscientificjszhai.justplayer.data.lan
 
+import com.unscientificjszhai.justplayer.domain.model.AuthStatus
+import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import javax.net.ssl.SSLHandshakeException
@@ -71,6 +78,53 @@ class WebDavTest {
             val client = OkHttpClient.Builder().sslSocketFactory(root.sslSocketFactory(), root.trustManager).build()
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
             assertEquals("影片.mkv", WebDavProtocolClient(client).list(endpoint, null, "").single().name)
+        }
+    }
+
+    /** 分别在 HTTP 和 HTTPS Basic 认证已建立热缓存后用同账号错误密码探测与列目录，确认拒绝旧缓存并能再次以正确密码恢复。 */
+    @Test fun basicAuthCache_rejectsWrongPasswordForSameUserOverHttpAndHttps() {
+        val cert =
+            HeldCertificate
+                .Builder()
+                .commonName("localhost")
+                .addSubjectAlternativeName("localhost")
+                .build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
+        val expectedHeader = Credentials.basic("reader", "secret", Charsets.UTF_8)
+        for (tls in listOf(false, true)) {
+            MockWebServer().use { server ->
+                val davClient =
+                    if (tls) {
+                        server.useHttps(serverCertificates.sslSocketFactory(), false)
+                        val root = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+                        WebDavProtocolClient(
+                            OkHttpClient.Builder().sslSocketFactory(root.sslSocketFactory(), root.trustManager).build(),
+                        )
+                    } else {
+                        WebDavProtocolClient()
+                    }
+                server.dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse =
+                            if (request.getHeader("Authorization") == expectedHeader) {
+                                MockResponse().setResponseCode(207).setBody(xml)
+                            } else {
+                                MockResponse()
+                                    .setResponseCode(401)
+                                    .addHeader("WWW-Authenticate", """Basic realm="media"""")
+                            }
+                    }
+                server.start()
+                val endpoint = config(server, tls)
+                val valid = LanCredentials("reader", "secret")
+                val invalid = LanCredentials("reader", "wrong")
+
+                assertEquals("影片.mkv", davClient.list(endpoint, valid, "").single().name)
+                assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), davClient.probe(endpoint, valid))
+                assertEquals(ProbeResult.Online(AuthStatus.REJECTED), davClient.probe(endpoint, invalid))
+                assertThrows(AuthenticationRequired::class.java) { davClient.list(endpoint, invalid, "") }
+                assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), davClient.probe(endpoint, valid))
+            }
         }
     }
 }

@@ -44,6 +44,7 @@ internal object PausedCaptionMask {
      * @param timeUs 计入用户字幕延迟后应渲染的时间点，单位微秒。
      * @param width 字幕渲染宽度。
      * @param height 字幕渲染高度。
+     * @param expectCue 已知当前时间点存在有效字幕对白，等待直到绘出非底色像素或耗尽轮询。
      * @return 带透明度的原生字幕图；未能渲染或没有字幕时为空。
      */
     suspend fun capture(
@@ -57,11 +58,15 @@ internal object PausedCaptionMask {
         timeUs: Long,
         width: Int,
         height: Int,
+        expectCue: Boolean = false,
     ): Bitmap? =
         coroutineScope {
             if (timeUs < 0 || width <= 0 || height <= 0) return@coroutineScope null
 
-            suspend fun readOnce(color: Int): IntArray? {
+            suspend fun readOnce(
+                color: Int,
+                requireCue: Boolean,
+            ): IntArray? {
                 // 两个原生读取器各持一份独立授权和读取位置；fd:// 由 VLC 直接复制描述符。
                 var local: android.os.ParcelFileDescriptor? = null
                 try {
@@ -93,11 +98,19 @@ internal object PausedCaptionMask {
                             } else {
                                 null
                             }
-                        try {
-                            return sample(parent, sampler ?: vlc, source, photo, trackId, timeUs, width, height, color)
-                        } finally {
-                            sampler?.release()
-                        }
+                        return sample(
+                            parent = parent,
+                            vlc = sampler ?: vlc,
+                            ownedSampler = sampler,
+                            uri = source,
+                            photo = photo,
+                            trackId = trackId,
+                            timeUs = timeUs,
+                            width = width,
+                            height = height,
+                            background = color,
+                            expectCue = requireCue,
+                        )
                     } finally {
                         if (photo != null) withContext(Dispatchers.IO) { photo.delete() }
                     }
@@ -107,14 +120,54 @@ internal object PausedCaptionMask {
             }
 
             // 两个 GLES 输出独立建立缓冲队列。若一路未提交图像，仅重新创建该路及它的输入。
-            suspend fun read(color: Int): IntArray? = readOnce(color) ?: readOnce(color)
-            val (white, black) =
+            suspend fun read(
+                color: Int,
+                requireCue: Boolean = expectCue,
+            ): IntArray? = readOnce(color, requireCue) ?: readOnce(color, requireCue)
+
+            val initialPair =
                 coroutineScope {
-                    val light = async { read(Color.WHITE) }
-                    val dark = read(Color.BLACK)
+                    val light = async { read(Color.WHITE, expectCue) }
+                    val dark = read(Color.BLACK, expectCue)
                     light.await() to dark
                 }
-            if (white == null || black == null) return@coroutineScope null
+            var white = initialPair.first ?: return@coroutineScope null
+            var black = initialPair.second ?: return@coroutineScope null
+
+            suspend fun hasDrawnPixels(
+                pixels: IntArray,
+                background: Int,
+            ): Boolean = withContext(Dispatchers.Default) { pixels.any { it != background } }
+
+            var whiteHasPixels = hasDrawnPixels(white, Color.WHITE)
+            var blackHasPixels = hasDrawnPixels(black, Color.BLACK)
+            if (whiteHasPixels != blackHasPixels) {
+                if (!whiteHasPixels) {
+                    read(Color.WHITE, requireCue = true)?.let {
+                        white = it
+                        whiteHasPixels = hasDrawnPixels(it, Color.WHITE)
+                    }
+                } else {
+                    read(Color.BLACK, requireCue = true)?.let {
+                        black = it
+                        blackHasPixels = hasDrawnPixels(it, Color.BLACK)
+                    }
+                }
+            } else if (expectCue && !whiteHasPixels && !blackHasPixels) {
+                val retryPair =
+                    coroutineScope {
+                        val light = async { read(Color.WHITE, requireCue = true) }
+                        val dark = read(Color.BLACK, requireCue = true)
+                        light.await() to dark
+                    }
+                val retryWhite = retryPair.first
+                val retryBlack = retryPair.second
+                if (retryWhite != null && retryBlack != null) {
+                    white = retryWhite
+                    black = retryBlack
+                }
+            }
+
             withContext(Dispatchers.Default) {
                 var visible = false
                 for (i in black.indices) {
@@ -161,6 +214,7 @@ internal object PausedCaptionMask {
     private suspend fun sample(
         parent: SurfaceControl,
         vlc: LibVLC,
+        ownedSampler: LibVLC?,
         uri: Uri,
         photo: File?,
         trackId: String?,
@@ -168,6 +222,7 @@ internal object PausedCaptionMask {
         width: Int,
         height: Int,
         background: Int,
+        expectCue: Boolean,
     ): IntArray? {
         val backing =
             SurfaceControl
@@ -218,7 +273,7 @@ internal object PausedCaptionMask {
             session.vlcVout.attachViews()
             session.vlcVout.setWindowSize(width, height)
             session.play()
-            return withTimeoutOrNull(4_000) {
+            return withTimeoutOrNull(5_000) {
                 if (embedded) {
                     // 在主输入上完成解码与字幕预滚后冻结，不在暂停时对容器再次 seek。
                     while (session.time * 1000 < timeUs - startUs || !selected()) {
@@ -241,7 +296,8 @@ internal object PausedCaptionMask {
                     val pixels = IntArray(width * height)
                     // 外挂字幕 slave 会在视频已暂停并提交底色后才送达 SPU。保持目标时钟不动，
                     // 给 VLC 多次暂停重绘的机会；内置轨随原容器完成了预滚。
-                    val attempts = if (embedded) 8 else 18
+                    val attempts = if (embedded) 14 else 22
+                    val emptyLimit = if (expectCue) attempts else 6
                     repeat(attempts) { pass ->
                         code = suspendCoroutine { wait -> PixelCopy.request(surface, bmp, { wait.resume(it) }, handler) }
                         if (code == PixelCopy.SUCCESS) {
@@ -251,8 +307,11 @@ internal object PausedCaptionMask {
                                     pixels.any { it != background }
                                 }
                             if (!hasCaption) uniformCount++
-                            if (hasCaption || (embedded && uniformCount >= 1) || (!embedded && uniformCount >= 3) || pass == attempts - 1) {
+                            if (hasCaption || uniformCount >= emptyLimit || pass == attempts - 1) {
                                 return@withTimeoutOrNull pixels
+                            }
+                            if (!embedded && pass == 2) {
+                                session.setTime(0L, false)
                             }
                         } else if (!embedded && pass == 2 && code == PixelCopy.ERROR_SOURCE_NO_DATA) {
                             // start-time 是此媒体的时间原点。要求再呈现原点，不推进字幕。
@@ -267,11 +326,11 @@ internal object PausedCaptionMask {
                 }
             }
         } finally {
-            session.vlcVout.detachViews()
-            session.release()
-            surface.release()
-            SurfaceControl.Transaction().use { it.reparent(backing, null).apply() }
-            backing.release()
+            NativeReleaseQuarantine.stopAndRetireOffscreen(session, ownedSampler) {
+                surface.release()
+                SurfaceControl.Transaction().use { it.reparent(backing, null).apply() }
+                backing.release()
+            }
         }
     }
 }

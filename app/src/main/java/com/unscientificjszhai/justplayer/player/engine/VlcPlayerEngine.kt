@@ -217,8 +217,6 @@ class VlcPlayerEngine
                 resumeUnavailable()
                 return
             }
-            releaseDecoder()
-            if (reopening) input.fd?.let { android.system.Os.lseek(it.fileDescriptor, 0L, android.system.OsConstants.SEEK_SET) }
             val automaticDecoder =
                 input.videoMime?.let { mime ->
                     MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
@@ -238,9 +236,10 @@ class VlcPlayerEngine
                     hdrContent = input.hdrSource || (!input.exact && input.videoMime == null),
                     automaticHardwareAvailable = automaticDecoder,
                 )
+            releaseDecoder()
+            if (reopening) input.fd?.let { android.system.Os.lseek(it.fileDescriptor, 0L, android.system.OsConstants.SEEK_SET) }
             instanceOptions = options.instanceOptions
-            val vlc = LibVLC(context, ArrayList(instanceOptions))
-            lib = vlc
+            val vlc = LibVLC(context, ArrayList(instanceOptions)).also { lib = it }
             val session = MediaPlayer(vlc)
             player = session
             session.setEventListener { event -> if (player === session) onEvent(session, event) }
@@ -328,6 +327,7 @@ class VlcPlayerEngine
             if (audioOnly == enabled) return
             audioOnly = enabled
             if (enabled) {
+                player?.setVideoTrackEnabled(false)
                 detach()
                 if (current.value.status == PlaybackStatus.OPENING && playRequested) player?.play()
             }
@@ -876,6 +876,7 @@ class VlcPlayerEngine
                     var sidecarFile: File? = null
                     val mask =
                         try {
+                            var knownExternalCue = false
                             if (external != null) {
                                 val timeline =
                                     withContext(io) {
@@ -883,6 +884,7 @@ class VlcPlayerEngine
                                             ?: ExternalSubtitleTimeline.load(context, external).also { externalTimelines[external] = it }
                                     }
                                 if (timeline != null && !timeline.hasActiveCue(timeUs)) return@launch
+                                knownExternalCue = timeline != null
                             }
                             val indexed = if (external == null) withContext(io) { sourceInput?.indexedCaption(track, timeUs) } else null
 
@@ -894,6 +896,7 @@ class VlcPlayerEngine
                                 id: String?,
                                 embedded: Boolean,
                                 position: Long,
+                                expectCue: Boolean,
                             ) = PausedCaptionMask.capture(
                                 context,
                                 view.surfaceControl,
@@ -905,6 +908,7 @@ class VlcPlayerEngine
                                 position,
                                 w,
                                 h,
+                                expectCue = expectCue,
                             )
 
                             val fromIndex =
@@ -917,14 +921,14 @@ class VlcPlayerEngine
                                             sidecarFile = file
                                             file.writeText(indexed.text)
                                         }
-                                        capture(Uri.fromFile(checkNotNull(sidecarFile)), null, false, indexed.renderTimeUs)
+                                        capture(Uri.fromFile(checkNotNull(sidecarFile)), null, false, indexed.renderTimeUs, true)
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Exception) {
                                         null
                                     }
                                 }
-                            fromIndex ?: capture(uri, track, external == null, timeUs)
+                            fromIndex ?: capture(uri, track, external == null, timeUs, knownExternalCue || indexed != null)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -1021,12 +1025,8 @@ class VlcPlayerEngine
         private fun releaseDecoder() {
             val session = player
             player = null
-            session?.setEventListener(null)
-            if (session?.vlcVout?.areViewsAttached() == true) session.vlcVout.detachViews()
-            session?.stop()
-            session?.release()
-            lib?.release()
-            lib = null
+            val retiringLib = lib.also { lib = null }
+            NativeReleaseQuarantine.stopAndQuarantine(session, retiringLib)
         }
 
         private fun releasePreview() {
