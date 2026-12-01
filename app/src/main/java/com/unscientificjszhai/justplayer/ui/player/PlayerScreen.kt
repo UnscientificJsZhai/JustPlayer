@@ -11,21 +11,26 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -48,6 +53,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -55,6 +61,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.MainActivity
@@ -67,6 +74,7 @@ import com.unscientificjszhai.justplayer.ui.player.controls.FrameControls
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * 绑定播放状态、视频与字幕 Surface、文档选择器以及返回导航。
@@ -196,29 +204,46 @@ fun PlayerScreen(
         }
         if (!control.inPip) {
             PlayerGestures(state.settings.control, control, playback.positionMs, playback.durationMs, playback.seekable, onIntent)
-            control.hud?.let { label ->
+            val previewTarget = control.scrubPreviewMs
+            if (previewTarget != null) {
+                val sign = if (control.scrubDeltaMs >= 0L) "+" else "-"
+                val deltaText = sign + playbackTime(abs(control.scrubDeltaMs))
                 Surface(Modifier.align(Alignment.Center), shape = MaterialTheme.shapes.medium) {
                     Text(
                         stringResource(
-                            label,
-                            if (label ==
-                                R.string.brightness_value
-                            ) {
-                                ((control.brightness ?: .5f) * 100).toInt()
-                            } else {
-                                control.volume
-                            },
+                            R.string.scrub_preview,
+                            deltaText,
+                            playbackTime(previewTarget),
+                            playbackTime(playback.durationMs.coerceAtLeast(0)),
                         ),
                         modifier = Modifier.padding(16.dp),
-                        color =
-                            if (label ==
-                                R.string.volume_boost_value
-                            ) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
                     )
+                }
+            } else {
+                control.hud?.let { label ->
+                    Surface(Modifier.align(Alignment.Center), shape = MaterialTheme.shapes.medium) {
+                        Text(
+                            stringResource(
+                                label,
+                                if (label ==
+                                    R.string.brightness_value
+                                ) {
+                                    ((control.brightness ?: .5f) * 100).toInt()
+                                } else {
+                                    control.volume
+                                },
+                            ),
+                            modifier = Modifier.padding(16.dp),
+                            color =
+                                if (label ==
+                                    R.string.volume_boost_value
+                                ) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                        )
+                    }
                 }
             }
             if (control.locked) {
@@ -231,6 +256,8 @@ fun PlayerScreen(
                                 locked
                         },
                     ) {
+                        Icon(painterResource(R.drawable.ic_lock_open), contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(stringResource(R.string.unlock_controls))
                     }
                 }
@@ -251,14 +278,15 @@ fun PlayerScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (pipAvailable) {
-                                TextButton(enterPip) { Text(stringResource(R.string.enter_pip), color = Color.White) }
+                            if (pipAvailable && playback.videoWidth > 0 && playback.videoHeight > 0) {
+                                OverlayButton(R.string.enter_pip, icon = R.drawable.ic_pip, onClick = enterPip)
                             }
-                            TextButton({
+                            OverlayButton(
+                                R.string.more_player,
+                                icon = R.drawable.ic_more_horiz,
+                            ) {
                                 onIntent(PlayerIntent.Control(ControlAction.MediaInfo))
                                 options = true
-                            }) {
-                                Text(stringResource(R.string.more_player), color = Color.White)
                             }
                         }
                     }
@@ -287,7 +315,7 @@ fun PlayerScreen(
                             val message = state.notice ?: control.message
                             var drag by remember(state.source?.mediaKey) { mutableStateOf<Float?>(null) }
                             val duration = playback.durationMs.coerceAtLeast(0)
-                            val shown = drag?.let { (it * duration).toLong() } ?: playback.positionMs
+                            val shown = drag?.let { (it * duration).toLong() } ?: control.scrubPreviewMs ?: playback.positionMs
                             Text(
                                 "$label   ${playbackTime(shown)} / ${playbackTime(duration)}" +
                                     (message?.let { "   " + stringResource(it) }.orEmpty()),
@@ -308,6 +336,7 @@ fun PlayerScreen(
                                 val unlocked = stringResource(R.string.controls_unlocked)
                                 OverlayButton(
                                     R.string.lock_controls,
+                                    icon = R.drawable.ic_lock,
                                     modifier =
                                         Modifier.semantics {
                                             stateDescription = unlocked
@@ -318,15 +347,21 @@ fun PlayerScreen(
                                     OverlayButton(
                                         R.string.previous_video,
                                         index > 0,
+                                        icon = R.drawable.ic_skip_previous,
                                     ) { onIntent(PlayerIntent.Control(ControlAction.Move(-1))) }
                                     OverlayButton(
                                         R.string.next_video,
                                         index >= 0 && index < control.queue.lastIndex,
+                                        icon = R.drawable.ic_skip_next,
                                     ) { onIntent(PlayerIntent.Control(ControlAction.Move(1))) }
                                 }
                                 if (playback.seekable && state.settings.control.showSeekStepButtons) {
-                                    OverlayButton(R.string.rewind_video) { onIntent(PlayerIntent.Seek(playback.positionMs - 10000)) }
+                                    OverlayButton(R.string.rewind_video, icon = R.drawable.ic_replay_10) {
+                                        onIntent(PlayerIntent.Seek(playback.positionMs - 10000))
+                                    }
                                 }
+                                val isPlaying =
+                                    playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
                                 Button(
                                     { onIntent(PlayerIntent.TogglePlay) },
                                     enabled =
@@ -338,23 +373,29 @@ fun PlayerScreen(
                                                 PlaybackStatus.COMPLETED,
                                             ),
                                 ) {
+                                    Icon(
+                                        painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
                                     Text(
                                         stringResource(
-                                            if (playback.status in
-                                                setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
-                                            ) {
-                                                R.string.pause_video
-                                            } else {
-                                                R.string.play_video
-                                            },
+                                            if (isPlaying) R.string.pause_video else R.string.play_video,
                                         ),
                                     )
                                 }
                                 if (playback.seekable && state.settings.control.showSeekStepButtons) {
-                                    OverlayButton(R.string.forward_video) { onIntent(PlayerIntent.Seek(playback.positionMs + 10000)) }
+                                    OverlayButton(R.string.forward_video, icon = R.drawable.ic_forward_10) {
+                                        onIntent(PlayerIntent.Seek(playback.positionMs + 10000))
+                                    }
                                 }
-                                OverlayButton(R.string.audio_subtitles) { tracks = true }
-                                if (state.canRestart) OverlayButton(R.string.restart_video) { onIntent(PlayerIntent.Resume(0)) }
+                                OverlayButton(R.string.audio_subtitles, icon = R.drawable.ic_subtitles) { tracks = true }
+                                if (state.canRestart) {
+                                    OverlayButton(R.string.restart_video, icon = R.drawable.ic_restart) {
+                                        onIntent(PlayerIntent.Resume(0))
+                                    }
+                                }
                             }
                         }
                     }
@@ -373,6 +414,7 @@ fun PlayerScreen(
         state.askResumeMs?.let { saved ->
             AlertDialog(
                 onDismissRequest = { onIntent(PlayerIntent.Leave) },
+                properties = DialogProperties(dismissOnClickOutside = false),
                 title = { Text(stringResource(R.string.resume_question)) },
                 text = { Text(stringResource(R.string.resume_position, playbackTime(saved))) },
                 confirmButton = { TextButton({ onIntent(PlayerIntent.Resume(saved)) }) { Text(stringResource(R.string.continue_video)) } },
@@ -386,11 +428,17 @@ fun PlayerScreen(
 private fun OverlayButton(
     label: Int,
     enabled: Boolean = true,
+    @DrawableRes icon: Int? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val tint = Color.White.copy(alpha = if (enabled) 1f else .5f)
     TextButton(onClick, modifier = modifier, enabled = enabled) {
-        Text(stringResource(label), color = Color.White.copy(alpha = if (enabled) 1f else .5f))
+        if (icon != null) {
+            Icon(painterResource(icon), contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(stringResource(label), color = tint)
     }
 }
 

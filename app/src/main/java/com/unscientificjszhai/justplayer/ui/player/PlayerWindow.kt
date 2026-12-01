@@ -2,9 +2,16 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.app.AppOpsManager
 import android.app.KeyguardManager
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Process
 import android.util.Rational
@@ -16,11 +23,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.PlayerWindowEvents
+import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 
 /**
@@ -58,26 +69,96 @@ class PlayerWindow(
     val pipAvailable: Boolean get() = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     /**
-     * 检查系统支持及权限，并用当前视频宽高比请求进入画中画。
+     * 判断当前播放会话与系统权限是否满足进入画中画的条件。
+     *
+     * @param playback 当前播放状态快照。
+     * @return 视频尺寸有效且系统允许画中画时为真。
+     */
+    fun canEnterPip(playback: PlaybackSessionState = model.uiState.value.playback): Boolean {
+        if (!pipAvailable || playback.videoWidth <= 0 || playback.videoHeight <= 0) return false
+        val ops = activity.getSystemService(AppOpsManager::class.java)
+        val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_PICTURE_IN_PICTURE, Process.myUid(), activity.packageName)
+        return mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT
+    }
+
+    /**
+     * 按当前视频宽高比、播放状态和自动画中画偏好构造系统画中画参数。
+     *
+     * @param state 当前界面及播放设置快照。
+     * @return 附带播放暂停控制按钮及自适应参数的画中画配置，视频不可用时为空。
+     */
+    internal fun buildPipParams(state: PlayerUiState = model.uiState.value): PictureInPictureParams? {
+        val playback = state.playback
+        if (!pipAvailable || playback.videoWidth <= 0 || playback.videoHeight <= 0) return null
+        val ratio = (playback.videoWidth.toFloat() / playback.videoHeight).coerceIn(0.42f, 2.38f)
+        val playing = model.isPlaying
+        val title = activity.getString(if (playing) R.string.pause_video else R.string.play_video)
+        val toggleIntent =
+            PendingIntent.getBroadcast(
+                activity,
+                0,
+                Intent(ACTION_PIP_TOGGLE).setPackage(activity.packageName),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        val toggleAction =
+            RemoteAction(
+                Icon.createWithResource(activity, if (playing) R.drawable.ic_pause else R.drawable.ic_play),
+                title,
+                title,
+                toggleIntent,
+            )
+        val builder =
+            PictureInPictureParams
+                .Builder()
+                .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+                .setActions(listOf(toggleAction))
+        val visible = android.graphics.Rect()
+        if (activity.window.decorView.getGlobalVisibleRect(visible) && !visible.isEmpty) {
+            builder.setSourceRectHint(visible)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val autoEnter =
+                state.settings.playback.backgroundAction == BackgroundPlayAction.AUTO_PIP &&
+                    playing &&
+                    canEnterPip(playback)
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    /**
+     * 将最新播放状态与画中画策略同步到宿主 Activity。
+     *
+     * @param state 当前界面及播放设置快照。
+     */
+    internal fun syncPipParams(state: PlayerUiState = model.uiState.value) {
+        if (!pipAvailable) return
+        val params = buildPipParams(state)
+        if (params != null) {
+            runCatching { activity.setPictureInPictureParams(params) }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                activity.setPictureInPictureParams(
+                    PictureInPictureParams
+                        .Builder()
+                        .setAutoEnterEnabled(false)
+                        .build(),
+                )
+            }
+        }
+    }
+
+    /**
+     * 检查系统支持及权限，并用当前视频宽高比及远程控制动作请求进入画中画。
      *
      * @return 系统接受本次小窗请求时为真，条件不足或调用失败时为假。
      */
     fun enterPip(): Boolean {
-        val playback = model.uiState.value.playback
-        if (!pipAvailable || playback.videoWidth <= 0 || playback.videoHeight <= 0) return false
-        val ops = activity.getSystemService(AppOpsManager::class.java)
-        val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_PICTURE_IN_PICTURE, Process.myUid(), activity.packageName)
-        if (mode != AppOpsManager.MODE_ALLOWED && mode != AppOpsManager.MODE_DEFAULT) return false
-        val ratio = (playback.videoWidth.toFloat() / playback.videoHeight).coerceIn(0.42f, 2.38f)
+        val state = model.uiState.value
+        if (!canEnterPip(state.playback)) return false
+        val params = buildPipParams(state) ?: return false
         return try {
-            val visible = android.graphics.Rect()
-            activity.window.decorView.getGlobalVisibleRect(visible)
-            val params =
-                PictureInPictureParams
-                    .Builder()
-                    .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
-                    .setSourceRectHint(visible)
-                    .build()
             activity.enterPictureInPictureMode(params).also { accepted -> pendingPip = accepted }
         } catch (_: IllegalStateException) {
             false
@@ -99,7 +180,7 @@ class PlayerWindow(
     /** 响应用户主动离开窗口，视当前偏好尝试画中画或延续后台音频。 */
     override fun onLeaveHint() {
         val locked = activity.getSystemService(KeyguardManager::class.java).isKeyguardLocked
-        model.background(locked, activity.isInPictureInPictureMode, pipAvailable, ::enterPip)
+        model.background(locked, activity.isInPictureInPictureMode, canEnterPip(), ::enterPip)
     }
 
     /**
@@ -110,6 +191,11 @@ class PlayerWindow(
     override fun onPipChanged(inPip: Boolean) {
         pendingPip = false
         model.pipChanged(inPip, activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
+    /** 定义画中画广播控制动作常量。 */
+    companion object {
+        internal const val ACTION_PIP_TOGGLE = "com.unscientificjszhai.justplayer.action.PIP_TOGGLE"
     }
 }
 
@@ -141,15 +227,41 @@ fun rememberPlayerWindow(
                     else -> Unit
                 }
             }
+        val pipReceiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(
+                    context: Context,
+                    intent: Intent,
+                ) {
+                    if (intent.action == PlayerWindow.ACTION_PIP_TOGGLE) {
+                        if (model.isPlaying) model.pauseAudio() else model.playAudio()
+                    }
+                }
+            }
+        ContextCompat.registerReceiver(
+            activity,
+            pipReceiver,
+            IntentFilter(PlayerWindow.ACTION_PIP_TOGGLE),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         activity.playerWindow = window
         activity.lifecycle.addObserver(observer)
         onDispose {
             activity.lifecycle.removeObserver(observer)
+            runCatching { activity.unregisterReceiver(pipReceiver) }
             if (activity.playerWindow === window) activity.playerWindow = null
             activity.requestedOrientation = previousOrientation
             activity.window.attributes = activity.window.attributes.apply { screenBrightness = brightness }
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+    LaunchedEffect(
+        state.playback.status,
+        state.playback.videoWidth,
+        state.playback.videoHeight,
+        state.settings.playback.backgroundAction,
+    ) {
+        window.syncPipParams(state)
     }
     LaunchedEffect(controls.brightness) {
         controls.brightness?.let { level -> activity.window.attributes = activity.window.attributes.apply { screenBrightness = level } }

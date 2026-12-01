@@ -2,8 +2,14 @@ package com.unscientificjszhai.justplayer.data.lan
 
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -45,5 +51,57 @@ class ServerStatusMonitorTest {
             val snapshot = probeSavedServers(configs, { false }) { error("未授权时不能探测地址") }.last()
             assertEquals(configs, snapshot.map { it.config })
             snapshot.forEach { assertNull(it.status) }
+        }
+
+    /** 对离线服务器触发单台重试，确认只重置并重探该服务器而保持其他服务器现有状态不变。 */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun retrySingleServer_reprobesOnlyTargetAndPreservesSiblingStatuses() =
+        runTest {
+            val retries = MutableSharedFlow<String>(extraBufferCapacity = 4)
+            val probed = mutableListOf<String>()
+            var recoverOffline = false
+            val snapshots = mutableListOf<List<MonitoredServer>>()
+            val collector =
+                backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                    probeSavedServers(configs, { true }, retries) { server ->
+                        probed += server.displayName
+                        when (server.displayName) {
+                            "guest" -> ProbeResult.Online(AuthStatus.AUTHENTICATED)
+                            "private" -> ProbeResult.Online(AuthStatus.REQUIRED)
+                            else -> if (recoverOffline) ProbeResult.Online(AuthStatus.AUTHENTICATED) else ProbeResult.Offline("连接超时")
+                        }
+                    }.collect { snapshots += it }
+                }
+            advanceUntilIdle()
+            val afterInitial = snapshots.last()
+            assertEquals(
+                listOf(
+                    ProbeResult.Online(AuthStatus.AUTHENTICATED),
+                    ProbeResult.Online(AuthStatus.REQUIRED),
+                    ProbeResult.Offline("连接超时"),
+                ),
+                afterInitial.map { it.status },
+            )
+            probed.clear()
+            recoverOffline = true
+            retries.emit(configs[2].serverId)
+            advanceUntilIdle()
+
+            assertEquals(listOf("offline"), probed)
+            val updated = snapshots.last()
+            assertEquals(
+                listOf(
+                    ProbeResult.Online(AuthStatus.AUTHENTICATED),
+                    ProbeResult.Online(AuthStatus.REQUIRED),
+                    ProbeResult.Online(AuthStatus.AUTHENTICATED),
+                ),
+                updated.map { it.status },
+            )
+            val resettingSnapshot = snapshots[snapshots.size - 2]
+            assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), resettingSnapshot[0].status)
+            assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), resettingSnapshot[1].status)
+            assertNull(resettingSnapshot[2].status)
+            collector.cancel()
         }
 }

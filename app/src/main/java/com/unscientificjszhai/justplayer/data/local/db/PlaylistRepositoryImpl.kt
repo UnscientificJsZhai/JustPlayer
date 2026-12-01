@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.local.db
 
 import androidx.room.withTransaction
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
@@ -33,8 +34,18 @@ class PlaylistRepositoryImpl
          */
         override fun items(playlistId: Long): Flow<List<PlaylistItem>> =
             dao.items(playlistId).map { rows ->
-                rows.map { row ->
-                    PlaylistItem(row.itemId, row.playlistId, row.sortOrder, json.decodeFromString<MediaSource>(row.serializedSourceJson))
+                rows.mapNotNull { row ->
+                    runCatching {
+                        PlaylistItem(
+                            row.itemId,
+                            row.playlistId,
+                            row.sortOrder,
+                            json.decodeFromString<MediaSource>(row.serializedSourceJson),
+                        )
+                    }.getOrElse { error ->
+                        RedactingLogger.w("PlaylistRepository", "跳过无法反序列化的播放列表条目 id=${row.itemId}", error)
+                        null
+                    }
                 }
             }
 

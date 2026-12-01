@@ -1,5 +1,13 @@
 package com.unscientificjszhai.justplayer.domain.model
 
+import java.io.IOException
+
+/** 字幕语法或文件扩展名无效。 */
+class InvalidSubtitleFormat : IOException("字幕内容损坏或格式无效")
+
+/** 字幕内容超过读取上限，拒绝继续分配内存。 */
+class SubtitleTooLarge : IOException("字幕文件过大")
+
 /**
  * 标识一个可按键重新打开的外挂字幕文件。
  *

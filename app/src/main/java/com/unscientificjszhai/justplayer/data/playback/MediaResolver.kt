@@ -5,6 +5,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.repository.MediaSourceResolver
 import kotlinx.coroutines.flow.first
 import java.io.FileNotFoundException
 import javax.inject.Inject
@@ -20,14 +21,14 @@ class MediaResolver
     constructor(
         private val local: LocalMediaRepository,
         private val remote: LanFileBrowserRepository,
-    ) {
+    ) : MediaSourceResolver {
         /**
          * 按稳定媒体键查找可打开的文件，文件已移除时抛出异常。
          *
          * @param mediaKey 本地媒体键或编码后的共享文件键。
          * @return 含当前文件签名的本地或局域网媒体来源。
          */
-        suspend fun resolve(mediaKey: String): MediaSource {
+        override suspend fun resolve(mediaKey: String): MediaSource {
             val key = LanMediaKey.parse(mediaKey)
             if (key == null) return local.library.first().video(mediaKey) ?: throw FileNotFoundException("本地视频已移除或访问权限已变更")
             val parent = key.relativePath.substringBeforeLast('/', "")

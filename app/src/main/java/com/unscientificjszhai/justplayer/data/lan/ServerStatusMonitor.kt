@@ -9,24 +9,31 @@ import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import com.unscientificjszhai.justplayer.domain.repository.LanServerMonitor
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -35,28 +42,22 @@ import kotlinx.coroutines.sync.withPermit
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * 组合已保存的服务器设置与当前探测结果。
- *
- * @property config 已保存的服务器连接配置。
- * @property status 当前探测结果，尚未探测时为空。
- */
-data class MonitoredServer(
-    val config: LanServerConfig,
-    val status: ProbeResult?,
-)
+/** 兼容同包调用方的服务器探测条目别名。 */
+typealias MonitoredServer = com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 
 /**
- * 先发布待探测列表，取得权限后并发探测。每得到一个结果便更新并发布快照，快照沿用原配置顺序。
+ * 先发布待探测列表，取得权限后并发探测。每得到一个结果便更新并发布快照，快照沿用原配置顺序，支持按标识单独重探。
  *
  * @param saved 需要探测的服务器列表。
  * @param permitted 每次启动探测前检查局域网权限的函数。
+ * @param retryServerIds 请求单独重新探测的服务器标识流。
  * @param probe 探测单台已保存服务器的操作。
  * @return 从待探测状态开始逐项更新的服务器列表流。
  */
 internal fun probeSavedServers(
     saved: List<LanServerConfig>,
     permitted: () -> Boolean,
+    retryServerIds: Flow<String> = emptyFlow(),
     probe: suspend (LanServerConfig) -> ProbeResult,
 ): Flow<List<MonitoredServer>> =
     channelFlow {
@@ -65,23 +66,47 @@ internal fun probeSavedServers(
         if (!permitted()) return@channelFlow
         val limiter = Semaphore(4)
         val lock = Mutex()
-        saved.forEachIndexed { index, config ->
-            launch {
-                val result =
-                    limiter.withPermit {
-                        if (!permitted()) return@launch
-                        try {
-                            probe(config)
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (_: Exception) {
-                            ProbeResult.Offline("无法连接到共享目录")
+        val jobs = mutableMapOf<String, Job>()
+
+        fun launchProbe(
+            index: Int,
+            config: LanServerConfig,
+        ) {
+            jobs[config.serverId]?.cancel()
+            val task =
+                launch {
+                    val result =
+                        limiter.withPermit {
+                            if (!permitted()) return@launch
+                            try {
+                                probe(config)
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Exception) {
+                                ProbeResult.Offline("无法连接到共享目录")
+                            }
+                        }
+                    lock.withLock {
+                        if (jobs[config.serverId] === coroutineContext.job) {
+                            current = current.toMutableList().apply { set(index, MonitoredServer(config, result)) }
+                            send(current)
                         }
                     }
+                }
+            jobs[config.serverId] = task
+        }
+
+        saved.forEachIndexed(::launchProbe)
+        launch {
+            retryServerIds.collect { serverId ->
+                val index = saved.indexOfFirst { it.serverId == serverId }
+                if (index < 0 || !permitted()) return@collect
+                val config = saved[index]
                 lock.withLock {
-                    current = current.toMutableList().apply { set(index, MonitoredServer(config, result)) }
+                    current = current.toMutableList().apply { set(index, MonitoredServer(config, null)) }
                     send(current)
                 }
+                launchProbe(index, config)
             }
         }
     }
@@ -107,13 +132,18 @@ class ServerStatusMonitor
         permissions: LanPermissionManager,
         @IoDispatcher io: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
-    ) {
+    ) : LanServerMonitor {
         private val revision = MutableStateFlow(0L)
+        private val serverRetries = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-        val servers: Flow<List<MonitoredServer>> =
+        override val servers: Flow<List<MonitoredServer>> =
             combine(saved.servers, defaultNetworkChanges(context).debounce(200), revision) { configs, _, _ -> configs }
                 .flatMapLatest { configs ->
-                    probeSavedServers(configs, { permissions.currentState() == LanPermissionState.GRANTED }) { listed ->
+                    probeSavedServers(
+                        configs,
+                        { permissions.currentState() == LanPermissionState.GRANTED },
+                        serverRetries,
+                    ) { listed ->
                         val (config, credentials) = saved.access(listed.serverId)
                         permissions.requireAccess()
                         clients[config.protocol].probe(config, credentials)
@@ -122,7 +152,16 @@ class ServerStatusMonitor
                 .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
 
         /** 请求重新探测当前已添加的服务器。 */
-        fun refresh() = revision.update { it + 1 }
+        override fun refresh() = revision.update { it + 1 }
+
+        /**
+         * 仅重新探测指定服务器，保留其余服务器的已有状态。
+         *
+         * @param serverId 待重试探测的服务器配置标识。
+         */
+        override fun refreshServer(serverId: String) {
+            serverRetries.tryEmit(serverId)
+        }
 
         private fun defaultNetworkChanges(context: Context): Flow<Unit> =
             callbackFlow {

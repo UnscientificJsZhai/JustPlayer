@@ -46,6 +46,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.videolan.libvlc.LibVLC
 import java.io.File
@@ -233,10 +234,61 @@ class SubtitleChoiceRaceTest {
             }
         }
 
+    /** 记忆的外挂字幕文件在重启播放后缺失时，提示失败、清除陈旧的显式记忆并自动回退到同目录匹配字幕。 */
+    @Test fun missingRememberedSubtitle_clearsExplicitChoiceAndFallsBackToMatchedSubtitle() =
+        runBlocking {
+            val missingKey = LanMediaKey(video.serverId, "expired.srt").encode()
+            val matchedKey = LanMediaKey(video.serverId, "film.srt").encode()
+            val remote =
+                object : LanFileBrowserRepository {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ): List<LanRemoteNode> =
+                        listOf(
+                            LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000),
+                            LanRemoteNode("film.srt", "film.srt", false, 64, 0),
+                        )
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream {
+                        if (file.relativePath == "expired.srt") throw java.io.FileNotFoundException()
+                        val bytes = "1\n00:00:00,000 --> 00:00:02,000\n自动匹配字幕\n".toByteArray()
+                        return object : RandomAccessRemoteStream {
+                            override val totalLengthBytes = bytes.size.toLong()
+                            override val isExactSeekSupported = false
+
+                            override fun openAt(byteOffset: Long) = bytes.inputStream()
+                        }
+                    }
+                }
+            val historyDeferred = CompletableDeferred<WatchProgressRepository>()
+            withPlayer(
+                remote = remote,
+                initialSubtitleChoice = missingKey,
+                historyOut = historyDeferred,
+                onSelect = { "matched-track" },
+            ) { player, _ ->
+                val state = player.uiState.first { it.chosenSubtitle == matchedKey }
+                assertEquals("matched-track", state.chosenExternalTrackId)
+                val history = historyDeferred.await()
+                withTimeout(5_000) {
+                    while (history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice != null) {
+                        kotlinx.coroutines.delay(50)
+                    }
+                }
+                assertNull(history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice)
+            }
+        }
+
     private val video = MediaSource.LanVideo("test-server", "film.mkv", "film.mkv", ContentSignature(120, 1000))
 
     private suspend fun withPlayer(
         remote: LanFileBrowserRepository,
+        initialSubtitleChoice: String = "OFF",
+        historyOut: CompletableDeferred<WatchProgressRepository>? = null,
         onSelect: suspend () -> String = { "manual-track" },
         scenario: suspend (PlayerViewModel, PlaylistRepositoryImpl) -> Unit,
     ) {
@@ -278,7 +330,8 @@ class SubtitleChoiceRaceTest {
         try {
             val saved = history.open(video, ResumePolicy.DIRECT_RESUME)
             history.save(saved, 5_000, 30_000)
-            history.remember(saved) { it.copy(explicitSubtitleChoice = "OFF") }
+            history.remember(saved) { it.copy(explicitSubtitleChoice = initialSubtitleChoice) }
+            historyOut?.complete(history)
             val player =
                 withContext(Dispatchers.Main) {
                     PlayerViewModel(

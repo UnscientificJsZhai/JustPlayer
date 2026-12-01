@@ -10,21 +10,22 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
-import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
-import com.unscientificjszhai.justplayer.data.playback.MediaResolver
-import com.unscientificjszhai.justplayer.data.playback.PlaybackRecord
-import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
-import com.unscientificjszhai.justplayer.data.subtitle.InvalidSubtitleFormat
-import com.unscientificjszhai.justplayer.data.subtitle.SubtitleLoader
-import com.unscientificjszhai.justplayer.data.subtitle.SubtitleTooLarge
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
+import com.unscientificjszhai.justplayer.domain.model.InvalidSubtitleFormat
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
+import com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
+import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
+import com.unscientificjszhai.justplayer.domain.repository.MediaSourceResolver
+import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.background.AudioSessionActions
@@ -237,16 +238,21 @@ class PlayerViewModel
         playlists: PlaylistRepository,
         equalizers: EqualizerManager,
         private val engine: PlayerEngine,
-        private val resolver: MediaResolver,
-        private val history: WatchProgressRepository,
+        private val resolver: MediaSourceResolver,
+        private val history: WatchHistoryRepository,
         private val repository: SettingsRepository,
-        private val subtitles: SubtitleLoader,
+        private val subtitles: ExternalSubtitleRepository,
         private val directories: AuthorizedDirectoryRepository,
         @param:ApplicationScope private val appScope: CoroutineScope,
     ) : MviViewModel<PlayerUiState, PlayerIntent, PlayerEffect>(PlayerUiState()),
         AudioSessionActions {
-        private var mediaKey = savedState.get<String>("activeMedia") ?: savedState.toRoute<PlayerRoute>().mediaKey
-        private var record: PlaybackRecord? = null
+        private val initialRoute = runCatching { savedState.toRoute<PlayerRoute>() }.getOrNull()
+        private var mediaKey = savedState.get<String>("activeMedia") ?: checkNotNull(initialRoute).mediaKey
+        private val initialQueueId =
+            savedState.get<Long>("activeQueueId")?.takeIf { it > 0L } ?: initialRoute?.playlistId?.takeIf { it > 0L }
+        private val initialQueueItemId =
+            savedState.get<Long>("activeQueueItemId")?.takeIf { it > 0L } ?: initialRoute?.playlistItemId?.takeIf { it > 0L }
+        private var record: PlaybackSessionRecord? = null
         private var lastPosition = 0L
         private var hasPosition = false
         private var completed = false
@@ -264,6 +270,7 @@ class PlayerViewModel
         private var preferredInternalLanguage: String? = null
         private var subtitleJob: Job? = null
         private var scanJob: Job? = null
+        private var lastScan: SubtitleScan? = null
         private var writeJob: Job? = null
         private var openJob: Job? = null
         private var announceSwitch = false
@@ -394,6 +401,13 @@ class PlayerViewModel
         }
 
         init {
+            initialQueueId?.let { commands.bindInitialQueue(it, initialQueueItemId) }
+            viewModelScope.launch {
+                controlState.collect { control ->
+                    savedState["activeQueueId"] = control.queueId ?: -1L
+                    savedState["activeQueueItemId"] = control.itemId ?: -1L
+                }
+            }
             viewModelScope.launch { engine.state.collect(::onPlayback) }
             viewModelScope.launch {
                 while (true) {
@@ -433,6 +447,7 @@ class PlayerViewModel
                         userRequestedSubtitle = false
                         pendingTrack = null
                         preferredInternalLanguage = null
+                        lastScan = null
                         updateState {
                             PlayerUiState(
                                 next.source,
@@ -481,6 +496,13 @@ class PlayerViewModel
                 )
             }
             if (playback.status == PlaybackStatus.COMPLETED && !completed) {
+                if (controlState.value.loop && !controlState.value.stopAfterCurrent && commands.nextAtEnd()) {
+                    lastPosition = 0L
+                    hasPosition = false
+                    completed = false
+                    record?.let { active -> enqueueWrite { history.save(active, 0L, playback.durationMs, completed = false) } }
+                    return
+                }
                 completed = true
                 save()
                 if (commands.nextAtEnd()) return
@@ -719,6 +741,7 @@ class PlayerViewModel
                 viewModelScope.launch {
                     try {
                         val scan = subtitles.scan(current.source, preferences.preferredLanguageTag)
+                        lastScan = scan
                         updateState {
                             it.copy(
                                 matches = scan.matches,
@@ -727,12 +750,7 @@ class PlayerViewModel
                             )
                         }
                         if (manualSubtitle != null || userRequestedSubtitle) return@launch
-                        val candidate = scan.matches.firstOrNull().takeIf { preferences.autoLoadExternalSubtitles }
-                        if (candidate != null) {
-                            selectSubtitle(candidate.key, candidate.displayName, false)
-                        } else {
-                            preferInternal(preferences.preferredLanguageTag)
-                        }
+                        applyAutoSubtitleFallback()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -740,6 +758,32 @@ class PlayerViewModel
                         subtitleNotice(subtitleFailure(error, remote = current.source is MediaSource.LanVideo, scanning = true))
                     }
                 }
+        }
+
+        private fun applyAutoSubtitleFallback() {
+            val preferences = uiState.value.settings.subtitle
+            val candidate = lastScan?.matches?.firstOrNull().takeIf { preferences.autoLoadExternalSubtitles }
+            if (candidate != null) {
+                selectSubtitle(candidate.key, candidate.displayName, false)
+            } else {
+                preferInternal(preferences.preferredLanguageTag)
+            }
+        }
+
+        private fun handleSubtitleLoadFailure(
+            current: PlaybackSessionRecord,
+            key: String,
+            persist: Boolean,
+            reason: Int,
+        ) {
+            subtitleNotice(reason)
+            if (persist) {
+                pendingManualSubtitle = null
+            } else if (key == manualSubtitle && key != "OFF") {
+                manualSubtitle = null
+                enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = null) } }
+                if (!userRequestedSubtitle) applyAutoSubtitleFallback()
+            }
         }
 
         private fun preferInternal(languageTag: String) {
@@ -767,6 +811,7 @@ class PlayerViewModel
                     try {
                         pendingTrack = null
                         preferredInternalLanguage = null
+                        lastScan = null
                         var externalId: String? = null
                         when {
                             key == "OFF" -> {
@@ -789,8 +834,7 @@ class PlayerViewModel
                                 val file = subtitles.load(key, name, uiState.value.settings.subtitle.defaultTextEncoding)
                                 externalId = engine.addSubtitle(Uri.fromFile(file))
                                 if (externalId == null) {
-                                    if (persist) pendingManualSubtitle = null
-                                    subtitleNotice(R.string.subtitle_engine_failed)
+                                    handleSubtitleLoadFailure(current, key, persist, R.string.subtitle_engine_failed)
                                     return@launch
                                 }
                             }
@@ -811,8 +855,12 @@ class PlayerViewModel
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
-                        if (persist) pendingManualSubtitle = null
-                        subtitleNotice(subtitleFailure(error, remote = LanMediaKey.parse(key) != null))
+                        handleSubtitleLoadFailure(
+                            current,
+                            key,
+                            persist,
+                            subtitleFailure(error, remote = LanMediaKey.parse(key) != null),
+                        )
                     }
                 }
         }

@@ -22,14 +22,18 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
-import com.unscientificjszhai.justplayer.data.lan.MonitoredServer
-import com.unscientificjszhai.justplayer.data.lan.ProbeResult
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
+import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
@@ -48,6 +52,8 @@ import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.playlist.PlaylistsScreen
+import com.unscientificjszhai.justplayer.ui.playlist.PlaylistsState
 import com.unscientificjszhai.justplayer.ui.settings.DirectoryState
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesManageScreen
 import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
@@ -153,6 +159,21 @@ class AccessibilityAuditTest {
                         LanServersManageScreen(ServersState(LanPermissionState.GRANTED), {}, {})
                     }
 
+                    "playlists" -> {
+                        PlaylistsScreen(
+                            PlaylistsState(
+                                playlists = listOf(PlaylistSummary(1L, "示例列表", 0L)),
+                                selectedId = 1L,
+                                items =
+                                    listOf(
+                                        PlaylistItem(1L, 1L, 0, MediaSource.LanVideo("srv", "a.mkv", "a.mkv", ContentSignature(0, 0))),
+                                    ),
+                            ),
+                            {},
+                            {},
+                        )
+                    }
+
                     "licenses" -> {
                         OpenSourceLicensesScreen {}
                     }
@@ -163,8 +184,8 @@ class AccessibilityAuditTest {
                 }
             }
         }
-        for (page in listOf("local", "lan", "directories", "servers", "edit", "settings") + SettingsCategory.entries.map { it.name } +
-            "licenses") {
+        for (page in listOf("local", "lan", "directories", "servers", "edit", "playlists", "settings") +
+            SettingsCategory.entries.map { it.name } + "licenses") {
             compose.runOnIdle { screen = page }
             if (page == "licenses") {
                 compose.waitUntil(5_000) { compose.onAllNodes(hasText("LibVLC for Android")).fetchSemanticsNodes().isNotEmpty() }

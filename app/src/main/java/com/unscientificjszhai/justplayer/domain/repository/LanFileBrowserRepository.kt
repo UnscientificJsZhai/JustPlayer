@@ -1,7 +1,7 @@
 package com.unscientificjszhai.justplayer.domain.repository
 
-import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 
 /** 为共享文件浏览和播放提供目录枚举与文件读取入口。 */
 interface LanFileBrowserRepository {

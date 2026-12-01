@@ -12,6 +12,7 @@ import android.view.Surface
 import android.view.SurfaceControl
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -69,9 +70,17 @@ internal object PausedCaptionMask {
                         if (local == null) return null
                     }
                     val source = local?.let { "fd://${it.fd}".toUri() } ?: uri
-                    val photo = if (embedded) null else File.createTempFile("paused-subtitle-", ".png", context.cacheDir)
+                    val photo =
+                        if (embedded) {
+                            null
+                        } else {
+                            withContext(Dispatchers.IO) {
+                                File.createTempFile("paused-subtitle-", ".png", context.cacheDir).also {
+                                    writeBackground(it, width, height, color)
+                                }
+                            }
+                        }
                     try {
-                        if (photo != null) withContext(Dispatchers.IO) { writeBackground(photo, width, height, color) }
                         // adjust 只改变视频，在 VLC 合成字幕之前把输入变为已知底色。
                         // VLC 在每个播放器安装独立的滤镜链，避免更改正在播放的主实例。
                         val sampler =
@@ -90,7 +99,7 @@ internal object PausedCaptionMask {
                             sampler?.release()
                         }
                     } finally {
-                        photo?.delete()
+                        if (photo != null) withContext(Dispatchers.IO) { photo.delete() }
                     }
                 } finally {
                     local?.close()
@@ -228,7 +237,7 @@ internal object PausedCaptionMask {
                 try {
                     val handler = Handler(Looper.getMainLooper())
                     var code = PixelCopy.ERROR_SOURCE_NO_DATA
-                    var sawUniform = false
+                    var uniformCount = 0
                     val pixels = IntArray(width * height)
                     // 外挂字幕 slave 会在视频已暂停并提交底色后才送达 SPU。保持目标时钟不动，
                     // 给 VLC 多次暂停重绘的机会；内置轨随原容器完成了预滚。
@@ -241,17 +250,17 @@ internal object PausedCaptionMask {
                                     bmp.getPixels(pixels, 0, width, 0, 0, width, height)
                                     pixels.any { it != background }
                                 }
-                            if (hasCaption || (embedded && sawUniform) || pass == attempts - 1) {
+                            if (!hasCaption) uniformCount++
+                            if (hasCaption || (embedded && uniformCount >= 1) || (!embedded && uniformCount >= 3) || pass == attempts - 1) {
                                 return@withTimeoutOrNull pixels
                             }
-                            sawUniform = true
                         } else if (!embedded && pass == 2 && code == PixelCopy.ERROR_SOURCE_NO_DATA) {
                             // start-time 是此媒体的时间原点。要求再呈现原点，不推进字幕。
                             session.setTime(0L, false)
                         }
                         delay(80)
                     }
-                    android.util.Log.w("FrameStep", "暂停字幕缓冲读取失败，PixelCopy=$code")
+                    RedactingLogger.w("FrameStep", "暂停字幕缓冲读取失败，PixelCopy=$code")
                     null
                 } finally {
                     bmp.recycle()

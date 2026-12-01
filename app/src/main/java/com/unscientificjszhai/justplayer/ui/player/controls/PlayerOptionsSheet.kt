@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -18,13 +20,16 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
@@ -168,15 +173,19 @@ fun PlayerOptionsSheet(
                     ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
                         send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
                     }
-                    control.sleepUntil?.let {
-                        Text(
-                            stringResource(
-                                R.string.sleep_until,
-                                java.text.DateFormat
-                                    .getTimeInstance(java.text.DateFormat.SHORT)
-                                    .format(java.util.Date(it)),
-                            ),
-                        )
+                    control.sleepUntil?.let { until ->
+                        val now by produceState(System.currentTimeMillis(), until) {
+                            while (true) {
+                                value = System.currentTimeMillis()
+                                kotlinx.coroutines.delay(1000)
+                            }
+                        }
+                        val remainingMs = (until - now).coerceAtLeast(0L)
+                        val targetTime =
+                            java.text.DateFormat
+                                .getTimeInstance(java.text.DateFormat.SHORT)
+                                .format(java.util.Date(until))
+                        Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
                     }
                 }
 
@@ -389,7 +398,18 @@ private fun EqualizerPanel(
     }
     var name by rememberSaveable { mutableStateOf("") }
     NumberInput(name, { name = it }, R.string.eq_preset_name, KeyboardType.Text)
-    TextButton({ send(ControlAction.SavePreset(name, curve)) }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save_preset)) }
+    Row {
+        TextButton({
+            send(ControlAction.SavePreset(name, curve))
+            name = ""
+        }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save_preset)) }
+        val selectedPreset = control.selectedPreset
+        if (selectedPreset != null && !selectedPreset.builtIn) {
+            TextButton({ send(ControlAction.DeletePreset(selectedPreset.name)) }) {
+                Text(stringResource(R.string.delete_preset))
+            }
+        }
+    }
 }
 
 @Composable
@@ -398,23 +418,107 @@ private fun PlaylistPanel(
     send: (ControlAction) -> Unit,
 ) {
     var name by rememberSaveable { mutableStateOf("") }
+    var renamingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var renamingText by rememberSaveable { mutableStateOf("") }
+    var deletingId by rememberSaveable { mutableStateOf<Long?>(null) }
     NumberInput(name, { name = it }, R.string.playlist_name, KeyboardType.Text)
     TextButton({
         send(ControlAction.NewPlaylist(name))
         name = ""
     }, enabled = name.isNotBlank()) { Text(stringResource(R.string.create_and_add)) }
     control.playlists.forEach { list ->
-        Row {
-            TextButton({ send(ControlAction.Queue(list.playlistId)) }) { Text(list.name) }
+        val selectedList = list.playlistId == control.queueId
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ send(ControlAction.Queue(list.playlistId)) }) {
+                Text(
+                    list.name,
+                    color = if (selectedList) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
+            }
             TextButton({ send(ControlAction.AddToPlaylist(list.playlistId)) }) { Text(stringResource(R.string.add_current)) }
+            TextButton({
+                renamingId = list.playlistId
+                renamingText = list.name
+            }) { Text(stringResource(R.string.rename_playlist)) }
+            TextButton({ deletingId = list.playlistId }) { Text(stringResource(R.string.delete_playlist)) }
         }
     }
     if (control.queueId != null) {
         val selected = control.playlists.find { it.playlistId == control.queueId }
         selected?.let { Text(it.name, style = MaterialTheme.typography.titleMedium) }
-        control.queue.forEach { item ->
-            TextButton({ send(ControlAction.PlayItem(item)) }) { Text(item.source.displayName) }
+        val playingLabel = stringResource(R.string.current_playing)
+        control.queue.forEachIndexed { index, item ->
+            val isCurrent = item.itemId == control.itemId
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(
+                    { send(ControlAction.PlayItem(item)) },
+                    modifier =
+                        Modifier.semantics {
+                            if (isCurrent) stateDescription = playingLabel
+                        },
+                ) {
+                    Text(
+                        if (isCurrent) "${item.source.displayName} · $playingLabel" else item.source.displayName,
+                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                TextButton(
+                    { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index - 1)) },
+                    enabled = index > 0,
+                ) { Text(stringResource(R.string.move_up)) }
+                TextButton(
+                    { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index + 1)) },
+                    enabled = index < control.queue.lastIndex,
+                ) { Text(stringResource(R.string.move_down)) }
+                TextButton({ send(ControlAction.RemovePlaylistItem(item.itemId)) }) {
+                    Text(stringResource(R.string.remove_playlist_item))
+                }
+            }
         }
+    }
+    renamingId?.let { id ->
+        val valid = renamingText.trim().isNotEmpty()
+        AlertDialog(
+            onDismissRequest = { renamingId = null },
+            title = { Text(stringResource(R.string.rename_playlist)) },
+            text = {
+                OutlinedTextField(
+                    value = renamingText,
+                    onValueChange = { renamingText = it },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.playlist_name)) },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    {
+                        send(ControlAction.RenamePlaylist(id, renamingText))
+                        renamingId = null
+                    },
+                    enabled = valid,
+                ) { Text(stringResource(R.string.save_setting)) }
+            },
+            dismissButton = { TextButton({ renamingId = null }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+    deletingId?.let { id ->
+        val targetName =
+            control.playlists
+                .find { it.playlistId == id }
+                ?.name
+                .orEmpty()
+        AlertDialog(
+            onDismissRequest = { deletingId = null },
+            title = { Text(stringResource(R.string.delete_playlist)) },
+            text = { Text(stringResource(R.string.delete_playlist_confirm, targetName)) },
+            confirmButton = {
+                TextButton({
+                    send(ControlAction.DeletePlaylist(id))
+                    deletingId = null
+                }) { Text(stringResource(R.string.delete_playlist)) }
+            },
+            dismissButton = { TextButton({ deletingId = null }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
 }
 

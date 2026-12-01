@@ -62,4 +62,34 @@ class PlaylistRepositoryTest {
                 db.close()
             }
         }
+
+    /** 向播放列表条目表插入损坏的 JSON 行后读取条目，确认坏数据被跳过且有效条目仍完整返回。 */
+    @Test
+    fun corruptedSerializedSourceRow_isSkippedWithoutBreakingValidItems() =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+            try {
+                val repo = PlaylistRepositoryImpl(db)
+                val valid =
+                    MediaSource.LocalVideo(
+                        "local://primary/A/valid.mp4",
+                        "valid.mp4",
+                        ContentSignature(100, 200),
+                        "content://media/9",
+                        null,
+                        null,
+                        200,
+                    )
+                val id = repo.createAndAdd("容错列表", valid)
+                db.openHelper.writableDatabase.execSQL(
+                    "INSERT INTO playlist_items (playlistId, sortOrder, mediaKey, title, serializedSourceJson) VALUES (?, ?, ?, ?, ?)",
+                    arrayOf<Any>(id, 99, "bad-key", "broken.mp4", "{corrupted-json"),
+                )
+                val items = repo.items(id).first()
+                assertEquals(listOf(valid), items.map { it.source })
+            } finally {
+                db.close()
+            }
+        }
 }

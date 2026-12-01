@@ -33,7 +33,7 @@ object RedactingLogger {
         tag: String,
         message: String,
     ) {
-        Log.i(tag, sanitize(message))
+        runCatching { Log.i(tag, sanitize(message)) }
     }
 
     /**
@@ -48,7 +48,7 @@ object RedactingLogger {
         message: String,
         throwable: Throwable? = null,
     ) {
-        Log.w(tag, diagnostic(message, throwable))
+        runCatching { Log.w(tag, diagnostic(message, throwable)) }
     }
 
     /**
@@ -63,7 +63,7 @@ object RedactingLogger {
         message: String,
         throwable: Throwable? = null,
     ) {
-        Log.e(tag, diagnostic(message, throwable))
+        runCatching { Log.e(tag, diagnostic(message, throwable)) }
     }
 
     /**

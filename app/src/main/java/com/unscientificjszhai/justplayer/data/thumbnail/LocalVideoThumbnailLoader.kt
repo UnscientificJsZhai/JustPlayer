@@ -12,11 +12,14 @@ import android.util.Size
 import androidx.core.content.getSystemService
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.di.IoDispatcher
+import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -37,7 +40,7 @@ class LocalVideoThumbnailLoader
     constructor(
         @param:ApplicationContext private val context: Context,
         @param:IoDispatcher private val io: CoroutineDispatcher,
-    ) {
+    ) : LocalThumbnailRepository {
         private val limit = (context.getSystemService<ActivityManager>()?.memoryClass ?: 128) * 1024 / 16
         private val memory =
             object : LruCache<String, Bitmap>(limit) {
@@ -48,6 +51,7 @@ class LocalVideoThumbnailLoader
             }
         private val directory = File(context.cacheDir, "thumbnails/local")
         private val size = Size(384, 216)
+        private val retrieverSemaphore = Semaphore(2)
 
         /**
          * 读取并缓存指定视频的缩略图。
@@ -58,7 +62,7 @@ class LocalVideoThumbnailLoader
          * @param sizeBytes 文件大小，参与缓存失效。
          * @return 可显示的缩略图，无法获取时为空。
          */
-        suspend fun load(
+        override suspend fun load(
             mediaKey: String,
             playbackUri: String,
             lastModified: Long,
@@ -77,32 +81,37 @@ class LocalVideoThumbnailLoader
                 bitmap
             }
 
-        private suspend fun extract(uri: Uri): Bitmap? =
-            suspendCancellableCoroutine { continuation ->
-                val signal = CancellationSignal()
-                continuation.invokeOnCancellation { signal.cancel() }
-                val thumbnail =
-                    try {
-                        context.contentResolver.loadThumbnail(uri, size, signal)
-                    } catch (_: IOException) {
-                        null
-                    } catch (_: RuntimeException) {
-                        null
-                    }
-                if (!continuation.isActive) return@suspendCancellableCoroutine
-                val result =
-                    thumbnail ?: try {
-                        MediaMetadataRetriever().use {
-                            it.setDataSource(context, uri)
-                            it.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size.width, size.height)
+        private suspend fun extract(uri: Uri): Bitmap? {
+            val thumbnail =
+                suspendCancellableCoroutine<Bitmap?> { continuation ->
+                    val signal = CancellationSignal()
+                    continuation.invokeOnCancellation { signal.cancel() }
+                    val loaded =
+                        try {
+                            context.contentResolver.loadThumbnail(uri, size, signal)
+                        } catch (_: IOException) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
                         }
-                    } catch (_: IOException) {
-                        null
-                    } catch (_: RuntimeException) {
-                        null
+                    if (continuation.isActive) continuation.resume(loaded)
+                }
+            if (thumbnail != null) return thumbnail
+            currentCoroutineContext().ensureActive()
+            return retrieverSemaphore.withPermit {
+                currentCoroutineContext().ensureActive()
+                try {
+                    MediaMetadataRetriever().use {
+                        it.setDataSource(context, uri)
+                        it.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, size.width, size.height)
                     }
-                continuation.resume(result)
+                } catch (_: IOException) {
+                    null
+                } catch (_: RuntimeException) {
+                    null
+                }
             }
+        }
 
         @Suppress("DEPRECATION")
         private fun writeCache(

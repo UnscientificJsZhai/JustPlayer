@@ -2,7 +2,6 @@ package com.unscientificjszhai.justplayer.ui.settings
 
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
-import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
@@ -10,6 +9,7 @@ import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
@@ -101,7 +101,7 @@ class SettingsViewModel
     @Inject
     constructor(
         private val repository: SettingsRepository,
-        private val history: WatchProgressRepository,
+        private val history: WatchHistoryRepository,
     ) : MviViewModel<SettingsState, SettingsIntent, UiEffect>(SettingsState()) {
         init {
             viewModelScope.launch {

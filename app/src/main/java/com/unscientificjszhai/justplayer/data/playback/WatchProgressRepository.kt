@@ -7,6 +7,8 @@ import com.unscientificjszhai.justplayer.data.local.db.WatchProgressEntity
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import kotlinx.coroutines.sync.Mutex
@@ -24,11 +26,11 @@ import javax.inject.Singleton
  * @param row 本次会话最近使用的数据库进度行。
  */
 class PlaybackRecord internal constructor(
-    val source: MediaSource,
-    val decision: ResumeDecision,
-    val memory: PerMediaMemory,
+    override val source: MediaSource,
+    override val decision: ResumeDecision,
+    override val memory: PerMediaMemory,
     internal var row: WatchProgressEntity,
-) {
+) : PlaybackSessionRecord {
     internal var ended = false
 }
 
@@ -42,7 +44,7 @@ class WatchProgressRepository
     @Inject
     constructor(
         private val db: JustPlayerDatabase,
-    ) {
+    ) : WatchHistoryRepository {
         private val dao = db.watchHistory()
         private val mutex = Mutex()
         private val current = mutableMapOf<String, WeakReference<PlaybackRecord>>()
@@ -54,7 +56,7 @@ class WatchProgressRepository
          * @param policy 用户设置的续播策略。
          * @return 供本次会话读取和写入历史的播放记录。
          */
-        suspend fun open(
+        override suspend fun open(
             source: MediaSource,
             policy: ResumePolicy,
         ): PlaybackRecord =
@@ -108,24 +110,25 @@ class WatchProgressRepository
          * @param durationMs 已知的总时长，非正数沿用原时长，单位为毫秒。
          * @param completed 是否已正常播放至结尾。
          */
-        suspend fun save(
-            record: PlaybackRecord,
+        override suspend fun save(
+            record: PlaybackSessionRecord,
             positionMs: Long,
             durationMs: Long,
-            completed: Boolean = false,
+            completed: Boolean,
         ) {
+            val session = record as? PlaybackRecord ?: return
             mutex.withLock {
-                if (current[record.source.mediaKey]?.get() !== record || record.ended || positionMs < 0) return
+                if (current[session.source.mediaKey]?.get() !== session || session.ended || positionMs < 0) return
                 val row =
-                    record.row.copy(
+                    session.row.copy(
                         positionMs = if (completed) 0 else positionMs,
-                        durationMs = durationMs.takeIf { it > 0 } ?: record.row.durationMs,
+                        durationMs = durationMs.takeIf { it > 0 } ?: session.row.durationMs,
                         isCompleted = completed,
                         updatedAtEpochMs = System.currentTimeMillis(),
                     )
                 dao.save(row)
-                record.row = row
-                record.ended = completed
+                session.row = row
+                session.ended = completed
             }
         }
 
@@ -135,13 +138,14 @@ class WatchProgressRepository
          * @param record 设置所属媒体的当前会话。
          * @param transform 接收已有设置并返回要保存的新设置。
          */
-        suspend fun remember(
-            record: PlaybackRecord,
+        override suspend fun remember(
+            record: PlaybackSessionRecord,
             transform: (PerMediaMemory) -> PerMediaMemory,
         ) {
+            val session = record as? PlaybackRecord ?: return
             mutex.withLock {
-                val key = record.source.mediaKey
-                if (current[key]?.get() !== record) return
+                val key = session.source.mediaKey
+                if (current[key]?.get() !== session) return
                 db.withTransaction {
                     val memory = transform(dao.memory(key)?.memory() ?: PerMediaMemory())
                     dao.saveMemory(PerMediaMemoryEntity(key, memory.audioDelayUs, memory.playbackSpeed, memory.explicitSubtitleChoice))
@@ -150,7 +154,7 @@ class WatchProgressRepository
         }
 
         /** 清空所有媒体的观看进度，保留各媒体的播放设置。 */
-        suspend fun clearProgress() {
+        override suspend fun clearProgress() {
             mutex.withLock {
                 db.withTransaction {
                     dao.deleteWithoutMemory()

@@ -101,6 +101,7 @@ class PausedVideoOutputTest {
                     withTimeout(12_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
                     val stepped = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                     assertTrue(stepped.toString(), stepped is FrameStepResult.Success)
+                    engine.awaitPausedCaptionForTest()
                     delay(150)
                     val fit = takeFrame(video, evidence, "fit-caption")
                     val fitCaption = captionPixels(fit)
@@ -182,6 +183,7 @@ class PausedVideoOutputTest {
                     withTimeout(12_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
                     val advance = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                     assertTrue(advance.toString(), advance is FrameStepResult.Success)
+                    engine.awaitPausedCaptionForTest()
                     delay(150)
                     val on = takeFrame(video, evidence, "embedded-on")
                     withContext(Dispatchers.Main) { engine.selectSubtitle(null) }
@@ -238,10 +240,12 @@ class PausedVideoOutputTest {
                 engine.selectSubtitle(null)
                 val back = engine.step(FrameStepDirection.BACKWARD)
                 assertTrue("准备 $cueMs ms 基准帧：$back", back is FrameStepResult.Success && back.presentedPtsUs < targetUs)
+                engine.awaitPausedCaptionForTest()
                 engine.setSubtitleDelay(targetUs - cueMs * 1000)
                 engine.selectSubtitle(trackId)
                 val shown = engine.step(FrameStepDirection.FORWARD)
                 assertTrue("复现 $targetUs µs：$shown", shown is FrameStepResult.Success && shown.presentedPtsUs == targetUs)
+                engine.awaitPausedCaptionForTest()
             }
         }
     }

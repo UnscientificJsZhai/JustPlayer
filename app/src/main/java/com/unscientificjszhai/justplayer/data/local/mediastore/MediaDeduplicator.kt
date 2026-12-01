@@ -2,20 +2,9 @@ package com.unscientificjszhai.justplayer.data.local.mediastore
 
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
 
-/**
- * 记录扫描所得视频以及可从哪些目录浏览到它。
- *
- * @property video 可播放的本地媒体源。
- * @property folder 视频主要归属的目录。
- * @property otherFolders 指向同一视频的其他目录入口。
- */
-internal data class LocatedVideo(
-    val video: MediaSource.LocalVideo,
-    val folder: LocalFolderId,
-    val otherFolders: Set<LocalFolderId> = emptySet(),
-)
+/** 兼容本地扫描包内部使用的视频归属别名。 */
+internal typealias LocatedVideo = com.unscientificjszhai.justplayer.domain.model.LocatedVideo
 
 /**
  * 使用设备号和 inode 识别指向同一文件的不同 URI。

@@ -23,7 +23,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
@@ -56,7 +59,12 @@ class AndroidLocalMediaRepository
 
         override val library: Flow<LocalLibrary> =
             combine(
-                refreshGeneration.flatMapLatest { context.storageChanges().debounce(300) },
+                refreshGeneration.flatMapLatest {
+                    flow {
+                        emit(Unit)
+                        emitAll(context.storageChanges().drop(1).debounce(300))
+                    }
+                },
                 directories.directories,
             ) { _, grants -> grants }
                 .mapLatest { grants ->

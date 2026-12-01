@@ -3,13 +3,17 @@ package com.unscientificjszhai.justplayer.player.engine
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import org.videolan.libvlc.MediaPlayer
+import java.io.IOException
 import javax.inject.Inject
 
 /**
@@ -25,7 +29,16 @@ class EqualizerManager
         private val key = stringPreferencesKey("custom_equalizer_presets")
         private val json = Json { ignoreUnknownKeys = true }
 
-        val customPresets: Flow<List<EqualizerPreset>> = store.data.map(::decode)
+        val customPresets: Flow<List<EqualizerPreset>> =
+            store.data
+                .catch { error ->
+                    if (error is IOException) {
+                        RedactingLogger.w("EqualizerManager", "读取均衡器预设失败，已回退为空列表", error)
+                        emit(emptyPreferences())
+                    } else {
+                        throw error
+                    }
+                }.map(::decode)
 
         /**
          * 读取原生均衡器各频段的中心频率。
@@ -70,7 +83,28 @@ class EqualizerManager
             }
         }
 
-        private fun decode(prefs: Preferences): List<EqualizerPreset> = prefs[key]?.let { json.decodeFromString(it) } ?: emptyList()
+        /**
+         * 从持久存储中删除指定名称的自定义均衡器预设。
+         *
+         * @param name 要删除的自定义预设名称。
+         */
+        suspend fun deleteCustom(name: String) {
+            val label = name.trim()
+            if (label.isEmpty()) return
+            store.edit { prefs ->
+                val result = decode(prefs).filterNot { it.name == label }
+                prefs[key] = json.encodeToString(result)
+            }
+        }
+
+        private fun decode(prefs: Preferences): List<EqualizerPreset> =
+            prefs[key]?.let { raw ->
+                runCatching { json.decodeFromString<List<EqualizerPreset>>(raw) }
+                    .getOrElse { error ->
+                        RedactingLogger.w("EqualizerManager", "解析自定义均衡器预设失败，已忽略损坏数据", error)
+                        emptyList()
+                    }
+            } ?: emptyList()
 
         /** 提供将应用均衡器曲线写入 VLC 播放器的入口。 */
         companion object {

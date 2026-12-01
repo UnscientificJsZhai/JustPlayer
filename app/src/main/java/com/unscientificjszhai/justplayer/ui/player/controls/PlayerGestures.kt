@@ -63,7 +63,6 @@ fun PlayerGestures(
                         },
                 )
             }.pointerInput(control.locked, preferences, seekable) {
-                if (control.locked) return@pointerInput
                 var start = Offset.Zero
                 var distance = Offset.Zero
                 var axis: Boolean? = null
@@ -76,22 +75,32 @@ fun PlayerGestures(
                         distance = Offset.Zero
                         axis = null
                         initial = current
-                        originMs =
-                            currentPosition
+                        originMs = currentPosition
                     },
                     onDragEnd = {
+                        if (control.locked) return@detectDragGestures
                         if (axis == true && seekable && preferences.seekDragGestureEnabled) {
-                            val seek = (originMs + distance.x / size.width.coerceAtLeast(1) * duration.coerceAtMost(120000)).toLong()
-                            dispatch(PlayerIntent.Seek(seek.coerceIn(0, duration.coerceAtLeast(0))))
+                            val target = scrubTargetMs(originMs, distance.x, size.width, duration)
+                            dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
+                            dispatch(PlayerIntent.Seek(target))
                         } else if (axis == false && start.x < size.width / 2 && preferences.brightnessGestureEnabled) {
                             dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, true)))
                         }
                     },
+                    onDragCancel = {
+                        if (axis == true) dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
+                    },
                 ) { change, delta ->
                     change.consume()
+                    if (control.locked) return@detectDragGestures
                     distance += delta
-                    if (axis == null) axis = abs(distance.x) > abs(distance.y)
-                    if (axis == false) {
+                    if (axis == null && (abs(distance.x) > viewConfiguration.touchSlop || abs(distance.y) > viewConfiguration.touchSlop)) {
+                        axis = abs(distance.x) >= abs(distance.y)
+                    }
+                    if (axis == true && seekable && preferences.seekDragGestureEnabled) {
+                        val target = scrubTargetMs(originMs, distance.x, size.width, duration)
+                        dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(target, target - originMs)))
+                    } else if (axis == false) {
                         val fraction = -distance.y / size.height.coerceAtLeast(1)
                         if (start.x < size.width / 2 && preferences.brightnessGestureEnabled) {
                             brightness = ((initial.brightness ?: 0.5f) + fraction).coerceIn(0.01f, 1f)
@@ -104,3 +113,20 @@ fun PlayerGestures(
             },
     )
 }
+
+/**
+ * 根据水平拖动像素距离与视图宽度计算目标预览播放位置。
+ *
+ * @param originMs 拖动起点播放位置，单位为毫秒。
+ * @param distanceX 相对于起点累计的横向位移，单位为像素。
+ * @param widthPx 手势容器宽度，单位为像素。
+ * @param durationMs 媒体总时长，单位为毫秒。
+ * @return 裁剪到有效时长区间内的目标播放时间，单位为毫秒。
+ */
+internal fun scrubTargetMs(
+    originMs: Long,
+    distanceX: Float,
+    widthPx: Int,
+    durationMs: Long,
+): Long =
+    (originMs + distanceX / widthPx.coerceAtLeast(1) * durationMs.coerceAtMost(120_000)).toLong().coerceIn(0, durationMs.coerceAtLeast(0))

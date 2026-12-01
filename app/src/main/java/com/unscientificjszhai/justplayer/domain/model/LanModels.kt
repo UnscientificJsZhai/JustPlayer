@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.domain.model
 
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -68,3 +69,41 @@ data class LanRemoteNode(
     val sizeBytes: Long,
     val lastModifiedEpochMs: Long,
 )
+
+/** 描述服务器在线时当前凭据的验证结果。 */
+enum class AuthStatus { AUTHENTICATED, REQUIRED, REJECTED, SHARE_UNAVAILABLE }
+
+/** 对已添加共享服务器进行连通性及凭据探测的结果。 */
+sealed interface ProbeResult {
+    /**
+     * 已与服务器通信，可根据认证状态决定是否提示登录。
+     *
+     * @property authStatus 已验证、需要凭据或凭据被拒绝。
+     */
+    data class Online(
+        val authStatus: AuthStatus,
+    ) : ProbeResult
+
+    /**
+     * 共享目录当前无法访问。
+     *
+     * @property reason 向用户显示的连接失败原因。
+     */
+    data class Offline(
+        val reason: String,
+    ) : ProbeResult
+}
+
+/**
+ * 组合已保存的服务器设置与当前探测结果。
+ *
+ * @property config 已保存的服务器连接配置。
+ * @property status 当前探测结果，尚未探测时为空。
+ */
+data class MonitoredServer(
+    val config: LanServerConfig,
+    val status: ProbeResult?,
+)
+
+/** 标记服务器要求登录或拒绝当前凭据的 I/O 异常。 */
+class AuthenticationRequired : IOException("服务器需要有效凭据")

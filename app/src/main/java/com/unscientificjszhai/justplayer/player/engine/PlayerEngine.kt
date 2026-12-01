@@ -104,6 +104,13 @@ interface PlayerEngine : Closeable {
     /** 开始或恢复当前媒体的播放。 */
     fun play()
 
+    /**
+     * 从头原位重播当前已打开的媒体，复用现有输入会话而不重新解析来源。
+     *
+     * @return 成功触发原位重播时为真，当前输入不支持或未就绪时为假。
+     */
+    fun restart(): Boolean
+
     /** 请求暂停当前媒体。 */
     fun pause()
 

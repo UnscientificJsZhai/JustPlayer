@@ -4,10 +4,10 @@ import android.graphics.Bitmap
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
-import com.unscientificjszhai.justplayer.data.thumbnail.LocalVideoThumbnailLoader
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
@@ -45,7 +45,7 @@ class LocalFolderViewModel
     constructor(
         savedState: SavedStateHandle,
         private val repository: LocalMediaRepository,
-        private val thumbnails: LocalVideoThumbnailLoader,
+        private val thumbnails: LocalThumbnailRepository,
     ) : MviViewModel<FolderState, FolderIntent, FolderEffect>(
             FolderState(savedState.toRoute<LocalFolderRoute>().title, loading = true),
         ) {
@@ -76,6 +76,7 @@ class LocalFolderViewModel
         override fun dispatch(intent: FolderIntent) {
             when (intent) {
                 FolderIntent.Back -> sendEffect(FolderEffect.Back)
+                FolderIntent.EnsureLoaded -> Unit
                 FolderIntent.Refresh -> repository.refresh()
                 is FolderIntent.Open -> sendEffect(FolderEffect.Open(intent.destination))
             }

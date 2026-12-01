@@ -57,4 +57,24 @@ class EqualizerManagerTest {
             assertThrows(IllegalArgumentException::class.java) { EqualizerCurve(bands = listOf(1f)) }
             assertThrows(IllegalArgumentException::class.java) { EqualizerCurve(preAmp = Float.NaN) }
         }
+
+    /** 删除带空白的名称对应的自定义预设后核对剩余列表，并向存储写入损坏 JSON 验证平滑回退为空列表。 */
+    @Test
+    fun deleteCustom_removesTargetPresetAndCorruptedJsonFallsBackToEmptyList() =
+        runTest {
+            val file = File(temp.root, "delete-eq.preferences_pb")
+            val key = stringPreferencesKey("custom_equalizer_presets")
+            val store = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+            val manager = EqualizerManager(store)
+            val curveA = EqualizerCurve(2f, List(10) { 1f })
+            val curveB = EqualizerCurve(-1f, List(10) { -1f })
+
+            manager.saveCustom("耳机", curveA)
+            manager.saveCustom("音箱", curveB)
+            manager.deleteCustom(" 耳机 ")
+            assertEquals(listOf(EqualizerPreset("音箱", curveB)), manager.customPresets.first())
+
+            store.edit { it[key] = "not-json[" }
+            assertEquals(emptyList<EqualizerPreset>(), manager.customPresets.first())
+        }
 }

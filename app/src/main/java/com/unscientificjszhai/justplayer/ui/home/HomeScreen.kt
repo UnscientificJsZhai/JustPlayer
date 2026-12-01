@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -28,8 +30,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -49,6 +53,7 @@ import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LocalDirectoriesManageRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
+import com.unscientificjszhai.justplayer.ui.navigation.PlaylistsRoute
 import com.unscientificjszhai.justplayer.ui.navigation.SettingsRoute
 
 /**
@@ -131,6 +136,11 @@ fun HomeScreen(
     AppPage(
         stringResource(R.string.app_name),
         actions = {
+            AccessibleIconButton(
+                R.drawable.ic_playlist,
+                stringResource(R.string.playlists),
+                { onIntent(HomeIntent.Open(PlaylistsRoute)) },
+            )
             AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onIntent(HomeIntent.Open(SettingsRoute())) })
         },
     ) {
@@ -190,8 +200,13 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.padding(16.dp)) {
-                            Text(folder.title, style = MaterialTheme.typography.titleMedium)
-                            Text(folder.subtitle, style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(painterResource(R.drawable.ic_folder), contentDescription = null)
+                                Column {
+                                    Text(folder.title, style = MaterialTheme.typography.titleMedium)
+                                    Text(folder.subtitle, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
                         }
                     }
                 }

@@ -2,10 +2,14 @@ package com.unscientificjszhai.justplayer.di
 
 import com.unscientificjszhai.justplayer.data.lan.RemoteFiles
 import com.unscientificjszhai.justplayer.data.lan.SavedLanServers
+import com.unscientificjszhai.justplayer.data.lan.ServerStatusMonitor
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.LanServerDao
+import com.unscientificjszhai.justplayer.data.thumbnail.LanVideoThumbnailLoader
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.repository.LanServerMonitor
 import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
+import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import dagger.Binds
 import dagger.Module
 import dagger.Provides
@@ -33,6 +37,24 @@ abstract class LanModule {
      */
     @Binds
     abstract fun files(impl: RemoteFiles): LanFileBrowserRepository
+
+    /**
+     * 绑定局域网服务器在线状态监控接口。
+     *
+     * @param impl 监听网络并探测服务器状态的实现。
+     * @return 服务器状态监控接口。
+     */
+    @Binds
+    abstract fun monitor(impl: ServerStatusMonitor): LanServerMonitor
+
+    /**
+     * 绑定远程视频缩略图仓库接口。
+     *
+     * @param impl 使用优先队列与分段流提取远程缩略图的实现。
+     * @return 远程缩略图加载接口。
+     */
+    @Binds
+    abstract fun lanThumbnails(impl: LanVideoThumbnailLoader): LanThumbnailRepository
 
     /** 提供共享服务器持久化所需的数据库访问接口。 */
     companion object {

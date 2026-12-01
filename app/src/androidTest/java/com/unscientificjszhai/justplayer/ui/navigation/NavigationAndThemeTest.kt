@@ -100,8 +100,12 @@ class FolderReturnTest {
                         FolderScreen(state) { action ->
                             when (action) {
                                 is FolderIntent.Open -> controller.navigate(action.destination)
+
                                 FolderIntent.Back -> controller.popBackStack()
-                                FolderIntent.Refresh -> Unit
+
+                                FolderIntent.EnsureLoaded,
+                                FolderIntent.Refresh,
+                                -> Unit
                             }
                         }
                     }

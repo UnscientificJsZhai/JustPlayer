@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.Closeable
@@ -55,7 +56,7 @@ internal class PausedFrameRenderer(
                     decoder.start()
                     if (decode(targetUs)) return@withContext true
                 } catch (failure: Exception) {
-                    android.util.Log.w("FrameStep", "暂停解码失败：" + failure.javaClass.simpleName)
+                    RedactingLogger.w("FrameStep", "暂停解码失败：" + failure.javaClass.simpleName)
                 }
                 releaseResources()
             }

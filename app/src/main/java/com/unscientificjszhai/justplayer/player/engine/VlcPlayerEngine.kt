@@ -13,6 +13,7 @@ import android.view.Display
 import android.view.SurfaceView
 import android.view.View
 import androidx.core.net.toUri
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -124,6 +125,7 @@ class VlcPlayerEngine
         private var requestedSpeed: Float? = null
         private var speedRequest = 0L
         private var timeStretchOverride: Boolean? = null
+        private var appliedTimeStretch: Boolean? = null
         override var softwareVolumePercent = 100
             private set
         private var audioDelay = 0L
@@ -134,6 +136,7 @@ class VlcPlayerEngine
         private var selectedSubtitleId: String? = null
         private var explicitSubtitle = false
         private val externalSubtitles = linkedSetOf<Uri>()
+        private val externalTimelines = mutableMapOf<Uri, ExternalSubtitleTimeline?>()
         private val onLayout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> resize() }
 
         override suspend fun open(
@@ -158,6 +161,7 @@ class VlcPlayerEngine
                 ResolveResumeActionUseCase.replaced(previous.signature, source.signature)
             ) {
                 externalSubtitles.clear()
+                externalTimelines.clear()
                 selectedAudioId = null
                 selectedSubtitleId = null
                 explicitSubtitle = false
@@ -223,10 +227,11 @@ class VlcPlayerEngine
                             codec.supportedTypes.any { it.equals(mime, true) }
                     }
                 } ?: true
+            val desiredStretch = timeStretchOverride ?: settings.advanced.timeStretchingAudio
+            appliedTimeStretch = desiredStretch
             val options =
                 VlcEngineOptionsMapper.map(
-                    settings =
-                        timeStretchOverride?.let { settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = it)) } ?: settings,
+                    settings = settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = desiredStretch)),
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
                     precise = false,
@@ -290,7 +295,11 @@ class VlcPlayerEngine
             subtitles.holder.setFormat(PixelFormat.TRANSLUCENT)
             video.addOnLayoutChangeListener(onLayout)
             if (showingSingleFrame) {
-                restorePausedPlayer()
+                val position = frames.presented?.let { (it + 999) / 1000 } ?: current.value.positionMs
+                frames.reset()
+                releasePreview()
+                showingSingleFrame = false
+                startPlayer(position, paused = !playRequested)
                 return
             }
             attachViews()
@@ -521,12 +530,48 @@ class VlcPlayerEngine
             if (showingSingleFrame) {
                 frames.reset()
                 val resume = displayed?.let { (it + 999) / 1000 } ?: current.value.positionMs
+                val session = player
+                val desiredStretch = timeStretchOverride ?: settings.advanced.timeStretchingAudio
+                if (session != null && appliedTimeStretch == desiredStretch) {
+                    showingSingleFrame = false
+                    releasePreview()
+                    playRequested = true
+                    recordOutput(session)
+                    if (session.setTime(resume, false) >= 0) {
+                        if (videoView != null || audioOnly) session.play()
+                        current.value = current.value.copy(positionMs = resume, status = PlaybackStatus.PLAYING)
+                        return
+                    }
+                }
                 current.value = current.value.copy(status = PlaybackStatus.OPENING)
                 startPlayer(resume, paused = false)
             } else {
                 playRequested = true
                 if (videoView != null || audioOnly) player?.play()
             }
+        }
+
+        override fun restart(): Boolean {
+            if (openedSource == null || input?.canResume != true) return false
+            frameRequest?.cancel()
+            frames.reset()
+            pausedSeekMs = null
+            val session = player
+            val status = current.value.status
+            if (session != null && current.value.seekable && status !in setOf(PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) {
+                showingSingleFrame = false
+                releasePreview()
+                playRequested = true
+                recordOutput(session)
+                if (session.setTime(0L, false) >= 0) {
+                    if (videoView != null || audioOnly) session.play()
+                    current.value = current.value.copy(positionMs = 0L, status = PlaybackStatus.PLAYING)
+                    return true
+                }
+            }
+            current.value = current.value.copy(status = PlaybackStatus.OPENING, positionMs = 0L)
+            startPlayer(0L, paused = false)
+            return current.value.status != PlaybackStatus.ERROR
         }
 
         override fun pause() {
@@ -559,7 +604,7 @@ class VlcPlayerEngine
             if (current.value.status != PlaybackStatus.PAUSED) return
             pausedSeekMs = time
             current.value = current.value.copy(positionMs = time)
-            if (videoView == null || audioOnly) return
+            if (videoView == null || audioOnly || !canStep) return
             val job =
                 previewScope.launch {
                     val rendered =
@@ -592,15 +637,6 @@ class VlcPlayerEngine
             refreshPausedSubtitles()
         }
 
-        private fun restorePausedPlayer() {
-            if (!showingSingleFrame) return
-            frameRequest?.cancel()
-            val position = frames.presented?.let { (it + 999) / 1000 } ?: current.value.positionMs
-            frames.reset()
-            current.value = current.value.copy(status = PlaybackStatus.OPENING)
-            startPlayer(position, paused = true)
-        }
-
         override suspend fun addSubtitle(uri: Uri): String? {
             val session = player ?: return null
             val id = subtitleSelector.add(session, state, uri) ?: return null
@@ -611,7 +647,7 @@ class VlcPlayerEngine
             return id
         }
 
-        override val canStep: Boolean get() = current.value.seekable && input?.exact == true
+        override val canStep: Boolean get() = current.value.seekable && (input?.exact == true || input?.fd != null)
         override val durationUs: Long get() = current.value.durationMs * 1000
 
         override fun currentPositionUs(): Long = current.value.positionMs * 1000
@@ -621,7 +657,7 @@ class VlcPlayerEngine
             end: Long,
         ): List<Long> {
             val source = openedSource ?: return emptyList()
-            val url = input?.location
+            val sourceInput = input ?: return emptyList()
             if (start in sampleWindow && end - 1 in sampleWindow) return windowPts.filter { it in start until end }
             val lower = (start - 500_000).coerceAtLeast(0)
             val upper = (end + 500_000).coerceAtMost(durationUs + 1)
@@ -630,11 +666,7 @@ class VlcPlayerEngine
                 withContext(io) {
                     val extractor = MediaExtractor()
                     try {
-                        if (source is MediaSource.LocalVideo) {
-                            extractor.setDataSource(context, source.playbackUri.toUri(), null)
-                        } else {
-                            extractor.setDataSource(checkNotNull(url).toString())
-                        }
+                        sourceInput.configureExtractor(context, source, extractor)
                         val track =
                             (0 until extractor.trackCount).firstOrNull {
                                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
@@ -666,9 +698,9 @@ class VlcPlayerEngine
             fast: Boolean,
         ): Boolean {
             val source = openedSource ?: return false
+            val sourceInput = input ?: return false
             val view = videoView ?: return false
             if (!view.holder.surface.isValid) return false
-            val url = input?.location
             val renderer =
                 pausedRenderer ?: run {
                     val track = player?.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
@@ -683,13 +715,7 @@ class VlcPlayerEngine
                     pausedLayer = layer
                     showingSingleFrame = true
                     PausedFrameRenderer(layer.surface) { extractor ->
-                        if (url != null) {
-                            extractor.setDataSource(url.toString())
-                        } else {
-                            val uri = (source as MediaSource.LocalVideo).playbackUri.toUri()
-                            context.contentResolver.openFileDescriptor(uri, "r")?.use { extractor.setDataSource(it.fileDescriptor) }
-                                ?: throw IOException()
-                        }
+                        sourceInput.configureExtractor(context, source, extractor)
                     }.also { pausedRenderer = it }
                 }
             val success = renderer.show(target)
@@ -701,14 +727,18 @@ class VlcPlayerEngine
                 }
                 return false
             }
+            pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale)
             pausedTargetUs = target
             refreshPausedSubtitles()
-            captionCapture?.join()
             if (renderer !== pausedRenderer) return false
-            pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale)
             current.value =
                 current.value.copy(positionMs = target / 1000, confirmedPositionMs = target / 1000, status = PlaybackStatus.PAUSED)
             return true
+        }
+
+        /** 等待当前暂停帧的异步字幕采样任务结束，仅供设备验收测试在截图前同步图层。 */
+        internal suspend fun awaitPausedCaptionForTest() {
+            captionCapture?.join()
         }
 
         override suspend fun step(direction: FrameStepDirection): FrameStepResult =
@@ -846,6 +876,14 @@ class VlcPlayerEngine
                     var sidecarFile: File? = null
                     val mask =
                         try {
+                            if (external != null) {
+                                val timeline =
+                                    withContext(io) {
+                                        externalTimelines[external]
+                                            ?: ExternalSubtitleTimeline.load(context, external).also { externalTimelines[external] = it }
+                                    }
+                                if (timeline != null && !timeline.hasActiveCue(timeUs)) return@launch
+                            }
                             val indexed = if (external == null) withContext(io) { sourceInput?.indexedCaption(track, timeUs) } else null
 
                             // 当前任务创建前已清除上一次字幕；完整核实的空档不再触发原生时钟采样。
@@ -890,10 +928,12 @@ class VlcPlayerEngine
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            android.util.Log.w("FrameStep", "无法绘制当前字幕：" + e.javaClass.simpleName)
+                            RedactingLogger.w("FrameStep", "无法绘制当前字幕：" + e.javaClass.simpleName)
                             null
                         } finally {
-                            sidecarFile?.delete()
+                            sidecarFile?.let { file ->
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + io) { file.delete() }
+                            }
                         }
                     try {
                         if (pausedLayer === layer) layer.showCaptions(mask)
@@ -1013,6 +1053,7 @@ class VlcPlayerEngine
             frameRequest?.cancel()
             frames.reset()
             showingSingleFrame = false
+            externalTimelines.clear()
             releaseSession()
             current.value = PlaybackSessionState()
         }

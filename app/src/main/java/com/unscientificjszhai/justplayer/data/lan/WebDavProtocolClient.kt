@@ -20,6 +20,7 @@ import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.xml.parsers.SAXParserFactory
@@ -32,6 +33,19 @@ import javax.xml.parsers.SAXParserFactory
 class WebDavProtocolClient(
     private val http: OkHttpClient,
 ) : LanProtocolClient {
+    /**
+     * 缓存同一服务器和账号已协商通过的 HTTP 认证策略，减少分段读取时的重复质询往返。
+     *
+     * @property basicHeader 预生成的 Basic 认证请求头，Digest 认证时为空。
+     * @property digestParams 最近一次成功的 Digest 质询参数，Basic 认证时为空。
+     */
+    private data class CachedAuth(
+        val basicHeader: String? = null,
+        val digestParams: Map<String?, String>? = null,
+    )
+
+    private val authCache = ConcurrentHashMap<String, CachedAuth>()
+
     @Inject
     constructor() : this(
         OkHttpClient
@@ -57,11 +71,27 @@ class WebDavProtocolClient(
         return builder.build()
     }
 
+    private fun cacheKey(
+        request: Request,
+        credentials: LanCredentials,
+    ): String = "${request.url.scheme}://${request.url.host.lowercase()}:${request.url.port}|${credentials.username}"
+
     private fun execute(
         request: Request,
         credentials: LanCredentials?,
         verifyIdentity: Boolean = false,
     ): Response {
+        val key = credentials?.let { cacheKey(request, it) }
+        val cached = if (!verifyIdentity && key != null) authCache[key] else null
+        if (cached != null && credentials != null) {
+            val header = cached.basicHeader ?: cached.digestParams?.let { digestAuthorization(request, credentials, it) }
+            if (header != null) {
+                val preemptive = http.newCall(request.newBuilder().header("Authorization", header).build()).execute()
+                if (preemptive.code != 401 && preemptive.code != 403) return preemptive
+                preemptive.close()
+                authCache.remove(key)
+            }
+        }
         val challenge = http.newCall(request).execute()
         if (challenge.code == 403) {
             challenge.close()
@@ -74,15 +104,19 @@ class WebDavProtocolClient(
             }
             return challenge
         }
+        var updatedAuth: CachedAuth? = null
         val authorization =
             challenge.use {
                 if (credentials == null) throw AuthenticationRequired()
                 val options = it.challenges()
                 val digest = options.firstOrNull { option -> option.scheme.equals("Digest", ignoreCase = true) }
                 if (digest != null) {
+                    updatedAuth = CachedAuth(digestParams = digest.authParams)
                     digestAuthorization(request, credentials, digest.authParams)
                 } else if (options.any { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
-                    Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+                    val basic = Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+                    updatedAuth = CachedAuth(basicHeader = basic)
+                    basic
                 } else {
                     throw AuthenticationRequired()
                 }
@@ -90,9 +124,29 @@ class WebDavProtocolClient(
         val result = http.newCall(request.newBuilder().header("Authorization", authorization).build()).execute()
         if (result.code == 401 || result.code == 403) {
             result.close()
+            if (key != null) authCache.remove(key)
             throw AuthenticationRequired()
         }
+        if (key != null && updatedAuth != null) authCache[key] = checkNotNull(updatedAuth)
         return result
+    }
+
+    override fun probeEndpoint(
+        server: LanServerConfig,
+        credentials: LanCredentials?,
+    ) {
+        val directory = url(server, "").newBuilder().addPathSegment("").build()
+        val body = """<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>"""
+        val request =
+            Request
+                .Builder()
+                .url(directory)
+                .header("Depth", "0")
+                .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
+                .build()
+        execute(request, credentials, verifyIdentity = false).use { response ->
+            if (response.code != 207) throw ShareUnavailable("服务器未返回 WebDAV 目录")
+        }
     }
 
     /**

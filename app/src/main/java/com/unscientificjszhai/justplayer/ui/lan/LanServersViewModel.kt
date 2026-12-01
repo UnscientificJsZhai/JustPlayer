@@ -5,13 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
-import com.unscientificjszhai.justplayer.data.lan.AuthStatus
-import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
-import com.unscientificjszhai.justplayer.data.lan.MonitoredServer
-import com.unscientificjszhai.justplayer.data.lan.ProbeResult
-import com.unscientificjszhai.justplayer.data.lan.ServerStatusMonitor
+import com.unscientificjszhai.justplayer.domain.model.AuthStatus
+import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import com.unscientificjszhai.justplayer.domain.repository.LanServerMonitor
 import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
@@ -55,6 +55,15 @@ data class ServersState(
 sealed interface ServersIntent : UiIntent {
     /** 检查局域网权限并重新探测已保存服务器。 */
     data object Refresh : ServersIntent
+
+    /**
+     * 仅重新探测指定的离线服务器，不影响其他已在线服务器的当前状态。
+     *
+     * @property serverId 需要单独重试连接的服务器配置标识。
+     */
+    data class Retry(
+        val serverId: String,
+    ) : ServersIntent
 
     /** 请求 Android 局域网访问权限。 */
     data object Authorize : ServersIntent
@@ -175,7 +184,7 @@ sealed interface ServersEffect : UiEffect {
 class LanServersViewModel
     @Inject
     constructor(
-        private val monitor: ServerStatusMonitor,
+        private val monitor: LanServerMonitor,
         private val repository: LanServerRepository,
         private val permissions: LanPermissionManager,
     ) : MviViewModel<ServersState, ServersIntent, ServersEffect>(ServersState(permissions.currentState())) {
@@ -193,6 +202,11 @@ class LanServersViewModel
                 ServersIntent.Refresh -> {
                     updateState { it.copy(permission = permissions.currentState()) }
                     monitor.refresh()
+                }
+
+                is ServersIntent.Retry -> {
+                    updateState { it.copy(permission = permissions.currentState()) }
+                    monitor.refreshServer(intent.serverId)
                 }
 
                 ServersIntent.Authorize -> {

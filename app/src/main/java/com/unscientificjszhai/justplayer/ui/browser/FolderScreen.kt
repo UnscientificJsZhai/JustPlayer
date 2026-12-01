@@ -23,6 +23,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
+import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.isWideWindow
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
@@ -63,6 +64,9 @@ sealed interface FolderIntent : UiIntent {
     /** 返回此文件夹的上一层导航页面。 */
     data object Back : FolderIntent
 
+    /** 仅在尚未加载或权限变化时加载当前目录，从播放器返回时保留现有内容。 */
+    data object EnsureLoaded : FolderIntent
+
     /** 请求重新读取当前目录内容。 */
     data object Refresh : FolderIntent
 
@@ -91,7 +95,17 @@ fun FolderScreen(
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     onIntent: (FolderIntent) -> Unit,
 ) {
-    AppPage(state.title, onBack = { onIntent(FolderIntent.Back) }) {
+    AppPage(
+        state.title,
+        onBack = { onIntent(FolderIntent.Back) },
+        actions = {
+            AccessibleIconButton(
+                R.drawable.ic_refresh,
+                stringResource(R.string.refresh_folder),
+                onClick = { onIntent(FolderIntent.Refresh) },
+            )
+        },
+    ) {
         if (state.entries.isEmpty()) {
             Text(stringResource(if (state.loading) R.string.scanning_local else R.string.no_videos), Modifier.padding(16.dp))
         } else {

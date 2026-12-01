@@ -55,6 +55,18 @@ class FtpProtocolClient
             relative: String,
         ) = (cleanPath(server.shareOrBasePath) + cleanPath(relative)).joinToString("/", prefix = "/")
 
+        override fun probeEndpoint(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+        ) {
+            val ftp = connect(server, credentials)
+            try {
+                if (!ftp.changeWorkingDirectory(path(server, ""))) throw ShareUnavailable("无法进入 FTP 目录")
+            } finally {
+                ftp.disconnect()
+            }
+        }
+
         /**
          * 登录 FTP 服务器并列出配置根目录下的直接子项。
          *

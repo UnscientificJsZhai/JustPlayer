@@ -1,13 +1,12 @@
 package com.unscientificjszhai.justplayer.data.subtitle
 
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
-/** 字幕语法或文件扩展名无效。 */
-internal class InvalidSubtitleFormat : IOException("字幕内容损坏或格式无效")
+/** 兼容同包调用方的字幕格式异常别名。 */
+internal typealias InvalidSubtitleFormat = com.unscientificjszhai.justplayer.domain.model.InvalidSubtitleFormat
 
 /** 识别字幕编码并检查 SRT、WebVTT、ASS 或 SSA 的基本文件结构。 */
 internal object SubtitleEncodingConverter {

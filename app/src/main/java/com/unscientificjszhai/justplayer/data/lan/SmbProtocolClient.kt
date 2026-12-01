@@ -27,7 +27,13 @@ class SmbProtocolClient
         private val config =
             SmbConfig
                 .builder()
-                .withTimeout(10, TimeUnit.SECONDS)
+                .withDialects(
+                    SMB2Dialect.SMB_2_0_2,
+                    SMB2Dialect.SMB_2_1,
+                    SMB2Dialect.SMB_3_0,
+                    SMB2Dialect.SMB_3_0_2,
+                    SMB2Dialect.SMB_3_1_1,
+                ).withTimeout(10, TimeUnit.SECONDS)
                 .withSoTimeout(8, TimeUnit.SECONDS)
                 .build()
 
@@ -108,6 +114,28 @@ class SmbProtocolClient
             }
         }
 
+        override fun probeEndpoint(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+        ) {
+            connect(server, credentials).use { share ->
+                try {
+                    share.disk
+                        .openDirectory(
+                            share.path(""),
+                            setOf(AccessMask.FILE_LIST_DIRECTORY),
+                            null,
+                            SMB2ShareAccess.ALL,
+                            SMB2CreateDisposition.FILE_OPEN,
+                            null,
+                        ).close()
+                } catch (error: SMBApiException) {
+                    if (error.status == NtStatus.STATUS_ACCESS_DENIED) throw AuthenticationRequired()
+                    throw ShareUnavailable("SMB 服务器无法打开此目录")
+                }
+            }
+        }
+
         /**
          * 枚举 SMB 目录并转换为带路径和签名信息的远程节点。
          *
@@ -157,10 +185,15 @@ class SmbProtocolClient
             object : RandomAccessRemoteStream {
                 override val isExactSeekSupported = true
                 override val totalLengthBytes = file.sizeBytes
+                private val lock = Any()
+                private var share: ShareConnection? = null
+                private var handle: com.hierynomus.smbj.share.File? = null
 
-                private fun fileHandle(share: ShareConnection) =
-                    share.disk.openFile(
-                        share.path(file.relativePath),
+                @Volatile private var closed = false
+
+                private fun fileHandle(disk: ShareConnection) =
+                    disk.disk.openFile(
+                        disk.path(file.relativePath),
                         setOf(AccessMask.GENERIC_READ),
                         null,
                         SMB2ShareAccess.ALL,
@@ -168,65 +201,86 @@ class SmbProtocolClient
                         null,
                     )
 
-                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
-                    var share: ShareConnection? = null
-                    var handle: com.hierynomus.smbj.share.File? = null
-                    try {
-                        return block { position, count ->
-                            val disk = share ?: connect(server, credentials).also { share = it }
-                            val reader = handle ?: fileHandle(disk).also { handle = it }
-                            val bytes = ByteArray(count)
-                            var done = 0
-                            while (done < count) {
-                                val n = reader.read(bytes, position + done, done, count - done)
-                                if (n <= 0) throw IOException("SMB 索引提前结束")
-                                done += n
-                            }
-                            bytes
+                private fun ensureHandle(): com.hierynomus.smbj.share.File =
+                    synchronized(lock) {
+                        if (closed) throw IOException("SMB 远程流已关闭")
+                        handle?.let { return it }
+                        val connection = share ?: connect(server, credentials).also { share = it }
+                        return try {
+                            fileHandle(connection).also { handle = it }
+                        } catch (error: Exception) {
+                            dropConnection()
+                            throw error
                         }
-                    } finally {
+                    }
+
+                private fun dropConnection() {
+                    val oldHandle = handle
+                    val oldShare = share
+                    handle = null
+                    share = null
+                    runCatching { oldHandle?.close() }
+                    runCatching { oldShare?.close() }
+                }
+
+                private fun readAt(
+                    position: Long,
+                    bytes: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int {
+                    if (length == 0) return 0
+                    for (attempt in 0..1) {
+                        val reader = ensureHandle()
                         try {
-                            handle?.close()
-                        } finally {
-                            share?.close()
+                            return reader.read(bytes, position, offset, length)
+                        } catch (error: Exception) {
+                            if (attempt == 1 || closed || error is AuthenticationRequired) throw error
+                            synchronized(lock) {
+                                if (handle === reader) dropConnection()
+                            }
+                        }
+                    }
+                    throw IOException("SMB 读取失败")
+                }
+
+                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T =
+                    block { position, count ->
+                        val bytes = ByteArray(count)
+                        var done = 0
+                        while (done < count) {
+                            val n = readAt(position + done, bytes, done, count - done)
+                            if (n <= 0) throw IOException("SMB 索引提前结束")
+                            done += n
+                        }
+                        bytes
+                    }
+
+                override fun openAt(byteOffset: Long): InputStream {
+                    require(byteOffset >= 0)
+                    ensureHandle()
+                    return object : InputStream() {
+                        private var position = byteOffset
+                        private val one = ByteArray(1)
+
+                        override fun read(): Int = if (read(one, 0, 1) == 1) one[0].toInt() and 255 else -1
+
+                        override fun read(
+                            bytes: ByteArray,
+                            offset: Int,
+                            length: Int,
+                        ): Int {
+                            if (length == 0) return 0
+                            val count = readAt(position, bytes, offset, length)
+                            if (count > 0) position += count
+                            return if (count == 0) -1 else count
                         }
                     }
                 }
 
-                override fun openAt(byteOffset: Long): InputStream {
-                    require(byteOffset >= 0)
-                    val share = connect(server, credentials)
-                    try {
-                        val handle = fileHandle(share)
-                        return object : InputStream() {
-                            private var position = byteOffset
-                            private val one = ByteArray(1)
-
-                            override fun read(): Int = if (read(one, 0, 1) == 1) one[0].toInt() and 255 else -1
-
-                            override fun read(
-                                bytes: ByteArray,
-                                offset: Int,
-                                length: Int,
-                            ): Int {
-                                if (length == 0) return 0
-                                val count = handle.read(bytes, position, offset, length)
-                                if (count > 0) position += count
-                                return if (count == 0) -1 else count
-                            }
-
-                            override fun close() {
-                                try {
-                                    handle.close()
-                                } finally {
-                                    share.close()
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        share.close()
-                        throw e
-                    }
+                override fun close() {
+                    closed = true
+                    synchronized(lock) { dropConnection() }
                 }
             }
     }

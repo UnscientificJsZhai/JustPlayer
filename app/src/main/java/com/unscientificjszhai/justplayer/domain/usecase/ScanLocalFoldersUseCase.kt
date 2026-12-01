@@ -1,10 +1,10 @@
 package com.unscientificjszhai.justplayer.domain.usecase
 
-import com.unscientificjszhai.justplayer.data.local.mediastore.LocatedVideo
 import com.unscientificjszhai.justplayer.domain.model.LocalBrowserContents
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
+import com.unscientificjszhai.justplayer.domain.model.LocatedVideo
 import com.unscientificjszhai.justplayer.domain.model.treeLocation
 
 /** 将去重后的本地视频整理成可从首页和目录层级访问的索引。 */

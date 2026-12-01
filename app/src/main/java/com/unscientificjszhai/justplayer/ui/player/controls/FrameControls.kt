@@ -2,16 +2,22 @@ package com.unscientificjszhai.justplayer.ui.player.controls
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
@@ -72,10 +78,20 @@ fun FrameControls(
                     },
                 enabled = !disabled,
             ) {
+                val icon = if (direction == FrameStepDirection.FORWARD) R.drawable.ic_frame_next else R.drawable.ic_frame_prev
+                val tint = Color.White.copy(alpha = if (disabled) 0.5f else 1f)
+                if (direction == FrameStepDirection.BACKWARD) {
+                    Icon(painterResource(icon), contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
                 Text(
                     stringResource(if (direction == FrameStepDirection.FORWARD) R.string.next_frame else R.string.previous_frame),
-                    color = Color.White.copy(alpha = if (disabled) 0.5f else 1f),
+                    color = tint,
                 )
+                if (direction == FrameStepDirection.FORWARD) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(painterResource(icon), contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                }
             }
         }
     }

@@ -7,11 +7,11 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
-import com.unscientificjszhai.justplayer.data.thumbnail.LanVideoThumbnailLoader
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
@@ -22,8 +22,11 @@ import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 /**
@@ -55,15 +58,18 @@ class LanFolderViewModel
         savedState: SavedStateHandle,
         private val browser: LanFileBrowserRepository,
         private val permissions: LanPermissionManager,
-        private val thumbnails: LanVideoThumbnailLoader,
+        private val thumbnails: LanThumbnailRepository,
     ) : MviViewModel<LanDirectoryState, FolderIntent, FolderEffect>(
             LanDirectoryState(FolderState(savedState.toRoute<LanFolderRoute>().title, loading = true)),
         ) {
         val route = savedState.toRoute<LanFolderRoute>()
         private var listing: Job? = null
+        private var loaded = false
+        private var lastPermission: LanPermissionState? = null
+        private val thumbnailTasks = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
         /**
-         * 重新读取共享目录或请求进入选定项目。
+         * 重新读取共享目录、首次进入按需加载或请求进入选定项目。
          *
          * @param intent 来自共享目录的刷新或导航操作。
          */
@@ -71,16 +77,22 @@ class LanFolderViewModel
             when (intent) {
                 FolderIntent.Back -> sendEffect(FolderEffect.Back)
                 is FolderIntent.Open -> sendEffect(FolderEffect.Open(intent.destination))
+                FolderIntent.EnsureLoaded -> if (!loaded || lastPermission != permissions.currentState()) reload()
                 FolderIntent.Refresh -> reload()
             }
         }
 
         private fun reload() {
             listing?.cancel()
-            if (permissions.currentState() != LanPermissionState.GRANTED) {
+            val permission = permissions.currentState()
+            lastPermission = permission
+            if (permission != LanPermissionState.GRANTED) {
+                loaded = false
                 updateState { LanDirectoryState(FolderState(route.title)) }
                 return
             }
+            thumbnailTasks.values.forEach { it.cancel() }
+            thumbnailTasks.clear()
             listing =
                 viewModelScope.launch {
                     updateState { it.copy(folder = it.folder.copy(loading = true), error = null) }
@@ -103,20 +115,55 @@ class LanFolderViewModel
                                         }
                                     BrowserEntry(key, node.name, destination)
                                 }
+                        loaded = true
                         updateState { LanDirectoryState(FolderState(route.title, entries), files) }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
+                        loaded = false
                         updateState { LanDirectoryState(FolderState(route.title), error = connectionError(error)) }
                     }
                 }
         }
 
         /**
-         * 为可见的远程文件请求缩略图。
+         * 为远程文件请求缩略图，并在同一文件元信息未变化时复用进行中或已完成的任务。
          *
          * @param node 当前共享目录中的视频节点。
+         * @param visible 请求发起时该节点是否位于当前可见视口内。
          * @return 可显示的预览帧，所用协议或文件无法提供预览时为空。
          */
-        suspend fun thumbnail(node: LanRemoteNode): Bitmap? = thumbnails.load(route.serverId, node, true)
+        suspend fun thumbnail(
+            node: LanRemoteNode,
+            visible: Boolean = true,
+        ): Bitmap? = thumbnailTask(node, visible).await()
+
+        /**
+         * 预加载当前可视区域之后相邻远程视频的缩略图。
+         *
+         * @param nodes 需要提前触发加载的远程视频节点列表。
+         */
+        fun prefetch(nodes: List<LanRemoteNode>) {
+            nodes.forEach { node -> thumbnailTask(node, visible = false) }
+        }
+
+        private fun thumbnailTask(
+            node: LanRemoteNode,
+            visible: Boolean,
+        ): Deferred<Bitmap?> {
+            val taskKey = "${node.relativePath}|${node.lastModifiedEpochMs}|${node.sizeBytes}"
+            return thumbnailTasks.computeIfAbsent(taskKey) {
+                viewModelScope.async {
+                    try {
+                        thumbnails.load(route.serverId, node, visible)
+                    } catch (cancelled: CancellationException) {
+                        thumbnailTasks.remove(taskKey)
+                        throw cancelled
+                    } catch (error: Exception) {
+                        thumbnailTasks.remove(taskKey)
+                        throw error
+                    }
+                }
+            }
+        }
     }

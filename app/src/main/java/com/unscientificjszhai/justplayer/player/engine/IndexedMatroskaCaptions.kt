@@ -83,10 +83,12 @@ internal class IndexedMatroskaCaptions(
 
     /**
      * 缓存原始块核实过的字幕，重复逐帧不再访问远端。
+     * @property from 已核实范围包含的起始时间，单位为 Segment Tick。
      * @property until 第一处未核实的可能起始时间，单位为 Segment Tick。
      * @property packets 核实时间内可能生效的所有字幕，包括未被 Cues 引用的块。
      */
     private data class Checked(
+        val from: Long,
         val until: Long,
         val packets: List<Packet>,
     )
@@ -122,7 +124,7 @@ internal class IndexedMatroskaCaptions(
             val index = indices.getOrPut(number) { index(number) }
             val tick = Math.multiplyExact(timeUs, 1000L) / index.scaleNs
             val proof =
-                checked[number]?.takeIf { tick < it.until } ?: run {
+                checked[number]?.takeIf { tick in it.from until it.until } ?: run {
                     // Cues 可能漏掉与已索引包重叠的字幕。首次定位不论是否命中，都先核对可能生效的实际块。
                     val now = System.nanoTime()
                     if (retryAfterNs[number]?.let { now < it } == true) return null
@@ -166,18 +168,24 @@ internal class IndexedMatroskaCaptions(
         val packets = mutableListOf<Packet>()
         var characters = 0
         var clusters = 0
+        var trailingAfterTick = 0
         val locations = index.cues.associateBy { it.cluster to it.relative }
-        var pos = index.segment.data
+        val lookbackTicks = 900_000_000_000L / index.scaleNs
+        val anchor = if (tick > lookbackTicks) index.cues.lastOrNull { it.time <= tick - lookbackTicks } else null
+        val from = anchor?.time ?: 0L
+        var pos = anchor?.cluster ?: index.segment.data
         while (pos < index.segment.end) {
             val cluster = element(pos, index.segment.end)
             if (cluster.id == 0x1f43b675) {
-                require(++clusters <= 1024)
+                require(++clusters <= 16_384)
                 val base = uint(children(cluster).first { it.id == 0xe7 })
                 // 块时间戳是有符号 16 位。后一个簇也可能包含更早开始的字幕。
                 val earliest = base - 32_768L
                 if (earliest > tick) {
                     until = minOf(until, earliest)
+                    if (++trailingAfterTick >= 2) break
                 } else {
+                    trailingAfterTick = 0
                     var cursor = cluster.data
                     while (cursor < cluster.end) {
                         val item = element(cursor, cluster.end)
@@ -199,7 +207,7 @@ internal class IndexedMatroskaCaptions(
             pos = cluster.end
         }
         require(clusters > 0)
-        return Checked(until, packets)
+        return Checked(from, until, packets)
     }
 
     private fun styled(

@@ -8,10 +8,10 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import androidx.core.net.toUri
-import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -116,6 +116,49 @@ internal class PlaybackInput : Closeable {
 
     private var captionIndex: IndexedMatroskaCaptions? = null
     private var activeCaptionReader: ((Long, Int) -> ByteArray)? = null
+
+    /**
+     * 为原生帧提取器绑定与当前播放输入独立的数据源，支持本地 URI、回环流和已缓存顺序文件描述符。
+     *
+     * @param context 用于打开本地内容 URI 的应用上下文。
+     * @param source 当前正在播放的本地或局域网媒体来源。
+     * @param extractor 待配置数据源的媒体提取器。
+     */
+    fun configureExtractor(
+        context: Context,
+        source: MediaSource,
+        extractor: MediaExtractor,
+    ) {
+        val url = location
+        if (url != null) {
+            extractor.setDataSource(url.toString())
+            return
+        }
+        if (source is MediaSource.LocalVideo) {
+            context.contentResolver.openFileDescriptor(source.playbackUri.toUri(), "r")?.use {
+                extractor.setDataSource(it.fileDescriptor)
+            } ?: throw IOException("无法打开本地媒体")
+            return
+        }
+        val descriptor = fd ?: throw IOException("媒体提取数据源不可用")
+        extractor.setDataSource(
+            object : MediaDataSource() {
+                override fun getSize(): Long = descriptor.statSize
+
+                override fun readAt(
+                    position: Long,
+                    buffer: ByteArray,
+                    offset: Int,
+                    size: Int,
+                ): Int {
+                    if (size == 0) return 0
+                    return Os.pread(descriptor.fileDescriptor, buffer, offset, size, position).takeIf { it > 0 } ?: -1
+                }
+
+                override fun close() = Unit
+            },
+        )
+    }
 
     /**
      * 从独立读取位置核对 Matroska 文本字幕索引；不改变原生主播放的文件偏移。

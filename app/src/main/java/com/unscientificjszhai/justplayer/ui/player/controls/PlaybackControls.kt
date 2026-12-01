@@ -4,7 +4,6 @@ import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.data.playback.PlaybackRecord
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
@@ -12,6 +11,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
@@ -51,6 +51,8 @@ import kotlin.math.roundToInt
  * @property sleepUntil 定时暂停的 Unix 时间戳，单位为毫秒，未设定时为空。
  * @property stopAfterCurrent 当前视频自然结束后是否停止。
  * @property selectedPreset 当前选中的内置或自定义均衡器预设。
+ * @property scrubPreviewMs 横向手势拖动预览的目标播放位置，未拖动时为空。
+ * @property scrubDeltaMs 横向手势拖动相对于起跳点的有符号偏移，单位为毫秒。
  * @property frame 最近一次逐帧操作的结果。
  * @property stepping 是否正在等待一次逐帧操作返回。
  * @property equalizer 当前均衡器曲线，为空表示关闭。
@@ -86,6 +88,8 @@ data class ControlState(
     val equalizer: EqualizerCurve? = null,
     val presets: List<EqualizerPreset> = emptyList(),
     val selectedPreset: EqualizerPreset? = null,
+    val scrubPreviewMs: Long? = null,
+    val scrubDeltaMs: Long = 0L,
     val frequencies: List<Float> = emptyList(),
     val playlists: List<PlaylistSummary> = emptyList(),
     val queue: List<PlaylistItem> = emptyList(),
@@ -224,6 +228,26 @@ sealed interface ControlAction {
     ) : ControlAction
 
     /**
+     * 删除用户保存的自定义均衡器预设。
+     *
+     * @property name 要删除的预设名称。
+     */
+    data class DeletePreset(
+        val name: String,
+    ) : ControlAction
+
+    /**
+     * 更新横向手势拖动过程中的目标时间预览，松手或取消时传入空值清除。
+     *
+     * @property targetMs 实时预览的目标媒体位置，单位为毫秒，空值表示退出预览。
+     * @property deltaMs 相对于拖动起点的时间偏移，单位为毫秒。
+     */
+    data class ScrubPreview(
+        val targetMs: Long?,
+        val deltaMs: Long = 0L,
+    ) : ControlAction
+
+    /**
      * 创建播放列表并将当前媒体作为首个条目加入。
      *
      * @property name 用户输入的列表名称。
@@ -257,6 +281,48 @@ sealed interface ControlAction {
      */
     data class PlayItem(
         val item: PlaylistItem,
+    ) : ControlAction
+
+    /**
+     * 重命名指定播放列表。
+     *
+     * @property id 目标播放列表的标识。
+     * @property name 新的列表名称。
+     */
+    data class RenamePlaylist(
+        val id: Long,
+        val name: String,
+    ) : ControlAction
+
+    /**
+     * 删除指定播放列表及其全部条目。
+     *
+     * @property id 待删除的播放列表标识。
+     */
+    data class DeletePlaylist(
+        val id: Long,
+    ) : ControlAction
+
+    /**
+     * 从所属播放列表移除指定条目。
+     *
+     * @property itemId 待移除条目的标识。
+     */
+    data class RemovePlaylistItem(
+        val itemId: Long,
+    ) : ControlAction
+
+    /**
+     * 将当前队列条目调整到新的下标位置。
+     *
+     * @property playlistId 正在编辑的列表标识。
+     * @property itemId 待移动条目的标识。
+     * @property newIndex 目标零起始位置。
+     */
+    data class MovePlaylistItem(
+        val playlistId: Long,
+        val itemId: Long,
+        val newIndex: Int,
     ) : ControlAction
 
     /**
@@ -335,7 +401,7 @@ class PlaybackControls(
      * @param preferences 此次打开媒体采用的全局偏好。
      */
     fun opened(
-        record: PlaybackRecord,
+        record: PlaybackSessionRecord,
         preferences: AppSettings,
     ) {
         frameRequest++
@@ -362,6 +428,8 @@ class PlaybackControls(
                 timeStretching = preferences.advanced.timeStretchingAudio,
                 stopAfterCurrent = false,
                 selectedPreset = null,
+                scrubPreviewMs = null,
+                scrubDeltaMs = 0L,
                 audioDelayUs = audioDelay,
                 subtitleDelayUs = 0,
                 scale = VideoScaleMode.BEST_FIT,
@@ -405,6 +473,7 @@ class PlaybackControls(
             return false
         }
         if (state.value.loop) {
+            if (engine.restart()) return true
             source?.let { mediaChanged(it, false) }
             return true
         }
@@ -535,7 +604,28 @@ class PlaybackControls(
             }
 
             is ControlAction.SavePreset -> {
-                edit { equalizers.saveCustom(action.name, action.curve) }
+                val label = action.name.trim()
+                edit {
+                    equalizers.saveCustom(label, action.curve)
+                    change { it.copy(selectedPreset = EqualizerPreset(label, action.curve, builtIn = false)) }
+                }
+            }
+
+            is ControlAction.DeletePreset -> {
+                edit {
+                    equalizers.deleteCustom(action.name)
+                    change { current ->
+                        if (current.selectedPreset?.builtIn == false && current.selectedPreset.name == action.name) {
+                            current.copy(selectedPreset = null)
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
+
+            is ControlAction.ScrubPreview -> {
+                change { it.copy(scrubPreviewMs = action.targetMs, scrubDeltaMs = action.deltaMs) }
             }
 
             is ControlAction.NewPlaylist -> {
@@ -558,6 +648,32 @@ class PlaybackControls(
 
             is ControlAction.Queue -> {
                 observeQueue(action.id, null)
+            }
+
+            is ControlAction.RenamePlaylist -> {
+                edit { library.rename(action.id, action.name) }
+            }
+
+            is ControlAction.DeletePlaylist -> {
+                edit {
+                    library.remove(action.id)
+                    if (state.value.queueId == action.id) {
+                        queue?.cancel()
+                        selectingQueueItem = null
+                        change { it.copy(queueId = null, queue = emptyList(), itemId = null) }
+                    }
+                }
+            }
+
+            is ControlAction.RemovePlaylistItem -> {
+                edit {
+                    library.removeItem(action.itemId)
+                    if (selectingQueueItem == action.itemId) selectingQueueItem = null
+                }
+            }
+
+            is ControlAction.MovePlaylistItem -> {
+                edit { library.moveItem(action.playlistId, action.itemId, action.newIndex) }
             }
 
             is ControlAction.PlayItem -> {
@@ -665,6 +781,21 @@ class PlaybackControls(
         }
     }
 
+    /**
+     * 从独立播放列表入口打开播放器时，绑定初始队列和当前条目。
+     *
+     * @param playlistId 目标播放列表主键。
+     * @param itemId 可选的初始条目标识。
+     */
+    fun bindInitialQueue(
+        playlistId: Long,
+        itemId: Long?,
+    ) {
+        if (playlistId > 0L && state.value.queueId == null) {
+            observeQueue(playlistId, itemId?.takeIf { it > 0L })
+        }
+    }
+
     private fun observeQueue(
         id: Long,
         selectedItem: Long?,
@@ -674,7 +805,9 @@ class PlaybackControls(
         queue =
             scope.launch {
                 library.items(id).collect { items ->
-                    val selected = selectingQueueItem ?: items.firstOrNull { it.source.mediaKey == source?.mediaKey }?.itemId
+                    val selected =
+                        selectingQueueItem?.takeIf { itemId -> items.any { it.itemId == itemId } }
+                            ?: items.firstOrNull { it.source.mediaKey == source?.mediaKey }?.itemId
                     change { it.copy(queue = items, queueId = id, itemId = selected) }
                 }
             }

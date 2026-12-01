@@ -12,7 +12,7 @@ ktlint {
 }
 
 android {
-    packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
+    packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES", "META-INF/{AL2.0,LGPL2.1}")
     namespace = "com.unscientificjszhai.justplayer"
     compileSdk {
         version = release(37)

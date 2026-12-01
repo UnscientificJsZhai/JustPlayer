@@ -38,14 +38,22 @@ data class LanFolderRoute(
 ) : AppDestination
 
 /**
- * 使用媒体键打开播放器。
+ * 使用媒体键打开播放器，可选附带所属播放列表及条目。
  *
  * @property mediaKey 可解析为本地或局域网媒体来源的键。
+ * @property playlistId 关联的播放列表主键，独立播放时为负一。
+ * @property playlistItemId 当前选播的列表条目标识，未知时为负一。
  */
 @Serializable
 data class PlayerRoute(
     val mediaKey: String,
+    val playlistId: Long = -1L,
+    val playlistItemId: Long = -1L,
 ) : AppDestination
+
+/** 进入独立的已保存播放列表管理页面。 */
+@Serializable
+data object PlaylistsRoute : AppDestination
 
 /**
  * 进入全局设置并可预选分类。

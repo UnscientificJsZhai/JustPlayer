@@ -20,7 +20,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
@@ -50,22 +49,32 @@ fun LocalFolderDestination(
             }
         }
     }
-    LifecycleStartEffect(model) {
-        model.dispatch(FolderIntent.Refresh)
-        onStopOrDispose {}
-    }
     FolderScreen(
         state,
         leadingContent = { entry ->
-            entry.video?.let { video ->
+            val video = entry.video
+            if (video != null) {
                 key(video.mediaKey, video.signature) {
                     val bitmap by produceState<Bitmap?>(null) { value = model.thumbnail(video) }
                     VideoThumbnail(bitmap)
                 }
+            } else {
+                FolderIcon()
             }
         },
         onIntent = model::dispatch,
     )
+}
+
+/** 在目录卡片前显示固定尺寸的文件夹图标。 */
+@Composable
+fun FolderIcon() {
+    Box(
+        modifier = Modifier.size(width = 96.dp, height = 54.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(painterResource(R.drawable.ic_folder), contentDescription = null)
+    }
 }
 
 /**

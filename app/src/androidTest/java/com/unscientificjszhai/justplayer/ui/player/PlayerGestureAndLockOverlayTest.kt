@@ -121,4 +121,60 @@ class PlayerGestureAndLockOverlayTest {
         verify(ControlSettings(seekDragGestureEnabled = false))
         verify(ControlSettings(doubleTapGestureEnabled = false))
     }
+
+    /** 校验低于触摸阈值的横向微动不会触发定位，越过阈值拖动时显示实时进度预览 HUD 并于抬手后提交最终定位。 */
+    @Test
+    fun horizontalScrubShowsPreviewHudAndSubSlopJitterDoesNotSeek() {
+        val sent = mutableListOf<PlayerIntent>()
+        compose.setContent {
+            var controls by remember { mutableStateOf(ControlState(visible = false)) }
+            PlayerScreen(
+                PlayerUiState(
+                    settings = AppSettings(control = ControlSettings()),
+                    playback = PlaybackSessionState(PlaybackStatus.PLAYING, 30_000L, 120_000L, true),
+                ),
+                controls,
+                false,
+                {},
+                { action ->
+                    val command = (action as? PlayerIntent.Control)?.action
+                    if (command is ControlAction.ScrubPreview) {
+                        controls = controls.copy(scrubPreviewMs = command.targetMs, scrubDeltaMs = command.deltaMs)
+                    }
+                    sent.add(action)
+                },
+            ) {}
+        }
+
+        val canvas = compose.onNodeWithTag("player-gestures")
+        canvas.performTouchInput {
+            down(Offset(centerX, centerY))
+            moveBy(Offset(1.5f, 0f))
+            up()
+        }
+        compose.runOnIdle {
+            assertTrue(sent.none { it is PlayerIntent.Seek })
+            assertTrue(sent.none { (it as? PlayerIntent.Control)?.action is ControlAction.ScrubPreview })
+            sent.clear()
+        }
+
+        canvas.performTouchInput {
+            down(Offset(width * .2f, centerY))
+            moveBy(Offset(width * .4f, 0f))
+        }
+        compose.onNodeWithText("/", substring = true).assertIsDisplayed()
+        compose.runOnIdle {
+            assertTrue(
+                sent.any { ((it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview)?.targetMs != null },
+            )
+            assertTrue(sent.none { it is PlayerIntent.Seek })
+        }
+
+        canvas.performTouchInput { up() }
+        compose.runOnIdle {
+            val previews = sent.mapNotNull { (it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview }
+            assertEquals(null, previews.last().targetMs)
+            assertTrue(sent.any { it is PlayerIntent.Seek })
+        }
+    }
 }

@@ -15,6 +15,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -24,12 +25,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
+import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 
 /**
  * 显示共享目录内容及访问错误，并为视口中的远程视频请求缩略图。
@@ -59,10 +63,26 @@ fun LanFolderDestination(
         onOpen = { destination -> if (destination is LanFolderRoute) model.dispatch(FolderIntent.Refresh) else navigate(destination) },
     ) { servers, handleServer ->
         LifecycleStartEffect(model, servers.permission) {
-            model.dispatch(FolderIntent.Refresh)
+            model.dispatch(FolderIntent.EnsureLoaded)
             onStopOrDispose {}
         }
         val grid = rememberLazyGridState()
+        LaunchedEffect(grid, state.folder.entries, state.files) {
+            snapshotFlow {
+                grid.layoutInfo.visibleItemsInfo
+                    .lastOrNull()
+                    ?.index
+            }.filterNotNull()
+                .distinctUntilChanged()
+                .collect { lastIndex ->
+                    val ahead =
+                        state.folder.entries
+                            .drop(lastIndex + 1)
+                            .mapNotNull { entry -> state.files[entry.key] }
+                            .take(4)
+                    if (ahead.isNotEmpty()) model.prefetch(ahead)
+                }
+        }
         if (servers.permission != LanPermissionState.GRANTED || state.error != null) {
             AppPage(state.folder.title, onBack) {
                 Column(Modifier.padding(16.dp)) {
@@ -91,7 +111,8 @@ fun LanFolderDestination(
                 state.folder,
                 grid,
                 leadingContent = { entry ->
-                    state.files[entry.key]?.let { node ->
+                    val node = state.files[entry.key]
+                    if (node != null) {
                         key(entry.key, node.lastModifiedEpochMs, node.sizeBytes) {
                             val inViewport = entry.key in visible
                             val image by produceState<Bitmap?>(null, inViewport) {
@@ -99,6 +120,8 @@ fun LanFolderDestination(
                             }
                             VideoThumbnail(image)
                         }
+                    } else {
+                        FolderIcon()
                     }
                 },
                 onIntent = model::dispatch,

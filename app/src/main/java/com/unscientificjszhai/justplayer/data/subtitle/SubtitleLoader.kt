@@ -12,6 +12,7 @@ import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
+import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.usecase.MatchExternalSubtitlesUseCase
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -27,8 +28,8 @@ import java.io.InputStream
 import java.security.MessageDigest
 import javax.inject.Inject
 
-/** 字幕内容超过读取上限，拒绝继续分配内存。 */
-internal class SubtitleTooLarge : IOException("字幕文件过大")
+/** 兼容同包调用方的字幕体积异常别名。 */
+internal typealias SubtitleTooLarge = com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 
 /**
  * 扫描视频同目录的外挂字幕，并将选定文件转码为播放器可用的字幕缓存。
@@ -43,7 +44,7 @@ class SubtitleLoader
         @param:ApplicationContext private val context: Context,
         private val remote: LanFileBrowserRepository,
         @param:IoDispatcher private val io: CoroutineDispatcher,
-    ) {
+    ) : ExternalSubtitleRepository {
         /**
          * 枚举当前视频所在目录的字幕并按文件名和首选语言匹配。
          *
@@ -51,7 +52,7 @@ class SubtitleLoader
          * @param preferredLanguageTag 优先匹配的字幕语言标签。
          * @return 含排序后的候选、目录中的全部字幕及授权需求的扫描结果。
          */
-        suspend fun scan(
+        override suspend fun scan(
             source: MediaSource,
             preferredLanguageTag: String,
         ): SubtitleScan =
@@ -139,7 +140,7 @@ class SubtitleLoader
          * @param encoding UTF-8 解码失败时尝试的后备字符集。
          * @return 可直接传给播放器的 UTF-8 字幕缓存文件。
          */
-        suspend fun load(
+        override suspend fun load(
             key: String,
             displayName: String?,
             encoding: String,

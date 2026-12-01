@@ -98,3 +98,16 @@ data class LocalLibrary(
      */
     fun video(mediaKey: String): MediaSource.LocalVideo? = byMediaKey[mediaKey]
 }
+
+/**
+ * 记录扫描所得视频以及可从哪些目录浏览到它。
+ *
+ * @property video 可播放的本地媒体源。
+ * @property folder 视频主要归属的目录。
+ * @property otherFolders 指向同一视频的其他目录入口。
+ */
+data class LocatedVideo(
+    val video: MediaSource.LocalVideo,
+    val folder: LocalFolderId,
+    val otherFolders: Set<LocalFolderId> = emptySet(),
+)

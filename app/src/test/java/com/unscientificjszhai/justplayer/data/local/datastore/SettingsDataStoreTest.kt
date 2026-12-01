@@ -129,5 +129,24 @@ class SettingsDataStoreTest {
             assertEquals(AppSettings(appearance = AppearanceSettings(useDynamicColor = false)), settings)
         }
 
+    /** 写入损坏的设置 JSON 后读取设置流并执行一次更新，确认读到默认值且后续保存可恢复正常。 */
+    @Test
+    fun corruptedJson_fallsBackToDefaultSettingsAndRecoversOnUpdate() =
+        runTest {
+            val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+            data.edit { it[stringPreferencesKey("global_settings")] = "{corrupted" }
+
+            val store = SettingsDataStore(data)
+            assertEquals(AppSettings(), store.settings.first())
+
+            store.update { it.copy(appearance = it.appearance.copy(themeMode = ThemeMode.DARK)) }
+            assertEquals(
+                ThemeMode.DARK,
+                store.settings
+                    .first()
+                    .appearance.themeMode,
+            )
+        }
+
     private fun createStore(scope: CoroutineScope) = SettingsDataStore(PreferenceDataStoreFactory.create(scope = scope) { file })
 }

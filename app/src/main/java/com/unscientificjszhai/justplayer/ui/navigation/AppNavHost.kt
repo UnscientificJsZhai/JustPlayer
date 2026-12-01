@@ -12,6 +12,7 @@ import com.unscientificjszhai.justplayer.ui.lan.LanFolderDestination
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerDestination
+import com.unscientificjszhai.justplayer.ui.playlist.PlaylistsDestination
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
 import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
@@ -43,6 +44,7 @@ fun AppNavHost(
         }
         composable<LocalDirectoriesManageRoute> { LocalDirectoriesDestination(back) }
         composable<LanServersManageRoute> { LanServersHost(open) { state, dispatch -> LanServersManageScreen(state, dispatch, back) } }
+        composable<PlaylistsRoute> { PlaylistsDestination(open, back) }
         composable<OpenSourceLicensesRoute> { OpenSourceLicensesScreen(back) }
     }
 }

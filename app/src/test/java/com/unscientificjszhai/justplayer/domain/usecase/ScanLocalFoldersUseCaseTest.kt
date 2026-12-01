@@ -1,10 +1,10 @@
 package com.unscientificjszhai.justplayer.domain.usecase
 
 import com.unscientificjszhai.justplayer.data.local.db.AuthorizedDirectoryEntity
-import com.unscientificjszhai.justplayer.data.local.mediastore.LocatedVideo
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
+import com.unscientificjszhai.justplayer.domain.model.LocatedVideo
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

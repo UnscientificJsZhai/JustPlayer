@@ -7,10 +7,11 @@ import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.util.LruCache
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
-import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -41,7 +42,7 @@ class LanVideoThumbnailLoader
         private val browser: LanFileBrowserRepository,
         private val queue: LanViewportPriorityQueue,
         @param:IoDispatcher private val io: CoroutineDispatcher,
-    ) {
+    ) : LanThumbnailRepository {
         private val directory = File(context.cacheDir, "thumbnails/lan")
         private val cache =
             object : LruCache<String, Bitmap>(12 * 1024) {
@@ -59,10 +60,10 @@ class LanVideoThumbnailLoader
          * @param visible 该项是否位于当前可见区域。
          * @return 解码或缓存的缩略图，无法生成时为空。
          */
-        suspend fun load(
+        override suspend fun load(
             serverId: String,
             file: LanRemoteNode,
-            visible: Boolean = true,
+            visible: Boolean,
         ): Bitmap? {
             val key = listOf(serverId, file.relativePath, file.lastModifiedEpochMs, file.sizeBytes).joinToString("\u0000")
             cache.get(key)?.let { return it }

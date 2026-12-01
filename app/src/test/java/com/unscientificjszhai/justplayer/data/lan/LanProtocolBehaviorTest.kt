@@ -5,6 +5,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertArrayEquals
@@ -59,7 +60,46 @@ class LanProtocolBehaviorTest {
             server.start()
             val client = WebDavProtocolClient()
             assertEquals(ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE), client.probe(endpoint(server.port), null))
+            assertEquals("0", server.takeRequest().getHeader("Depth"))
             assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), client.probe(endpoint(server.port), null))
+            assertEquals("0", server.takeRequest().getHeader("Depth"))
+        }
+    }
+
+    /** 连续请求受 Basic 认证保护的 WebDAV 列表，确认首次质询后复用预授权头跳过 401 往返，令牌失效收到 401 时失效缓存并重认证。 */
+    @Test fun webDavCachesPreemptiveAuthorizationAndRefreshesAfter401() {
+        MockWebServer().use { server ->
+            val xml = """<D:multistatus xmlns:D="DAV:"/>"""
+            server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"media\""))
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"rotated\""))
+            server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"rotated\""))
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            server.start()
+            val client = WebDavProtocolClient()
+            val config = endpoint(server.port)
+            val credentials = LanCredentials("reader", "fixture")
+
+            client.list(config, credentials, "")
+            client.list(config, credentials, "movies")
+            client.list(config, credentials, "series")
+
+            val firstChallenge = server.takeRequest()
+            assertNull(firstChallenge.getHeader("Authorization"))
+            val firstAuthed = server.takeRequest()
+            assertTrue(firstAuthed.getHeader("Authorization")!!.startsWith("Basic "))
+
+            val cachedHit = server.takeRequest()
+            assertTrue(cachedHit.getHeader("Authorization")!!.startsWith("Basic "))
+            assertEquals("/media/movies/", cachedHit.path)
+
+            val expiredAttempt = server.takeRequest()
+            assertTrue(expiredAttempt.getHeader("Authorization")!!.startsWith("Basic "))
+            val refreshedChallenge = server.takeRequest()
+            assertNull(refreshedChallenge.getHeader("Authorization"))
+            val refreshedAuthed = server.takeRequest()
+            assertTrue(refreshedAuthed.getHeader("Authorization")!!.startsWith("Basic "))
         }
     }
 
