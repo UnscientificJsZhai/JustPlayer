@@ -11,17 +11,27 @@ import com.unscientificjszhai.justplayer.core.security.CredentialStore
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
+import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -110,6 +120,82 @@ class SavedLanServersLifecycleTest {
             } finally {
                 vault.delete(original.serverId)
                 database.close()
+            }
+        }
+
+    /** WebDAV 目录允许匿名列举但视频 GET 要求登录，播放器返回具体文件，只有能读取该文件的密码会被保存。 */
+    @Test fun protectedFileInPublicDirectoryVerifiesCredentialsOnItsOwnRangeRequest() =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            if (Build.VERSION.SDK_INT >= 37) {
+                InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                    context.packageName,
+                    LanPermissionManager.PERMISSION,
+                )
+            }
+            val xml = """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/nested/movie.mp4</D:href></D:response></D:multistatus>"""
+            val valid = Credentials.basic("reader", "secret")
+            MockWebServer().use { web ->
+                web.dispatcher =
+                    object : Dispatcher() {
+                        override fun dispatch(request: RecordedRequest): MockResponse =
+                            when {
+                                request.method == "PROPFIND" && request.path == "/dav/nested/" -> {
+                                    MockResponse().setResponseCode(207).setBody(xml)
+                                }
+
+                                request.method != "GET" || request.path != "/dav/nested/movie.mp4" || request.getHeader(
+                                    "Range",
+                                ) != "bytes=0-0" -> {
+                                    MockResponse().setResponseCode(404)
+                                }
+
+                                request.getHeader("Authorization") != valid -> {
+                                    MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", """Basic realm="file"""")
+                                }
+
+                                else -> {
+                                    MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-0/100").setBody("v")
+                                }
+                            }
+                    }
+                web.start()
+                val config =
+                    LanServerConfig(
+                        displayName = "DAV",
+                        protocol = LanProtocol.WEBDAV_HTTP,
+                        host = web.hostName,
+                        port = web.port,
+                        shareOrBasePath = "dav",
+                    )
+                val account = config.copy(anonymousAccess = false, username = "reader", savePasswordEnabled = true)
+                val database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+                val vault = CredentialStore(context)
+                val clients = LanClientRegistry(mapOf(config.protocol to WebDavProtocolClient()))
+                val permissions = LanPermissionManager(context)
+                val servers = SavedLanServers(database.lanServers(), vault, clients, permissions, Dispatchers.IO)
+                val files = RemoteFiles(servers, clients, permissions, Dispatchers.IO)
+                val engine = VlcPlayerEngine(context, Dispatchers.IO, files)
+                try {
+                    servers.save(config)
+                    val file = files.list(config.serverId, "nested").single()
+                    val source = MediaSource.LanVideo(config.serverId, file.relativePath, file.name, ContentSignature(100, 0))
+                    withContext(Dispatchers.Main) { engine.open(source, AppSettings(), 0, false) }
+                    val target = (engine.state.value.lanAccessIssue as LanAccessIssue.Login).target
+                    assertEquals(LanLoginTarget("nested/movie.mp4", isFile = true), target)
+                    assertThrows(AuthenticationRequired::class.java) {
+                        runBlocking { servers.save(account, "wrong", target, requireExisting = true) }
+                    }
+                    assertNull(vault.get(account))
+                    assertNull(servers.access(config.serverId).second)
+                    servers.save(account, "secret", target, requireExisting = true)
+                    assertEquals("secret", vault.get(account))
+                    files.open(config.serverId, file).use { assertEquals(100L, it.totalLengthBytes) }
+                } finally {
+                    withContext(Dispatchers.Main) { engine.close() }
+                    vault.delete(config.serverId)
+                    database.close()
+                }
             }
         }
 

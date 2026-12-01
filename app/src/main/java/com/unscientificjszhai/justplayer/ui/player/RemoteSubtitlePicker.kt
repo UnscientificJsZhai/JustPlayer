@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
@@ -163,7 +164,7 @@ fun RemoteSubtitlePicker(
                     Text(stringResource(it))
                     if (it == R.string.lan_login_failed) {
                         servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
-                            TextButton({ handle(ServersIntent.Authenticate(server.config, folder.remotePath)) }) {
+                            TextButton({ handle(ServersIntent.Authenticate(server.config, LanLoginTarget(folder.remotePath))) }) {
                                 Text(stringResource(R.string.login_server))
                             }
                         }

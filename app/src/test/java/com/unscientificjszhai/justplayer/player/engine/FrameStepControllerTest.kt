@@ -17,11 +17,8 @@ class FrameStepControllerTest {
         private val pts: List<Long>,
         override val canStep: Boolean = true,
     ) : FrameStepBackend {
-        var position = 0L
         val seeks = mutableListOf<Pair<Long, Boolean>>()
         override val durationUs get() = pts.last() + 16_667
-
-        override fun currentPositionUs() = position
 
         override suspend fun samples(
             start: Long,
@@ -46,6 +43,7 @@ class FrameStepControllerTest {
             val controller = FrameStepController(backend)
             val forward = FrameStepDirection.FORWARD
             val back = FrameStepDirection.BACKWARD
+            controller.showAt(0)
             assertEquals(FrameStepResult.Unavailable(back, FrameStepUnavailableReason.AT_FIRST_FRAME), controller.step(back))
             for (target in pts.drop(1)) {
                 assertEquals(target, (controller.step(forward) as FrameStepResult.Success).presentedPtsUs)
@@ -54,7 +52,7 @@ class FrameStepControllerTest {
             for (target in pts.dropLast(1).reversed()) {
                 assertEquals(target, (controller.step(back) as FrameStepResult.Success).presentedPtsUs)
             }
-            assertEquals(pts.drop(1) + pts.dropLast(1).reversed(), backend.seeks.map { it.first })
+            assertEquals(pts + pts.dropLast(1).reversed(), backend.seeks.map { it.first })
             assertFalse(backend.seeks.any { it.second })
         }
 
@@ -62,13 +60,30 @@ class FrameStepControllerTest {
     @Test fun firstStepInsideLongHeldFrame_anchorsToDisplayedSampleInBothDirections() =
         runTest {
             val backend = Backend(listOf(0L, 100_000L, 1_100_000L, 1_200_000L, 2_000_000L))
-            backend.position = 900_000L
             val controller = FrameStepController(backend)
+            controller.showAt(900_000)
             val forward = controller.step(FrameStepDirection.FORWARD) as FrameStepResult.Success
             assertEquals(1_100_000L, forward.presentedPtsUs)
             controller.reset()
+            controller.showAt(900_000)
             val backward = controller.step(FrameStepDirection.BACKWARD) as FrameStepResult.Success
             assertEquals(0L, backward.presentedPtsUs)
+        }
+
+    /** 暂停时刻离未来样本仅一微秒也应先呈现覆盖它的帧，清除锚点后禁止直接猜测步进。 */
+    @Test fun firstStepRequiresDisplayedAnchor_evenWhenPauseClockAlmostReachesNextFrame() =
+        runTest {
+            val backend = Backend(listOf(0, 33_333L, 66_667L, 100_000L))
+            val controller = FrameStepController(backend)
+            val forward = FrameStepDirection.FORWARD
+            controller.showAt(66_666)
+            assertEquals(33_333L, controller.presented)
+            assertEquals(66_667L, (controller.step(forward) as FrameStepResult.Success).presentedPtsUs)
+            controller.reset()
+            assertEquals(
+                FrameStepResult.Unavailable(forward, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED),
+                controller.step(forward),
+            )
         }
 
     /** 让后端声明不支持步进，确认前后两个方向均报告流不可定位，且没有发出定位请求。 */

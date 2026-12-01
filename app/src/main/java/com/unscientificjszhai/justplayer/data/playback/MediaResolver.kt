@@ -1,12 +1,13 @@
 package com.unscientificjszhai.justplayer.data.playback
 
+import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.MediaSourceResolver
-import kotlinx.coroutines.flow.first
 import java.io.FileNotFoundException
 import javax.inject.Inject
 
@@ -30,10 +31,16 @@ class MediaResolver
          */
         override suspend fun resolve(mediaKey: String): MediaSource {
             val key = LanMediaKey.parse(mediaKey)
-            if (key == null) return local.library.first().video(mediaKey) ?: throw FileNotFoundException("本地视频已移除或访问权限已变更")
+            if (key == null) return local.resolveVideo(mediaKey) ?: throw FileNotFoundException("本地视频已移除或访问权限已变更")
             val parent = key.relativePath.substringBeforeLast('/', "")
+            val siblings =
+                try {
+                    remote.list(key.serverId, parent)
+                } catch (failure: AuthenticationRequired) {
+                    throw AuthenticationRequired(LanLoginTarget(parent), failure)
+                }
             val file =
-                remote.list(key.serverId, parent).firstOrNull { !it.directory && it.relativePath == key.relativePath }
+                siblings.firstOrNull { !it.directory && it.relativePath == key.relativePath }
                     ?: throw FileNotFoundException("共享视频已移除")
             return MediaSource.LanVideo(
                 key.serverId,

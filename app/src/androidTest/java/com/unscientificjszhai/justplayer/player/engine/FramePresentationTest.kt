@@ -57,8 +57,70 @@ class FramePresentationTest {
                         pending.join()
                         assertTrue(pending.isCancelled)
                     }
+                    val playing =
+                        withTimeout(15_000) {
+                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 500 }
+                        }
+                    withContext(Dispatchers.Main) {
+                        engine.pause()
+                        assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
+                        assertTrue(engine.state.value.preparingPausedFrame)
+                        engine.play()
+                    }
                     withTimeout(15_000) {
-                        engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 500 }
+                        engine.state.first {
+                            it.status == PlaybackStatus.PLAYING && !it.preparingPausedFrame && it.positionMs > playing.positionMs + 250
+                        }
+                    }
+                }
+            } finally {
+                activity.onActivity { engine.close() }
+            }
+        }
+    }
+
+    /** 先正常播放到片中再暂停，以系统截图识别暂停帧，分别检查第一次前进、后退确实呈现相邻帧。 */
+    @Test fun firstStepAfterContinuousPlayback_matchesNeighborOfVisiblePausedFrame() {
+        val env = PlaybackTestEnvironment()
+        assumeTrue(env.args.containsKey("matrix"))
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            lateinit var engine: VlcPlayerEngine
+            lateinit var video: SurfaceView
+            activity.onActivity { host ->
+                val root = FrameLayout(host)
+                video = SurfaceView(host)
+                val subtitles = SurfaceView(host)
+                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(576, 324, Gravity.CENTER)) }
+                host.setContentView(root)
+                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine.attach(video, subtitles)
+            }
+            try {
+                runBlocking {
+                    for (name in listOf("frame_step_cfr_gop30.mp4", "frame_step_vfr.mkv")) {
+                        val source = env.source("local/$name")
+                        val reference = File(env.context.filesDir, "acceptance/reference/$name.rgb").readBytes()
+                        for (direction in FrameStepDirection.entries) {
+                            withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                            withTimeout(15_000) {
+                                engine.state.first {
+                                    it.status == PlaybackStatus.PLAYING && it.seekable &&
+                                        (it.confirmedPositionMs ?: 0) > 500
+                                }
+                            }
+                            withContext(Dispatchers.Main) { engine.pause() }
+                            val paused =
+                                withTimeout(15_000) {
+                                    engine.state.first { it.status == PlaybackStatus.PAUSED && !it.preparingPausedFrame }
+                                }
+                            val before = captureClosest(video, reference)
+                            assertTrue("$name 暂停应位于片中，实际为第 $before 帧", before > 0)
+                            val result = withContext(Dispatchers.Main) { engine.step(direction) }
+                            assertTrue("$name 从 $before 首次 $direction 返回 $result", result is FrameStepResult.Success)
+                            val expected = before + if (direction == FrameStepDirection.FORWARD) 1 else -1
+                            val message = "$name 在 ${paused.positionMs} ms 暂停显示 $before，首次 $direction 返回 $result"
+                            awaitExpectedFrame(video, reference, expected, message)
+                        }
                     }
                 }
             } finally {
@@ -147,13 +209,7 @@ class FramePresentationTest {
                             val direction = if (next > index) FrameStepDirection.FORWARD else FrameStepDirection.BACKWARD
                             val result = withContext(Dispatchers.Main) { engine.step(direction) }
                             assertTrue("$name $index → $next 返回 $result", result is FrameStepResult.Success)
-                            var actual = captureClosest(video, reference)
-                            val deadline = android.os.SystemClock.elapsedRealtime() + 1000
-                            while (actual != next && android.os.SystemClock.elapsedRealtime() < deadline) {
-                                delay(32)
-                                actual = captureClosest(video, reference)
-                            }
-                            assertEquals("$name 从 $index 步进，返回 $result，实际画面", next, actual)
+                            awaitExpectedFrame(video, reference, next, "$name 从 $index 步进，返回 $result")
                             if (short && next == 14) {
                                 assertEquals(
                                     FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.AT_LAST_FRAME),
@@ -186,6 +242,21 @@ class FramePresentationTest {
                 activity.onActivity { engine.close() }
             }
         }
+    }
+
+    private suspend fun awaitExpectedFrame(
+        video: SurfaceView,
+        reference: ByteArray,
+        expected: Int,
+        message: String,
+    ) {
+        var actual = captureClosest(video, reference)
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1000
+        while (actual != expected && android.os.SystemClock.elapsedRealtime() < deadline) {
+            delay(32)
+            actual = captureClosest(video, reference)
+        }
+        assertEquals(message, expected, actual)
     }
 
     private suspend fun captureClosest(

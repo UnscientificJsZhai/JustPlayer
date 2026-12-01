@@ -2,7 +2,6 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.math.abs
 
 /** 指定按视频呈现顺序查找上一帧或下一帧。 */
 enum class FrameStepDirection {
@@ -45,17 +44,10 @@ sealed interface FrameStepResult {
     ) : FrameStepResult
 }
 
-/** 为逐帧控制器提供媒体时间、样本时间戳查询和单帧显示。 */
+/** 为逐帧控制器提供样本时间戳查询和单帧显示。 */
 internal interface FrameStepBackend {
     val canStep: Boolean
     val durationUs: Long
-
-    /**
-     * 读取用作逐帧搜索起点的播放时钟。
-     *
-     * @return 当前媒体位置，单位为微秒。
-     */
-    fun currentPositionUs(): Long
 
     /**
      * 读取指定时间区间的视频样本呈现时间戳。
@@ -96,7 +88,7 @@ internal class FrameStepController(
     var presented: Long? = null
         private set
 
-    /** 清除已呈现帧的锚点，下次逐帧从当前播放位置开始。 */
+    /** 清除已呈现帧的锚点，等待下次暂停或定位重新确认画面。 */
     fun reset() {
         presented = null
     }
@@ -131,7 +123,7 @@ internal class FrameStepController(
         }
 
     /**
-     * 从已呈现帧或当前播放位置出发，扩展搜索窗口并显示指定方向的相邻帧。
+     * 从已确认呈现的暂停帧出发，扩展搜索窗口并显示指定方向的相邻帧。
      *
      * @param direction 相对于当前帧的移动方向。
      * @return 已显示帧的时间戳及边界信息，或无法移动的原因。
@@ -140,8 +132,10 @@ internal class FrameStepController(
         mutex.withLock {
             if (!backend.canStep) return@withLock FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.STREAM_NOT_SEEKABLE)
             val duration = backend.durationUs
-            if (duration <= 0) return@withLock FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-            val position = (presented ?: backend.currentPositionUs()).coerceIn(0, duration)
+            val position = presented
+            if (duration <= 0 || position == null) {
+                return@withLock FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+            }
             var window = 500_000L
             while (true) {
                 val start = (position - window).coerceAtLeast(0)
@@ -150,18 +144,11 @@ internal class FrameStepController(
                 if (frames.isEmpty() && start == 0L && end > duration) {
                     return@withLock FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
                 }
-                // 长静帧的起点可能在窗口之前；只看到未来样本时继续扩大搜索。
-                val anchor =
-                    presented ?: frames.minByOrNull { abs(it - position) }?.takeIf { abs(it - position) <= 1_500 }
-                        ?: frames.lastOrNull { it <= position } ?: frames.firstOrNull()?.takeIf { start == 0L }
-                if (anchor != null && frames.isNotEmpty()) {
+                if (frames.isNotEmpty()) {
                     val index =
-                        if (direction ==
-                            FrameStepDirection.FORWARD
-                        ) {
-                            frames.indexOfFirst { it > anchor }
-                        } else {
-                            frames.indexOfLast { it < anchor }
+                        when (direction) {
+                            FrameStepDirection.FORWARD -> frames.indexOfFirst { it > position }
+                            FrameStepDirection.BACKWARD -> frames.indexOfLast { it < position }
                         }
                     if (index >= 0) {
                         val target = frames[index]

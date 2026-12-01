@@ -63,10 +63,10 @@ fun FrameControls(
         FrameStepDirection.entries.sortedBy { it != FrameStepDirection.BACKWARD }.forEach { direction ->
             if (direction == FrameStepDirection.FORWARD) Text(status, color = Color.White)
             val disabled =
-                !session.seekable || control.stepping || unavailable?.direction == direction ||
+                !session.seekable || session.preparingPausedFrame || control.stepping || unavailable?.direction == direction ||
                     (direction == FrameStepDirection.FORWARD && success?.atLastFrame == true) ||
                     (direction == FrameStepDirection.BACKWARD && (success?.atFirstFrame == true || (at == 0L && unavailable == null)))
-            val label = if (control.stepping) stringResource(R.string.frame_seeking) else status
+            val label = if (session.preparingPausedFrame || control.stepping) stringResource(R.string.frame_seeking) else status
             TextButton(
                 { send(PlayerIntent.Control(ControlAction.Step(direction))) },
                 modifier =

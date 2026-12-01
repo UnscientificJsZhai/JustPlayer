@@ -4,6 +4,8 @@
     <string name="background_audio">后台音频</string>
     <string name="finish_video">结束播放</string>
     <string name="unlock_controls">解锁控制层</string>
+    <string name="show_controls">显示播放控件</string>
+    <string name="show_unlock">显示解锁按钮</string>
     <string name="lock_controls">锁定控制层</string>
     <string name="enter_pip">画中画</string>
     <string name="more_player">更多操作</string>
@@ -50,6 +52,14 @@
     <string name="jump">跳转</string>
     <string name="audio_delay">音轨延迟（毫秒）</string>
     <string name="subtitle_delay">字幕延迟（毫秒）</string>
+    <string name="calibrate_audio">音轨打点校准</string>
+    <string name="calibrate_subtitle">字幕打点校准</string>
+    <string name="calibration_delay">%1$s · %2$d 毫秒</string>
+    <string name="mark_sound_heard">听到声音</string>
+    <string name="mark_scene_seen">看到对应画面</string>
+    <string name="mark_voice_heard">听到台词</string>
+    <string name="mark_subtitle_seen">看到对应字幕</string>
+    <string name="close_calibration">结束校准</string>
     <string name="apply_value">应用</string>
     <string name="reset_value">重置</string>
     <string name="eq_presets">均衡器预设</string>

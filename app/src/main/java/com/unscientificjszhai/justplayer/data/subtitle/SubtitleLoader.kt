@@ -11,6 +11,7 @@ import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.MissingExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
@@ -152,7 +153,7 @@ class SubtitleLoader
                         val parent = lanKey.relativePath.substringBeforeLast('/', "")
                         val file =
                             remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
-                                ?: throw FileNotFoundException("所选共享字幕已移除")
+                                ?: throw MissingExternalSubtitle()
                         if (file.sizeBytes > MAX_BYTES) throw SubtitleTooLarge()
                         remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded() } }
                     } else {
@@ -161,7 +162,8 @@ class SubtitleLoader
                         val resolver = context.contentResolver
                         val actualName =
                             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
-                                if (rows.moveToFirst()) rows.getString(0) else null
+                                if (!rows.moveToFirst()) throw MissingExternalSubtitle()
+                                rows.getString(0)
                             } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
                         actualName to (resolver.openInputStream(uri)?.use { it.readBounded() } ?: throw FileNotFoundException("无法打开字幕"))
                     }

@@ -27,7 +27,7 @@ import kotlin.math.min
  * @param onReadFailure 远端文件打开或读取失败时通知播放层的回调。
  */
 class LoopbackRangeMediaServer(
-    private val onReadFailure: () -> Unit = {},
+    private val onReadFailure: (Exception) -> Unit = {},
 ) : Closeable {
     /**
      * 保存播放器访问和撤销同一回环会话所用的信息。
@@ -178,9 +178,9 @@ class LoopbackRangeMediaServer(
             // Seek 切换取消旧连接时的正常流控关闭
         } catch (_: IOException) {
             // 远端网络中断交由上层播放器转换至可恢复错误态
-        } catch (_: RuntimeException) {
+        } catch (failure: RuntimeException) {
             // SMBJ 的关闭操作也可能抛出未受检异常，例如播放器已取消该请求时。
-            if (!isClosed.get() && matchedSession?.revoked?.get() == false) onReadFailure()
+            if (!isClosed.get() && matchedSession?.revoked?.get() == false) onReadFailure(failure)
         } finally {
             matchedSession?.activeSockets?.remove(socket)
             runCatching { socket.close() }
@@ -294,7 +294,7 @@ class LoopbackRangeMediaServer(
                             retries++
                             continue
                         }
-                        onReadFailure()
+                        onReadFailure(failure)
                         throw IOException("共享服务器读取失败", failure)
                     }
                 if (count < 0) break
@@ -312,7 +312,7 @@ class LoopbackRangeMediaServer(
         try {
             block()
         } catch (failure: Exception) {
-            if (!isClosed.get()) onReadFailure()
+            if (!isClosed.get()) onReadFailure(failure)
             throw IOException("共享服务器读取失败", failure)
         }
 

@@ -1,7 +1,10 @@
 package com.unscientificjszhai.justplayer.data.local.mediastore
 
+import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -9,7 +12,9 @@ import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ScanLocalFoldersUseCase
@@ -25,12 +30,14 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -52,7 +59,7 @@ class AndroidLocalMediaRepository
         @param:ApplicationContext private val context: Context,
         directories: AuthorizedDirectoryRepository,
         private val permissions: MediaPermissionManager,
-        @IoDispatcher dispatcher: CoroutineDispatcher,
+        @param:IoDispatcher private val dispatcher: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
     ) : LocalMediaRepository {
         private val refreshGeneration = MutableStateFlow(0L)
@@ -83,6 +90,14 @@ class AndroidLocalMediaRepository
         /** 推进刷新计数，触发重新扫描本地媒体。 */
         override fun refresh() = refreshGeneration.update { it + 1 }
 
+        override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? {
+            val indexed = library.first().video(mediaKey) ?: return null
+            return withContext(dispatcher) {
+                val signature = context.contentResolver.currentSignature(Uri.parse(indexed.playbackUri))
+                signature?.let { indexed.copy(signature = it) }
+            }
+        }
+
         private fun fileNode(uri: String): FileNode? =
             try {
                 context.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.use { fd ->
@@ -97,3 +112,34 @@ class AndroidLocalMediaRepository
                 null
             }
     }
+
+/**
+ * 在打开视频时重新读取大小与修改时间，兼容文档的毫秒时间与系统媒体库的整秒时间。
+ *
+ * @param uri 扫描时定位到的视频地址。
+ * @return 当前签名，提供方查无此文件时为空。
+ */
+internal fun ContentResolver.currentSignature(uri: Uri): ContentSignature? {
+    val document = DocumentsContract.isTreeUri(uri)
+    if (!document) {
+        // 同路径覆盖后 MediaStore 的行可能尚未重扫。普通文件直接读取当前节点。
+        openFileDescriptor(uri, "r")?.use {
+            val stat = Os.fstat(it.fileDescriptor)
+            if (OsConstants.S_ISREG(stat.st_mode)) {
+                return ContentSignature(stat.st_size, stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000)
+            }
+        }
+    }
+    val columns =
+        if (document) {
+            arrayOf(DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        } else {
+            arrayOf(MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
+        }
+    return query(uri, columns, null, null, null)?.use { rows ->
+        if (!rows.moveToFirst()) return null
+        val size = if (rows.isNull(0)) -1 else rows.getLong(0)
+        val modified = rows.getLong(1) * (if (document) 1 else 1000)
+        ContentSignature(size, modified)
+    }
+}

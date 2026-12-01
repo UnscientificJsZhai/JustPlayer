@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import android.os.SystemClock
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -36,6 +38,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
@@ -43,6 +46,7 @@ import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
 import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * 标识更多操作面板中可切换的子页面。
@@ -60,6 +64,22 @@ private enum class Panel(
     MEDIA(R.string.media_info),
 }
 
+/** 区分待校准轨道及其参照事件，延迟为正时会推迟该轨道。 */
+internal enum class DelayTrack(
+    val label: Int,
+    val trackMark: Int,
+    val referenceMark: Int,
+) {
+    AUDIO(R.string.calibrate_audio, R.string.mark_sound_heard, R.string.mark_scene_seen),
+    SUBTITLE(R.string.calibrate_subtitle, R.string.mark_subtitle_seen, R.string.mark_voice_heard),
+}
+
+/** 保存先观察到的事件类型及单调时钟时间，供第二次点击计算校正量。 */
+private data class DelayMark(
+    val isTrack: Boolean,
+    val elapsedMs: Long,
+)
+
 /**
  * 显示当前视频的画面、时间、均衡器、列表及媒体信息操作。
  *
@@ -68,15 +88,17 @@ private enum class Panel(
  * @param dispatch 处理用户选择或调节产生的播放操作。
  * @param tracks 从更多操作切换至音轨及字幕面板。
  * @param close 关闭当前操作面板。
+ * @param calibrate 在播放画面上打开所选轨道的打点控件。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlayerOptionsSheet(
+internal fun PlayerOptionsSheet(
     state: PlayerUiState,
     control: ControlState,
     dispatch: (PlayerIntent) -> Unit,
     tracks: () -> Unit,
     close: () -> Unit,
+    calibrate: (DelayTrack) -> Unit,
 ) {
     var panel by rememberSaveable { mutableStateOf(Panel.OPTIONS) }
     val send: (ControlAction) -> Unit = { dispatch(PlayerIntent.Control(it)) }
@@ -207,15 +229,22 @@ fun PlayerOptionsSheet(
                     } else {
                         Text(stringResource(R.string.orientation_lock_multi_window))
                     }
-                    val brightness = control.brightness ?: .5f
+                    var draggedBrightness by remember { mutableStateOf<Float?>(null) }
+                    val brightness = draggedBrightness ?: control.brightness ?: .5f
                     val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
                     Text(brightnessLabel)
                     Slider(
                         brightness,
-                        { send(ControlAction.Brightness(it, false)) },
+                        {
+                            draggedBrightness = it
+                            send(ControlAction.Brightness(it, false))
+                        },
                         modifier = Modifier.semantics { contentDescription = brightnessLabel },
                         valueRange = .01f..1f,
-                        onValueChangeFinished = { send(ControlAction.Brightness(control.brightness ?: brightness, true)) },
+                        onValueChangeFinished = {
+                            draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
+                            draggedBrightness = null
+                        },
                     )
                     val volumeLabel =
                         stringResource(
@@ -290,10 +319,12 @@ fun PlayerOptionsSheet(
                     }
                     if (hasAudio) {
                         DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
+                        TextButton({ calibrate(DelayTrack.AUDIO) }) { Text(stringResource(DelayTrack.AUDIO.label)) }
                     } else {
                         Text(stringResource(R.string.no_audio))
                     }
                     DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
+                    TextButton({ calibrate(DelayTrack.SUBTITLE) }) { Text(stringResource(DelayTrack.SUBTITLE.label)) }
                 }
 
                 Panel.EQUALIZER -> {
@@ -311,6 +342,51 @@ fun PlayerOptionsSheet(
                 }
             }
             control.message?.let { Text(stringResource(it)) }
+        }
+    }
+}
+
+/** 在视频上沿打点，让画面和字幕在对时期间保持可见。 */
+@Composable
+internal fun DelayCalibration(
+    track: DelayTrack,
+    control: ControlState,
+    status: PlaybackStatus,
+    dispatch: (PlayerIntent) -> Unit,
+    close: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val delay = if (track == DelayTrack.AUDIO) control.audioDelayUs else control.subtitleDelayUs
+    // 缓冲、暂停或变速会中断这次对时。使用单调时钟以免受 VLC 低频进度回调的量化误差影响。
+    var firstMark by remember(track, status, control.speed, delay) { mutableStateOf<DelayMark?>(null) }
+    val mark = { isTrack: Boolean ->
+        val now = SystemClock.elapsedRealtime()
+        val first = firstMark
+        if (first == null || first.isTrack == isTrack) {
+            firstMark = DelayMark(isTrack, now)
+        } else {
+            val elapsedUs = ((now - first.elapsedMs) * 1000.0 * control.speed).roundToLong()
+            val offsetUs = (delay + if (isTrack) -elapsedUs else elapsedUs).coerceIn(-3_600_000_000L, 3_600_000_000L)
+            val action = if (track == DelayTrack.AUDIO) ControlAction.AudioDelay(offsetUs) else ControlAction.SubtitleDelay(offsetUs)
+            firstMark = null
+            dispatch(PlayerIntent.Control(action))
+        }
+    }
+    Surface(modifier, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(stringResource(R.string.calibration_delay, stringResource(track.label), delay / 1000))
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                if (status == PlaybackStatus.PAUSED || status == PlaybackStatus.COMPLETED) {
+                    TextButton({ dispatch(PlayerIntent.TogglePlay) }) { Text(stringResource(R.string.play_video)) }
+                }
+                TextButton({ mark(true) }, enabled = status == PlaybackStatus.PLAYING && firstMark?.isTrack != true) {
+                    Text(stringResource(track.trackMark))
+                }
+                TextButton({ mark(false) }, enabled = status == PlaybackStatus.PLAYING && firstMark?.isTrack != false) {
+                    Text(stringResource(track.referenceMark))
+                }
+                TextButton(close) { Text(stringResource(R.string.close_calibration)) }
+            }
         }
     }
 }

@@ -19,6 +19,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
 import javax.net.ssl.SSLHandshakeException
 
 /** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析和 TLS 信任校验。 */
@@ -56,6 +57,53 @@ class WebDavTest {
             assertEquals("PROPFIND", challenge.method)
             assertEquals("1", challenge.getHeader("Depth"))
             assertTrue(server.takeRequest().getHeader("Authorization")!!.startsWith("Digest username=\"reader\""))
+        }
+    }
+
+    /** 严格校验目录、身份重验与分段读取共享的 nonce 计数和摘要，服务端换发 nonce 后从一重新计数。 */
+    @Test fun digestCountAdvancesAcrossRequestsAndRestartsOnNewNonce() {
+        fun md5(input: String) = MessageDigest.getInstance("MD5").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
+
+        MockWebServer().use { server ->
+            val counts = mutableMapOf<String, MutableList<String>>()
+            var nonce = "first"
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val fields =
+                            request.getHeader("Authorization").orEmpty().removePrefix("Digest ").split(", ").associate {
+                                it.substringBefore('=') to it.substringAfter('=').trim('"')
+                            }
+                        val nc = fields["nc"]
+                        val seen = counts.getOrPut(nonce) { mutableListOf() }
+                        val ha1 = md5("reader:media:secret")
+                        val ha2 = md5("${request.method}:${request.path}")
+                        val digest = md5("$ha1:$nonce:$nc:${fields["cnonce"]}:auth:$ha2")
+                        if (fields["nonce"] != nonce || nc == null || nc in seen || fields["response"] != digest) {
+                            return MockResponse()
+                                .setResponseCode(
+                                    401,
+                                ).addHeader("WWW-Authenticate", """Digest realm="media", nonce="$nonce", qop="auth"""")
+                        }
+                        seen += nc
+                        return if (request.method == "PROPFIND") {
+                            MockResponse().setResponseCode(207).setBody(xml)
+                        } else {
+                            MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-0/128").setBody("x")
+                        }
+                    }
+                }
+            server.start()
+            val client = WebDavProtocolClient()
+            val endpoint = config(server)
+            val credentials = LanCredentials("reader", "secret")
+            val file = client.list(endpoint, credentials, "").single()
+            client.verify(endpoint, credentials)
+            client.open(endpoint, credentials, file).use { assertEquals("x", it.readRange(0, 1).decodeToString()) }
+            nonce = "second"
+            client.list(endpoint, credentials, "")
+            assertEquals(listOf("00000001", "00000002", "00000003", "00000004"), counts["first"])
+            assertEquals(listOf("00000001"), counts["second"])
         }
     }
 

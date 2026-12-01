@@ -18,6 +18,8 @@ import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
 import com.unscientificjszhai.justplayer.data.subtitle.SubtitleLoader
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
@@ -25,6 +27,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
@@ -52,6 +55,7 @@ import org.videolan.libvlc.LibVLC
 import java.io.File
 import java.net.SocketTimeoutException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 
@@ -285,10 +289,111 @@ class SubtitleChoiceRaceTest {
 
     private val video = MediaSource.LanVideo("test-server", "film.mkv", "film.mkv", ContentSignature(120, 1000))
 
+    /** 续播至片尾后使用「从头播放」，退出时应保存第二次观看的位置。 */
+    @Test fun restartingCompletedVideoPersistsNewProgress() =
+        runBlocking {
+            val playback = MutableStateFlow(PlaybackSessionState())
+            val history = CompletableDeferred<WatchProgressRepository>()
+            withPlayer(videoDirectory(), historyOut = history, playback = playback, seekable = true) { player, _ ->
+                player.uiState.first { it.canRestart && it.playback.status == PlaybackStatus.PLAYING }
+                playback.value = playback.value.copy(status = PlaybackStatus.COMPLETED, confirmedPositionMs = 15_000)
+                player.uiState.first { it.playback.status == PlaybackStatus.COMPLETED }
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Resume(0)) }
+                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING && it.playback.positionMs == 0L }
+                playback.value = playback.value.copy(positionMs = 3100, confirmedPositionMs = 3100)
+                player.uiState.first { it.playback.confirmedPositionMs == 3100L }
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Leave) }
+                assertEquals(PlayerEffect.Leave, player.effect.first())
+                assertEquals(ResumeDecision.AutoResume(3100), history.await().open(video, ResumePolicy.DIRECT_RESUME).decision)
+            }
+        }
+
+    /** 播放列表直达共享时先遇到权限与凭据错误，逐步恢复后仍打开原文件。 */
+    @Test fun sharedFileOffersPermissionThenLoginAndCanRetryInPlace() =
+        runBlocking {
+            val attempts = AtomicInteger()
+            val remote =
+                videoDirectory {
+                    when (attempts.getAndIncrement()) {
+                        0 -> throw SecurityException()
+                        1 -> throw AuthenticationRequired()
+                        else -> Unit
+                    }
+                }
+            withPlayer(remote) { player, _ ->
+                for (expected in listOf(R.string.lan_permission_needed, R.string.lan_login_failed)) {
+                    val failed = player.uiState.first { it.error == expected }
+                    assertEquals(video.mediaKey, failed.lanAccessTarget?.encode())
+                    if (expected == R.string.lan_login_failed) {
+                        assertEquals(LanAccessIssue.Login(LanLoginTarget()), failed.playback.lanAccessIssue)
+                    }
+                    withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Retry) }
+                }
+                val recovered = player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
+                assertEquals(video.mediaKey, recovered.source?.mediaKey)
+                assertNull(recovered.lanAccessTarget)
+            }
+        }
+
+    /** 记住的异目录字幕因权限暂时不可读，恢复访问后重开视频会再次应用原选择。 */
+    @Test fun rememberedSubtitleSurvivesTemporaryAccessFailure() =
+        runBlocking {
+            val available = AtomicBoolean(false)
+            val key = LanMediaKey(video.serverId, "subs/custom.srt").encode()
+            val remote =
+                object : LanFileBrowserRepository by videoDirectory() {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ): List<LanRemoteNode> {
+                        if (relativePath != "subs") return listOf(videoNode)
+                        if (!available.get()) throw SecurityException()
+                        return listOf(LanRemoteNode("subs/custom.srt", "custom.srt", false, 64, 0))
+                    }
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream =
+                        object : RandomAccessRemoteStream {
+                            override val totalLengthBytes = -1L
+                            override val isExactSeekSupported = false
+
+                            override fun openAt(byteOffset: Long) = "1\n00:00:00,000 --> 00:00:01,000\n重试字幕\n".byteInputStream()
+                        }
+                }
+            withPlayer(remote, initialSubtitleChoice = key) { player, _ ->
+                player.uiState.first { it.notice == R.string.subtitle_lan_access_denied }
+                available.set(true)
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Retry) }
+                assertEquals("manual-track", player.uiState.first { it.chosenSubtitle == key }.chosenExternalTrackId)
+            }
+        }
+
+    private val videoNode = LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000)
+
+    private fun videoDirectory(beforeList: () -> Unit = {}): LanFileBrowserRepository =
+        object : LanFileBrowserRepository {
+            override suspend fun list(
+                serverId: String,
+                relativePath: String,
+            ): List<LanRemoteNode> {
+                beforeList()
+                return listOf(videoNode)
+            }
+
+            override suspend fun open(
+                serverId: String,
+                file: LanRemoteNode,
+            ): RandomAccessRemoteStream = error("无外挂字幕")
+        }
+
     private suspend fun withPlayer(
         remote: LanFileBrowserRepository,
         initialSubtitleChoice: String = "OFF",
         historyOut: CompletableDeferred<WatchProgressRepository>? = null,
+        playback: MutableStateFlow<PlaybackSessionState> = MutableStateFlow(PlaybackSessionState()),
+        seekable: Boolean = false,
         onSelect: suspend () -> String = { "manual-track" },
         scenario: suspend (PlayerViewModel, PlaylistRepositoryImpl) -> Unit,
     ) {
@@ -303,13 +408,15 @@ class SubtitleChoiceRaceTest {
             object : LocalMediaRepository {
                 override val library = emptyFlow<LocalLibrary>()
 
+                override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
+
                 override fun refresh() = Unit
             }
         val native = LibVLC(context, arrayListOf())
         val playlists = PlaylistRepositoryImpl(db)
         val engine =
             object : PlayerEngine by VlcPlayerEngine(context, Dispatchers.IO, remote) {
-                override val state = MutableStateFlow(PlaybackSessionState())
+                override val state = playback
 
                 override suspend fun open(
                     source: MediaSource,
@@ -317,7 +424,8 @@ class SubtitleChoiceRaceTest {
                     positionMs: Long,
                     startPaused: Boolean,
                 ) {
-                    state.value = PlaybackSessionState(PlaybackStatus.PLAYING, durationMs = 4000)
+                    state.value =
+                        PlaybackSessionState(PlaybackStatus.PLAYING, positionMs = positionMs, durationMs = 15_000, seekable = seekable)
                 }
 
                 override fun stop() {

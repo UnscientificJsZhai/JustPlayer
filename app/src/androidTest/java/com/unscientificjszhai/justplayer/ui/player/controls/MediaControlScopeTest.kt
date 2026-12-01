@@ -26,16 +26,17 @@ import org.junit.Test
 
 /** 在实际 VLC 会话与控制面板间验证当前媒体的控制作用域和循环回跳。 */
 class MediaControlScopeTest {
-    /** 为第一项加增益并锁定方向，重开时保留状态，换到下一项时再次读取播放器与面板的值。 */
+    /** 同一会话重试保留增益和方向锁；从队列切到同文件的另一个条目时恢复默认。 */
     @Test
     fun retryKeepsGainAndOrientation_nextItemStartsWithDefaults() =
         withControls { env, engine, fixture ->
             val one = env.source("local/h264_1080p_multi_audio.mp4")
-            val two = env.source("local/frame_step_cfr_gop30.mp4")
-            for ((index, source) in listOf(one, one, two).withIndex()) {
-                engine.open(source, AppSettings())
+            val list = fixture.library.createAndAdd("重复视频", one)
+            val duplicate = fixture.library.add(list, one)
+            for (index in 0..2) {
+                engine.open(one, AppSettings())
                 withTimeout(15000) { engine.state.first { it.status == PlaybackStatus.PLAYING } }
-                fixture.open(source)
+                fixture.open(one)
                 when (index) {
                     0 -> {
                         fixture.controls.dispatch(ControlAction.ToggleOrientation)
@@ -45,6 +46,12 @@ class MediaControlScopeTest {
                     1 -> {
                         assertTrue(fixture.controls.state.value.orientationLocked)
                         assertEquals(145, engine.softwareVolumePercent)
+                        fixture.controls.dispatch(ControlAction.Queue(list))
+                        withTimeout(5000) { fixture.controls.state.first { it.queue.size == 2 } }
+                        fixture.controls.dispatch(ControlAction.Move(1))
+                        assertEquals(duplicate, fixture.controls.state.value.itemId)
+                        assertEquals(one, fixture.switchedMedia.single())
+                        engine.stop()
                     }
 
                     2 -> {

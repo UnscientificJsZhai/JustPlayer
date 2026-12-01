@@ -105,5 +105,60 @@ data class MonitoredServer(
     val status: ProbeResult?,
 )
 
-/** 标记服务器要求登录或拒绝当前凭据的 I/O 异常。 */
-class AuthenticationRequired : IOException("服务器需要有效凭据")
+/**
+ * 标记服务器要求登录或拒绝当前凭据的 I/O 异常。
+ *
+ * @property target 已知时记录触发认证请求的共享资源。
+ * @param cause 底层协议返回的原始错误。
+ */
+class AuthenticationRequired(
+    val target: LanLoginTarget? = null,
+    cause: Throwable? = null,
+) : IOException("服务器需要有效凭据", cause)
+
+/**
+ * 记录发生身份挑战的资源，目录通过列举验证，文件通过读取验证。
+ *
+ * @property relativePath 相对共享根的资源路径。
+ * @property isFile 文件读取遇到挑战时为真。
+ */
+data class LanLoginTarget(
+    val relativePath: String = "",
+    val isFile: Boolean = false,
+) {
+    val directoryPath: String get() = if (isFile) relativePath.substringBeforeLast('/', "") else relativePath
+}
+
+/** 可通过系统授权或重新登录恢复的共享访问错误。 */
+sealed interface LanAccessIssue {
+    /** 系统已收回局域网访问权限。 */
+    data object Permission : LanAccessIssue
+
+    /**
+     * 为实际拒绝访问的资源请求有效凭据。
+     *
+     * @property target 要再次验证的资源。
+     */
+    data class Login(
+        val target: LanLoginTarget,
+    ) : LanAccessIssue
+
+    companion object {
+        /**
+         * 将权限或凭据异常关联到发生错误的共享请求。
+         *
+         * @param failure 访问期间捕获的异常。
+         * @param target 需要再次验证的目录或文件。
+         * @return 可恢复的共享错误，其他异常返回空。
+         */
+        fun from(
+            failure: Exception?,
+            target: LanLoginTarget,
+        ): LanAccessIssue? =
+            when (failure) {
+                is SecurityException -> Permission
+                is AuthenticationRequired -> Login(failure.target ?: target)
+                else -> null
+            }
+    }
+}

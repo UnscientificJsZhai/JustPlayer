@@ -98,7 +98,13 @@ data class ControlState(
     val queueId: Long? = null,
     val message: Int? = null,
     val info: String = "",
-)
+) {
+    /** 按当前条目的主键寻找相邻视频，同一视频可在队列中出现多次。 */
+    fun adjacentItem(offset: Int): PlaylistItem? {
+        val index = queue.indexOfFirst { it.itemId == itemId }
+        return if (index < 0) null else queue.getOrNull(index + offset)
+    }
+}
 
 /** 表示当前媒体控制层、手势或选项面板提交的命令。 */
 sealed interface ControlAction {
@@ -351,6 +357,7 @@ sealed interface ControlAction {
  * @param equalizers 管理原生及自定义均衡器预设。
  * @param scope 绑定当前播放会话的异步任务与定时器。
  * @param mediaChanged 向播放器请求切换到指定媒体来源。
+ * @param reopenForLoop 引擎无法原位循环时，以当前媒体的控制设置从头重新打开。
  * @param pauseAndSave 定时结束时暂停并保存观看位置。
  * @param rememberAudio 保存当前媒体的音频延迟微秒值。
  * @param rememberSpeed 保存当前媒体的播放倍率。
@@ -363,6 +370,7 @@ class PlaybackControls(
     private val equalizers: EqualizerManager,
     private val scope: CoroutineScope,
     private val mediaChanged: (MediaSource, Boolean) -> Unit,
+    private val reopenForLoop: () -> Unit,
     private val pauseAndSave: () -> Unit,
     private val rememberAudio: (Long) -> Unit,
     private val rememberSpeed: (Float) -> Unit,
@@ -476,7 +484,7 @@ class PlaybackControls(
         }
         if (state.value.loop) {
             if (engine.restart()) return true
-            source?.let { mediaChanged(it, false) }
+            reopenForLoop()
             return true
         }
         return move(1)
@@ -810,6 +818,7 @@ class PlaybackControls(
     ) {
         queue?.cancel()
         selectingQueueItem = selectedItem
+        if (state.value.queueId != id) change { it.copy(queueId = id, queue = emptyList(), itemId = selectedItem) }
         queue =
             scope.launch {
                 library.items(id).collect { items ->
@@ -825,6 +834,7 @@ class PlaybackControls(
         selectingQueueItem = item.itemId
         source = null
         frameRequest++
+        speedChange?.cancel()
         ab.clear()
         hideHud?.cancel()
         change {
@@ -843,10 +853,7 @@ class PlaybackControls(
     }
 
     private fun move(step: Int): Boolean {
-        val control = state.value
-        val current = control.queue.indexOfFirst { it.itemId == control.itemId }
-        if (current < 0) return false
-        val item = control.queue.getOrNull(current + step) ?: return false
+        val item = state.value.adjacentItem(step) ?: return false
         playItem(item)
         return true
     }

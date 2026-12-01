@@ -22,11 +22,8 @@ import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 /**
@@ -66,7 +63,6 @@ class LanFolderViewModel
         private var listing: Job? = null
         private var loaded = false
         private var lastPermission: LanPermissionState? = null
-        private val thumbnailTasks = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
         /**
          * 重新读取共享目录、首次进入按需加载或请求进入选定项目。
@@ -91,8 +87,6 @@ class LanFolderViewModel
                 updateState { LanDirectoryState(FolderState(route.title)) }
                 return
             }
-            thumbnailTasks.values.forEach { it.cancel() }
-            thumbnailTasks.clear()
             listing =
                 viewModelScope.launch {
                     updateState { it.copy(folder = it.folder.copy(loading = true), error = null) }
@@ -127,7 +121,7 @@ class LanFolderViewModel
         }
 
         /**
-         * 为远程文件请求缩略图，并在同一文件元信息未变化时复用进行中或已完成的任务。
+         * 按视口优先级向缩略图仓库请求当前版本的预览，跟随调用方的生命周期取消。
          *
          * @param node 当前共享目录中的视频节点。
          * @param visible 请求发起时该节点是否位于当前可见视口内。
@@ -136,34 +130,5 @@ class LanFolderViewModel
         suspend fun thumbnail(
             node: LanRemoteNode,
             visible: Boolean = true,
-        ): Bitmap? = thumbnailTask(node, visible).await()
-
-        /**
-         * 预加载当前可视区域之后相邻远程视频的缩略图。
-         *
-         * @param nodes 需要提前触发加载的远程视频节点列表。
-         */
-        fun prefetch(nodes: List<LanRemoteNode>) {
-            nodes.forEach { node -> thumbnailTask(node, visible = false) }
-        }
-
-        private fun thumbnailTask(
-            node: LanRemoteNode,
-            visible: Boolean,
-        ): Deferred<Bitmap?> {
-            val taskKey = "${node.relativePath}|${node.lastModifiedEpochMs}|${node.sizeBytes}"
-            return thumbnailTasks.computeIfAbsent(taskKey) {
-                viewModelScope.async {
-                    try {
-                        thumbnails.load(route.serverId, node, visible)
-                    } catch (cancelled: CancellationException) {
-                        thumbnailTasks.remove(taskKey)
-                        throw cancelled
-                    } catch (error: Exception) {
-                        thumbnailTasks.remove(taskKey)
-                        throw error
-                    }
-                }
-            }
-        }
+        ): Bitmap? = thumbnails.load(route.serverId, node, visible)
     }

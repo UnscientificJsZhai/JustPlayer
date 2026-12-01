@@ -1,6 +1,10 @@
 package com.unscientificjszhai.justplayer.domain.model
 
+import java.io.FileNotFoundException
 import java.io.IOException
+
+/** 提供方已返回目录或文档查询结果，确认其中没有所选字幕。 */
+class MissingExternalSubtitle : FileNotFoundException("所选字幕已移除")
 
 /** 字幕语法或文件扩展名无效。 */
 class InvalidSubtitleFormat : IOException("字幕内容损坏或格式无效")

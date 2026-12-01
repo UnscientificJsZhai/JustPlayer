@@ -210,6 +210,9 @@ class SmbProtocolClient
                             fileHandle(connection).also { handle = it }
                         } catch (error: Exception) {
                             dropConnection()
+                            if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
+                                throw AuthenticationRequired(cause = error)
+                            }
                             throw error
                         }
                     }
@@ -235,6 +238,9 @@ class SmbProtocolClient
                         try {
                             return reader.read(bytes, position, offset, length)
                         } catch (error: Exception) {
+                            if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
+                                throw AuthenticationRequired(cause = error)
+                            }
                             if (attempt == 1 || closed || error is AuthenticationRequired) throw error
                             synchronized(lock) {
                                 if (handle === reader) dropConnection()

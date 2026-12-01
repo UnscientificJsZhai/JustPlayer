@@ -7,6 +7,7 @@ import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
@@ -34,7 +35,7 @@ import javax.net.ssl.SSLException
  * @property servers 已配置服务器及各自的连通性检测结果。
  * @property editing 正在新增或编辑的服务器配置，未编辑时为空。
  * @property login 当前需要输入登录凭据的配置。
- * @property loginPath 当前需要认证的相对目录。
+ * @property loginTarget 当前需要认证的目录或文件。
  * @property remove 等待用户确认移除的配置。
  * @property busy 正在提交配置或登录操作时为真。
  * @property error 最近操作失败时显示的字符串资源，成功时为空。
@@ -45,7 +46,7 @@ data class ServersState(
     val servers: List<MonitoredServer> = emptyList(),
     val editing: LanServerConfig? = null,
     val login: LanServerConfig? = null,
-    val loginPath: String = "",
+    val loginTarget: LanLoginTarget = LanLoginTarget(),
     val remove: LanServerConfig? = null,
     val busy: Boolean = false,
     val error: Int? = null,
@@ -93,11 +94,11 @@ sealed interface ServersIntent : UiIntent {
      * 为指定服务器显示登录表单。
      *
      * @property config 需要验证访问凭据的配置。
-     * @property relativePath 实际要求认证的目录。
+     * @property target 实际要求认证的目录或文件。
      */
     data class Authenticate(
         val config: LanServerConfig,
-        val relativePath: String,
+        val target: LanLoginTarget,
     ) : ServersIntent
 
     /**
@@ -243,7 +244,7 @@ class LanServersViewModel
                 }
 
                 is ServersIntent.Authenticate -> {
-                    updateState { it.copy(login = intent.config, loginPath = intent.relativePath, error = null) }
+                    updateState { it.copy(login = intent.config, loginTarget = intent.target, error = null) }
                 }
 
                 is ServersIntent.Edit -> {
@@ -260,7 +261,7 @@ class LanServersViewModel
                                 updateState {
                                     it.copy(
                                         login = server.config,
-                                        loginPath = "",
+                                        loginTarget = LanLoginTarget(),
                                         error = null,
                                     )
                                 }
@@ -275,10 +276,10 @@ class LanServersViewModel
 
                 is ServersIntent.Save -> {
                     mutate {
-                        val verificationPath = if (intent.openAfter) uiState.value.loginPath else ""
-                        val saved = repository.save(intent.config, intent.password, verificationPath, requireExisting = intent.existing)
+                        val target = if (intent.openAfter) uiState.value.loginTarget else LanLoginTarget()
+                        val saved = repository.save(intent.config, intent.password, target, requireExisting = intent.existing)
                         updateState { it.copy(editing = null, login = null) }
-                        if (intent.openAfter) browse(saved, verificationPath)
+                        if (intent.openAfter) browse(saved, target.directoryPath)
                     }
                 }
 

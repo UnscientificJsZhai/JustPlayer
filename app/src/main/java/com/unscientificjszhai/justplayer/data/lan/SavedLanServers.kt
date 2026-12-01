@@ -8,6 +8,7 @@ import com.unscientificjszhai.justplayer.data.local.db.LanServerEntity
 import com.unscientificjszhai.justplayer.data.local.db.toEntity
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
@@ -55,18 +56,18 @@ class SavedLanServers
          *
          * @param config 待保存的服务器配置。
          * @param password 用户新输入的密码，未输入时为空。
-         * @param verificationPath 需要认证的共享相对目录。
+         * @param target 需要认证的目录或文件。
          * @param requireExisting 是否拒绝已被删除或替换的旧配置。
          * @return 供后续浏览使用的实际媒体源配置。
          */
         override suspend fun save(
             config: LanServerConfig,
             password: String?,
-            verificationPath: String,
+            target: LanLoginTarget,
             requireExisting: Boolean,
         ): LanServerConfig {
             validate(config)
-            cleanPath(verificationPath)
+            cleanPath(target.relativePath)
             return withContext(io) {
                 lock.withLock {
                     val old = dao.get(config.serverId)
@@ -76,9 +77,9 @@ class SavedLanServers
                             old.protocol != config.protocol.name || !old.host.equals(config.host, ignoreCase = true) ||
                                 old.port != config.port || cleanPath(old.shareOrBasePath) != cleanPath(config.shareOrBasePath)
                         )
-                    val target = if (endpointChanged) config.copy(serverId = UUID.randomUUID().toString()) else config
-                    persist(target, old, password, verificationPath)
-                    target
+                    val saved = if (endpointChanged) config.copy(serverId = UUID.randomUUID().toString()) else config
+                    persist(saved, old, password, target)
+                    saved
                 }
             }
         }
@@ -120,7 +121,7 @@ class SavedLanServers
             config: LanServerConfig,
             old: LanServerEntity?,
             password: String?,
-            verificationPath: String = "",
+            target: LanLoginTarget = LanLoginTarget(),
         ) {
             val id = config.serverId
             val sameAccount = old?.config()?.credentialBinding() == config.credentialBinding()
@@ -133,7 +134,17 @@ class SavedLanServers
             val secret = password?.takeUnless { config.anonymousAccess }
             if (secret != null) {
                 permissions.requireAccess()
-                clients[config.protocol].verify(config, LanCredentials(config.username, secret), verificationPath)
+                val client = clients[config.protocol]
+                val credentials = LanCredentials(config.username, secret)
+                if (target.isFile) {
+                    client.verifyFile(
+                        config,
+                        credentials,
+                        target.relativePath,
+                    )
+                } else {
+                    client.verify(config, credentials, target.relativePath)
+                }
             }
             withContext(NonCancellable) {
                 val verified = secret ?: priorSession

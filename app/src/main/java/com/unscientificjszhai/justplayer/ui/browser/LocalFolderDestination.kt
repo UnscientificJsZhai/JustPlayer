@@ -20,9 +20,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
@@ -41,6 +41,10 @@ fun LocalFolderDestination(
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
     val back by rememberUpdatedState(onBack)
+    LifecycleResumeEffect(model) {
+        model.dispatch(FolderIntent.Refresh)
+        onPauseOrDispose {}
+    }
     LaunchedEffect(model) {
         model.effect.collect {
             when (it) {

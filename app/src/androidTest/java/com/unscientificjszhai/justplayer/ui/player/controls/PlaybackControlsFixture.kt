@@ -45,6 +45,8 @@ internal class PlaybackControlsFixture(
     val equalizers = EqualizerManager(store)
     val recordedSpeeds = mutableListOf<Float>()
     val switchedMedia = mutableListOf<MediaSource>()
+    var loopReopens = 0
+        private set
     val controls =
         PlaybackControls(
             context,
@@ -53,6 +55,7 @@ internal class PlaybackControlsFixture(
             equalizers,
             child,
             { source, _ -> switchedMedia.add(source) },
+            { loopReopens++ },
             {},
             {},
             { recordedSpeeds.add(it) },

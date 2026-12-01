@@ -9,15 +9,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipe
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -48,6 +55,26 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlayerGestureAndLockOverlayTest {
     @get:Rule val compose = createComposeRule()
+
+    /** 控件隐藏时读屏可执行显示动作，锁定时键盘可唤回解锁入口。 */
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun hiddenControlsCanBeRevealedByAccessibilityAndKeyboard() {
+        var control by mutableStateOf(ControlState(visible = false))
+        compose.setContent {
+            PlayerScreen(PlayerUiState(), control, false, {}, {
+                if (it == PlayerIntent.Control(ControlAction.ToggleVisible)) control = control.copy(visible = true)
+            }) {}
+        }
+        compose.onNodeWithContentDescription("显示播放控件").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("锁定控制层").assertIsDisplayed()
+        compose.runOnIdle { control = control.copy(locked = true, visible = false) }
+        compose
+            .onNodeWithContentDescription("显示解锁按钮")
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.Enter) }
+        compose.onNodeWithText("解锁控制层").assertIsDisplayed()
+    }
 
     /** 禁用调节手势后检查滑动不发送命令、单击仍能显隐控件，锁定时播放按钮不可见，解锁后点击只发送一次播放命令。 */
     @Test

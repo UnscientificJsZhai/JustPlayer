@@ -69,6 +69,22 @@ interface LanProtocolClient {
     }
 
     /**
+     * 验证凭据可读取指定文件，适用于按会话登录的共享协议。
+     *
+     * @param server 配置的服务器与共享根。
+     * @param credentials 本次登录表单提交的凭据。
+     * @param relativePath 实际要求认证的文件相对路径。
+     */
+    fun verifyFile(
+        server: LanServerConfig,
+        credentials: LanCredentials,
+        relativePath: String,
+    ) {
+        val file = LanRemoteNode(relativePath, relativePath.substringAfterLast('/'), false, -1, 0)
+        open(server, credentials, file).use { stream -> stream.openAt(0).use { it.read() } }
+    }
+
+    /**
      * 对配置的共享根执行轻量连通性与凭据探测，默认委托给 [verify]。
      *
      * @param server 待探测的共享配置。

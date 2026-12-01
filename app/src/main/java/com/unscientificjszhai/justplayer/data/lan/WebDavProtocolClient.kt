@@ -22,6 +22,7 @@ import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.xml.parsers.SAXParserFactory
 
@@ -33,16 +34,43 @@ import javax.xml.parsers.SAXParserFactory
 class WebDavProtocolClient(
     private val http: OkHttpClient,
 ) : LanProtocolClient {
-    /**
-     * 缓存同一服务器和账号已协商通过的 HTTP 认证策略，减少分段读取时的重复质询往返。
-     *
-     * @property useBasic 已确认可使用 Basic 认证，每次请求仍使用当前凭据实时编码。
-     * @property digestParams 最近一次成功的 Digest 质询参数，Basic 认证时为空。
-     */
-    private data class CachedAuth(
-        val useBasic: Boolean = false,
-        val digestParams: Map<String?, String>? = null,
-    )
+    /** 保存同一 Digest nonce 的客户端随机值，并为并发请求分配不同的计数。 */
+    private class DigestNonce {
+        val cnonce = UUID.randomUUID().toString().replace("-", "")
+        val count = AtomicLong()
+    }
+
+    /** 保存协商参数；仅在服务端接受认证后才主动附带当前用户的凭据。 */
+    private class CachedAuth(
+        val digestParams: Map<String?, String>?,
+        val nonce: DigestNonce?,
+    ) {
+        @Volatile var verified = false
+
+        /**
+         * 为一次请求构建认证头，Digest 请求在此领取 nonce 计数。
+         *
+         * @param request 将要发送的请求。
+         * @param credentials 此次访问提供的凭据。
+         * @return 对应的 Authorization 头。
+         */
+        fun header(
+            request: Request,
+            credentials: LanCredentials,
+        ): String =
+            if (digestParams == null) {
+                Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+            } else {
+                val session = checkNotNull(nonce)
+                val nc =
+                    session.count
+                        .incrementAndGet()
+                        .toString(16)
+                        .padStart(8, '0')
+                if (nc.length > 8) throw IOException("Digest 请求计数已用尽")
+                digestAuthorization(request, credentials, digestParams, session.cnonce, nc)
+            }
+    }
 
     private val authCache = ConcurrentHashMap<String, CachedAuth>()
 
@@ -82,22 +110,22 @@ class WebDavProtocolClient(
         verifyIdentity: Boolean = false,
     ): Response {
         val key = credentials?.let { cacheKey(request, it) }
-        val cached = if (!verifyIdentity && key != null) authCache[key] else null
-        if (cached != null && credentials != null) {
-            val header =
-                when {
-                    cached.useBasic -> Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
-                    cached.digestParams != null -> digestAuthorization(request, credentials, cached.digestParams)
-                    else -> null
+        val cached = key?.let(authCache::get)
+        val challenge =
+            if (!verifyIdentity && cached?.verified == true) {
+                val header = cached.header(request, credentials)
+                val response = http.newCall(request.newBuilder().header("Authorization", header).build()).execute()
+                if (response.code != 401 && response.code != 403) return response
+                cached.verified = false
+                if (cached.digestParams != null && response.code == 401 && response.challenges().isNotEmpty()) {
+                    response
+                } else {
+                    response.close()
+                    http.newCall(request).execute()
                 }
-            if (header != null) {
-                val preemptive = http.newCall(request.newBuilder().header("Authorization", header).build()).execute()
-                if (preemptive.code != 401 && preemptive.code != 403) return preemptive
-                preemptive.close()
-                authCache.remove(key)
+            } else {
+                http.newCall(request).execute()
             }
-        }
-        val challenge = http.newCall(request).execute()
         if (challenge.code == 403) {
             challenge.close()
             throw AuthenticationRequired()
@@ -105,33 +133,46 @@ class WebDavProtocolClient(
         if (challenge.code != 401) {
             if (verifyIdentity && challenge.isSuccessful) {
                 challenge.close()
-                throw IOException("此目录支持匿名访问，服务器未验证输入的密码")
+                throw IOException("此资源支持匿名访问，服务器未验证输入的密码")
             }
             return challenge
         }
-        var updatedAuth: CachedAuth? = null
-        val authorization =
+        val auth =
             challenge.use {
-                if (credentials == null) throw AuthenticationRequired()
+                if (credentials == null || key == null) throw AuthenticationRequired()
                 val options = it.challenges()
-                val digest = options.firstOrNull { option -> option.scheme.equals("Digest", ignoreCase = true) }
-                if (digest != null) {
-                    updatedAuth = CachedAuth(digestParams = digest.authParams)
-                    digestAuthorization(request, credentials, digest.authParams)
-                } else if (options.any { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
-                    updatedAuth = CachedAuth(useBasic = true)
-                    Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
-                } else {
+                val params = options.firstOrNull { option -> option.scheme.equals("Digest", ignoreCase = true) }?.authParams
+                if (params == null && options.none { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
                     throw AuthenticationRequired()
                 }
+                authCache.compute(key) { _, previous ->
+                    when {
+                        previous != null && previous.digestParams == params -> {
+                            previous
+                        }
+
+                        params == null -> {
+                            CachedAuth(null, null)
+                        }
+
+                        else -> {
+                            val sameNonce =
+                                previous?.digestParams?.let { old ->
+                                    old["nonce"] == params["nonce"] && old["realm"] == params["realm"]
+                                } == true
+                            CachedAuth(params, if (sameNonce) previous?.nonce else DigestNonce())
+                        }
+                    }
+                }!!
             }
+        val authorization = auth.header(request, checkNotNull(credentials))
         val result = http.newCall(request.newBuilder().header("Authorization", authorization).build()).execute()
         if (result.code == 401 || result.code == 403) {
+            auth.verified = false
             result.close()
-            if (key != null) authCache.remove(key)
             throw AuthenticationRequired()
         }
-        if (key != null && updatedAuth != null) authCache[key] = checkNotNull(updatedAuth)
+        auth.verified = result.isSuccessful
         return result
     }
 
@@ -182,6 +223,27 @@ class WebDavProtocolClient(
         readDirectory(server, credentials, relativePath, credentials != null)
     }
 
+    override fun verifyFile(
+        server: LanServerConfig,
+        credentials: LanCredentials,
+        relativePath: String,
+    ) {
+        val request = fileRequest(server, relativePath).newBuilder().header("Range", "bytes=0-0").build()
+        execute(request, credentials, verifyIdentity = true).use { response ->
+            if (response.code != 200 && response.code != 206) throw IOException("服务器未允许读取此 WebDAV 文件")
+        }
+    }
+
+    private fun fileRequest(
+        server: LanServerConfig,
+        relativePath: String,
+    ): Request =
+        Request
+            .Builder()
+            .url(url(server, relativePath))
+            .header("Accept-Encoding", "identity")
+            .build()
+
     private fun readDirectory(
         server: LanServerConfig,
         credentials: LanCredentials?,
@@ -221,13 +283,7 @@ class WebDavProtocolClient(
         credentials: LanCredentials?,
         file: LanRemoteNode,
     ): RandomAccessRemoteStream {
-        val target = url(server, file.relativePath)
-        val request =
-            Request
-                .Builder()
-                .url(target)
-                .header("Accept-Encoding", "identity")
-                .build()
+        val request = fileRequest(server, file.relativePath)
         val (seekable, length) =
             execute(request.newBuilder().header("Range", "bytes=0-0").build(), credentials).use {
                 if (!it.isSuccessful) throw IOException("无法打开 WebDAV 文件")
@@ -283,13 +339,14 @@ private fun digestAuthorization(
     request: Request,
     credentials: LanCredentials,
     params: Map<String?, String>,
+    cnonce: String,
+    nc: String,
 ): String {
     val realm = params["realm"] ?: throw AuthenticationRequired()
     val nonce = params["nonce"] ?: throw AuthenticationRequired()
     val algorithm = params["algorithm"] ?: "MD5"
     val hashName = algorithm.uppercase().removeSuffix("-SESS")
     if (hashName !in setOf("MD5", "SHA-256", "SHA-512-256")) throw IOException("服务器使用了不支持的 Digest 算法")
-    val cnonce = UUID.randomUUID().toString().replace("-", "")
 
     fun hash(value: String) =
         MessageDigest
@@ -306,7 +363,7 @@ private fun digestAuthorization(
     val ha2 = hash("${request.method}:$uri")
     val qop = params["qop"]
     if (qop != null && qop.split(',').none { it.trim().equals("auth", true) }) throw IOException("不支持该 Digest 保护模式")
-    val answer = if (qop == null) hash("$ha1:$nonce:$ha2") else hash("$ha1:$nonce:00000001:$cnonce:auth:$ha2")
+    val answer = if (qop == null) hash("$ha1:$nonce:$ha2") else hash("$ha1:$nonce:$nc:$cnonce:auth:$ha2")
     val fields =
         mutableListOf(
             "username=${quote(credentials.username)}",
@@ -316,7 +373,7 @@ private fun digestAuthorization(
             "response=${quote(answer)}",
             "algorithm=$algorithm",
         )
-    if (qop != null) fields += listOf("qop=auth", "nc=00000001")
+    if (qop != null) fields += listOf("qop=auth", "nc=$nc")
     if (qop != null || algorithm.endsWith("-sess", true)) fields += "cnonce=${quote(cnonce)}"
     params["opaque"]?.let { fields += "opaque=${quote(it)}" }
     return fields.joinToString(", ", prefix = "Digest ")

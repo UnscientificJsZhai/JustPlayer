@@ -6,11 +6,14 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
+import android.os.Build
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceView
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.Closeable
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
@@ -46,7 +49,7 @@ internal class PausedVideoLayer(
             it
                 .setLayer(backdrop, 1)
                 .setLayer(picture, 2)
-                .setVisibility(picture, true)
+                .setVisibility(picture, false)
                 .apply()
         }
     }
@@ -71,14 +74,16 @@ internal class PausedVideoLayer(
      * @param width 计入旋转和像素宽高比后的视频宽度。
      * @param height 计入旋转和像素宽高比后的视频高度。
      * @param mode 当前画面比例或缩放方式。
+     * @param onVisible 首次显示时，等图层事务进入显示周期后通知调用方。
      */
     @Suppress("DEPRECATION")
     fun layout(
         width: Int,
         height: Int,
         mode: VideoScaleMode,
-    ) {
-        if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0) return
+        onVisible: (() -> Unit)? = null,
+    ): Boolean {
+        if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0) return false
         val ratio =
             when (mode) {
                 VideoScaleMode.RATIO_16_9 -> 16f / 9
@@ -103,11 +108,29 @@ internal class PausedVideoLayer(
             it
                 .setGeometry(backdrop, Rect(0, 0, 1, 1), viewport, Surface.ROTATION_0)
                 .setVisibility(backdrop, true)
+                .setVisibility(picture, true)
                 .setGeometry(picture, frameBounds, destination, Surface.ROTATION_0)
             captions?.let { overlay -> it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0) }
+            if (onVisible != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                it.addTransactionCommittedListener(view.context.mainExecutor) { view.postOnAnimation { onVisible() } }
+            }
             it.apply()
         }
+        if (onVisible != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            view.postOnAnimation { view.postOnAnimation { onVisible() } }
+        }
+        return true
     }
+
+    /** 在目标帧就绪后一起显示画面和黑边，等屏幕有机会合成该事务后才确认首次暂停。 */
+    suspend fun reveal(
+        width: Int,
+        height: Int,
+        mode: VideoScaleMode,
+    ): Boolean =
+        suspendCancellableCoroutine { pending ->
+            if (!layout(width, height, mode) { pending.resume(true) }) pending.resume(false)
+        }
 
     /**
      * 将带原生透明度的字幕绘制在精确帧上。整个暂停预览位于原播放器字幕层上方。

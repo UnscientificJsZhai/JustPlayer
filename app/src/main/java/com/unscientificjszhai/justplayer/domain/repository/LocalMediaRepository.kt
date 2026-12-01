@@ -1,11 +1,20 @@
 package com.unscientificjszhai.justplayer.domain.repository
 
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import kotlinx.coroutines.flow.Flow
 
 /** 提供可观察的本地媒体索引以及主动刷新入口。 */
 interface LocalMediaRepository {
     val library: Flow<LocalLibrary>
+
+    /**
+     * 根据索引定位视频，并在打开时向提供方读取当前文件签名。
+     *
+     * @param mediaKey 视频的稳定标识。
+     * @return 当前仍可访问的视频，文件已移除时为空。
+     */
+    suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo?
 
     /** 请求根据当前存储与授权状态重新扫描媒体库。 */
     fun refresh()

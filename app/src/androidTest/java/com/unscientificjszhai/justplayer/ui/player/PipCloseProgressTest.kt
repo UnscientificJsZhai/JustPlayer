@@ -1,16 +1,23 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.net.Uri
 import android.view.SurfaceView
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
@@ -37,10 +44,13 @@ import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReaso
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,8 +59,10 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.videolan.libvlc.LibVLC
@@ -84,7 +96,7 @@ class PipCloseProgressTest {
         ) {
             mutable.value =
                 PlaybackSessionState(
-                    status = PlaybackStatus.PLAYING,
+                    status = if (startPaused) PlaybackStatus.PAUSED else PlaybackStatus.PLAYING,
                     positionMs = initialPositionMs,
                     durationMs = 150_000L,
                     seekable = true,
@@ -103,7 +115,9 @@ class PipCloseProgressTest {
 
         override fun setAudioOnly(enabled: Boolean) = Unit
 
-        override fun play() = Unit
+        override fun play() {
+            mutable.value = mutable.value.copy(status = PlaybackStatus.PLAYING)
+        }
 
         override fun restart() = true
 
@@ -116,7 +130,9 @@ class PipCloseProgressTest {
         override fun seek(
             positionMs: Long,
             precise: Boolean,
-        ) = Unit
+        ) {
+            mutable.value = mutable.value.copy(positionMs = positionMs, confirmedPositionMs = positionMs)
+        }
 
         override fun selectAudio(id: String) = Unit
 
@@ -175,6 +191,113 @@ class PipCloseProgressTest {
         positionMs: Long,
         backgroundAction: BackgroundPlayAction,
         stopFirst: Boolean,
+    ) = withPipPlayer(positionMs, backgroundAction) {
+        lateinit var window: PlayerWindow
+        scenario.onActivity { host ->
+            window = host.playerWindow as PlayerWindow
+            // 由测试重放系统回调顺序，避免 moveToState 的后台切换另行触发一次真实小窗。
+            host.playerWindow = null
+            window.clearPipParams()
+            window.onPipChanged(true)
+        }
+        if (stopFirst) {
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.onActivity { window.onPipChanged(false) }
+        } else {
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.onActivity { window.onPipChanged(false) }
+            scenario.moveToState(Lifecycle.State.CREATED)
+        }
+        assertEquals(PlayerEffect.Leave, withTimeout(8_000) { model.effect.first() })
+        assertEquals(1, engine.stopCalls)
+        assertNull(backgroundAudio.actions)
+        val reopened = history.open(source, ResumePolicy.DIRECT_RESUME)
+        assertTrue(reopened.decision is ResumeDecision.AutoResume)
+        assertEquals(positionMs, (reopened.decision as ResumeDecision.AutoResume).positionMs)
+    }
+
+    /** 在重复条目间发送系统小窗动作，回到目录后真正按 Home 并检查 Activity 已停止且未进入画中画。 */
+    @Test
+    @SdkSuppress(minSdkVersion = 33)
+    fun pipActionsNavigateQueueAndLeavingPlayerDisablesAutomaticPip() =
+        withPipPlayer(2_000L, BackgroundPlayAction.AUTO_PIP, ResumePolicy.ASK_ON_OPEN) {
+            val id = library.createAndAdd("画中画队列", source)
+            val nextId = library.add(id, source)
+            scenario.onActivity { model.dispatch(PlayerIntent.Control(ControlAction.Queue(id))) }
+            val first = withTimeout(8_000) { model.controlState.first { it.queue.size == 2 && it.itemId != null } }.itemId
+
+            suspend fun select(
+                action: String,
+                expected: List<String>,
+                autoEnter: Boolean,
+            ) {
+                scenario.onActivity {
+                    val window = it.playerWindow as PlayerWindow
+                    assumeTrue(window.canEnterPip())
+                    val params = requireNotNull(window.buildPipParams())
+                    assertEquals(autoEnter, params.isAutoEnterEnabled)
+                    assertEquals(expected, params.actions.map { entry -> entry.title.toString() })
+                    params.actions
+                        .single { entry -> entry.title == action }
+                        .actionIntent
+                        .send()
+                }
+            }
+
+            suspend fun confirm(
+                itemId: Long?,
+                action: String,
+                targetMs: Long,
+            ) {
+                withTimeout(8_000) {
+                    model.controlState.first { it.itemId == itemId }
+                    model.uiState.first { it.askResumeMs == 2_000L && it.playback.status == PlaybackStatus.PAUSED }
+                }
+                select(action, listOf("继续播放", "从头播放"), autoEnter = false)
+                withTimeout(8_000) {
+                    model.uiState.first {
+                        it.askResumeMs == null && it.playback.status == PlaybackStatus.PLAYING && it.playback.positionMs == targetMs
+                    }
+                }
+            }
+            select("下一项", listOf("暂停", "下一项"), autoEnter = true)
+            confirm(nextId, "继续播放", 2_000L)
+            select("上一项", listOf("上一项", "暂停"), autoEnter = true)
+            confirm(first, "从头播放", 0L)
+            scenario.onActivity { host ->
+                (host.playerWindow as PlayerWindow).syncPipParams(model.uiState.value, model.controlState.value)
+                host.setContent {}
+            }
+            withTimeout(5_000) {
+                var disposed = false
+                while (!disposed) {
+                    scenario.onActivity { disposed = it.playerWindow == null }
+                    if (!disposed) delay(16)
+                }
+            }
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            withTimeout(8_000) {
+                while (scenario.state != Lifecycle.State.CREATED) delay(50)
+            }
+            scenario.onActivity { assertFalse(it.isInPictureInPictureMode) }
+        }
+
+    private class PipFixture(
+        val scenario: ActivityScenario<MainActivity>,
+        val model: PlayerViewModel,
+        val library: PlaylistRepositoryImpl,
+        val source: MediaSource,
+        val history: WatchProgressRepository,
+        val engine: FakePipEngine,
+        val backgroundAudio: BackgroundAudioSession,
+    )
+
+    private fun withPipPlayer(
+        positionMs: Long,
+        backgroundAction: BackgroundPlayAction,
+        resumePolicy: ResumePolicy = ResumePolicy.DIRECT_RESUME,
+        verify: suspend PipFixture.() -> Unit,
     ) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "pip-close-").toFile()
@@ -198,7 +321,7 @@ class PipCloseProgressTest {
         val settingsRepo =
             object : SettingsRepository {
                 override val settings: Flow<AppSettings> =
-                    flowOf(AppSettings(playback = PlaybackSettings(backgroundAction = backgroundAction)))
+                    flowOf(AppSettings(playback = PlaybackSettings(backgroundAction = backgroundAction, resumePolicy = resumePolicy)))
 
                 override suspend fun update(transform: (AppSettings) -> AppSettings) = Unit
             }
@@ -231,15 +354,15 @@ class PipCloseProgressTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var model: PlayerViewModel
-                lateinit var window: PlayerWindow
-                lateinit var observer: LifecycleEventObserver
+                val library = PlaylistRepositoryImpl(db)
+                val windowMounted = CompletableDeferred<Unit>()
                 scenario.onActivity { host ->
                     model =
                         PlayerViewModel(
                             SavedStateHandle(mapOf("activeMedia" to source.mediaKey)),
                             context,
                             backgroundAudio,
-                            PlaylistRepositoryImpl(db),
+                            library,
                             EqualizerManager(eqStore),
                             engine,
                             resolver,
@@ -249,46 +372,27 @@ class PipCloseProgressTest {
                             directoriesRepo,
                             appScope,
                         )
-                    window = PlayerWindow(host, model)
-                    observer =
-                        LifecycleEventObserver { _, event ->
-                            when (event) {
-                                Lifecycle.Event.ON_STOP -> window.onStop()
-                                Lifecycle.Event.ON_START -> model.dispatch(PlayerIntent.Foreground)
-                                Lifecycle.Event.ON_RESUME -> window.onResume()
-                                else -> Unit
-                            }
-                        }
-                    host.lifecycle.addObserver(observer)
+                    host.setContent {
+                        val state by model.uiState.collectAsState()
+                        val controls by model.controlState.collectAsState()
+                        val window = rememberPlayerWindow(host, model, state, controls)
+                        LaunchedEffect(window) { windowMounted.complete(Unit) }
+                    }
                 }
 
                 try {
                     runBlocking {
                         withTimeout(8_000) {
+                            windowMounted.await()
                             model.uiState.first {
                                 it.playback.status == PlaybackStatus.PLAYING && it.playback.confirmedPositionMs == positionMs
                             }
                         }
-                        scenario.onActivity { window.onPipChanged(true) }
-                        if (stopFirst) {
-                            scenario.moveToState(Lifecycle.State.CREATED)
-                            scenario.onActivity { window.onPipChanged(false) }
-                        } else {
-                            scenario.moveToState(Lifecycle.State.STARTED)
-                            scenario.onActivity { window.onPipChanged(false) }
-                            scenario.moveToState(Lifecycle.State.CREATED)
-                        }
-                        val effect = withTimeout(8_000) { model.effect.first() }
-                        assertEquals(PlayerEffect.Leave, effect)
-                        assertEquals(1, engine.stopCalls)
-                        assertNull(backgroundAudio.actions)
-                        val reopened = history.open(source, ResumePolicy.DIRECT_RESUME)
-                        assertTrue(reopened.decision is ResumeDecision.AutoResume)
-                        assertEquals(positionMs, (reopened.decision as ResumeDecision.AutoResume).positionMs)
+                        PipFixture(scenario, model, library, source, history, engine, backgroundAudio).verify()
                     }
                 } finally {
-                    scenario.onActivity { host ->
-                        host.lifecycle.removeObserver(observer)
+                    scenario.onActivity {
+                        model.viewModelScope.cancel()
                         backgroundAudio.stop(model)
                     }
                 }

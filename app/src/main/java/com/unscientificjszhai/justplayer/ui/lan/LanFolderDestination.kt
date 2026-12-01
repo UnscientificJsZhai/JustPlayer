@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.ui.lan
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
@@ -15,7 +16,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -24,6 +24,8 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
 import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
@@ -32,8 +34,6 @@ import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
 
 /**
  * 显示共享目录内容及访问错误，并为视口中的远程视频请求缩略图。
@@ -70,22 +70,6 @@ fun LanFolderDestination(
             onStopOrDispose {}
         }
         val grid = rememberLazyGridState()
-        LaunchedEffect(grid, state.folder.entries, state.files) {
-            snapshotFlow {
-                grid.layoutInfo.visibleItemsInfo
-                    .lastOrNull()
-                    ?.index
-            }.filterNotNull()
-                .distinctUntilChanged()
-                .collect { lastIndex ->
-                    val ahead =
-                        state.folder.entries
-                            .drop(lastIndex + 1)
-                            .mapNotNull { entry -> state.files[entry.key] }
-                            .take(4)
-                    if (ahead.isNotEmpty()) model.prefetch(ahead)
-                }
-        }
         if (servers.permission != LanPermissionState.GRANTED || state.error != null) {
             AppPage(state.folder.title, onBack) {
                 Column(Modifier.padding(16.dp)) {
@@ -101,7 +85,7 @@ fun LanFolderDestination(
                         if (state.error == R.string.lan_login_failed) {
                             servers.servers.find { it.config.serverId == model.route.serverId }?.let {
                                 TextButton(
-                                    { handleServer(ServersIntent.Authenticate(it.config, model.route.remotePath)) },
+                                    { handleServer(ServersIntent.Authenticate(it.config, LanLoginTarget(model.route.remotePath))) },
                                 ) { Text(stringResource(R.string.login_server)) }
                             }
                         }
@@ -109,26 +93,62 @@ fun LanFolderDestination(
                 }
             }
         } else {
-            val visible by remember(grid) { derivedStateOf { grid.layoutInfo.visibleItemsInfo.mapTo(mutableSetOf()) { it.key } } }
-            FolderScreen(
-                state.folder,
-                grid,
-                leadingContent = { entry ->
-                    val node = state.files[entry.key]
-                    if (node != null) {
-                        key(entry.key, node.lastModifiedEpochMs, node.sizeBytes) {
-                            val inViewport = entry.key in visible
-                            val image by produceState<Bitmap?>(null, inViewport) {
-                                if (inViewport && value == null) value = model.thumbnail(node)
-                            }
-                            VideoThumbnail(image)
-                        }
-                    } else {
-                        FolderIcon()
-                    }
-                },
-                onIntent = model::dispatch,
-            )
+            LanFolderGrid(state, grid, model::thumbnail, model::dispatch)
         }
     }
+}
+
+/**
+ * 为屏幕中的卡片及后续四个视频加载预览。视口变更会取消离开的任务并以新优先级提交进入的项。
+ *
+ * @param state 目录卡片和相应的远程文件。
+ * @param grid 提供当前实际布局的网格。
+ * @param thumbnail 按当前可见性加载缩略图。
+ * @param onIntent 处理目录刷新及导航操作。
+ */
+@Composable
+internal fun LanFolderGrid(
+    state: LanDirectoryState,
+    grid: LazyGridState,
+    thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap?,
+    onIntent: (FolderIntent) -> Unit,
+) {
+    val visible by remember(grid, state.files) {
+        derivedStateOf { grid.layoutInfo.visibleItemsInfo.mapNotNull { state.files[it.key] } }
+    }
+    val ahead by remember(grid, state.folder.entries, state.files) {
+        derivedStateOf {
+            val entries = state.folder.entries
+            val last =
+                grid.layoutInfo.visibleItemsInfo
+                    .lastOrNull()
+                    ?.index ?: return@derivedStateOf emptyList()
+            entries
+                .subList((last + 1).coerceAtMost(entries.size), entries.size)
+                .asSequence()
+                .mapNotNull { state.files[it.key] }
+                .take(4)
+                .toList()
+        }
+    }
+    val images =
+        visible.associateWith { node ->
+            key(node) { produceState<Bitmap?>(null) { value = thumbnail(node, true) }.value }
+        }
+    ahead.forEach { node ->
+        key(node) { LaunchedEffect(node) { thumbnail(node, false) } }
+    }
+    FolderScreen(
+        state.folder,
+        grid,
+        leadingContent = { entry ->
+            val node = state.files[entry.key]
+            if (node == null) {
+                FolderIcon()
+            } else {
+                VideoThumbnail(images[node])
+            }
+        },
+        onIntent = onIntent,
+    )
 }

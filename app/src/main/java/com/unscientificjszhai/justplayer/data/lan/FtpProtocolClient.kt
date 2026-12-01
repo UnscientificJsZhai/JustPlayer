@@ -55,6 +55,12 @@ class FtpProtocolClient
             relative: String,
         ) = (cleanPath(server.shareOrBasePath) + cleanPath(relative)).joinToString("/", prefix = "/")
 
+        private fun FTPClient.readFile(target: String): InputStream =
+            retrieveFileStream(target) ?: when (replyCode) {
+                530, 332 -> throw AuthenticationRequired()
+                else -> throw IOException("FTP 无法读取文件")
+            }
+
         override fun probeEndpoint(
             server: LanServerConfig,
             credentials: LanCredentials?,
@@ -139,7 +145,7 @@ class FtpProtocolClient
                                     if (reply != 200) throw IOException("FTP 无法继续按区间读取")
                                 }
                                 session.restartOffset = offset
-                                input = DataInputStream(session.retrieveFileStream(target) ?: throw IOException("FTP 无法读取索引"))
+                                input = DataInputStream(session.readFile(target))
                             } else {
                                 var left = ahead
                                 while (left > 0) {
@@ -168,7 +174,7 @@ class FtpProtocolClient
                     val session = connect(server, credentials)
                     try {
                         session.restartOffset = byteOffset
-                        val input = session.retrieveFileStream(target) ?: throw IOException("FTP 无法读取文件")
+                        val input = session.readFile(target)
                         return object : FilterInputStream(input) {
                             override fun close() {
                                 try {

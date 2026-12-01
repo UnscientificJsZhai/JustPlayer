@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.domain.repository
 
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import kotlinx.coroutines.flow.Flow
 
@@ -21,6 +22,22 @@ interface LanServerRepository {
         password: String? = null,
         verificationPath: String = "",
         requireExisting: Boolean = false,
+    ): LanServerConfig = save(config, password, LanLoginTarget(verificationPath), requireExisting)
+
+    /**
+     * 在触发登录请求的目录或文件上验证凭据后，再保存配置及密码。
+     *
+     * @param config 本次提交的服务器配置。
+     * @param password 用户本次输入的密码。
+     * @param target 要验证凭据的具体资源及访问方式。
+     * @param requireExisting 是否要求服务器配置仍存在。
+     * @return 已保存的服务器配置。
+     */
+    suspend fun save(
+        config: LanServerConfig,
+        password: String?,
+        target: LanLoginTarget,
+        requireExisting: Boolean,
     ): LanServerConfig
 
     /**

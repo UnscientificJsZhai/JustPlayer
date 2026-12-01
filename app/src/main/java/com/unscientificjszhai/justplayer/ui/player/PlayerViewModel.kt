@@ -15,8 +15,11 @@ import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.InvalidSubtitleFormat
+import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.MissingExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
@@ -75,6 +78,7 @@ import javax.net.ssl.SSLException
  * @property chosenSubtitle 已应用的字幕选择键，可表示关闭、内置轨或外挂来源。
  * @property chosenExternalTrackId 已确认选中的外挂字幕原生轨道 ID。
  * @property chosenExternalName 已知的外挂字幕显示名称，来源未提供名称时为空。
+ * @property lanAccessTarget 需要重新授权或登录的共享文件，可在来源解析前取得。
  */
 @Immutable
 data class PlayerUiState(
@@ -91,6 +95,7 @@ data class PlayerUiState(
     val chosenSubtitle: String? = null,
     val chosenExternalTrackId: String? = null,
     val chosenExternalName: String? = null,
+    val lanAccessTarget: LanMediaKey? = null,
 ) : UiState
 
 /** 表示当前播放会话收到的播放命令、系统选择结果及生命周期事件。 */
@@ -299,6 +304,7 @@ class PlayerViewModel
                     backgroundAudio.changed(this)
                     open()
                 },
+                reopenForLoop = { open(startPosition = 0L) },
                 pauseAndSave = ::pauseAudio,
                 rememberAudio = { delay ->
                     record?.let { current -> enqueueWrite { history.remember(current) { it.copy(audioDelayUs = delay) } } }
@@ -420,7 +426,10 @@ class PlayerViewModel
 
         private fun pauseForBackground(): Boolean = inBackground && backgroundAudio.actions !== this && !controlState.value.inPip
 
-        private fun open(retry: Boolean = false) {
+        private fun open(
+            retry: Boolean = false,
+            startPosition: Long? = null,
+        ) {
             openJob?.cancel()
             scanJob?.cancel()
             subtitleJob?.cancel()
@@ -438,8 +447,9 @@ class PlayerViewModel
                         record = next
                         completed = false
                         val decision = next.decision
-                        val offset = if (resumingError) lastPosition else (decision as? ResumeDecision.AutoResume)?.positionMs ?: 0
-                        val ask = if (resumingError) null else (decision as? ResumeDecision.AskUser)?.savedPositionMs
+                        val offset =
+                            startPosition ?: if (resumingError) lastPosition else (decision as? ResumeDecision.AutoResume)?.positionMs ?: 0
+                        val ask = (decision as? ResumeDecision.AskUser)?.savedPositionMs?.takeIf { startPosition == null && !resumingError }
                         hasPosition = offset > 0
                         lastPosition = offset
                         manualSubtitle = next.memory.explicitSubtitleChoice
@@ -467,7 +477,11 @@ class PlayerViewModel
                     } catch (error: Exception) {
                         RedactingLogger.w("Player", "无法打开视频", error)
                         backgroundAudio.stop(this@PlayerViewModel)
-                        updateState { it.copy(playback = PlaybackSessionState(PlaybackStatus.ERROR), error = R.string.player_open_failed) }
+                        val issue =
+                            LanMediaKey.parse(mediaKey)?.let { key ->
+                                LanAccessIssue.from(error, LanLoginTarget(key.relativePath, isFile = true))
+                            }
+                        reportPlaybackError(PlaybackSessionState(PlaybackStatus.ERROR, lanAccessIssue = issue), R.string.player_open_failed)
                     }
                 }
         }
@@ -489,11 +503,10 @@ class PlayerViewModel
                 lastPosition = confirmed
                 hasPosition = true
             }
-            updateState {
-                it.copy(
-                    playback = playback,
-                    error = if (playback.status == PlaybackStatus.ERROR) R.string.player_network_or_file_error else it.error,
-                )
+            if (playback.status == PlaybackStatus.ERROR) {
+                reportPlaybackError(playback, R.string.player_network_or_file_error)
+            } else {
+                updateState { it.copy(playback = playback) }
             }
             if (playback.status == PlaybackStatus.COMPLETED && !completed) {
                 if (controlState.value.loop && !controlState.value.stopAfterCurrent && commands.nextAtEnd()) {
@@ -522,6 +535,20 @@ class PlayerViewModel
             }
         }
 
+        private fun reportPlaybackError(
+            playback: PlaybackSessionState,
+            defaultMessage: Int,
+        ) {
+            val issue = playback.lanAccessIssue
+            val message =
+                when (issue) {
+                    LanAccessIssue.Permission -> R.string.lan_permission_needed
+                    is LanAccessIssue.Login -> R.string.lan_login_failed
+                    null -> defaultMessage
+                }
+            updateState { it.copy(playback = playback, error = message, lanAccessTarget = issue?.let { LanMediaKey.parse(mediaKey) }) }
+        }
+
         /**
          * 将用户和系统事件应用到当前会话，并按需保存进度或发起系统选择。
          *
@@ -541,8 +568,7 @@ class PlayerViewModel
                         }
 
                         PlaybackStatus.COMPLETED -> {
-                            completed = false
-                            open()
+                            resumeAt(0)
                         }
 
                         PlaybackStatus.PAUSED -> {
@@ -651,6 +677,10 @@ class PlayerViewModel
 
         private fun resumeAt(position: Long) {
             val current = record ?: return
+            if (completed || engine.state.value.status == PlaybackStatus.COMPLETED) {
+                open(startPosition = position)
+                return
+            }
             updateState { it.copy(askResumeMs = null, canRestart = position > 0, error = null) }
             if (engine.state.value.seekable) {
                 seek(position)
@@ -681,6 +711,10 @@ class PlayerViewModel
                             .coerceAtLeast(0),
                     )
                 commands.resetFrame()
+                if (completed || engine.state.value.status == PlaybackStatus.COMPLETED) {
+                    open(startPosition = position)
+                    return
+                }
                 engine.seek(position)
                 completed = false
             }
@@ -776,13 +810,16 @@ class PlayerViewModel
             key: String,
             persist: Boolean,
             reason: Int,
+            missing: Boolean = false,
         ) {
             subtitleNotice(reason)
             if (persist) {
                 pendingManualSubtitle = null
             } else if (key == manualSubtitle && key != "OFF") {
                 manualSubtitle = null
-                enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = null) } }
+                if (missing) {
+                    enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = null) } }
+                }
                 if (!userRequestedSubtitle) applyAutoSubtitleFallback()
             }
         }
@@ -812,7 +849,6 @@ class PlayerViewModel
                     try {
                         pendingTrack = null
                         preferredInternalLanguage = null
-                        lastScan = null
                         var externalId: String? = null
                         when {
                             key == "OFF" -> {
@@ -861,6 +897,7 @@ class PlayerViewModel
                             key,
                             persist,
                             subtitleFailure(error, remote = LanMediaKey.parse(key) != null),
+                            missing = error is MissingExternalSubtitle,
                         )
                     }
                 }

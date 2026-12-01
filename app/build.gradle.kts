@@ -71,6 +71,7 @@ dependencies {
     implementation(libs.smbj)
     implementation(libs.slf4j.api)
     testImplementation(libs.mockwebserver)
+    androidTestImplementation(libs.mockwebserver)
     testImplementation(libs.okhttp.tls)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

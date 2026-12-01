@@ -60,7 +60,7 @@ internal class PlaybackInput : Closeable {
         source: MediaSource,
         browser: LanFileBrowserRepository,
         resume: Boolean,
-        onFailure: () -> Unit,
+        onFailure: (Exception) -> Unit,
     ) {
         val local = (source as? MediaSource.LocalVideo)?.playbackUri?.toUri()
         var prefix: ByteArray? = null
@@ -464,7 +464,7 @@ internal class PlaybackInput : Closeable {
 
     private fun bind(
         data: RandomAccessRemoteStream,
-        onFailure: () -> Unit,
+        onFailure: (Exception) -> Unit,
     ) {
         stream = data
         val served =

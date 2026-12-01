@@ -32,6 +32,8 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 
 /**
@@ -87,33 +89,43 @@ class PlayerWindow(
      * 按当前视频宽高比、播放状态和自动画中画偏好构造系统画中画参数。
      *
      * @param state 当前界面及播放设置快照。
-     * @return 附带播放暂停控制按钮及自适应参数的画中画配置，视频不可用时为空。
+     * @param controls 用于确定可切换的相邻队列条目。
+     * @return 附带播放和队列操作的画中画配置，视频不可用时为空。
      */
-    internal fun buildPipParams(state: PlayerUiState = model.uiState.value): PictureInPictureParams? {
+    internal fun buildPipParams(
+        state: PlayerUiState = model.uiState.value,
+        controls: ControlState = model.controlState.value,
+    ): PictureInPictureParams? {
         val playback = state.playback
         if (!pipAvailable || playback.videoWidth <= 0 || playback.videoHeight <= 0) return null
         val ratio = (playback.videoWidth.toFloat() / playback.videoHeight).coerceIn(0.42f, 2.38f)
-        val playing = model.isPlaying
-        val title = activity.getString(if (playing) R.string.pause_video else R.string.play_video)
-        val toggleIntent =
-            PendingIntent.getBroadcast(
-                activity,
-                0,
-                Intent(ACTION_PIP_TOGGLE).setPackage(activity.packageName),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-        val toggleAction =
-            RemoteAction(
-                Icon.createWithResource(activity, if (playing) R.drawable.ic_pause else R.drawable.ic_play),
-                title,
-                title,
-                toggleIntent,
-            )
+        val playing = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.BUFFERING
+        val actions =
+            buildList {
+                if (state.askResumeMs != null) {
+                    add(pipAction(ACTION_PIP_RESUME, R.string.continue_video, R.drawable.ic_play))
+                    add(pipAction(ACTION_PIP_RESTART, R.string.restart_video, R.drawable.ic_restart))
+                    return@buildList
+                }
+                if (!controls.locked && controls.adjacentItem(-1) != null) {
+                    add(pipAction(ACTION_PIP_PREVIOUS, R.string.previous_video, R.drawable.ic_skip_previous))
+                }
+                add(
+                    pipAction(
+                        ACTION_PIP_TOGGLE,
+                        if (playing) R.string.pause_video else R.string.play_video,
+                        if (playing) R.drawable.ic_pause else R.drawable.ic_play,
+                    ),
+                )
+                if (!controls.locked && controls.adjacentItem(1) != null) {
+                    add(pipAction(ACTION_PIP_NEXT, R.string.next_video, R.drawable.ic_skip_next))
+                }
+            }
         val builder =
             PictureInPictureParams
                 .Builder()
                 .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
-                .setActions(listOf(toggleAction))
+                .setActions(actions)
         val visible = android.graphics.Rect()
         if (activity.window.decorView.getGlobalVisibleRect(visible) && !visible.isEmpty) {
             builder.setSourceRectHint(visible)
@@ -129,26 +141,47 @@ class PlayerWindow(
         return builder.build()
     }
 
+    private fun pipAction(
+        action: String,
+        label: Int,
+        icon: Int,
+    ): RemoteAction {
+        val intent =
+            PendingIntent.getBroadcast(
+                activity,
+                0,
+                Intent(action).setPackage(activity.packageName),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        val title = activity.getString(label)
+        return RemoteAction(Icon.createWithResource(activity, icon), title, title, intent)
+    }
+
     /**
      * 将最新播放状态与画中画策略同步到宿主 Activity。
      *
      * @param state 当前界面及播放设置快照。
+     * @param controls 当前队列与控制层锁定状态。
      */
-    internal fun syncPipParams(state: PlayerUiState = model.uiState.value) {
+    internal fun syncPipParams(
+        state: PlayerUiState,
+        controls: ControlState,
+    ) {
         if (!pipAvailable) return
-        val params = buildPipParams(state)
+        val params = buildPipParams(state, controls)
         if (params != null) {
             runCatching { activity.setPictureInPictureParams(params) }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                activity.setPictureInPictureParams(
-                    PictureInPictureParams
-                        .Builder()
-                        .setAutoEnterEnabled(false)
-                        .build(),
-                )
-            }
+        } else {
+            clearPipParams()
         }
+    }
+
+    /** 在没有可播放视频或返回目录时撤销宿主 Activity 上的画中画动作与自动进入标志。 */
+    internal fun clearPipParams() {
+        if (!pipAvailable) return
+        val builder = PictureInPictureParams.Builder().setActions(emptyList())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(false)
+        runCatching { activity.setPictureInPictureParams(builder.build()) }
     }
 
     /**
@@ -232,6 +265,10 @@ class PlayerWindow(
     /** 定义画中画广播控制动作常量。 */
     companion object {
         internal const val ACTION_PIP_TOGGLE = "com.unscientificjszhai.justplayer.action.PIP_TOGGLE"
+        internal const val ACTION_PIP_PREVIOUS = "com.unscientificjszhai.justplayer.action.PIP_PREVIOUS"
+        internal const val ACTION_PIP_NEXT = "com.unscientificjszhai.justplayer.action.PIP_NEXT"
+        internal const val ACTION_PIP_RESUME = "com.unscientificjszhai.justplayer.action.PIP_RESUME"
+        internal const val ACTION_PIP_RESTART = "com.unscientificjszhai.justplayer.action.PIP_RESTART"
     }
 }
 
@@ -270,15 +307,29 @@ fun rememberPlayerWindow(
                     context: Context,
                     intent: Intent,
                 ) {
-                    if (intent.action == PlayerWindow.ACTION_PIP_TOGGLE) {
-                        if (model.isPlaying) model.pauseAudio() else model.playAudio()
+                    model.uiState.value.askResumeMs?.let { saved ->
+                        when (intent.action) {
+                            PlayerWindow.ACTION_PIP_RESUME -> model.dispatch(PlayerIntent.Resume(saved))
+                            PlayerWindow.ACTION_PIP_RESTART -> model.dispatch(PlayerIntent.Resume(0L))
+                        }
+                        return
+                    }
+                    when (intent.action) {
+                        PlayerWindow.ACTION_PIP_TOGGLE -> model.dispatch(PlayerIntent.TogglePlay)
+                        PlayerWindow.ACTION_PIP_PREVIOUS -> model.dispatch(PlayerIntent.Control(ControlAction.Move(-1)))
+                        PlayerWindow.ACTION_PIP_NEXT -> model.dispatch(PlayerIntent.Control(ControlAction.Move(1)))
                     }
                 }
             }
         ContextCompat.registerReceiver(
             activity,
             pipReceiver,
-            IntentFilter(PlayerWindow.ACTION_PIP_TOGGLE),
+            IntentFilter(PlayerWindow.ACTION_PIP_TOGGLE).apply {
+                addAction(PlayerWindow.ACTION_PIP_PREVIOUS)
+                addAction(PlayerWindow.ACTION_PIP_NEXT)
+                addAction(PlayerWindow.ACTION_PIP_RESUME)
+                addAction(PlayerWindow.ACTION_PIP_RESTART)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         activity.playerWindow = window
@@ -286,7 +337,10 @@ fun rememberPlayerWindow(
         onDispose {
             activity.lifecycle.removeObserver(observer)
             runCatching { activity.unregisterReceiver(pipReceiver) }
-            if (activity.playerWindow === window) activity.playerWindow = null
+            if (activity.playerWindow === window) {
+                window.clearPipParams()
+                activity.playerWindow = null
+            }
             activity.requestedOrientation = previousOrientation
             activity.window.attributes = activity.window.attributes.apply { screenBrightness = brightness }
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -297,8 +351,12 @@ fun rememberPlayerWindow(
         state.playback.videoWidth,
         state.playback.videoHeight,
         state.settings.playback.backgroundAction,
+        state.askResumeMs,
+        controls.queue,
+        controls.itemId,
+        controls.locked,
     ) {
-        window.syncPipParams(state)
+        window.syncPipParams(state, controls)
     }
     LaunchedEffect(controls.brightness) {
         controls.brightness?.let { level -> activity.window.attributes = activity.window.attributes.apply { screenBrightness = level } }

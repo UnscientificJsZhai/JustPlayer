@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -9,8 +10,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import kotlin.math.abs
@@ -39,10 +52,38 @@ fun PlayerGestures(
     val current by rememberUpdatedState(control)
     val currentPosition by rememberUpdatedState(positionMs)
     val duration by rememberUpdatedState(durationMs)
+    val toggle = { dispatch(PlayerIntent.Control(ControlAction.ToggleVisible)) }
+    val reveal =
+        if (control.visible) {
+            Modifier
+        } else {
+            val label = stringResource(if (control.locked) R.string.show_unlock else R.string.show_controls)
+            Modifier
+                .semantics {
+                    contentDescription = label
+                    role = Role.Button
+                    onClick {
+                        toggle()
+                        true
+                    }
+                }.onKeyEvent { event ->
+                    when (event.key) {
+                        Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.Spacebar -> {
+                            if (event.type == KeyEventType.KeyUp) toggle()
+                            true
+                        }
+
+                        else -> {
+                            false
+                        }
+                    }
+                }.focusable()
+        }
     Box(
         Modifier
             .fillMaxSize()
             .testTag("player-gestures")
+            .then(reveal)
             .pointerInput(control.locked, preferences.doubleTapGestureEnabled, seekable) {
                 detectTapGestures(
                     onTap = { dispatch(PlayerIntent.Control(ControlAction.ToggleVisible)) },

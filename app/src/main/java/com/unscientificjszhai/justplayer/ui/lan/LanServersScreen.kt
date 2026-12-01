@@ -184,7 +184,7 @@ fun LanServersSection(
 }
 
 @Composable
-private fun LanPermissionActions(
+internal fun LanPermissionActions(
     permission: LanPermissionState,
     onIntent: (ServersIntent) -> Unit,
 ) {

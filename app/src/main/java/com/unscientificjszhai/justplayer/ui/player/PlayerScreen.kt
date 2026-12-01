@@ -66,10 +66,20 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
+import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
+import com.unscientificjszhai.justplayer.ui.lan.LanPermissionActions
+import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
+import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
+import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.DelayCalibration
+import com.unscientificjszhai.justplayer.ui.player.controls.DelayTrack
 import com.unscientificjszhai.justplayer.ui.player.controls.FrameControls
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
@@ -116,6 +126,7 @@ fun PlayerDestination(
         model.effect.collect { effect ->
             when (effect) {
                 PlayerEffect.Leave -> {
+                    window.clearPipParams()
                     back()
                 }
 
@@ -190,11 +201,14 @@ fun PlayerScreen(
 ) {
     var tracks by rememberSaveable { mutableStateOf(false) }
     var options by rememberSaveable { mutableStateOf(false) }
+    var calibration by remember(state.source?.mediaKey, control.itemId) { mutableStateOf<DelayTrack?>(null) }
+    val calibrating = calibration?.takeIf { !control.inPip && !control.locked && state.error == null && state.askResumeMs == null }
+    BackHandler(enabled = calibrating != null) { calibration = null }
     var controlsHeight by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val playback = state.playback
     val gradients = listOf(Color.Black.copy(alpha = 0.82f), Color.Transparent)
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        val controlsShown = !control.inPip && !control.locked && (control.visible || state.error != null)
+        val controlsShown = calibrating == null && !control.inPip && !control.locked && (control.visible || state.error != null)
         val density = LocalDensity.current
         val needsCaptionSpace = controlsShown && playback.subtitleTracks.any { it.selected }
         val bottomInset = if (needsCaptionSpace) controlsHeight + WindowInsets.safeDrawing.getBottom(density) else 0
@@ -202,7 +216,16 @@ fun PlayerScreen(
         if (playback.status == PlaybackStatus.ERROR || playback.status == PlaybackStatus.OPENING) {
             Box(Modifier.fillMaxSize().background(Color.Black))
         }
-        if (!control.inPip) {
+        if (calibrating != null) {
+            DelayCalibration(
+                calibrating,
+                control,
+                playback.status,
+                onIntent,
+                { calibration = null },
+                Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing),
+            )
+        } else if (!control.inPip) {
             PlayerGestures(state.settings.control, control, playback.positionMs, playback.durationMs, playback.seekable, onIntent)
             val previewTarget = control.scrubPreviewMs
             if (previewTarget != null) {
@@ -293,8 +316,17 @@ fun PlayerScreen(
                     state.error?.let { error ->
                         Surface(Modifier.align(Alignment.CenterHorizontally)) {
                             Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(playback.message ?: stringResource(error))
-                                Button({ onIntent(PlayerIntent.Retry) }) { Text(stringResource(R.string.retry_player)) }
+                                val target = state.lanAccessTarget
+                                if (target != null) {
+                                    LanPlaybackRecovery(
+                                        target,
+                                        error,
+                                        (playback.lanAccessIssue as? LanAccessIssue.Login)?.target,
+                                    ) { onIntent(PlayerIntent.Retry) }
+                                } else {
+                                    Text(playback.message ?: stringResource(error))
+                                    Button({ onIntent(PlayerIntent.Retry) }) { Text(stringResource(R.string.retry_player)) }
+                                }
                             }
                         }
                     }
@@ -343,15 +375,14 @@ fun PlayerScreen(
                                         },
                                 ) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
                                 if (control.itemId != null) {
-                                    val index = control.queue.indexOfFirst { it.itemId == control.itemId }
                                     OverlayButton(
                                         R.string.previous_video,
-                                        index > 0,
+                                        control.adjacentItem(-1) != null,
                                         icon = R.drawable.ic_skip_previous,
                                     ) { onIntent(PlayerIntent.Control(ControlAction.Move(-1))) }
                                     OverlayButton(
                                         R.string.next_video,
-                                        index >= 0 && index < control.queue.lastIndex,
+                                        control.adjacentItem(1) != null,
                                         icon = R.drawable.ic_skip_next,
                                     ) { onIntent(PlayerIntent.Control(ControlAction.Move(1))) }
                                 }
@@ -408,7 +439,10 @@ fun PlayerScreen(
             PlayerOptionsSheet(state, control, onIntent, {
                 options = false
                 tracks = true
-            }, { options = false })
+            }, { options = false }, { track ->
+                options = false
+                calibration = track
+            })
         }
         if (tracks) SubtitleSelectionSheet(state, onIntent, onDismiss = { tracks = false })
         state.askResumeMs?.let { saved ->
@@ -420,6 +454,39 @@ fun PlayerScreen(
                 confirmButton = { TextButton({ onIntent(PlayerIntent.Resume(saved)) }) { Text(stringResource(R.string.continue_video)) } },
                 dismissButton = { TextButton({ onIntent(PlayerIntent.Resume(0)) }) { Text(stringResource(R.string.restart_video)) } },
             )
+        }
+    }
+}
+
+@Composable
+private fun LanPlaybackRecovery(
+    target: LanMediaKey,
+    error: Int,
+    loginTarget: LanLoginTarget?,
+    retry: () -> Unit,
+) {
+    LanServersHost(onOpen = { if (it is LanFolderRoute && it.serverId == target.serverId) retry() }) { servers, dispatch ->
+        var awaitingPermission by rememberSaveable(target) { mutableStateOf(false) }
+        LaunchedEffect(target, servers.permission) {
+            if (servers.permission != LanPermissionState.GRANTED) {
+                awaitingPermission = true
+            } else if (awaitingPermission) {
+                awaitingPermission = false
+                retry()
+            }
+        }
+        if (servers.permission != LanPermissionState.GRANTED) {
+            LanPermissionActions(servers.permission, dispatch)
+        } else {
+            Text(stringResource(error))
+            if (loginTarget != null) {
+                servers.servers.find { it.config.serverId == target.serverId }?.let { server ->
+                    Button({ dispatch(ServersIntent.Authenticate(server.config, loginTarget)) }) {
+                        Text(stringResource(R.string.login_server))
+                    }
+                }
+            }
+            TextButton(retry) { Text(stringResource(R.string.retry_player)) }
         }
     }
 }

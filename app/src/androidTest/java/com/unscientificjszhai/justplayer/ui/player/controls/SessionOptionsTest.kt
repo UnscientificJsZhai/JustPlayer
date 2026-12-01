@@ -1,12 +1,16 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import android.os.SystemClock
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -21,6 +25,7 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
+import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -38,6 +43,70 @@ import org.junit.Test
 class SessionOptionsTest {
     @get:Rule
     val compose = createComposeRule()
+
+    /** 单击滑块可在同一帧产生更新和完成回调，记忆亮度应使用触点对应的新亮度。 */
+    @Test fun brightnessTapCommitsTheSameLevelAsItsPreview() {
+        val changes = mutableListOf<ControlAction.Brightness>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                PlayerUiState(settings = AppSettings(playback = PlaybackSettings(rememberBrightness = true))),
+                ControlState(brightness = .2f),
+                { ((it as? PlayerIntent.Control)?.action as? ControlAction.Brightness)?.let(changes::add) },
+                {},
+                {},
+                {},
+            )
+        }
+        compose.onNodeWithText("画面、亮度与音量").performClick()
+        compose
+            .onNodeWithContentDescription("亮度 20%")
+            .performScrollTo()
+            .performTouchInput { click(Offset(width * .75f, centerY)) }
+        compose.runOnIdle {
+            val preview = changes.last { !it.persist }
+            assertTrue(preview.value > .6f)
+            assertEquals(preview.copy(persist = true), changes.single { it.persist })
+        }
+    }
+
+    /** 从两个延迟面板按实际先后顺序打点，验证音轨应延后、字幕应提前，并叠加原有偏移及倍速。 */
+    @Test fun calibrationUsesTheObservedOrderPlaybackSpeedAndExistingDelay() {
+        val changes = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerScreen(
+                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true)))),
+                ControlState(speed = 2f, audioDelayUs = 100_000L, subtitleDelayUs = -200_000L),
+                false,
+                {},
+                { if (it is PlayerIntent.Control) changes += it.action },
+            ) {}
+        }
+
+        fun measure(
+            track: String,
+            first: String,
+            second: String,
+        ): LongRange {
+            compose.onNodeWithText("更多操作").performClick()
+            compose.onNodeWithText("速度、定位与延迟").performScrollTo().performClick()
+            compose.onNodeWithText(track).performScrollTo().performClick()
+            val start = SystemClock.elapsedRealtime()
+            compose.onNodeWithText(first).performClick()
+            val afterFirst = SystemClock.elapsedRealtime()
+            SystemClock.sleep(60)
+            val beforeSecond = SystemClock.elapsedRealtime()
+            compose.onNodeWithText(second).performClick()
+            val end = SystemClock.elapsedRealtime()
+            compose.onNodeWithText("结束校准").performClick()
+            return (beforeSecond - afterFirst) * 2_000..(end - start) * 2_000
+        }
+        val audio = measure("音轨打点校准", "听到声音", "看到对应画面")
+        val subtitle = measure("字幕打点校准", "听到台词", "看到对应字幕")
+        compose.runOnIdle {
+            assertTrue(changes.filterIsInstance<ControlAction.AudioDelay>().single().us - 100_000L in audio)
+            assertTrue(-200_000L - changes.filterIsInstance<ControlAction.SubtitleDelay>().single().us in subtitle)
+        }
+    }
 
     /** 对已打开的控制层提交连续倍率并模拟引擎拒绝下一次变速，只有已接受的倍率会更新到界面及记忆。 */
     @Test fun speedFollowsConfirmedEngineRateAndOnlyRemembersSuccessfulChanges() =
@@ -87,12 +156,13 @@ class SessionOptionsTest {
                     controls.dispatch(ControlAction.SleepAfterCurrent)
                     controls.dispatch(ControlAction.Sleep(0))
                     assertTrue(controls.nextAtEnd())
-                    assertEquals(listOf(first), fixture.switchedMedia)
+                    assertEquals(1, fixture.loopReopens)
+                    assertTrue(fixture.switchedMedia.isEmpty())
                     controls.dispatch(ControlAction.ToggleLoop)
                     controls.dispatch(ControlAction.SleepAfterCurrent)
                     controls.dispatch(ControlAction.Sleep(5))
                     assertTrue(controls.nextAtEnd())
-                    assertEquals(listOf(first, next), fixture.switchedMedia)
+                    assertEquals(listOf(next), fixture.switchedMedia)
                 }
                 actual.close()
             }
@@ -110,6 +180,7 @@ class SessionOptionsTest {
                 state,
                 ControlState(equalizer = EqualizerCurve(), presets = listOf(native, custom)),
                 { if (it is PlayerIntent.Control) clicks.add(it.action) },
+                {},
                 {},
                 {},
             )

@@ -127,7 +127,8 @@ class PlaylistsViewModel
                 repository.playlists.collect { lists ->
                     val currentId = uiState.value.selectedId
                     val nextId = lists.firstOrNull { it.playlistId == currentId }?.playlistId ?: lists.firstOrNull()?.playlistId
-                    updateState { it.copy(playlists = lists, selectedId = nextId) }
+                    val items = if (nextId == currentId) uiState.value.items else emptyList()
+                    updateState { it.copy(playlists = lists, selectedId = nextId, items = items) }
                     if (nextId != currentId) observeItems(nextId)
                 }
             }
@@ -142,12 +143,13 @@ class PlaylistsViewModel
             when (intent) {
                 is PlaylistsIntent.Select -> {
                     if (uiState.value.selectedId != intent.playlistId) {
-                        updateState { it.copy(selectedId = intent.playlistId, error = null) }
+                        updateState { it.copy(selectedId = intent.playlistId, items = emptyList(), error = null) }
                         observeItems(intent.playlistId)
                     }
                 }
 
                 is PlaylistsIntent.PlayItem -> {
+                    if (uiState.value.items.none { it.itemId == intent.item.itemId }) return
                     sendEffect(
                         PlaylistsEffect.Open(
                             PlayerRoute(
@@ -168,10 +170,12 @@ class PlaylistsViewModel
                 }
 
                 is PlaylistsIntent.MoveItem -> {
+                    if (uiState.value.selectedId != intent.playlistId || uiState.value.items.none { it.itemId == intent.itemId }) return
                     edit { repository.moveItem(intent.playlistId, intent.itemId, intent.newIndex) }
                 }
 
                 is PlaylistsIntent.RemoveItem -> {
+                    if (uiState.value.items.none { it.itemId == intent.itemId }) return
                     edit { repository.removeItem(intent.itemId) }
                 }
             }
@@ -179,10 +183,7 @@ class PlaylistsViewModel
 
         private fun observeItems(playlistId: Long?) {
             itemsJob?.cancel()
-            if (playlistId == null) {
-                updateState { it.copy(items = emptyList()) }
-                return
-            }
+            if (playlistId == null) return
             itemsJob =
                 viewModelScope.launch {
                     repository.items(playlistId).collect { rows ->

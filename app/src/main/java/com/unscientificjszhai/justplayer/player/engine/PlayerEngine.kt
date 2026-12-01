@@ -4,6 +4,7 @@ import android.net.Uri
 import android.view.SurfaceView
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +44,8 @@ data class EngineTrack(
  * @property videoWidth 当前视频画面的宽度，单位为像素。
  * @property videoHeight 当前视频画面的高度，单位为像素。
  * @property confirmedPositionMs 可供保存进度的已确认播放位置，单位为毫秒；尚未确认时为空。
+ * @property lanAccessIssue 当前共享读取失败时可用的授权或登录操作。
+ * @property preparingPausedFrame 正在定位并合成暂停帧，播放可以立即恢复，逐帧按钮需等待画面就绪。
  */
 data class PlaybackSessionState(
     val status: PlaybackStatus = PlaybackStatus.IDLE,
@@ -56,6 +59,8 @@ data class PlaybackSessionState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val confirmedPositionMs: Long? = null,
+    val lanAccessIssue: LanAccessIssue? = null,
+    val preparingPausedFrame: Boolean = false,
 )
 
 /** 提供媒体打开、画面绑定、播放控制和音字幕轨选择，并公开会话状态。 */
