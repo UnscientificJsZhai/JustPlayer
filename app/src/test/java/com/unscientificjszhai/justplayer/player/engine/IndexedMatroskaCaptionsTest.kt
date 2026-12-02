@@ -98,6 +98,24 @@ class IndexedMatroskaCaptionsTest {
         assertEquals(510_000L, styled.renderTimeUs)
     }
 
+    /** 跨越多块约 20 KB 音视频载荷的大簇（总跨度约 400 KB）按 64 KB 分页读取，仅需少数几次请求即可完成核对。 */
+    @Test
+    fun largeClusterWithSpacedMediaBlocks_verifiesCaptionsWithinFewPageReads() {
+        val data = fixture(spacedMediaBlocks = 20, spacedMediaBytes = 20_000)
+        var reads = 0
+        val reader =
+            IndexedMatroskaCaptions(data.size.toLong()) { offset, count ->
+                reads++
+                data.copyOfRange(offset.toInt(), offset.toInt() + count)
+            }
+        val hit = requireNotNull(reader.at("spu/4", 500_000))
+        assertTrue(hit.text.contains("<i>English</i>"))
+        assertTrue("期望 64 KB 分页总读取次数 <= 10，实际为 $reads", reads <= 10)
+        val afterFirstHit = reads
+        assertEquals("", reader.at("spu/4", 4_500_000)?.text)
+        assertEquals(afterFirstHit, reads)
+    }
+
     private fun reader(bytes: ByteArray) =
         IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
             bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
@@ -114,6 +132,8 @@ class IndexedMatroskaCaptionsTest {
         chainedHead: Boolean = false,
         unknownDuration: Boolean = false,
         overlapAtStart: Boolean = false,
+        spacedMediaBlocks: Int = 0,
+        spacedMediaBytes: Int = 0,
     ): ByteArray {
         val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
         val header =
@@ -147,7 +167,19 @@ class IndexedMatroskaCaptionsTest {
                     if (unknownDuration && start == 4600) byteArrayOf() else element(0x9b, uint(duration)),
             )
         }
-        val lead = element(0xe7, uint(0)) + packet(450, 50, "not indexed") + element(0xec, ByteArray(600_000))
+        val leadPadding =
+            if (spacedMediaBlocks > 0 && spacedMediaBytes > 0) {
+                val payload = byteArrayOf(0x81.toByte(), 0, 0, 0) + ByteArray(spacedMediaBytes)
+                val block = element(0xa3, payload)
+                ByteArray(spacedMediaBlocks * block.size).also { out ->
+                    for (i in 0 until spacedMediaBlocks) {
+                        block.copyInto(out, i * block.size)
+                    }
+                }
+            } else {
+                element(0xec, ByteArray(600_000))
+            }
+        val lead = element(0xe7, uint(0)) + packet(450, 50, "not indexed") + leadPadding
         val text =
             when (codec) {
                 "S_TEXT/ASS" -> "0,1,Default,Name,0,0,0,,{\\fad(200,80)}A,B"

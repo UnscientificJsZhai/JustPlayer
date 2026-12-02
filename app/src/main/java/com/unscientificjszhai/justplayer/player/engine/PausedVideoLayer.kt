@@ -12,6 +12,7 @@ import android.view.SurfaceControl
 import android.view.SurfaceView
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
@@ -122,15 +123,36 @@ internal class PausedVideoLayer(
         return true
     }
 
-    /** 在目标帧就绪后一起显示画面和黑边，等屏幕有机会合成该事务后才确认首次暂停。 */
+    /**
+     * 在解码器确认真实输出缓冲区尺寸后同步更新源裁剪边界。
+     *
+     * @param width 解码帧缓冲区的像素宽度。
+     * @param height 解码帧缓冲区的像素高度。
+     */
+    fun updateBufferSize(
+        width: Int,
+        height: Int,
+    ) {
+        frameBounds.set(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    }
+
+    /** 在目标帧就绪后一起显示画面和黑边，等屏幕有机会合成该事务后才确认首次暂停；表面过渡期间最多等待 300 毫秒。 */
     suspend fun reveal(
         width: Int,
         height: Int,
         mode: VideoScaleMode,
-    ): Boolean =
-        suspendCancellableCoroutine { pending ->
-            if (!layout(width, height, mode) { pending.resume(true) }) pending.resume(false)
+    ): Boolean {
+        var applied = true
+        withTimeoutOrNull(300L) {
+            suspendCancellableCoroutine { pending ->
+                if (!layout(width, height, mode) { if (pending.isActive) pending.resume(true) }) {
+                    applied = false
+                    if (pending.isActive) pending.resume(false)
+                }
+            }
         }
+        return applied
+    }
 
     /**
      * 将带原生透明度的字幕绘制在精确帧上。整个暂停预览位于原播放器字幕层上方。

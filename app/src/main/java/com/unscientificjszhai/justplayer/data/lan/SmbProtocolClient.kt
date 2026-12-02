@@ -61,6 +61,23 @@ class SmbProtocolClient
             override fun close() = client.close()
         }
 
+        /**
+         * 持有单个可独立读取且可复用的 SMB 文件句柄及所属共享连接。
+         *
+         * @property share 当前文件所在的 SMB 共享会话。
+         * @property file 已以只读方式打开的远端文件句柄。
+         */
+        private class PooledHandle(
+            val share: ShareConnection,
+            val file: com.hierynomus.smbj.share.File,
+        ) : Closeable {
+            /** 先关闭远端文件句柄，再断开关联的 SMB 共享会话。 */
+            override fun close() {
+                runCatching { file.close() }
+                runCatching { share.close() }
+            }
+        }
+
         private fun connect(
             server: LanServerConfig,
             credentials: LanCredentials?,
@@ -186,8 +203,7 @@ class SmbProtocolClient
                 override val isExactSeekSupported = true
                 override val totalLengthBytes = file.sizeBytes
                 private val lock = Any()
-                private var share: ShareConnection? = null
-                private var handle: com.hierynomus.smbj.share.File? = null
+                private val idle = ArrayDeque<PooledHandle>()
 
                 @Volatile private var closed = false
 
@@ -201,32 +217,52 @@ class SmbProtocolClient
                         null,
                     )
 
-                private fun ensureHandle(): com.hierynomus.smbj.share.File =
+                private fun acquireHandle(): PooledHandle {
                     synchronized(lock) {
                         if (closed) throw IOException("SMB 远程流已关闭")
-                        handle?.let { return it }
-                        val connection = share ?: connect(server, credentials).also { share = it }
-                        return try {
-                            fileHandle(connection).also { handle = it }
+                        if (idle.isNotEmpty()) return idle.removeLast()
+                    }
+                    val connection = connect(server, credentials)
+                    val opened =
+                        try {
+                            PooledHandle(connection, fileHandle(connection))
                         } catch (error: Exception) {
-                            dropConnection()
+                            runCatching { connection.close() }
                             if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
                                 throw AuthenticationRequired(cause = error)
                             }
                             throw error
                         }
+                    val stale = synchronized(lock) { closed }
+                    if (stale) {
+                        opened.close()
+                        throw IOException("SMB 远程流已关闭")
                     }
-
-                private fun dropConnection() {
-                    val oldHandle = handle
-                    val oldShare = share
-                    handle = null
-                    share = null
-                    runCatching { oldHandle?.close() }
-                    runCatching { oldShare?.close() }
+                    return opened
                 }
 
-                private fun readAt(
+                private fun releaseHandle(
+                    entry: PooledHandle,
+                    broken: Boolean,
+                ) {
+                    if (broken) {
+                        entry.close()
+                        return
+                    }
+                    val keep =
+                        synchronized(lock) {
+                            if (!closed && idle.size < MAX_IDLE_HANDLES) {
+                                idle.addLast(entry)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    if (!keep) entry.close()
+                }
+
+                private fun readWithRetry(
+                    holder: Array<PooledHandle?>,
                     position: Long,
                     bytes: ByteArray,
                     offset: Int,
@@ -234,40 +270,88 @@ class SmbProtocolClient
                 ): Int {
                     if (length == 0) return 0
                     for (attempt in 0..1) {
-                        val reader = ensureHandle()
+                        val current = holder[0] ?: acquireHandle().also { holder[0] = it }
+                        val attemptLength = if (attempt == 0) length else minOf(length, INITIAL_STREAM_CHUNK_BYTES)
                         try {
-                            return reader.read(bytes, position, offset, length)
+                            return current.file.read(bytes, position, offset, attemptLength)
                         } catch (error: Exception) {
+                            holder[0] = null
+                            releaseHandle(current, broken = true)
                             if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
                                 throw AuthenticationRequired(cause = error)
                             }
                             if (attempt == 1 || closed || error is AuthenticationRequired) throw error
-                            synchronized(lock) {
-                                if (handle === reader) dropConnection()
-                            }
                         }
                     }
                     throw IOException("SMB 读取失败")
                 }
 
-                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T =
-                    block { position, count ->
-                        val bytes = ByteArray(count)
-                        var done = 0
-                        while (done < count) {
-                            val n = readAt(position + done, bytes, done, count - done)
-                            if (n <= 0) throw IOException("SMB 索引提前结束")
-                            done += n
+                override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
+                    val holder = arrayOf<PooledHandle?>(null)
+                    val window = ByteArray(RANGE_PREFETCH_BYTES)
+                    var windowStart = 0L
+                    var windowLen = 0
+                    var nextPrefetchBytes = INITIAL_STREAM_CHUNK_BYTES
+                    try {
+                        return block { position, count ->
+                            if (count == 0) return@block ByteArray(0)
+                            val hitOffset = position - windowStart
+                            if (windowLen > 0 && hitOffset >= 0 && hitOffset + count <= windowLen) {
+                                val from = hitOffset.toInt()
+                                return@block window.copyOfRange(from, from + count)
+                            }
+                            if (count <= window.size) {
+                                val desired = minOf(nextPrefetchBytes, window.size)
+                                val remaining =
+                                    if (totalLengthBytes > position) totalLengthBytes - position else count.toLong()
+                                val target =
+                                    minOf(window.size.toLong(), maxOf(count.toLong(), minOf(desired.toLong(), remaining))).toInt()
+                                val n = readWithRetry(holder, position, window, 0, target)
+                                if (n <= 0) throw IOException("SMB 索引提前结束")
+                                if (nextPrefetchBytes < RANGE_PREFETCH_BYTES) {
+                                    nextPrefetchBytes = minOf(RANGE_PREFETCH_BYTES, nextPrefetchBytes * 4)
+                                }
+                                if (n >= count) {
+                                    windowStart = position
+                                    windowLen = n
+                                    return@block window.copyOfRange(0, count)
+                                }
+                                windowLen = 0
+                                val result = ByteArray(count)
+                                window.copyInto(result, 0, 0, n)
+                                var done = n
+                                while (done < count) {
+                                    val extra = readWithRetry(holder, position + done, result, done, count - done)
+                                    if (extra <= 0) throw IOException("SMB 索引提前结束")
+                                    done += extra
+                                }
+                                return@block result
+                            }
+                            val bytes = ByteArray(count)
+                            var done = 0
+                            while (done < count) {
+                                val n = readWithRetry(holder, position + done, bytes, done, count - done)
+                                if (n <= 0) throw IOException("SMB 索引提前结束")
+                                done += n
+                            }
+                            bytes
                         }
-                        bytes
+                    } finally {
+                        holder[0]?.let { releaseHandle(it, broken = false) }
                     }
+                }
 
                 override fun openAt(byteOffset: Long): InputStream {
                     require(byteOffset >= 0)
-                    ensureHandle()
+                    val holder = arrayOf<PooledHandle?>(acquireHandle())
                     return object : InputStream() {
                         private var position = byteOffset
                         private val one = ByteArray(1)
+                        private var streamClosed = false
+                        private var chunk = ByteArray(INITIAL_STREAM_CHUNK_BYTES)
+                        private var chunkOffset = 0
+                        private var chunkLimit = 0
+                        private var nextChunkBytes = INITIAL_STREAM_CHUNK_BYTES
 
                         override fun read(): Int = if (read(one, 0, 1) == 1) one[0].toInt() and 255 else -1
 
@@ -277,16 +361,57 @@ class SmbProtocolClient
                             length: Int,
                         ): Int {
                             if (length == 0) return 0
-                            val count = readAt(position, bytes, offset, length)
-                            if (count > 0) position += count
-                            return if (count == 0) -1 else count
+                            return synchronized(holder) {
+                                if (streamClosed) throw IOException("SMB 读取流已关闭")
+                                if (chunkOffset >= chunkLimit) {
+                                    val target =
+                                        if (totalLengthBytes > position) {
+                                            minOf(nextChunkBytes.toLong(), totalLengthBytes - position).toInt().coerceAtLeast(1)
+                                        } else {
+                                            INITIAL_STREAM_CHUNK_BYTES
+                                        }
+                                    if (chunk.size < target) chunk = ByteArray(target)
+                                    val fetched = readWithRetry(holder, position, chunk, 0, target)
+                                    if (fetched <= 0) return@synchronized -1
+                                    position += fetched
+                                    chunkOffset = 0
+                                    chunkLimit = fetched
+                                    if (nextChunkBytes < RANGE_PREFETCH_BYTES) {
+                                        nextChunkBytes = minOf(RANGE_PREFETCH_BYTES, nextChunkBytes * 4)
+                                    }
+                                }
+                                val count = minOf(length, chunkLimit - chunkOffset)
+                                chunk.copyInto(bytes, offset, chunkOffset, chunkOffset + count)
+                                chunkOffset += count
+                                count
+                            }
+                        }
+
+                        override fun close() {
+                            val entry =
+                                synchronized(holder) {
+                                    streamClosed = true
+                                    holder[0].also { holder[0] = null }
+                                }
+                            if (entry != null) releaseHandle(entry, broken = false)
                         }
                     }
                 }
 
                 override fun close() {
                     closed = true
-                    synchronized(lock) { dropConnection() }
+                    val drained =
+                        synchronized(lock) {
+                            idle.toList().also { idle.clear() }
+                        }
+                    drained.forEach { it.close() }
                 }
             }
+
+        /** 控制同一远程流复用句柄池大小、重连初始读取块与顺序预读窗口上限。 */
+        private companion object {
+            const val MAX_IDLE_HANDLES = 4
+            const val INITIAL_STREAM_CHUNK_BYTES = 64 * 1024
+            const val RANGE_PREFETCH_BYTES = 1024 * 1024
+        }
     }

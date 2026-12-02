@@ -94,8 +94,8 @@ internal class IndexedMatroskaCaptions(
     )
 
     private val pages =
-        object : LinkedHashMap<Long, ByteArray>(128, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > 96
+        object : LinkedHashMap<Long, ByteArray>(48, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > MAX_CACHED_PAGES
         }
     private val indices = mutableMapOf<Int, Index>()
     private val checked = mutableMapOf<Int, Checked>()
@@ -363,11 +363,11 @@ internal class IndexedMatroskaCaptions(
 
     private fun byte(pos: Long): Int {
         require(pos in 0 until length)
-        val aligned = pos - pos % 4096
+        val aligned = pos - pos % PAGE_BYTES
         val page =
             pages.getOrPut(aligned) {
                 require(readsLeft-- > 0 && (!checking || System.nanoTime() < deadlineNs))
-                val n = minOf(4096L, length - aligned).toInt()
+                val n = minOf(PAGE_BYTES.toLong(), length - aligned).toInt()
                 readAt(aligned, n).also { require(it.size == n) }
             }
         return page[(pos - aligned).toInt()].toInt() and 255
@@ -382,5 +382,11 @@ internal class IndexedMatroskaCaptions(
         val units = ns / 10_000_000L
         val sec = units / 100
         return String.format(Locale.ROOT, "%d:%02d:%02d.%02d", sec / 3600, sec / 60 % 60, sec % 60, units % 100)
+    }
+
+    /** 限制跨网遍历字幕块时的按页读取粒度与缓存页数。 */
+    private companion object {
+        const val PAGE_BYTES = 64 * 1024
+        const val MAX_CACHED_PAGES = 32
     }
 }

@@ -242,9 +242,9 @@ class PausedVideoOutputTest {
                 assertTrue("准备 $cueMs ms 基准帧：$back", back is FrameStepResult.Success && back.presentedPtsUs < targetUs)
                 engine.awaitPausedCaptionForTest()
                 engine.setSubtitleDelay(targetUs - cueMs * 1000)
-                engine.selectSubtitle(trackId)
                 val shown = engine.step(FrameStepDirection.FORWARD)
                 assertTrue("复现 $targetUs µs：$shown", shown is FrameStepResult.Success && shown.presentedPtsUs == targetUs)
+                engine.selectSubtitle(trackId)
                 engine.awaitPausedCaptionForTest()
             }
         }

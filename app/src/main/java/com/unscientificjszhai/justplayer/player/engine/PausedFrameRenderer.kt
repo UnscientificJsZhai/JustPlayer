@@ -33,6 +33,10 @@ internal class PausedFrameRenderer(
     private lateinit var format: MediaFormat
     private lateinit var codecName: String
 
+    /** 从提取器视频轨格式解析出的显示宽高（已计入旋转角度），未初始化或不可用时为空。 */
+    var decodedVideoSize: Pair<Int, Int>? = null
+        private set
+
     @Volatile private var closed = false
 
     /**
@@ -108,6 +112,15 @@ internal class PausedFrameRenderer(
             }
         source.selectTrack(video)
         format = source.getTrackFormat(video)
+        val width = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+        val height = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        val rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
+        decodedVideoSize =
+            if (width > 0 && height > 0) {
+                if (rotation == 90 || rotation == 270) height to width else width to height
+            } else {
+                null
+            }
         val mime = checkNotNull(format.getString(MediaFormat.KEY_MIME))
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         codecName =

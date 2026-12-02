@@ -23,6 +23,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 
 /** 持有当前媒体输入的文件描述符或回环地址，并管理关联的远程流。 */
 internal class PlaybackInput : Closeable {
@@ -40,6 +41,14 @@ internal class PlaybackInput : Closeable {
     var containerMime: String? = null
         private set
     var colorDescription: String? = null
+        private set
+    var videoBufferWidth = 0
+        private set
+    var videoBufferHeight = 0
+        private set
+    var videoDisplayWidth = 0
+        private set
+    var videoDisplayHeight = 0
         private set
     private var bridge: LoopbackRangeMediaServer? = null
     private var stream: RandomAccessRemoteStream? = null
@@ -359,6 +368,24 @@ internal class PlaybackInput : Closeable {
             for (index in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(index)
                 if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    val rawW = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+                    val rawH = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                    if (rawW > 0 && rawH > 0) {
+                        val rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
+                        val rotated = rotation == 90 || rotation == 270
+                        videoBufferWidth = if (rotated) rawH else rawW
+                        videoBufferHeight = if (rotated) rawW else rawH
+                        val sarW = if (format.containsKey("sar-width")) format.getInteger("sar-width") else 0
+                        val sarH = if (format.containsKey("sar-height")) format.getInteger("sar-height") else 0
+                        val scaledW =
+                            if (sarW > 0 && sarH > 0) {
+                                (rawW.toDouble() * sarW / sarH).roundToInt().coerceAtLeast(1)
+                            } else {
+                                rawW
+                            }
+                        videoDisplayWidth = if (rotated) rawH else scaledW
+                        videoDisplayHeight = if (rotated) scaledW else rawH
+                    }
                     colorDescription = describeColor(format, extractor, index)
                     return format
                 }

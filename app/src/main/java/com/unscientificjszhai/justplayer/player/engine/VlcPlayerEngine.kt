@@ -48,6 +48,7 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
+import org.videolan.libvlc.interfaces.IVLCVout
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -114,6 +115,9 @@ class VlcPlayerEngine
         private var pausedSeekMs: Long? = null
         private var initialPausedPositionMs: Long? = null
         private var audioOnly = false
+        private var selectedVideoId: String? = null
+        private var videoDisabledForBackground = false
+        private var videoRecoveryJob: Job? = null
         private var lastDisplayedPictures = 0L
         private var lastPlayedAudioBuffers = 0L
         private val frames = FrameStepController(this)
@@ -139,15 +143,24 @@ class VlcPlayerEngine
         private var selectedAudioId: String? = null
         private var selectedSubtitleId: String? = null
         private var explicitSubtitle = false
+        private var restorePausedFrameOnSurface = false
         private val externalSubtitles = linkedSetOf<Uri>()
         private val externalTimelines = mutableMapOf<Uri, ExternalSubtitleTimeline?>()
         private val onLayout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> resize() }
 
-        private val onVideoSurface =
+        private val onVoutCallback =
+            object : IVLCVout.Callback {
+                override fun onSurfacesCreated(vlcVout: IVLCVout) {
+                    onVoutSurfacesReady()
+                }
+
+                override fun onSurfacesDestroyed(vlcVout: IVLCVout) = Unit
+            }
+
+        private val onSubtitleSurface =
             object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
-                    val position = initialPausedPositionMs ?: return
-                    if (!playRequested && current.value.status == PlaybackStatus.PAUSED && canStep) showPausedFrame(position)
+                    ensureVoutAttached()
                 }
 
                 override fun surfaceChanged(
@@ -158,17 +171,63 @@ class VlcPlayerEngine
                 ) = Unit
 
                 override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    if (frameRequest == null && !showingSingleFrame) return
-                    frameRequest?.cancel()
-                    if (!playRequested && current.value.status !in setOf(PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) {
-                        initialPausedPositionMs = frames.presented?.let { (it + 999) / 1000 } ?: pausedSeekMs ?: current.value.positionMs
-                        current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
-                    }
-                    frames.reset()
-                    showingSingleFrame = false
-                    releasePreview()
+                    onPausedSurfaceDestroyed()
                 }
             }
+
+        private val onVideoSurface =
+            object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    ensureVoutAttached()
+                    val vout = player?.vlcVout
+                    if (vout?.areViewsAttached() == true &&
+                        holder.surface.isValid &&
+                        subtitleView?.holder?.surface?.isValid == true
+                    ) {
+                        onVoutSurfacesReady()
+                    }
+                }
+
+                override fun surfaceChanged(
+                    holder: SurfaceHolder,
+                    format: Int,
+                    width: Int,
+                    height: Int,
+                ) = Unit
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    onPausedSurfaceDestroyed()
+                }
+            }
+
+        private fun onPausedSurfaceDestroyed() {
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
+            if (frameRequest == null && !showingSingleFrame) return
+            frameRequest?.cancel()
+            if (!playRequested &&
+                current.value.status !in
+                setOf(
+                    PlaybackStatus.IDLE,
+                    PlaybackStatus.OPENING,
+                    PlaybackStatus.COMPLETED,
+                    PlaybackStatus.ERROR,
+                )
+            ) {
+                initialPausedPositionMs =
+                    frames.presented?.let { (it + 999) / 1000 }
+                        ?: pausedSeekMs
+                        ?: initialPausedPositionMs
+                        ?: current.value.positionMs
+                restorePausedFrameOnSurface = true
+                current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
+            } else if (current.value.preparingPausedFrame) {
+                current.value = current.value.copy(preparingPausedFrame = false)
+            }
+            frames.reset()
+            showingSingleFrame = false
+            releasePreview()
+        }
 
         override suspend fun open(
             source: MediaSource,
@@ -176,6 +235,8 @@ class VlcPlayerEngine
             positionMs: Long,
             startPaused: Boolean,
         ) {
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
             frameRequest?.cancel()
             subtitleSelector.reset()
             sampleWindow = LongRange.EMPTY
@@ -183,6 +244,8 @@ class VlcPlayerEngine
             val opening = ++generation
             releaseSession()
             pausedSeekMs = null
+            videoDisabledForBackground = false
+            restorePausedFrameOnSurface = false
             playRequested = !startPaused
             this.settings = settings
             frames.reset()
@@ -193,6 +256,7 @@ class VlcPlayerEngine
             ) {
                 externalSubtitles.clear()
                 externalTimelines.clear()
+                selectedVideoId = null
                 selectedAudioId = null
                 selectedSubtitleId = null
                 explicitSubtitle = false
@@ -221,6 +285,13 @@ class VlcPlayerEngine
                 }
                 if (opening != generation) return
                 input = prepared
+                if (prepared.videoDisplayWidth > 0 && prepared.videoDisplayHeight > 0 && current.value.videoWidth == 0) {
+                    current.value =
+                        current.value.copy(
+                            videoWidth = prepared.videoDisplayWidth,
+                            videoHeight = prepared.videoDisplayHeight,
+                        )
+                }
                 startPlayer(positionMs, paused = !playRequested)
             } catch (e: CancellationException) {
                 throw e
@@ -237,6 +308,10 @@ class VlcPlayerEngine
         ) {
             val input = checkNotNull(input)
             val reopening = player != null || showingSingleFrame
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
+            videoDisabledForBackground = false
+            restorePausedFrameOnSurface = false
             if (current.value.preparingPausedFrame) current.value = current.value.copy(preparingPausedFrame = false)
             releasePreview()
             showingSingleFrame = false
@@ -275,6 +350,7 @@ class VlcPlayerEngine
             val vlc = LibVLC(context, ArrayList(instanceOptions)).also { lib = it }
             val session = MediaPlayer(vlc)
             player = session
+            session.vlcVout.addCallback(onVoutCallback)
             session.setEventListener { event -> if (player === session) onEvent(session, event) }
             val media = input.fd?.let { Media(vlc, it.fileDescriptor) } ?: Media(vlc, checkNotNull(input.location))
             try {
@@ -319,15 +395,25 @@ class VlcPlayerEngine
             video: SurfaceView,
             subtitles: SurfaceView,
         ) {
-            if (videoView === video && subtitleView === subtitles) return
+            if (videoView === video && subtitleView === subtitles) {
+                ensureVoutAttached()
+                if (player?.vlcVout?.areViewsAttached() == true &&
+                    video.holder.surface.isValid &&
+                    subtitles.holder.surface.isValid
+                ) {
+                    onVoutSurfacesReady()
+                }
+                return
+            }
             detach()
             videoView = video
             subtitleView = subtitles
             subtitles.setZOrderMediaOverlay(true)
             subtitles.holder.setFormat(PixelFormat.TRANSLUCENT)
             video.addOnLayoutChangeListener(onLayout)
-            video.holder.addCallback(onVideoSurface)
             if (showingSingleFrame) {
+                video.holder.addCallback(onVideoSurface)
+                subtitles.holder.addCallback(onSubtitleSurface)
                 val position = frames.presented?.let { (it + 999) / 1000 } ?: current.value.positionMs
                 frames.reset()
                 releasePreview()
@@ -335,18 +421,99 @@ class VlcPlayerEngine
                 startPlayer(position, paused = !playRequested)
                 return
             }
-            attachViews()
-            if (current.value.status == PlaybackStatus.OPENING) player?.play()
+            // 先挂载 vlcVout 确保 AWindow 先于引擎回调注册 SurfaceHolder.Callback。
+            if (!audioOnly) attachViews()
+            video.holder.addCallback(onVideoSurface)
+            subtitles.holder.addCallback(onSubtitleSurface)
+            if (current.value.status == PlaybackStatus.OPENING && playRequested) player?.play()
         }
 
         private fun attachViews() {
+            if (audioOnly) return
             val vout = player?.vlcVout ?: return
             val video = videoView ?: return
             val subtitles = subtitleView ?: return
-            vout.setVideoView(video)
-            vout.setSubtitlesView(subtitles)
+            if (!vout.areViewsAttached()) {
+                vout.setVideoView(video)
+                vout.setSubtitlesView(subtitles)
+                vout.attachViews()
+            }
             resize()
-            vout.attachViews()
+        }
+
+        private fun ensureVoutAttached() {
+            if (!audioOnly &&
+                !showingSingleFrame &&
+                videoView != null &&
+                subtitleView != null &&
+                player?.vlcVout?.areViewsAttached() == false
+            ) {
+                attachViews()
+            }
+        }
+
+        private fun restoreVideoTrack(session: MediaPlayer) {
+            if (session.getSelectedTrack(IMedia.Track.Type.Video) == null) {
+                val restoredById = selectedVideoId?.let(session::selectTrack) == true
+                if (!restoredById) session.setVideoTrackEnabled(true)
+            }
+            videoDisabledForBackground = false
+        }
+
+        private fun onVoutSurfacesReady() {
+            if (audioOnly || showingSingleFrame) return
+            val session = player ?: return
+            val video = videoView ?: return
+            val subtitles = subtitleView ?: return
+            if (!video.holder.surface.isValid || !subtitles.holder.surface.isValid) return
+            resize()
+            if (!playRequested && current.value.status == PlaybackStatus.PAUSED && canStep) {
+                if (videoDisabledForBackground) restoreVideoTrack(session)
+                val pendingPos = initialPausedPositionMs
+                if (restorePausedFrameOnSurface && pendingPos != null && frames.presented == null && frameRequest == null) {
+                    restorePausedFrameOnSurface = false
+                    showPausedFrame(pendingPos)
+                }
+                return
+            }
+            if (current.value.status !in setOf(PlaybackStatus.IDLE, PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) {
+                if (videoDisabledForBackground || session.getSelectedTrack(IMedia.Track.Type.Video) == null) {
+                    val wasBackgroundDisabled = videoDisabledForBackground
+                    restoreVideoTrack(session)
+                    resize()
+                    if (wasBackgroundDisabled && playRequested) {
+                        videoRecoveryJob?.cancel()
+                        val baseline = readMediaStats(session)?.displayedPictures ?: lastDisplayedPictures
+                        val job =
+                            previewScope.launch {
+                                delay(650)
+                                if (player !== session ||
+                                    !playRequested ||
+                                    audioOnly ||
+                                    showingSingleFrame ||
+                                    videoView !== video ||
+                                    !video.holder.surface.isValid ||
+                                    current.value.status != PlaybackStatus.PLAYING
+                                ) {
+                                    return@launch
+                                }
+                                val latest = readMediaStats(session)?.displayedPictures ?: baseline
+                                if (latest <= baseline && input?.canResume == true) {
+                                    val resumePos =
+                                        session.time.takeIf { it >= 0L }
+                                            ?: current.value.confirmedPositionMs
+                                            ?: current.value.positionMs
+                                    startPlayer(resumePos, paused = false)
+                                }
+                            }
+                        videoRecoveryJob = job
+                        job.invokeOnCompletion { if (videoRecoveryJob === job) videoRecoveryJob = null }
+                    }
+                }
+            }
+            if (current.value.status == PlaybackStatus.OPENING && playRequested) {
+                session.play()
+            }
         }
 
         private fun resize() {
@@ -361,13 +528,31 @@ class VlcPlayerEngine
             if (audioOnly == enabled) return
             audioOnly = enabled
             if (enabled) {
+                videoRecoveryJob?.cancel()
+                videoRecoveryJob = null
+                selectedVideoId = player?.getSelectedTrack(IMedia.Track.Type.Video)?.id ?: selectedVideoId
+                videoDisabledForBackground = true
                 player?.setVideoTrackEnabled(false)
                 detach()
                 if (current.value.status == PlaybackStatus.OPENING && playRequested) player?.play()
+            } else {
+                ensureVoutAttached()
+                val video = videoView
+                val subtitles = subtitleView
+                if (video != null &&
+                    subtitles != null &&
+                    video.holder.surface.isValid &&
+                    subtitles.holder.surface.isValid &&
+                    player?.vlcVout?.areViewsAttached() == true
+                ) {
+                    onVoutSurfacesReady()
+                }
             }
         }
 
         override fun detach() {
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
             frameRequest?.cancel()
             if (current.value.preparingPausedFrame) {
                 initialPausedPositionMs = pausedSeekMs ?: current.value.positionMs
@@ -375,6 +560,7 @@ class VlcPlayerEngine
             }
             releasePreview()
             videoView?.holder?.removeCallback(onVideoSurface)
+            subtitleView?.holder?.removeCallback(onSubtitleSurface)
             videoView?.removeOnLayoutChangeListener(onLayout)
             player?.vlcVout?.let { if (it.areViewsAttached()) it.detachViews() }
             videoView = null
@@ -438,10 +624,21 @@ class VlcPlayerEngine
                 when (event.type) {
                     MediaPlayer.Event.Playing -> {
                         if (!playRequested) {
-                            if (session.isPlaying) pauseSession(session)
+                            if (initialPausedPositionMs != null || pendingStartMs > 0L || awaitingStartOutputMs != null) {
+                                if (initialPausedPositionMs == null) {
+                                    initialPausedPositionMs = pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs
+                                }
+                                if (session.isPlaying) session.pause()
+                            } else if (session.isPlaying) {
+                                pauseSession(session)
+                            }
                             return
                         }
-                        if (audioOnly) session.setVideoTrackEnabled(false)
+                        if (audioOnly) {
+                            selectedVideoId = session.getSelectedTrack(IMedia.Track.Type.Video)?.id ?: selectedVideoId
+                            videoDisabledForBackground = true
+                            session.setVideoTrackEnabled(false)
+                        }
                         restoreControls(session)
                         previous.copy(status = PlaybackStatus.PLAYING, buffering = 100f)
                     }
@@ -482,6 +679,7 @@ class VlcPlayerEngine
 
                     MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
                         val video = session.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
+                        if (video != null) selectedVideoId = video.id
                         val size = video?.let { displaySize(it.width, it.height, it.sarNum, it.sarDen, it.orientation) }
                         previous.copy(
                             audioTracks = tracks(session, IMedia.Track.Type.Audio),
@@ -526,6 +724,15 @@ class VlcPlayerEngine
             current.value = if (pendingStartMs > 0 || awaitingStartOutputMs != null) next.copy(positionMs = previous.positionMs) else next
         }
 
+        private fun readMediaStats(session: MediaPlayer): IMedia.Stats? {
+            val media = session.media ?: return null
+            return try {
+                media.stats
+            } finally {
+                media.release()
+            }
+        }
+
         /**
          * 比较前后两次 VLC 输出计数，让进度保存等待实际输出而非仅依据定位时钟。
          *
@@ -534,13 +741,7 @@ class VlcPlayerEngine
          */
         private fun recordOutput(session: MediaPlayer): Boolean {
             if (showingSingleFrame) return false
-            val media = session.media ?: return false
-            val stats =
-                try {
-                    media.stats
-                } finally {
-                    media.release()
-                } ?: return false
+            val stats = readMediaStats(session) ?: return false
             val advanced =
                 if (audioOnly) {
                     stats.playedAbuffers > lastPlayedAudioBuffers
@@ -590,6 +791,7 @@ class VlcPlayerEngine
 
         override fun play() {
             initialPausedPositionMs = null
+            restorePausedFrameOnSurface = false
             if (current.value.preparingPausedFrame) current.value = current.value.copy(preparingPausedFrame = false)
             frameRequest?.cancel()
             val displayed = frames.presented
@@ -629,6 +831,7 @@ class VlcPlayerEngine
             pausedSeekMs = null
             val session = player
             initialPausedPositionMs = null
+            restorePausedFrameOnSurface = false
             val status = current.value.status
             if (session != null && current.value.seekable && status !in setOf(PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) {
                 showingSingleFrame = false
@@ -649,6 +852,14 @@ class VlcPlayerEngine
         override fun pause() {
             if (!playRequested) return
             playRequested = false
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
+            val pendingTarget = pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs
+            if (pendingTarget != null) {
+                initialPausedPositionMs = pendingTarget
+                if (player?.isPlaying == true) player?.pause()
+                return
+            }
             val session = player ?: return
             if (session.isPlaying) pauseSession(session)
         }
@@ -661,6 +872,7 @@ class VlcPlayerEngine
                 showPausedFrame(time)
             } else {
                 initialPausedPositionMs = time.takeIf { it >= 0 }
+                restorePausedFrameOnSurface = initialPausedPositionMs != null
             }
         }
 
@@ -674,6 +886,8 @@ class VlcPlayerEngine
             positionMs: Long,
             precise: Boolean,
         ) {
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
             frameRequest?.cancel()
             frames.reset()
             if (!current.value.seekable) return
@@ -687,6 +901,7 @@ class VlcPlayerEngine
             }
             if (playRequested) return
             initialPausedPositionMs = null
+            restorePausedFrameOnSurface = false
             pausedSeekMs = time
             current.value = current.value.copy(positionMs = time)
             if (videoView == null || audioOnly || !canStep) return
@@ -694,6 +909,7 @@ class VlcPlayerEngine
         }
 
         private fun showPausedFrame(time: Long) {
+            restorePausedFrameOnSurface = false
             frameRequest?.cancel()
             current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = true)
             val job =
@@ -792,15 +1008,15 @@ class VlcPlayerEngine
             val sourceInput = input ?: return false
             val view = videoView ?: return false
             if (!view.holder.surface.isValid) return false
+            val track = player?.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
+            val raw = track?.let { displaySize(it.width, it.height, 1, 1, it.orientation) }
             val renderer =
                 pausedRenderer ?: run {
-                    val track = player?.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
-                    val raw = track?.let { displaySize(it.width, it.height, 1, 1, it.orientation) }
                     val layer =
                         PausedVideoLayer(
                             subtitleView ?: view,
-                            raw?.first ?: current.value.videoWidth,
-                            raw?.second ?: current.value.videoHeight,
+                            raw?.first ?: sourceInput.videoBufferWidth.takeIf { it > 0 } ?: current.value.videoWidth,
+                            raw?.second ?: sourceInput.videoBufferHeight.takeIf { it > 0 } ?: current.value.videoHeight,
                         )
                     pausedLayer = layer
                     showingSingleFrame = true
@@ -818,7 +1034,15 @@ class VlcPlayerEngine
                 return false
             }
             val layer = pausedLayer ?: return false
-            if (pausedTargetUs == null && !layer.reveal(current.value.videoWidth, current.value.videoHeight, videoScale)) {
+            if (raw == null && pausedTargetUs == null) {
+                renderer.decodedVideoSize?.let { (bw, bh) -> layer.updateBufferSize(bw, bh) }
+            }
+            val stateWidth = current.value.videoWidth
+            val stateHeight = current.value.videoHeight
+            val fallbackSize = if (stateWidth > 0 && stateHeight > 0) null else renderer.decodedVideoSize
+            val revealWidth = if (stateWidth > 0 && stateHeight > 0) stateWidth else fallbackSize?.first ?: 0
+            val revealHeight = if (stateWidth > 0 && stateHeight > 0) stateHeight else fallbackSize?.second ?: 0
+            if (pausedTargetUs == null && !layer.reveal(revealWidth, revealHeight, videoScale)) {
                 releasePreview()
                 showingSingleFrame = false
                 return false
@@ -832,6 +1056,8 @@ class VlcPlayerEngine
                     confirmedPositionMs = target / 1000,
                     status = PlaybackStatus.PAUSED,
                     preparingPausedFrame = false,
+                    videoWidth = if (current.value.videoWidth > 0) current.value.videoWidth else revealWidth,
+                    videoHeight = if (current.value.videoHeight > 0) current.value.videoHeight else revealHeight,
                 )
             return true
         }
@@ -1129,6 +1355,7 @@ class VlcPlayerEngine
         private fun releaseDecoder() {
             val session = player
             player = null
+            session?.vlcVout?.removeCallback(onVoutCallback)
             val retiringLib = lib.also { lib = null }
             NativeReleaseQuarantine.stopAndQuarantine(session, retiringLib)
         }
@@ -1155,6 +1382,11 @@ class VlcPlayerEngine
         override fun stop() {
             generation++
             openedSource = null
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
+            videoDisabledForBackground = false
+            restorePausedFrameOnSurface = false
+            selectedVideoId = null
             frameRequest?.cancel()
             frames.reset()
             showingSingleFrame = false
@@ -1164,6 +1396,8 @@ class VlcPlayerEngine
         }
 
         override fun close() {
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
             stop()
             previewScope.cancel()
             detach()
