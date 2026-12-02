@@ -1,6 +1,8 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
 import android.os.SystemClock
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
@@ -39,6 +40,7 @@ import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
+import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
@@ -52,16 +54,18 @@ import kotlin.math.roundToLong
  * 标识更多操作面板中可切换的子页面。
  *
  * @param label 子页面标题的字符串资源。
+ * @param icon 子页面入口的 Material 图标。
  */
 private enum class Panel(
-    val label: Int,
+    @get:StringRes val label: Int,
+    @get:DrawableRes val icon: Int,
 ) {
-    OPTIONS(R.string.more_player),
-    PICTURE(R.string.picture_controls),
-    TIMING(R.string.timing_controls),
-    EQUALIZER(R.string.equalizer),
-    LISTS(R.string.playlists),
-    MEDIA(R.string.media_info),
+    OPTIONS(R.string.more_player, R.drawable.ic_more_horiz),
+    PICTURE(R.string.picture_controls, R.drawable.ic_aspect_ratio),
+    TIMING(R.string.timing_controls, R.drawable.ic_access_time),
+    EQUALIZER(R.string.equalizer, R.drawable.ic_equalizer),
+    LISTS(R.string.playlists, R.drawable.ic_playlist),
+    MEDIA(R.string.media_info, R.drawable.ic_info),
 }
 
 /** 区分待校准轨道及其参照事件，延迟为正时会推迟该轨道。 */
@@ -141,16 +145,19 @@ internal fun PlayerOptionsSheet(
                     }
                 }
             if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
-            if (panel != Panel.OPTIONS) TextButton({ panel = Panel.OPTIONS }) { Text(stringResource(R.string.back)) }
-            Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (panel != Panel.OPTIONS) AccessibleIconButton(R.drawable.ic_back, R.string.back) { panel = Panel.OPTIONS }
+                Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
+            }
             when (panel) {
                 Panel.OPTIONS -> {
-                    TextButton(tracks) { Text(stringResource(R.string.audio_subtitles)) }
-                    Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
-                        TextButton(
-                            { panel = target },
-                            enabled = target != Panel.EQUALIZER || hasAudio,
-                        ) { Text(stringResource(target.label)) }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        AccessibleIconButton(R.drawable.ic_subtitles, R.string.audio_subtitles, onClick = tracks)
+                        Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
+                            AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
+                                panel = target
+                            }
+                        }
                     }
                     if (!hasAudio) Text(stringResource(R.string.no_audio))
                     ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
@@ -162,34 +169,23 @@ internal fun PlayerOptionsSheet(
                             a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
                         }
                         Row {
-                            if (b ==
-                                null
-                            ) {
-                                TextButton({ send(ControlAction.LoopMarker) }) {
-                                    Text(
-                                        stringResource(
-                                            if (a ==
-                                                null
-                                            ) {
-                                                R.string.set_a
-                                            } else {
-                                                R.string.set_b
-                                            },
-                                        ),
-                                    )
-                                }
+                            if (b == null) {
+                                AccessibleIconButton(
+                                    if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
+                                    if (a == null) R.string.set_a else R.string.set_b,
+                                ) { send(ControlAction.LoopMarker) }
                             }
-                            if (a != null) TextButton({ send(ControlAction.ClearMarkers) }) { Text(stringResource(R.string.clear_ab)) }
+                            if (a != null) AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) { send(ControlAction.ClearMarkers) }
                         }
                     }
                     var sleep by rememberSaveable { mutableStateOf("30") }
                     NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
                     Row {
-                        TextButton({
+                        AccessibleIconButton(R.drawable.ic_add_alarm, R.string.set_timer, enabled = sleep.toIntOrNull() in 1..1440) {
                             send(ControlAction.Sleep(sleep.toInt()))
-                        }, enabled = sleep.toIntOrNull() in 1..1440) { Text(stringResource(R.string.set_timer)) }
+                        }
                         if (control.sleepUntil != null || control.stopAfterCurrent) {
-                            TextButton({ send(ControlAction.Sleep(0)) }) { Text(stringResource(R.string.cancel_timer)) }
+                            AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
                         }
                     }
                     ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
@@ -218,6 +214,7 @@ internal fun PlayerOptionsSheet(
                         control.scale,
                         VideoScaleMode.entries,
                         label = { stringResource(scaleLabel(it)) },
+                        dismissIcon = R.drawable.ic_close,
                     ) {
                         send(ControlAction.Scale(it))
                     }
@@ -277,6 +274,7 @@ internal fun PlayerOptionsSheet(
                         label = {
                             "$it×"
                         },
+                        dismissIcon = R.drawable.ic_close,
                     ) {
                         send(ControlAction.Speed(it))
                     }
@@ -304,27 +302,25 @@ internal fun PlayerOptionsSheet(
                         var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
                         NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
                         val parsed = parsePlaybackTime(time)
-                        TextButton(
-                            {
-                                parsed?.let {
-                                    dispatch(PlayerIntent.Seek(it))
-                                    close()
-                                }
-                            },
-                            enabled =
-                                parsed != null && parsed <= state.playback.durationMs,
+                        AccessibleIconButton(
+                            R.drawable.ic_arrow_forward,
+                            R.string.jump,
+                            enabled = parsed != null && parsed <= state.playback.durationMs,
                         ) {
-                            Text(stringResource(R.string.jump))
+                            parsed?.let {
+                                dispatch(PlayerIntent.Seek(it))
+                                close()
+                            }
                         }
                     }
                     if (hasAudio) {
                         DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
-                        TextButton({ calibrate(DelayTrack.AUDIO) }) { Text(stringResource(DelayTrack.AUDIO.label)) }
+                        AccessibleIconButton(R.drawable.ic_flag, DelayTrack.AUDIO.label) { calibrate(DelayTrack.AUDIO) }
                     } else {
                         Text(stringResource(R.string.no_audio))
                     }
                     DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
-                    TextButton({ calibrate(DelayTrack.SUBTITLE) }) { Text(stringResource(DelayTrack.SUBTITLE.label)) }
+                    AccessibleIconButton(R.drawable.ic_flag, DelayTrack.SUBTITLE.label) { calibrate(DelayTrack.SUBTITLE) }
                 }
 
                 Panel.EQUALIZER -> {
@@ -417,11 +413,11 @@ private fun DelayEditor(
     var value by rememberSaveable(valueUs) { mutableStateOf((valueUs / 1000).toString()) }
     NumberInput(value, { value = it }, title, KeyboardType.Text)
     Row {
-        TextButton({ set(valueUs - 50000) }) { Text("−50 ms") }
-        TextButton({ set(valueUs + 50000) }) { Text("+50 ms") }
+        AccessibleIconButton(R.drawable.ic_remove, R.string.decrease_delay) { set(valueUs - 50000) }
+        AccessibleIconButton(R.drawable.ic_add, R.string.increase_delay) { set(valueUs + 50000) }
         val parsed = value.toLongOrNull()?.takeIf { it in -3_600_000L..3_600_000L }
-        TextButton({ parsed?.let { set(it * 1000) } }, enabled = parsed != null) { Text(stringResource(R.string.apply_value)) }
-        TextButton({ set(0) }) { Text(stringResource(R.string.reset_value)) }
+        AccessibleIconButton(R.drawable.ic_check, R.string.apply_value, enabled = parsed != null) { parsed?.let { set(it * 1000) } }
+        AccessibleIconButton(R.drawable.ic_restart, R.string.reset_value) { set(0) }
     }
 }
 
@@ -445,6 +441,7 @@ private fun EqualizerPanel(
                     else -> stringResource(R.string.eq_custom_name, it.name)
                 }
             },
+            dismissIcon = R.drawable.ic_close,
         ) { preset ->
             if (preset != null) send(ControlAction.Equalize(preset.curve, preset))
         }
@@ -475,15 +472,13 @@ private fun EqualizerPanel(
     var name by rememberSaveable { mutableStateOf("") }
     NumberInput(name, { name = it }, R.string.eq_preset_name, KeyboardType.Text)
     Row {
-        TextButton({
+        AccessibleIconButton(R.drawable.ic_save, R.string.save_preset, enabled = name.isNotBlank()) {
             send(ControlAction.SavePreset(name, curve))
             name = ""
-        }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save_preset)) }
+        }
         val selectedPreset = control.selectedPreset
         if (selectedPreset != null && !selectedPreset.builtIn) {
-            TextButton({ send(ControlAction.DeletePreset(selectedPreset.name)) }) {
-                Text(stringResource(R.string.delete_preset))
-            }
+            AccessibleIconButton(R.drawable.ic_delete, R.string.delete_preset) { send(ControlAction.DeletePreset(selectedPreset.name)) }
         }
     }
 }
@@ -498,25 +493,38 @@ private fun PlaylistPanel(
     var renamingText by rememberSaveable { mutableStateOf("") }
     var deletingId by rememberSaveable { mutableStateOf<Long?>(null) }
     NumberInput(name, { name = it }, R.string.playlist_name, KeyboardType.Text)
-    TextButton({
+    AccessibleIconButton(R.drawable.ic_playlist_add, R.string.create_and_add, enabled = name.isNotBlank()) {
         send(ControlAction.NewPlaylist(name))
         name = ""
-    }, enabled = name.isNotBlank()) { Text(stringResource(R.string.create_and_add)) }
+    }
     control.playlists.forEach { list ->
         val selectedList = list.playlistId == control.queueId
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            TextButton({ send(ControlAction.Queue(list.playlistId)) }) {
-                Text(
-                    list.name,
-                    color = if (selectedList) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            TextButton({ send(ControlAction.AddToPlaylist(list.playlistId)) }) { Text(stringResource(R.string.add_current)) }
-            TextButton({
-                renamingId = list.playlistId
-                renamingText = list.name
-            }) { Text(stringResource(R.string.rename_playlist)) }
-            TextButton({ deletingId = list.playlistId }) { Text(stringResource(R.string.delete_playlist)) }
+        Text(list.name, color = if (selectedList) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            AccessibleIconButton(
+                R.drawable.ic_playlist,
+                playlistActionLabel(R.string.open_playlist, list.name),
+                { send(ControlAction.Queue(list.playlistId)) },
+                stateLabel = if (selectedList) stringResource(R.string.current_playlist) else null,
+            )
+            AccessibleIconButton(
+                R.drawable.ic_add,
+                playlistActionLabel(R.string.add_current, list.name),
+                { send(ControlAction.AddToPlaylist(list.playlistId)) },
+            )
+            AccessibleIconButton(
+                R.drawable.ic_edit,
+                playlistActionLabel(R.string.rename_playlist, list.name),
+                {
+                    renamingId = list.playlistId
+                    renamingText = list.name
+                },
+            )
+            AccessibleIconButton(
+                R.drawable.ic_delete,
+                playlistActionLabel(R.string.delete_playlist, list.name),
+                { deletingId = list.playlistId },
+            )
         }
     }
     if (control.queueId != null) {
@@ -525,30 +533,35 @@ private fun PlaylistPanel(
         val playingLabel = stringResource(R.string.current_playing)
         control.queue.forEachIndexed { index, item ->
             val isCurrent = item.itemId == control.itemId
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(
+            val title = item.source.displayName
+            Text(
+                if (isCurrent) "$title · $playingLabel" else title,
+                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            )
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                AccessibleIconButton(
+                    R.drawable.ic_play,
+                    playlistActionLabel(R.string.play_video, title),
                     { send(ControlAction.PlayItem(item)) },
-                    modifier =
-                        Modifier.semantics {
-                            if (isCurrent) stateDescription = playingLabel
-                        },
-                ) {
-                    Text(
-                        if (isCurrent) "${item.source.displayName} · $playingLabel" else item.source.displayName,
-                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-                TextButton(
+                    stateLabel = playingLabel.takeIf { isCurrent },
+                )
+                AccessibleIconButton(
+                    R.drawable.ic_arrow_upward,
+                    playlistActionLabel(R.string.move_up, title),
                     { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index - 1)) },
                     enabled = index > 0,
-                ) { Text(stringResource(R.string.move_up)) }
-                TextButton(
+                )
+                AccessibleIconButton(
+                    R.drawable.ic_arrow_downward,
+                    playlistActionLabel(R.string.move_down, title),
                     { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index + 1)) },
                     enabled = index < control.queue.lastIndex,
-                ) { Text(stringResource(R.string.move_down)) }
-                TextButton({ send(ControlAction.RemovePlaylistItem(item.itemId)) }) {
-                    Text(stringResource(R.string.remove_playlist_item))
-                }
+                )
+                AccessibleIconButton(
+                    R.drawable.ic_remove,
+                    playlistActionLabel(R.string.remove_playlist_item, title),
+                    { send(ControlAction.RemovePlaylistItem(item.itemId)) },
+                )
             }
         }
     }
@@ -566,15 +579,12 @@ private fun PlaylistPanel(
                 )
             },
             confirmButton = {
-                TextButton(
-                    {
-                        send(ControlAction.RenamePlaylist(id, renamingText))
-                        renamingId = null
-                    },
-                    enabled = valid,
-                ) { Text(stringResource(R.string.save_setting)) }
+                AccessibleIconButton(R.drawable.ic_check, R.string.save_setting, enabled = valid) {
+                    send(ControlAction.RenamePlaylist(id, renamingText))
+                    renamingId = null
+                }
             },
-            dismissButton = { TextButton({ renamingId = null }) { Text(stringResource(R.string.cancel)) } },
+            dismissButton = { AccessibleIconButton(R.drawable.ic_close, R.string.cancel) { renamingId = null } },
         )
     }
     deletingId?.let { id ->
@@ -588,15 +598,21 @@ private fun PlaylistPanel(
             title = { Text(stringResource(R.string.delete_playlist)) },
             text = { Text(stringResource(R.string.delete_playlist_confirm, targetName)) },
             confirmButton = {
-                TextButton({
+                AccessibleIconButton(R.drawable.ic_delete, R.string.delete_playlist) {
                     send(ControlAction.DeletePlaylist(id))
                     deletingId = null
-                }) { Text(stringResource(R.string.delete_playlist)) }
+                }
             },
-            dismissButton = { TextButton({ deletingId = null }) { Text(stringResource(R.string.cancel)) } },
+            dismissButton = { AccessibleIconButton(R.drawable.ic_close, R.string.cancel) { deletingId = null } },
         )
     }
 }
+
+@Composable
+private fun playlistActionLabel(
+    @StringRes action: Int,
+    target: String,
+): String = stringResource(R.string.player_action_target, stringResource(action), target)
 
 /**
  * 将输入的秒、分秒或时分秒转换为媒体定位时间。

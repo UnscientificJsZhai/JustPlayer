@@ -2529,6 +2529,23 @@
       ]
     },
     {
+      "name": "Material Icons",
+      "attribution": "Google LLC",
+      "artifacts": [
+        "google/material-design-icons:10ecc147"
+      ],
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "links": [
+        "https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7"
+      ],
+      "notices": [],
+      "spdx": [
+        "Apache-2.0"
+      ]
+    },
+    {
       "name": "构建工具和编译器",
       "attribution": "Google LLC、The Android Open Source Project、JetBrains s.r.o. 与各工具作者",
       "artifacts": [

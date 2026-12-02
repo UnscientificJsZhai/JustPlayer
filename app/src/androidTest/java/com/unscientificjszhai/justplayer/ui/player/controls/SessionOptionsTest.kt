@@ -57,7 +57,7 @@ class SessionOptionsTest {
                 {},
             )
         }
-        compose.onNodeWithText("画面、亮度与音量").performClick()
+        compose.onNodeWithContentDescription("画面、亮度与音量").performClick()
         compose
             .onNodeWithContentDescription("亮度 20%")
             .performScrollTo()
@@ -87,9 +87,9 @@ class SessionOptionsTest {
             first: String,
             second: String,
         ): LongRange {
-            compose.onNodeWithText("更多操作").performClick()
-            compose.onNodeWithText("速度、定位与延迟").performScrollTo().performClick()
-            compose.onNodeWithText(track).performScrollTo().performClick()
+            compose.onNodeWithContentDescription("更多操作").performClick()
+            compose.onNodeWithContentDescription("速度、定位与延迟").performScrollTo().performClick()
+            compose.onNodeWithContentDescription(track).performScrollTo().performClick()
             val start = SystemClock.elapsedRealtime()
             compose.onNodeWithText(first).performClick()
             val afterFirst = SystemClock.elapsedRealtime()
@@ -185,15 +185,15 @@ class SessionOptionsTest {
                 {},
             )
         }
-        compose.onNodeWithText("速度、定位与延迟").performClick()
+        compose.onNodeWithContentDescription("速度、定位与延迟").performClick()
         compose
             .onNodeWithContentDescription(
                 "播放速度 1.00×",
             ).performScrollTo()
             .performSemanticsAction(SemanticsActions.SetProgress) { it(1.37f) }
         compose.onNodeWithText("倍速播放时保持音调").performScrollTo().performClick()
-        compose.onNodeWithText("返回").performScrollTo().performClick()
-        compose.onNodeWithText("均衡器").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("返回").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("均衡器").performScrollTo().performClick()
         for (label in listOf("Rock（内置）", "Rock（自定义）")) {
             compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
             compose.onNodeWithText(label).performClick()

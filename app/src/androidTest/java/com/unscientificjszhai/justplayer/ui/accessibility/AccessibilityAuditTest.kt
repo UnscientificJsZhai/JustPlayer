@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -12,10 +13,12 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -73,8 +76,12 @@ class AccessibilityAuditTest {
      * 遍历当前页面的可点击节点和可调进度节点，检查页面确有可操作控件，且每个控件都具有可朗读的文字或内容描述。
      *
      * @param screen 断言失败时用于定位问题的页面或状态名称。
+     * @param iconButtonsOnly 同时要求操作按钮只有图标，点击时仍有可朗读的名称。
      */
-    private fun audit(screen: String) {
+    private fun audit(
+        screen: String,
+        iconButtonsOnly: Boolean = false,
+    ) {
         val action = hasClickAction() or SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress)
         val nodes = compose.onAllNodes(action).fetchSemanticsNodes()
         assertTrue("$screen 缺少可操作节点", nodes.isNotEmpty())
@@ -83,6 +90,9 @@ class AccessibilityAuditTest {
             val text = values.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.isNotBlank() }
             val description = values.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it.isNotBlank() }
             assertTrue("$screen 存在未命名的可操作节点，id=${node.id} $values", text || description)
+            if (iconButtonsOnly && values.getOrNull(SemanticsProperties.Role) == Role.Button) {
+                assertTrue("$screen 图标按钮包含文字或缺少描述，id=${node.id} $values", !text && description)
+            }
         }
     }
 
@@ -200,13 +210,13 @@ class AccessibilityAuditTest {
         var control by mutableStateOf(ControlState())
         val playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, durationMs = 9_000, seekable = true)
         compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, true, {}, {}) {} }
-        compose.onNode(state("已到达首帧") and hasText("上一帧")).assertIsNotEnabled()
-        audit("播放器与首帧")
+        compose.onNode(state("已到达首帧") and hasContentDescription("上一帧")).assertIsNotEnabled()
+        audit("播放器与首帧", iconButtonsOnly = true)
         compose.runOnIdle { control = control.copy(frame = FrameStepResult.Success(9_000_000, false, true)) }
-        compose.onNode(state("已到达尾帧") and hasText("下一帧")).assertIsNotEnabled()
+        compose.onNode(state("已到达尾帧") and hasContentDescription("下一帧")).assertIsNotEnabled()
         compose.runOnIdle { control = control.copy(locked = true) }
-        compose.onNode(state("控制层已锁定") and hasText("解锁控制层")).assertExists()
-        audit("播放器已锁定")
+        compose.onNode(state("控制层已锁定") and hasContentDescription("解锁控制层")).assertExists()
+        audit("播放器已锁定", iconButtonsOnly = true)
     }
 
     /** 逐一打开六个播放器面板，检查操作与开关的读屏语义、居中且不超过 640 dp 的面板宽度，以及亮度、速度和音轨延迟的记忆范围提示。 */
@@ -238,11 +248,11 @@ class AccessibilityAuditTest {
         val panels = listOf("音轨与字幕", "画面、亮度与音量", "速度、定位与延迟", "均衡器", "播放列表", "媒体信息")
         panels.forEachIndexed { index, panel ->
             compose.runOnIdle { active = index }
-            compose.onNodeWithText("更多操作").performClick()
+            compose.onNodeWithContentDescription("更多操作").performClick()
             compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
-            audit("更多操作")
+            audit("更多操作", iconButtonsOnly = true)
             val inSheet = hasScrollAction() and hasAnyDescendant(hasText("单片循环"))
-            val panelButton = hasAnyAncestor(inSheet) and hasClickAction() and hasText(panel)
+            val panelButton = hasAnyAncestor(inSheet) and hasClickAction() and hasContentDescription(panel)
             compose.onNode(panelButton).performScrollTo().performClick()
             val sheet =
                 compose
@@ -272,7 +282,7 @@ class AccessibilityAuditTest {
             assertEquals("$panel 面板宽度", width, sheet.width, 1f)
             assertEquals("$panel 面板水平居中", viewport.center.x, sheet.center.x, 1f)
             if (panel == "均衡器") compose.onNode(state("已开启") and hasText(panel)).assertExists()
-            audit(panel)
+            audit(panel, iconButtonsOnly = true)
             val scope =
                 when (panel) {
                     "画面、亮度与音量" -> "音量调节使用设备媒体音量。软件增益、画面比例和方向锁仅用于当前视频。"

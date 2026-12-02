@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +37,7 @@ import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.usecase.SubtitleLanguageMatcher
+import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 
 /**
@@ -261,6 +263,7 @@ internal fun ToggleSetting(
  * @param selected 当前选项值。
  * @param options 可供选择的值，顺序与对话框显示顺序一致。
  * @param label 将选项值转换为用户可读的名称。
+ * @param dismissIcon 调用方提供的取消图标，默认显示文字按钮。
  * @param select 用户确认某个选项时接收该值。
  */
 @Composable
@@ -269,6 +272,7 @@ internal fun <T> ChoiceSetting(
     selected: T,
     options: List<T>,
     label: @Composable (T) -> String,
+    @DrawableRes dismissIcon: Int? = null,
     select: (T) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
@@ -296,7 +300,14 @@ internal fun <T> ChoiceSetting(
                     }
                 }
             },
-            confirmButton = { TextButton({ open = false }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                val cancel = stringResource(R.string.cancel)
+                if (dismissIcon != null) {
+                    AccessibleIconButton(dismissIcon, cancel, { open = false })
+                } else {
+                    TextButton({ open = false }) { Text(cancel) }
+                }
+            },
         )
     }
 }

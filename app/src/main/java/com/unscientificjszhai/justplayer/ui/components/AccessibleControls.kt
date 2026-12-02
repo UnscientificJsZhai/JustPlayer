@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.components
 
 import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,21 +37,39 @@ fun isWideWindow(): Boolean =
  * @param icon 图标的 drawable 资源。
  * @param contentDescription 向辅助服务说明按钮用途的文本。
  * @param onClick 用户激活按钮时执行的操作。
+ * @param modifier 控制按钮的布局及额外语义。
  * @param stateLabel 可选的状态说明，未指定时仅朗读动作名称。
+ * @param enabled 是否允许点击按钮。
  */
 @Composable
 fun AccessibleIconButton(
     @DrawableRes icon: Int,
     contentDescription: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     stateLabel: String? = null,
+    enabled: Boolean = true,
 ) {
     IconButton(
         onClick = onClick,
-        modifier = Modifier.semantics { stateLabel?.let { stateDescription = it } },
+        enabled = enabled,
+        modifier = modifier.semantics { stateLabel?.let { stateDescription = it } },
     ) {
         Icon(painterResource(icon), contentDescription = contentDescription)
     }
+}
+
+/** 使用本地化的操作名称显示图标按钮。 */
+@Composable
+internal fun AccessibleIconButton(
+    @DrawableRes icon: Int,
+    @StringRes label: Int,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    stateLabel: String? = null,
+    onClick: () -> Unit,
+) {
+    AccessibleIconButton(icon, stringResource(label), onClick, stateLabel = stateLabel, enabled = enabled, modifier = modifier)
 }
 
 /**

@@ -2,12 +2,15 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.view.SurfaceView
 import android.widget.FrameLayout
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
@@ -26,12 +29,15 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
@@ -67,13 +73,84 @@ class PlayerGestureAndLockOverlayTest {
             }) {}
         }
         compose.onNodeWithContentDescription("显示播放控件").performSemanticsAction(SemanticsActions.OnClick)
-        compose.onNodeWithText("锁定控制层").assertIsDisplayed()
+        compose.onNodeWithContentDescription("锁定控制层").assertIsDisplayed()
         compose.runOnIdle { control = control.copy(locked = true, visible = false) }
         compose
             .onNodeWithContentDescription("显示解锁按钮")
             .performSemanticsAction(SemanticsActions.RequestFocus)
             .performKeyInput { pressKey(Key.Enter) }
-        compose.onNodeWithText("解锁控制层").assertIsDisplayed()
+        compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed()
+    }
+
+    /** 在紧凑窗口增减队列和快进按钮，检查播放键始终居中、两侧贴边且所有操作互不遮挡。 */
+    @Test
+    fun bottomControlGroupsKeepPlaybackCenteredAsActionsChange() {
+        val media = MediaSource.LanVideo("server", "video.mp4", "video.mp4", ContentSignature(1, 0))
+        val queue = (1L..3L).mapIndexed { index, id -> PlaylistItem(id, 1, index, media) }
+        var showQueue by mutableStateOf(false)
+        var showSeek by mutableStateOf(true)
+        val intents = mutableListOf<PlayerIntent>()
+        compose.setContent {
+            Box(Modifier.width(320.dp)) {
+                PlayerScreen(
+                    PlayerUiState(
+                        playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000, 60_000, true),
+                        settings = AppSettings(control = ControlSettings(showSeekStepButtons = showSeek)),
+                        canRestart = showQueue,
+                    ),
+                    if (showQueue) ControlState(queue = queue, itemId = 2, queueId = 1) else ControlState(),
+                    false,
+                    {},
+                    intents::add,
+                ) {}
+            }
+        }
+
+        fun bounds(label: String) =
+            compose
+                .onNodeWithContentDescription(label)
+                .assertIsDisplayed()
+                .fetchSemanticsNode()
+                .boundsInWindow
+
+        val viewport = bounds("播放进度")
+        val touchTarget = with(compose.density) { 48.dp.toPx() }
+        for ((withQueue, withSeek) in listOf(false to true, true to true, true to false)) {
+            compose.runOnIdle {
+                showQueue = withQueue
+                showSeek = withSeek
+            }
+            val pause = bounds("暂停")
+            assertEquals("暂停键水平居中", viewport.center.x, pause.center.x, 1f)
+            val left = (if (withQueue) listOf("锁定控制层", "上一项", "下一项") else listOf("锁定控制层")).map(::bounds)
+            val right = (if (withQueue) listOf("音轨与字幕", "从头播放") else listOf("音轨与字幕")).map(::bounds)
+            assertTrue(left.first().center.x - viewport.left < touchTarget)
+            assertTrue(viewport.right - right.last().center.x < touchTarget)
+            assertTrue(left.maxOf { it.right } <= right.minOf { it.left })
+            if (!withQueue) {
+                assertEquals(pause.center.y, left.single().center.y, 1f)
+                assertEquals(pause.center.y, right.single().center.y, 1f)
+            }
+            val center =
+                if (withSeek) {
+                    val rewind = bounds("快退 10 秒")
+                    val forward = bounds("快进 10 秒")
+                    assertTrue(rewind.right <= pause.left && pause.right <= forward.left)
+                    assertEquals(pause.center.x, (rewind.center.x + forward.center.x) / 2, 1f)
+                    assertEquals(rewind.center.y, forward.center.y, 1f)
+                    assertEquals(pause.center.y, forward.center.y, 1f)
+                    listOf(rewind, pause, forward)
+                } else {
+                    compose.onNodeWithContentDescription("快退 10 秒").assertDoesNotExist()
+                    compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
+                    listOf(pause)
+                }
+            assertTrue("两侧按钮遮挡中央播放控件", (left + right).none { side -> center.any { side.overlaps(it) } })
+            if (withQueue && withSeek) {
+                compose.onNodeWithContentDescription("下一项").performTouchInput { click() }
+                compose.runOnIdle { assertEquals(listOf(PlayerIntent.Control(ControlAction.Move(1))), intents) }
+            }
+        }
     }
 
     /** 禁用调节手势后检查滑动不发送命令、单击仍能显隐控件，锁定时播放按钮不可见，解锁后点击只发送一次播放命令。 */
@@ -115,13 +192,13 @@ class PlayerGestureAndLockOverlayTest {
         }
         compose.runOnIdle { assertEquals(emptyList<PlayerIntent>(), transmitted) }
         canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.onNodeWithText("锁定控制层").assertDoesNotExist()
+        compose.onNodeWithContentDescription("锁定控制层").assertDoesNotExist()
         canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.onNodeWithText("锁定控制层").performClick()
-        compose.onNodeWithText("播放").assertDoesNotExist()
+        compose.onNodeWithContentDescription("锁定控制层").performClick()
+        compose.onNodeWithContentDescription("播放").assertDoesNotExist()
         canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.onNodeWithText("解锁控制层").assertIsDisplayed().performClick()
-        compose.onNodeWithText("播放").performClick()
+        compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed().performClick()
+        compose.onNodeWithContentDescription("播放").performClick()
         compose.runOnIdle { assertEquals(listOf(PlayerIntent.TogglePlay), transmitted) }
     }
 
@@ -324,26 +401,26 @@ class PlayerGestureAndLockOverlayTest {
                 ) {}
             }
 
-            compose.onNodeWithText("锁定控制层").assertIsDisplayed()
-            compose.onNodeWithText("快退 10 秒").assertIsDisplayed()
-            compose.onNodeWithText("快进 10 秒").assertIsDisplayed().performClick()
+            compose.onNodeWithContentDescription("锁定控制层").assertIsDisplayed()
+            compose.onNodeWithContentDescription("快退 10 秒").assertIsDisplayed()
+            compose.onNodeWithContentDescription("快进 10 秒").assertIsDisplayed().performClick()
             compose.runOnIdle { assertEquals(listOf(59_000L), seeks) }
 
-            compose.onNodeWithText("锁定控制层").performClick()
-            compose.onNodeWithText("快退 10 秒").assertDoesNotExist()
-            compose.onNodeWithText("快进 10 秒").assertDoesNotExist()
-            compose.onNodeWithText("播放进度").assertDoesNotExist()
+            compose.onNodeWithContentDescription("锁定控制层").performClick()
+            compose.onNodeWithContentDescription("快退 10 秒").assertDoesNotExist()
+            compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
+            compose.onNodeWithContentDescription("播放进度").assertDoesNotExist()
 
             compose.onNodeWithTag("player-gestures").performTouchInput {
                 click(Offset(centerX, height * .35f))
             }
-            compose.onNodeWithText("解锁控制层").assertIsDisplayed()
-            compose.onNodeWithText("快进 10 秒").assertDoesNotExist()
-            compose.onNodeWithText("解锁控制层").performClick()
+            compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed()
+            compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
+            compose.onNodeWithContentDescription("解锁控制层").performClick()
 
-            compose.onNodeWithText("锁定控制层").assertIsDisplayed()
-            compose.onNodeWithText("快进 10 秒").assertIsDisplayed()
-            compose.onNodeWithText("快退 10 秒").assertIsDisplayed().performClick()
+            compose.onNodeWithContentDescription("锁定控制层").assertIsDisplayed()
+            compose.onNodeWithContentDescription("快进 10 秒").assertIsDisplayed()
+            compose.onNodeWithContentDescription("快退 10 秒").assertIsDisplayed().performClick()
             compose.runOnIdle { assertEquals(listOf(59_000L, 49_000L), seeks) }
         } finally {
             compose.runOnUiThread { fixture?.close() }

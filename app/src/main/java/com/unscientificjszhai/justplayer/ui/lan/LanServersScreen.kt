@@ -53,12 +53,14 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
  *
  * @param onOpen 打开服务器目录或管理页面。
  * @param model 维护服务器配置、探活状态及对话框的视图模型。
+ * @param iconLoginActions 以图标显示播放器字幕浏览器的登录与取消动作。
  * @param content 使用当前服务器状态和操作回调绘制的页面内容。
  */
 @Composable
 fun LanServersHost(
     onOpen: (AppDestination) -> Unit,
     model: LanServersViewModel = hiltViewModel(),
+    iconLoginActions: Boolean = false,
     content: @Composable (ServersState, (ServersIntent) -> Unit) -> Unit,
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
@@ -97,7 +99,8 @@ fun LanServersHost(
             remember(config.serverId) { state.servers.any { it.config.serverId == config.serverId } },
             state.busy,
             state.error,
-            model::dispatch,
+            iconActions = iconLoginActions && state.login != null,
+            onIntent = model::dispatch,
         )
     }
     state.remove?.let { remove ->

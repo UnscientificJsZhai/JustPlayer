@@ -60,6 +60,8 @@
     <string name="mark_voice_heard">听到台词</string>
     <string name="mark_subtitle_seen">看到对应字幕</string>
     <string name="close_calibration">结束校准</string>
+    <string name="decrease_delay">减少 50 毫秒</string>
+    <string name="increase_delay">增加 50 毫秒</string>
     <string name="apply_value">应用</string>
     <string name="reset_value">重置</string>
     <string name="eq_presets">均衡器预设</string>
@@ -75,6 +77,9 @@
     <string name="no_playlists">暂无已保存的播放列表。</string>
     <string name="empty_playlist">此列表暂无视频。</string>
     <string name="play_playlist">播放列表</string>
+    <string name="open_playlist">打开播放列表</string>
+    <string name="current_playlist">当前列表</string>
+    <string name="player_action_target">%1$s：%2$s</string>
     <string name="rename_playlist">重命名</string>
     <string name="delete_playlist">删除列表</string>
     <string name="delete_playlist_confirm">确定删除播放列表「%1$s」及其所有条目？</string>

@@ -11,32 +11,25 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,11 +46,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -81,6 +72,7 @@ import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 import com.unscientificjszhai.justplayer.ui.player.controls.DelayCalibration
 import com.unscientificjszhai.justplayer.ui.player.controls.DelayTrack
 import com.unscientificjszhai.justplayer.ui.player.controls.FrameControls
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackButtonBar
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
 import java.util.Locale
@@ -271,17 +263,13 @@ fun PlayerScreen(
             }
             if (control.locked) {
                 if (control.visible) {
-                    val locked = stringResource(R.string.controls_locked)
-                    Button(
-                        { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) },
-                        Modifier.align(Alignment.Center).semantics {
-                            stateDescription =
-                                locked
-                        },
-                    ) {
-                        Icon(painterResource(R.drawable.ic_lock_open), contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.unlock_controls))
+                    CompositionLocalProvider(LocalContentColor provides Color.White) {
+                        AccessibleIconButton(
+                            R.drawable.ic_lock_open,
+                            R.string.unlock_controls,
+                            stateLabel = stringResource(R.string.controls_locked),
+                            modifier = Modifier.align(Alignment.Center),
+                        ) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
                     }
                 }
             } else if (control.visible || state.error != null) {
@@ -294,7 +282,7 @@ fun PlayerScreen(
                             Modifier.fillMaxWidth().background(Brush.verticalGradient(gradients)),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            AccessibleIconButton(R.drawable.ic_back, stringResource(R.string.back), { onIntent(PlayerIntent.Leave) })
+                            AccessibleIconButton(R.drawable.ic_back, R.string.back) { onIntent(PlayerIntent.Leave) }
                             Text(
                                 state.source?.displayName ?: stringResource(R.string.player),
                                 Modifier.weight(1f),
@@ -302,12 +290,9 @@ fun PlayerScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (pipAvailable && playback.videoWidth > 0 && playback.videoHeight > 0) {
-                                OverlayButton(R.string.enter_pip, icon = R.drawable.ic_pip, onClick = enterPip)
+                                AccessibleIconButton(R.drawable.ic_pip, R.string.enter_pip, onClick = enterPip)
                             }
-                            OverlayButton(
-                                R.string.more_player,
-                                icon = R.drawable.ic_more_horiz,
-                            ) {
+                            AccessibleIconButton(R.drawable.ic_more_horiz, R.string.more_player) {
                                 onIntent(PlayerIntent.Control(ControlAction.MediaInfo))
                                 options = true
                             }
@@ -325,7 +310,7 @@ fun PlayerScreen(
                                     ) { onIntent(PlayerIntent.Retry) }
                                 } else {
                                     Text(playback.message ?: stringResource(error))
-                                    Button({ onIntent(PlayerIntent.Retry) }) { Text(stringResource(R.string.retry_player)) }
+                                    AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_player) { onIntent(PlayerIntent.Retry) }
                                 }
                             }
                         }
@@ -364,70 +349,7 @@ fun PlayerScreen(
                                 },
                                 enabled = playback.seekable && duration > 0,
                             )
-                            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                                val unlocked = stringResource(R.string.controls_unlocked)
-                                OverlayButton(
-                                    R.string.lock_controls,
-                                    icon = R.drawable.ic_lock,
-                                    modifier =
-                                        Modifier.semantics {
-                                            stateDescription = unlocked
-                                        },
-                                ) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
-                                if (control.itemId != null) {
-                                    OverlayButton(
-                                        R.string.previous_video,
-                                        control.adjacentItem(-1) != null,
-                                        icon = R.drawable.ic_skip_previous,
-                                    ) { onIntent(PlayerIntent.Control(ControlAction.Move(-1))) }
-                                    OverlayButton(
-                                        R.string.next_video,
-                                        control.adjacentItem(1) != null,
-                                        icon = R.drawable.ic_skip_next,
-                                    ) { onIntent(PlayerIntent.Control(ControlAction.Move(1))) }
-                                }
-                                if (playback.seekable && state.settings.control.showSeekStepButtons) {
-                                    OverlayButton(R.string.rewind_video, icon = R.drawable.ic_replay_10) {
-                                        onIntent(PlayerIntent.Seek(playback.positionMs - 10000))
-                                    }
-                                }
-                                val isPlaying =
-                                    playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
-                                Button(
-                                    { onIntent(PlayerIntent.TogglePlay) },
-                                    enabled =
-                                        playback.status in
-                                            setOf(
-                                                PlaybackStatus.PLAYING,
-                                                PlaybackStatus.PAUSED,
-                                                PlaybackStatus.BUFFERING,
-                                                PlaybackStatus.COMPLETED,
-                                            ),
-                                ) {
-                                    Icon(
-                                        painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        stringResource(
-                                            if (isPlaying) R.string.pause_video else R.string.play_video,
-                                        ),
-                                    )
-                                }
-                                if (playback.seekable && state.settings.control.showSeekStepButtons) {
-                                    OverlayButton(R.string.forward_video, icon = R.drawable.ic_forward_10) {
-                                        onIntent(PlayerIntent.Seek(playback.positionMs + 10000))
-                                    }
-                                }
-                                OverlayButton(R.string.audio_subtitles, icon = R.drawable.ic_subtitles) { tracks = true }
-                                if (state.canRestart) {
-                                    OverlayButton(R.string.restart_video, icon = R.drawable.ic_restart) {
-                                        onIntent(PlayerIntent.Resume(0))
-                                    }
-                                }
-                            }
+                            PlaybackButtonBar(state, control, onIntent, onTracks = { tracks = true })
                         }
                     }
                 }
@@ -451,8 +373,12 @@ fun PlayerScreen(
                 properties = DialogProperties(dismissOnClickOutside = false),
                 title = { Text(stringResource(R.string.resume_question)) },
                 text = { Text(stringResource(R.string.resume_position, playbackTime(saved))) },
-                confirmButton = { TextButton({ onIntent(PlayerIntent.Resume(saved)) }) { Text(stringResource(R.string.continue_video)) } },
-                dismissButton = { TextButton({ onIntent(PlayerIntent.Resume(0)) }) { Text(stringResource(R.string.restart_video)) } },
+                confirmButton = {
+                    AccessibleIconButton(R.drawable.ic_play, R.string.continue_video) { onIntent(PlayerIntent.Resume(saved)) }
+                },
+                dismissButton = {
+                    AccessibleIconButton(R.drawable.ic_restart, R.string.restart_video) { onIntent(PlayerIntent.Resume(0)) }
+                },
             )
         }
     }
@@ -479,33 +405,17 @@ private fun LanPlaybackRecovery(
             LanPermissionActions(servers.permission, dispatch)
         } else {
             Text(stringResource(error))
-            if (loginTarget != null) {
-                servers.servers.find { it.config.serverId == target.serverId }?.let { server ->
-                    Button({ dispatch(ServersIntent.Authenticate(server.config, loginTarget)) }) {
-                        Text(stringResource(R.string.login_server))
+            Row {
+                if (loginTarget != null) {
+                    servers.servers.find { it.config.serverId == target.serverId }?.let { server ->
+                        AccessibleIconButton(R.drawable.ic_lock_open, R.string.login_server) {
+                            dispatch(ServersIntent.Authenticate(server.config, loginTarget))
+                        }
                     }
                 }
+                AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_player, onClick = retry)
             }
-            TextButton(retry) { Text(stringResource(R.string.retry_player)) }
         }
-    }
-}
-
-@Composable
-private fun OverlayButton(
-    label: Int,
-    enabled: Boolean = true,
-    @DrawableRes icon: Int? = null,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val tint = Color.White.copy(alpha = if (enabled) 1f else .5f)
-    TextButton(onClick, modifier = modifier, enabled = enabled) {
-        if (icon != null) {
-            Icon(painterResource(icon), contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(4.dp))
-        }
-        Text(stringResource(label), color = tint)
     }
 }
 

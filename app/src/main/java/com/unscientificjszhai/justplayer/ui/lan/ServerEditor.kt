@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 
 /**
  * 显示服务器配置或登录表单，并只在输入有效时允许提交。
@@ -40,6 +42,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
  * @param existing 是否正在处理已经保存的服务器。
  * @param busy 提交尚未完成时禁用重复操作。
  * @param error 可显示的操作错误字符串资源。
+ * @param iconActions 使用图标显示确认与取消动作。
  * @param onIntent 接收表单提交、凭据清理、删除及关闭动作。
  */
 @Composable
@@ -49,6 +52,7 @@ internal fun ServerEditor(
     existing: Boolean,
     busy: Boolean,
     error: Int?,
+    iconActions: Boolean = false,
     onIntent: (ServersIntent) -> Unit,
 ) {
     val id = initial.serverId
@@ -176,7 +180,10 @@ internal fun ServerEditor(
             }
         },
         confirmButton = {
-            TextButton(
+            ServerDialogAction(
+                label = stringResource(if (login) R.string.login_server else R.string.save_server),
+                icon = if (iconActions) R.drawable.ic_check else null,
+                enabled = !busy && valid,
                 onClick = {
                     val config =
                         initial.copy(
@@ -191,11 +198,28 @@ internal fun ServerEditor(
                         )
                     onIntent(ServersIntent.Save(config, password.takeIf { !anonymous && it.isNotEmpty() }, login, existing))
                 },
-                enabled = !busy && valid,
-            ) { Text(stringResource(if (login) R.string.login_server else R.string.save_server)) }
+            )
         },
-        dismissButton = { TextButton({ onIntent(ServersIntent.Dismiss) }, enabled = !busy) { Text(stringResource(R.string.cancel)) } },
+        dismissButton = {
+            ServerDialogAction(stringResource(R.string.cancel), if (iconActions) R.drawable.ic_close else null, enabled = !busy) {
+                onIntent(ServersIntent.Dismiss)
+            }
+        },
     )
+}
+
+@Composable
+private fun ServerDialogAction(
+    label: String,
+    @DrawableRes icon: Int?,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    if (icon == null) {
+        TextButton(onClick, enabled = enabled) { Text(label) }
+    } else {
+        AccessibleIconButton(icon, label, onClick, enabled = enabled)
+    }
 }
 
 @Composable

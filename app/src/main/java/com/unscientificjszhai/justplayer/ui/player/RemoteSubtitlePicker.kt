@@ -1,10 +1,19 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -21,6 +30,7 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
+import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.lan.connectionError
@@ -129,8 +139,11 @@ fun RemoteSubtitlePicker(
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val folder = state.folder
-    LanServersHost(onOpen = { if (it is LanFolderRoute) model.dispatch(SubtitleBrowserIntent.Enter(it)) }) { servers, handle ->
-        TextButton({
+    LanServersHost(
+        onOpen = { if (it is LanFolderRoute) model.dispatch(SubtitleBrowserIntent.Enter(it)) },
+        iconLoginActions = true,
+    ) { servers, handle ->
+        AccessibleIconButton(R.drawable.ic_back, R.string.back) {
             if (folder == null) {
                 onClose()
             } else if (folder.remotePath.isEmpty()) {
@@ -138,50 +151,72 @@ fun RemoteSubtitlePicker(
             } else {
                 model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = folder.remotePath.substringBeforeLast('/', ""))))
             }
-        }) { Text(stringResource(R.string.back)) }
+        }
         when {
             servers.permission != LanPermissionState.GRANTED -> {
                 Text(stringResource(R.string.lan_permission_needed))
-                TextButton({ handle(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
-                TextButton({ handle(ServersIntent.OpenSettings) }) { Text(stringResource(R.string.system_app_settings)) }
+                Row {
+                    AccessibleIconButton(R.drawable.ic_lock_open, R.string.allow_lan) { handle(ServersIntent.Authorize) }
+                    AccessibleIconButton(R.drawable.ic_settings, R.string.system_app_settings) {
+                        handle(ServersIntent.OpenSettings)
+                    }
+                }
             }
 
             folder == null -> {
                 Text(stringResource(R.string.pick_lan_subtitle))
                 if (servers.servers.isEmpty()) Text(stringResource(R.string.no_servers))
-                servers.servers.forEach {
-                    TextButton(
-                        { handle(ServersIntent.Browse(it)) },
-                        enabled = it.status is ProbeResult.Online,
-                    ) { Text(it.config.displayName) }
+                servers.servers.forEach { server ->
+                    SubtitleBrowserItem(server.config.displayName, R.drawable.ic_server, enabled = server.status is ProbeResult.Online) {
+                        handle(ServersIntent.Browse(server))
+                    }
                 }
-                TextButton({ handle(ServersIntent.Refresh) }) { Text(stringResource(R.string.refresh_servers)) }
+                AccessibleIconButton(R.drawable.ic_refresh, R.string.refresh_servers) { handle(ServersIntent.Refresh) }
             }
 
             else -> {
                 Text(folder.remotePath.ifEmpty { folder.title })
                 state.error?.let {
                     Text(stringResource(it))
-                    if (it == R.string.lan_login_failed) {
-                        servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
-                            TextButton({ handle(ServersIntent.Authenticate(server.config, LanLoginTarget(folder.remotePath))) }) {
-                                Text(stringResource(R.string.login_server))
+                    Row {
+                        if (it == R.string.lan_login_failed) {
+                            servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
+                                AccessibleIconButton(R.drawable.ic_lock_open, R.string.login_server) {
+                                    handle(ServersIntent.Authenticate(server.config, LanLoginTarget(folder.remotePath)))
+                                }
                             }
                         }
+                        AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_lan) {
+                            model.dispatch(SubtitleBrowserIntent.Enter(folder))
+                        }
                     }
-                    TextButton({ model.dispatch(SubtitleBrowserIntent.Enter(folder)) }) { Text(stringResource(R.string.retry_lan)) }
                 }
                 if (state.loading) Text(stringResource(R.string.loading_subtitle_folder))
                 state.nodes.forEach { node ->
-                    TextButton({
+                    SubtitleBrowserItem(node.name, if (node.directory) R.drawable.ic_folder else R.drawable.ic_subtitles) {
                         if (node.directory) {
                             model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = node.relativePath)))
                         } else {
                             onSelect(LanMediaKey(folder.serverId, node.relativePath).encode(), node.name)
                         }
-                    }) { Text(node.name) }
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SubtitleBrowserItem(
+    name: String,
+    @DrawableRes icon: Int,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(name) },
+        leadingContent = { Icon(painterResource(icon), contentDescription = null) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick).alpha(if (enabled) 1f else 0.38f),
+    )
 }
