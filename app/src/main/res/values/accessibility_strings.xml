@@ -18,5 +18,6 @@
     <string name="equalizer_scope">曲线应用于当前视频。保存的自定义预设可供其他视频使用。</string>
     <string name="playlist_scope">列表和条目会保存，退出播放后仍可使用。</string>
     <string name="track_selection_scope">音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。</string>
+    <string name="video_track_selection_scope">视频轨和音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。</string>
     <string name="picture_scope">音量调节使用设备媒体音量。软件增益、画面比例和方向锁仅用于当前视频。</string>
 </resources>

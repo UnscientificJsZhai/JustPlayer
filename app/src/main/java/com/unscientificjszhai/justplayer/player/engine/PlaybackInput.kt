@@ -169,6 +169,24 @@ internal class PlaybackInput : Closeable {
         )
     }
 
+    /** 将 VLC 选中的视频轨映射到 Android 提取器，无法确认对应关系时不解码其他轨。 */
+    fun videoTrackIndex(
+        extractor: MediaExtractor,
+        videoId: String?,
+        vlcVideoCount: Int,
+    ): Int? {
+        val formats = (0 until extractor.trackCount).associateWith(extractor::getTrackFormat)
+        val videos = formats.filterValues { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+        if (videos.size <= 1 && vlcVideoCount <= 1) return videos.keys.singleOrNull()
+        val number = videoId?.substringAfter("video/", "")?.toIntOrNull() ?: return null
+        if (containerMime in setOf("video/x-matroska", "video/webm")) {
+            val numbers = synchronized(this) { withMatroskaIndex(IndexedMatroskaCaptions::videoTrackNumbers) } ?: return null
+            if (numbers.size != videos.size) return null
+            return videos.keys.elementAtOrNull(numbers.indexOf(number))
+        }
+        return videos.entries.singleOrNull { it.value.getInteger(MediaFormat.KEY_TRACK_ID, -1) == number }?.key
+    }
+
     /**
      * 从独立读取位置核对 Matroska 文本字幕索引；不改变原生主播放的文件偏移。
      *
@@ -180,7 +198,9 @@ internal class PlaybackInput : Closeable {
     fun indexedCaption(
         trackId: String,
         timeUs: Long,
-    ): IndexedMatroskaCaptions.Sidecar? {
+    ): IndexedMatroskaCaptions.Sidecar? = withMatroskaIndex { it.at(trackId, timeUs) }
+
+    private fun <T> withMatroskaIndex(read: (IndexedMatroskaCaptions) -> T?): T? {
         val descriptor = fd
         val remote = stream
         if (descriptor == null && (!exact || remote?.isExactSeekSupported != true)) return null
@@ -193,7 +213,7 @@ internal class PlaybackInput : Closeable {
                     var copied = 0
                     while (copied < count) {
                         val n = Os.pread(descriptor.fileDescriptor, data, copied, count - copied, offset + copied)
-                        if (n <= 0) throw IOException("字幕索引提前结束")
+                        if (n <= 0) throw IOException("Matroska 索引提前结束")
                         copied += n
                     }
                     data
@@ -201,12 +221,12 @@ internal class PlaybackInput : Closeable {
                     checkNotNull(activeCaptionReader)(offset, count)
                 }
             }.also { captionIndex = it }
-        if (descriptor != null) return index.at(trackId, timeUs)
+        if (descriptor != null) return read(index)
         return try {
             checkNotNull(remote).withRangeReader { reader ->
                 activeCaptionReader = reader
                 try {
-                    index.at(trackId, timeUs)
+                    read(index)
                 } finally {
                     activeCaptionReader = null
                 }

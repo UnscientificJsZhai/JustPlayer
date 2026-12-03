@@ -100,10 +100,53 @@ internal class IndexedMatroskaCaptions(
     private val indices = mutableMapOf<Int, Index>()
     private val checked = mutableMapOf<Int, Checked>()
     private val retryAfterNs = mutableMapOf<Int, Long>()
+    private var videoNumbers: List<Int>? = null
     private var checking = false
     private var deadlineNs = 0L
     private var readsLeft = 0
     private var elementsLeft = 0
+
+    /** 按 TrackEntry 的文件顺序返回视频 TrackNumber，供不公开 Matroska 轨号的提取器对齐。 */
+    fun videoTrackNumbers(): List<Int>? {
+        videoNumbers?.let { return it }
+        return try {
+            readsLeft = 64
+            elementsLeft = 32_768
+            val ebml = element(0, length)
+            require(ebml.id == 0x1a45dfa3)
+            val segment = children(Element(0, ebml.end, length)).first { it.id == 0x18538067 }
+            val tracks =
+                children(segment).takeWhile { it.id != 0x1f43b675 }.firstNotNullOf { item ->
+                    when (item.id) {
+                        0x1654ae6b -> {
+                            item
+                        }
+
+                        0x114d9b74 -> {
+                            seekTargets(segment, item)[0x1654ae6b]?.let { offset ->
+                                element(offset, segment.end).also { require(it.id == 0x1654ae6b) }
+                            }
+                        }
+
+                        else -> {
+                            null
+                        }
+                    }
+                }
+            val numbers =
+                trackEntries(tracks)
+                    .filter { uint(it.getValue(0x83)) == 1L }
+                    .map {
+                        val number = uint(it.getValue(0xd7))
+                        require(number in 1..Int.MAX_VALUE.toLong())
+                        number.toInt()
+                    }.toList()
+            require(numbers.distinct().size == numbers.size)
+            numbers.also { videoNumbers = it }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /**
      * 定位半开时间区间内的文本包；没有可信结果时保留原容器解码路径。
@@ -233,18 +276,14 @@ internal class IndexedMatroskaCaptions(
         require(element(0, length).id == 0x1a45dfa3)
         val seg = children(Element(0, 0, length)).first { it.id == 0x18538067 }
         val head = children(seg).takeWhile { it.id != 0x1f43b675 }.first { it.id == 0x114d9b74 }
-        val targets =
-            children(head).filter { it.id == 0x4dbb }.associate { seek ->
-                val fields = children(seek).associateBy { it.id }
-                uint(fields.getValue(0x53ab)).toInt() to Math.addExact(seg.data, uint(fields.getValue(0x53ac)))
-            }
+        val targets = seekTargets(seg, head)
         // 首个 SeekHead 列出附件等顶层元数据；附件可能提供原渲染使用的字体。
         require(0x1941a469 !in targets && 0x114d9b74 !in targets)
 
         fun table(id: Int): Element = element(targets.getValue(id), seg.end).also { require(it.id == id) }
         val scale = children(table(0x1549a966)).firstOrNull { it.id == 0x2ad7b1 }?.let(::uint) ?: 1_000_000L
         require(scale > 0)
-        val tracks = children(table(0x1654ae6b)).filter { it.id == 0xae }.map { children(it).associateBy { field -> field.id } }
+        val tracks = trackEntries(table(0x1654ae6b))
         val entry = tracks.first { uint(it.getValue(0xd7)) == wanted.toLong() }
         require(uint(entry.getValue(0x83)) == 17L && entry[0x6d80] == null && entry[0x23314f] == null)
         require(entry[0x56aa]?.let(::uint) in setOf(null, 0L))
@@ -307,6 +346,18 @@ internal class IndexedMatroskaCaptions(
         require((cue == null || start == cue.time) && duration > 0)
         return Packet(start, Math.addExact(start, duration), string(Element(0, afterTrack + 3, block.end)))
     }
+
+    private fun seekTargets(
+        segment: Element,
+        head: Element,
+    ): Map<Int, Long> =
+        children(head).filter { it.id == 0x4dbb }.associate { seek ->
+            val fields = children(seek).associateBy { it.id }
+            uint(fields.getValue(0x53ab)).toInt() to Math.addExact(segment.data, uint(fields.getValue(0x53ac)))
+        }
+
+    private fun trackEntries(tracks: Element) =
+        children(tracks).filter { it.id == 0xae }.map { children(it).associateBy { field -> field.id } }
 
     private fun children(parent: Element): Sequence<Element> =
         sequence {

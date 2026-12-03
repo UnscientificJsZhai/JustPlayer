@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -30,7 +31,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 
 /**
- * 列出当前媒体的音轨、内置和外挂字幕，并提供授权与手动选择入口。
+ * 列出可切换的视频轨、音轨、内置和外挂字幕，并提供授权与手动选择入口。
  *
  * @param state 提供原生轨道、目录匹配与已确认的字幕选择。
  * @param onIntent 接收轨道切换、关闭及文件选择请求。
@@ -46,7 +47,8 @@ fun SubtitleSelectionSheet(
     var showRemote by rememberSaveable { mutableStateOf(false) }
     ModalBottomSheet(onDismiss, sheetMaxWidth = 640.dp, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(stringResource(R.string.track_selection_scope), style = MaterialTheme.typography.labelMedium)
+            val scope = if (state.hasVideoTrackChoice) R.string.video_track_selection_scope else R.string.track_selection_scope
+            Text(stringResource(scope), style = MaterialTheme.typography.labelMedium)
             if (showRemote) {
                 RemoteSubtitlePicker(
                     onSelect = { key, name ->
@@ -56,6 +58,15 @@ fun SubtitleSelectionSheet(
                     onClose = { showRemote = false },
                 )
             } else {
+                if (state.hasVideoTrackChoice) {
+                    Column(Modifier.selectableGroup()) {
+                        Text(stringResource(R.string.video_tracks), style = MaterialTheme.typography.titleMedium)
+                        state.playback.videoTracks.forEach { track ->
+                            TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Video(track.id)) }
+                        }
+                    }
+                    HorizontalDivider()
+                }
                 Text(stringResource(R.string.audio_tracks), style = MaterialTheme.typography.titleMedium)
                 val audio = state.playback.audioTracks
                 if (audio.isEmpty()) {

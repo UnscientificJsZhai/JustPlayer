@@ -116,6 +116,19 @@ class IndexedMatroskaCaptionsTest {
         assertEquals(afterFirstHit, reads)
     }
 
+    /** Matroska 轨号可以不连续且不按数值排列，Android 提取器仍按文件中的视频 TrackEntry 排列。 */
+    @Test
+    fun videoTrackNumbersFollowContainerOrderAndExcludeAudioAndSubtitles() {
+        fun track(
+            number: Int,
+            type: Int,
+        ) = element(0xae, element(0xd7, uint(number)) + element(0x83, uint(type)))
+        val tracks = element(0x1654ae6b, track(9, 1) + track(2, 2) + track(3, 1) + track(5, 17))
+        val bytes = element(0x1a45dfa3, byteArrayOf()) + element(0x18538067, tracks)
+        assertEquals(listOf(9, 3), reader(bytes).videoTrackNumbers())
+        assertNull(reader(bytes.copyOf(bytes.size - 1)).videoTrackNumbers())
+    }
+
     private fun reader(bytes: ByteArray) =
         IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
             bytes.copyOfRange(offset.toInt(), offset.toInt() + count)

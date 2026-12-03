@@ -90,7 +90,7 @@ private data class DelayMark(
  * @param state 当前媒体信息及可用轨道和全局设置。
  * @param control 控制面板显示的播放参数和队列。
  * @param dispatch 处理用户选择或调节产生的播放操作。
- * @param tracks 从更多操作切换至音轨及字幕面板。
+ * @param tracks 从更多操作切换至轨道选择面板。
  * @param close 关闭当前操作面板。
  * @param calibrate 在播放画面上打开所选轨道的打点控件。
  */
@@ -152,7 +152,7 @@ internal fun PlayerOptionsSheet(
             when (panel) {
                 Panel.OPTIONS -> {
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        AccessibleIconButton(R.drawable.ic_subtitles, R.string.audio_subtitles, onClick = tracks)
+                        AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
                         Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
                             AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
                                 panel = target

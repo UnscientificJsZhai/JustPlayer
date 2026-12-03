@@ -30,6 +30,7 @@ class VlcEngineOptionsMapperTest {
         assertTrue("--avcodec-skip-frame=2" in normal.instanceOptions)
         assertTrue("--avcodec-skip-idct=2" in normal.instanceOptions)
         assertTrue(":network-caching=1800" in normal.mediaOptions)
+        assertFalse(normal.mediaOptions.any { it.startsWith(":file-caching=") })
         assertFalse(exact.fastSeek || exact.hardwareEnabled || exact.forceHardware)
         assertTrue("--avcodec-skip-frame=0" in exact.instanceOptions)
         assertTrue("--avcodec-skip-idct=0" in exact.instanceOptions)
@@ -67,6 +68,7 @@ class VlcEngineOptionsMapperTest {
         assertTrue("--freetype-bold" in mapped.instanceOptions)
         assertTrue("--no-audio-time-stretch" in mapped.instanceOptions)
         assertTrue("--avcodec-skiploopfilter=2" in mapped.instanceOptions)
+        assertTrue(":file-caching=${VlcEngineOptionsMapper.LOCAL_FILE_CACHING_MS}" in mapped.mediaOptions)
         assertFalse(mapped.mediaOptions.any { it.startsWith(":network-caching=") })
     }
 

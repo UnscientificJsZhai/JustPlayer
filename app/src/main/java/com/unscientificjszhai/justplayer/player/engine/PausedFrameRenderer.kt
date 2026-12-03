@@ -20,11 +20,11 @@ import java.util.concurrent.TimeUnit
  * 暂停时解码至目标帧，仅向 Surface 提交目标画面，由解码器处理 B 帧重排。
  *
  * @param surface 接收目标帧的输出表面。
- * @param configureSource 为新建的提取器设置媒体数据源的回调。
+ * @param configureSource 为新建的提取器设置媒体数据源并返回目标视频轨下标的回调。
  */
 internal class PausedFrameRenderer(
     private val surface: Surface,
-    private val configureSource: (MediaExtractor) -> Unit,
+    private val configureSource: (MediaExtractor) -> Int?,
 ) : Closeable {
     private val worker = Executors.newSingleThreadExecutor()
     private val dispatcher = worker.asCoroutineDispatcher()
@@ -104,12 +104,7 @@ internal class PausedFrameRenderer(
     private fun initializeSource() {
         val source = MediaExtractor()
         extractor = source
-        configureSource(source)
-        val video =
-            (0 until source.trackCount).first {
-                source.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") ==
-                    true
-            }
+        val video = checkNotNull(configureSource(source)) { "无法匹配当前视频轨" }
         source.selectTrack(video)
         format = source.getTrackFormat(video)
         val width = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0

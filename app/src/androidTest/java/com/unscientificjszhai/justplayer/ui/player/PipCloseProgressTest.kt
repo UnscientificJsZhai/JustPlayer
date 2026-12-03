@@ -138,6 +138,8 @@ class PipCloseProgressTest {
 
         override fun selectSubtitle(id: String?) = Unit
 
+        override fun selectVideo(id: String) = Unit
+
         override suspend fun step(direction: FrameStepDirection) =
             FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
 

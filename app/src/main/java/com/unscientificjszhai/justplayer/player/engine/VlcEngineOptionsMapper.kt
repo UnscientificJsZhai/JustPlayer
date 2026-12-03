@@ -27,6 +27,13 @@ data class VlcEngineOptions(
 /** 将播放偏好、媒体类型与显示能力映射为 VLC 实例及媒体选项。 */
 object VlcEngineOptionsMapper {
     /**
+     * 本地媒体文件及回环流的预读缓冲时长，单位为毫秒。
+     * 缩短本地解复用预读窗口可显著减少音轨切换时因未选轨数据包已被丢弃而产生的静音等待，
+     * 同时保留 B 帧重排与软件解码抖动的缓冲余量。
+     */
+    internal const val LOCAL_FILE_CACHING_MS = 120
+
+    /**
      * 按本次播放条件选择解码、渲染、缓存和字幕参数。
      *
      * @param settings 持久化的播放、字幕及高级设置。
@@ -95,7 +102,11 @@ object VlcEngineOptionsMapper {
         val media =
             buildList {
                 add(":no-sub-autodetect-file")
-                if (isLan) add(":network-caching=${advanced.networkCachingMs.coerceIn(SettingsValues.networkCachingMs)}")
+                if (isLan) {
+                    add(":network-caching=${advanced.networkCachingMs.coerceIn(SettingsValues.networkCachingMs)}")
+                } else {
+                    add(":file-caching=$LOCAL_FILE_CACHING_MS")
+                }
                 when {
                     precise -> add(":codec=avcodec,dav1d,all")
                     hw == HardwareAccelerationMode.FULL || hw == HardwareAccelerationMode.DECODING_ONLY -> add(":codec=mediacodec_ndk,all")

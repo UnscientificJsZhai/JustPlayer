@@ -387,6 +387,7 @@ class PlaybackControls(
     private var custom: List<EqualizerPreset> = emptyList()
     private var hideHud: Job? = null
     private var frameRequest = 0L
+    private var selectedVideoTrackId: String? = null
     private var sleep: Job? = null
     private var speedChange: Job? = null
     private var queue: Job? = null
@@ -415,6 +416,7 @@ class PlaybackControls(
         preferences: AppSettings,
     ) {
         frameRequest++
+        selectedVideoTrackId = null
         val previous = source
         source = record.source
         settings = preferences
@@ -466,8 +468,12 @@ class PlaybackControls(
      * @param playback 最新播放状态及当前位置。
      */
     fun onPlayback(playback: PlaybackSessionState) {
+        val videoTrackId = playback.videoTracks.firstOrNull { it.selected }?.id
+        val videoTrackChanged = videoTrackId != null && selectedVideoTrackId != null && videoTrackId != selectedVideoTrackId
+        // 原生切换可能暂时没有选中轨道，保留上次确认的标识用于比较。
+        if (videoTrackId != null) selectedVideoTrackId = videoTrackId
         val control = state.value
-        if (control.frame != null && playback.status == PlaybackStatus.PLAYING && !control.stepping) resetFrame()
+        if (videoTrackChanged || (control.frame != null && playback.status == PlaybackStatus.PLAYING && !control.stepping)) resetFrame()
         if (playback.status != PlaybackStatus.PLAYING || control.stopAfterCurrent) return
         ab.seekTarget(playback.positionMs)?.let { engine.seek(it, precise = true) }
     }

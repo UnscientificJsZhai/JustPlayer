@@ -58,7 +58,7 @@ internal fun PlaybackButtonBar(
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.End) {
-                AccessibleIconButton(R.drawable.ic_subtitles, R.string.audio_subtitles, onClick = onTracks)
+                AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = onTracks)
                 if (state.canRestart) {
                     AccessibleIconButton(R.drawable.ic_restart, R.string.restart_video) { onIntent(PlayerIntent.Resume(0)) }
                 }

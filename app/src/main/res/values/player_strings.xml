@@ -30,6 +30,8 @@
     <string name="resume_question">从上次的位置继续？</string>
     <string name="resume_position">上次看到 %1$s</string>
     <string name="audio_subtitles">音轨与字幕</string>
+    <string name="video_audio_subtitles">视频轨、音轨与字幕</string>
+    <string name="video_tracks">视频轨</string>
     <string name="audio_tracks">音轨</string>
     <string name="no_audio">当前视频不包含音轨</string>
     <string name="audio_off">关闭音轨</string>

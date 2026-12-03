@@ -17,6 +17,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -39,6 +41,7 @@ import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.engine.EngineTrack
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReason
@@ -151,6 +154,43 @@ class PlayerGestureAndLockOverlayTest {
                 compose.runOnIdle { assertEquals(listOf(PlayerIntent.Control(ControlAction.Move(1))), intents) }
             }
         }
+    }
+
+    /** 多视频轨时从播放控件打开轨道面板，并根据引擎确认的状态更新选中项。 */
+    @Test
+    fun videoTrackPicker_dispatchesSelectionAndReflectsPlaybackState() {
+        val main = EngineTrack("video/0", "主画面", selected = true)
+        val second = EngineTrack("video/1", "第二角度", selected = false)
+        val intents = mutableListOf<PlayerIntent>()
+        var playback by mutableStateOf(
+            PlaybackSessionState(
+                status = PlaybackStatus.PLAYING,
+                videoTracks = listOf(main, second),
+                audioTracks = listOf(EngineTrack("audio/0", "原声", selected = true)),
+                subtitleTracks = listOf(EngineTrack("spu/0", "中文字幕", selected = false)),
+            ),
+        )
+        compose.setContent {
+            PlayerScreen(PlayerUiState(playback = playback), ControlState(), false, {}, intents::add) {}
+        }
+
+        compose.onNodeWithContentDescription("视频轨、音轨与字幕").performClick()
+        compose.onNodeWithText(main.label).assertIsSelected()
+        compose.onNodeWithText(second.label).assertIsNotSelected().performClick()
+        compose.onNodeWithText(main.label).assertIsSelected()
+        compose.onNodeWithText(second.label).assertIsNotSelected()
+        compose.runOnIdle {
+            assertEquals(listOf(PlayerIntent.Video(second.id)), intents)
+            playback = playback.copy(videoTracks = listOf(main.copy(selected = false), second.copy(selected = true)))
+        }
+        compose.onNodeWithText(main.label).assertIsNotSelected()
+        compose.onNodeWithText(second.label).assertIsSelected()
+
+        compose.runOnIdle { playback = playback.copy(videoTracks = listOf(main)) }
+        compose.onNodeWithText(main.label).assertDoesNotExist()
+        compose.onNodeWithText(second.label).assertDoesNotExist()
+        compose.onNodeWithText("原声").assertIsSelected()
+        compose.onNodeWithText("中文字幕").assertIsNotSelected()
     }
 
     /** 禁用调节手势后检查滑动不发送命令、单击仍能显隐控件，锁定时播放按钮不可见，解锁后点击只发送一次播放命令。 */
@@ -345,6 +385,8 @@ class PlayerGestureAndLockOverlayTest {
                     seeks += positionMs
                     engineState.value = engineState.value.copy(positionMs = positionMs)
                 }
+
+                override fun selectVideo(id: String) = Unit
 
                 override fun selectAudio(id: String) = Unit
 

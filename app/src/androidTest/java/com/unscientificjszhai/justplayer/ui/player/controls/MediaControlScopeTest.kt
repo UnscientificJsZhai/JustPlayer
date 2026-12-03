@@ -6,6 +6,10 @@ import androidx.test.core.app.ActivityScenario
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.player.engine.EngineTrack
+import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
+import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
@@ -14,18 +18,59 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /** 在实际 VLC 会话与控制面板间验证当前媒体的控制作用域和循环回跳。 */
 class MediaControlScopeTest {
+    /** 暂停换轨前后沿用真实控制层，确认原轨尾帧不会锁住新轨的前进一步。 */
+    @Test
+    fun pausedVideoSwitchClearsPreviousTrackFrame() =
+        runBlocking {
+            withContext(Dispatchers.Main) {
+                val env = PlaybackTestEnvironment()
+                val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                val first = EngineTrack("video/1", "主画面", selected = true)
+                val second = EngineTrack("video/2", "第二角度", selected = false)
+                val playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, videoTracks = listOf(first, second))
+                val lastFrame = FrameStepResult.Success(1_000_000, atFirstFrame = false, atLastFrame = true)
+                val steppingEngine =
+                    object : PlayerEngine by engine {
+                        override val state = MutableStateFlow(playback)
+
+                        override suspend fun step(direction: FrameStepDirection) = lastFrame
+                    }
+                try {
+                    PlaybackControlsFixture(env.context, steppingEngine, scope).use { fixture ->
+                        val control = fixture.controls
+                        control.onPlayback(playback)
+                        control.dispatch(ControlAction.Step(FrameStepDirection.FORWARD))
+                        withTimeout(5000) { control.state.first { !it.stepping && it.frame == lastFrame } }
+
+                        control.onPlayback(playback.copy(videoTracks = listOf(first.copy(selected = false), second)))
+                        assertEquals(lastFrame, control.state.value.frame)
+
+                        control.onPlayback(playback.copy(videoTracks = listOf(first.copy(selected = false), second.copy(selected = true))))
+                        assertNull(control.state.value.frame)
+                        assertFalse(control.state.value.stepping)
+                    }
+                } finally {
+                    scope.cancel()
+                    engine.close()
+                }
+            }
+        }
+
     /** 同一会话重试保留增益和方向锁；从队列切到同文件的另一个条目时恢复默认。 */
     @Test
     fun retryKeepsGainAndOrientation_nextItemStartsWithDefaults() =

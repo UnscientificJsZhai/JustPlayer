@@ -14,7 +14,7 @@ import java.io.Closeable
 enum class PlaybackStatus { IDLE, OPENING, BUFFERING, PLAYING, PAUSED, COMPLETED, ERROR }
 
 /**
- * 描述可供用户选择的一条音轨或字幕轨。
+ * 描述可供用户选择的一条媒体轨道。
  *
  * @property id 引擎用于选择轨道的标识。
  * @property label 展示给用户的轨道名称。
@@ -40,6 +40,7 @@ data class EngineTrack(
  * @property buffering 引擎报告的缓冲百分比。
  * @property audioTracks 已发现的音频轨道。
  * @property subtitleTracks 已发现的字幕轨道。
+ * @property videoTracks 已发现的视频轨道。
  * @property message 引擎提供的提示或错误信息，可为空。
  * @property videoWidth 当前视频画面的宽度，单位为像素。
  * @property videoHeight 当前视频画面的高度，单位为像素。
@@ -55,6 +56,7 @@ data class PlaybackSessionState(
     val buffering: Float = 0f,
     val audioTracks: List<EngineTrack> = emptyList(),
     val subtitleTracks: List<EngineTrack> = emptyList(),
+    val videoTracks: List<EngineTrack> = emptyList(),
     val message: String? = null,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -63,7 +65,7 @@ data class PlaybackSessionState(
     val preparingPausedFrame: Boolean = false,
 )
 
-/** 提供媒体打开、画面绑定、播放控制和音字幕轨选择，并公开会话状态。 */
+/** 提供媒体打开、画面绑定、播放控制和轨道选择，并公开会话状态。 */
 interface PlayerEngine : Closeable {
     val state: StateFlow<PlaybackSessionState>
 
@@ -143,6 +145,13 @@ interface PlayerEngine : Closeable {
      * @param id 目标字幕轨的引擎标识，传入空值时关闭字幕。
      */
     fun selectSubtitle(id: String?)
+
+    /**
+     * 选择当前会话中存在的视频轨。
+     *
+     * @param id 目标视频轨的引擎标识，无效标识保持原选择。
+     */
+    fun selectVideo(id: String)
 
     /**
      * 暂停播放并呈现相邻帧；播放、定位或解绑视图可取消进行中的逐帧请求。

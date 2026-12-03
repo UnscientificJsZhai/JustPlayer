@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.view.SurfaceView
+import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -63,7 +64,7 @@ import javax.inject.Inject
 import javax.net.ssl.SSLException
 
 /**
- * 描述当前视频、原生播放状态以及可供用户选择的字幕与续播操作。
+ * 描述当前视频、原生播放状态以及可供用户选择的轨道与续播操作。
  *
  * @property source 当前已解析的媒体来源，打开前为空。
  * @property settings 打开当前媒体时采用的全局偏好。
@@ -96,7 +97,14 @@ data class PlayerUiState(
     val chosenExternalTrackId: String? = null,
     val chosenExternalName: String? = null,
     val lanAccessTarget: LanMediaKey? = null,
-) : UiState
+) : UiState {
+    internal val hasVideoTrackChoice: Boolean
+        get() = playback.videoTracks.size > 1
+
+    @get:StringRes
+    internal val trackSelectionLabel: Int
+        get() = if (hasVideoTrackChoice) R.string.video_audio_subtitles else R.string.audio_subtitles
+}
 
 /** 表示当前播放会话收到的播放命令、系统选择结果及生命周期事件。 */
 sealed interface PlayerIntent : UiIntent {
@@ -158,6 +166,15 @@ sealed interface PlayerIntent : UiIntent {
      */
     data class Seek(
         val position: Long,
+    ) : PlayerIntent
+
+    /**
+     * 切换本次播放使用的视频轨。
+     *
+     * @property id 目标视频轨的 LibVLC ID。
+     */
+    data class Video(
+        val id: String,
     ) : PlayerIntent
 
     /**
@@ -611,6 +628,10 @@ class PlayerViewModel
 
                 PlayerIntent.Leave -> {
                     if (controlState.value.locked) commands.dispatch(ControlAction.ShowLocked) else leave()
+                }
+
+                is PlayerIntent.Video -> {
+                    engine.selectVideo(intent.id)
                 }
 
                 is PlayerIntent.Audio -> {
