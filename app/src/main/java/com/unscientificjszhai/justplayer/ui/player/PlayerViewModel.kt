@@ -358,6 +358,56 @@ class PlayerViewModel
         override fun closeAudio() = leave()
 
         /**
+         * 复用当前播放窗口切换到新的媒体键或外部 URI，必要时同步替换关联的播放队列。
+         *
+         * @param nextMediaKey 目标媒体键或外部内容/文件 URI。
+         * @param playlistId 关联的播放列表主键，未指定列表时为负一。
+         * @param playlistItemId 当前队列条目的主键，未知时为负一。
+         */
+        fun openMedia(
+            nextMediaKey: String,
+            playlistId: Long = -1L,
+            playlistItemId: Long = -1L,
+        ) {
+            if (leaving) return
+            val normalizedQueueId = playlistId.takeIf { it > 0L }
+            val normalizedItemId = playlistItemId.takeIf { it > 0L }
+            val sameMedia =
+                mediaKey == nextMediaKey &&
+                    controlState.value.queueId == normalizedQueueId &&
+                    (normalizedItemId == null || controlState.value.itemId == normalizedItemId)
+            if (sameMedia && uiState.value.error == null) return
+            save()
+            record = null
+            announceSwitch = false
+            mediaKey = nextMediaKey
+            savedState["activeMedia"] = mediaKey
+            savedState["activeQueueId"] = playlistId
+            savedState["activeQueueItemId"] = playlistItemId
+            commands.replaceQueue(playlistId, normalizedItemId)
+            updateState {
+                PlayerUiState(
+                    settings = it.settings,
+                    playback = PlaybackSessionState(PlaybackStatus.OPENING),
+                )
+            }
+            engine.stop()
+            backgroundAudio.changed(this)
+            open()
+        }
+
+        /** 在其他任务栈启动新的播放窗口时，保存进度并停止后台音频和解码引擎。 */
+        fun closeForReplacement() {
+            if (leaving) return
+            leaving = true
+            backgroundAudio.stop(this)
+            openJob?.cancel()
+            engine.pause()
+            save()
+            engine.stop()
+        }
+
+        /**
          * 结合锁屏、系统画中画和用户策略，决定暂停、继续音频或申请小窗。
          *
          * @param locked 设备当前是否处于锁屏状态。

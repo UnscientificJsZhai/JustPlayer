@@ -139,7 +139,7 @@ fun HomeScreen(
                 stringResource(R.string.playlists),
                 { onIntent(HomeIntent.Open(PlaylistsRoute)) },
             )
-            AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onIntent(HomeIntent.Open(SettingsRoute())) })
+            AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onIntent(HomeIntent.Open(SettingsRoute)) })
         },
     ) {
         PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh) {

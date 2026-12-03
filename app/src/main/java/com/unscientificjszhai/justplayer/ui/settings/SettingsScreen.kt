@@ -1,8 +1,8 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
 import android.os.Build
-import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,10 +23,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -57,30 +54,56 @@ enum class SettingsCategory(
 }
 
 /**
- * 按窗口宽度在分类列表和设置详情之间切换，或将两者并排显示。
+ * 显示窄屏分类列表、单个分类详情或宽屏双栏设置。
  *
  * @param state 全局设置快照及操作反馈。
- * @param initialCategory 导航要求预选的分类名称，可为空。
+ * @param category 当前选中的分类，分类列表传入空值。
  * @param onIntent 接收设置项目的修改操作。
- * @param onOpen 打开目录、服务器或许可证等关联页面。
- * @param onBack 退出整个设置页面的回调。
+ * @param onOpen 打开分类详情、目录、服务器或许可证等页面。
+ * @param onBack 返回导航栈中的上一页。
+ * @param onSelectCategory 选择分类时打开详情或切换双栏中的详情。
  */
 @Composable
 fun SettingsScreen(
     state: SettingsState,
-    initialCategory: String?,
+    category: String?,
     onIntent: (SettingsIntent) -> Unit,
     onOpen: (AppDestination) -> Unit,
     onBack: () -> Unit,
+    onSelectCategory: (SettingsCategory) -> Unit,
 ) {
-    var selected by rememberSaveable { mutableStateOf(SettingsCategory.entries.find { it.name == initialCategory }) }
     val wide = isWideWindow()
-    val detail = selected ?: SettingsCategory.APPEARANCE.takeIf { wide }
-    val backFromCategory = !wide && selected != null
-    BackHandler(enabled = backFromCategory) { selected = null }
+    val detail = SettingsCategory.entries.find { it.name == category } ?: SettingsCategory.APPEARANCE.takeIf { wide }
+    val categoriesScroll = rememberScrollState()
+    val detailScroll = key(detail) { rememberScrollState() }
+    SettingsPage(
+        state = state,
+        detail = detail,
+        wide = wide,
+        categoriesScroll = categoriesScroll,
+        detailScroll = detailScroll,
+        onIntent = onIntent,
+        onOpen = onOpen,
+        onBack = onBack,
+        onSelect = onSelectCategory,
+    )
+}
+
+@Composable
+private fun SettingsPage(
+    state: SettingsState,
+    detail: SettingsCategory?,
+    wide: Boolean,
+    categoriesScroll: ScrollState,
+    detailScroll: ScrollState,
+    onIntent: (SettingsIntent) -> Unit,
+    onOpen: (AppDestination) -> Unit,
+    onBack: () -> Unit,
+    onSelect: (SettingsCategory) -> Unit,
+) {
     AppPage(
-        title = stringResource(if (backFromCategory) checkNotNull(detail).title else R.string.settings),
-        onBack = { if (backFromCategory) selected = null else onBack() },
+        title = stringResource(if (wide) R.string.settings else detail?.title ?: R.string.settings),
+        onBack = onBack,
     ) {
         Text(
             stringResource(R.string.global_scope),
@@ -95,13 +118,13 @@ fun SettingsScreen(
                 Column(
                     (if (wide) Modifier.widthIn(max = 256.dp) else Modifier)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(categoriesScroll)
                         .selectableGroup(),
                 ) {
                     SettingsCategory.entries.forEach { category ->
                         ListItem(
                             headlineContent = { Text(stringResource(category.title)) },
-                            modifier = Modifier.selectable(category == detail, role = Role.Tab) { selected = category },
+                            modifier = Modifier.selectable(category == detail, role = Role.Tab) { onSelect(category) },
                         )
                     }
                     HorizontalDivider()
@@ -113,7 +136,7 @@ fun SettingsScreen(
             }
             if (wide) VerticalDivider(Modifier.fillMaxHeight())
             if (detail != null) {
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                Column(Modifier.weight(1f).verticalScroll(detailScroll)) {
                     if (wide) {
                         Text(
                             stringResource(detail.title),

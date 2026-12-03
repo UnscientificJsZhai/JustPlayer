@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -13,6 +14,7 @@ import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
+import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
@@ -39,7 +41,9 @@ import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
@@ -65,6 +69,7 @@ class AndroidLocalMediaRepository
         @ApplicationScope scope: CoroutineScope,
     ) : LocalMediaRepository {
         private val refreshGeneration = MutableStateFlow(0L)
+        private val externalUriGrants = ConcurrentHashMap<String, String>()
 
         override val library: Flow<LocalLibrary> =
             combine(
@@ -93,11 +98,163 @@ class AndroidLocalMediaRepository
         override fun refresh() = refreshGeneration.update { it + 1 }
 
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? {
-            val indexed = library.first().video(mediaKey) ?: return null
-            return withContext(dispatcher) {
-                val signature = context.contentResolver.currentSignature(indexed.playbackUri.toUri())
-                signature?.let { indexed.copy(signature = it) }
+            externalUriGrants[mediaKey]?.let { grantedUri ->
+                resolveExternalUri(grantedUri)?.let { return it }
+                externalUriGrants.remove(mediaKey, grantedUri)
             }
+            val indexed = library.first().video(mediaKey)
+            if (indexed != null) {
+                return withContext(dispatcher) {
+                    val signature = context.contentResolver.currentSignature(indexed.playbackUri.toUri())
+                    signature?.let { indexed.copy(signature = it) }
+                }
+            }
+            val scheme = mediaKey.toUri().scheme
+            if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) {
+                return resolveExternalUri(mediaKey)
+            }
+            return null
+        }
+
+        private suspend fun resolveExternalUri(rawUri: String): MediaSource.LocalVideo? =
+            withContext(dispatcher) {
+                val uri = rawUri.toUri()
+                val resolver = context.contentResolver
+                val signature =
+                    try {
+                        resolver.openFileDescriptor(uri, "r")?.use { fd ->
+                            val stat = Os.fstat(fd.fileDescriptor)
+                            if (OsConstants.S_ISREG(stat.st_mode)) {
+                                ContentSignature(
+                                    stat.st_size,
+                                    stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000,
+                                )
+                            } else {
+                                queryOpenableSignature(resolver, uri)
+                            }
+                        } ?: return@withContext null
+                    } catch (_: Exception) {
+                        return@withContext null
+                    }
+                val displayName = resolveDisplayName(resolver, uri, rawUri)
+                val identity = resolveCanonicalIdentity(resolver, uri)
+                val resolvedKey = identity?.key() ?: rawUri
+                if (identity != null) {
+                    externalUriGrants[resolvedKey] = rawUri
+                }
+                MediaSource.LocalVideo(
+                    mediaKey = resolvedKey,
+                    displayName = displayName,
+                    signature = signature,
+                    playbackUri = rawUri,
+                    canonicalIdentity = identity,
+                    safParentTreeUri = null,
+                    durationMs = null,
+                )
+            }
+
+        private fun queryOpenableSignature(
+            resolver: ContentResolver,
+            uri: Uri,
+        ): ContentSignature {
+            val size =
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { rows ->
+                        if (rows.moveToFirst() && !rows.isNull(0)) rows.getLong(0) else -1L
+                    }
+                }.getOrNull() ?: -1L
+            val modified =
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    runCatching {
+                        resolver
+                            .query(
+                                uri,
+                                arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                                null,
+                                null,
+                                null,
+                            )?.use { rows ->
+                                if (rows.moveToFirst() && !rows.isNull(0)) rows.getLong(0) else 0L
+                            }
+                    }.getOrNull() ?: 0L
+                } else {
+                    0L
+                }
+            return ContentSignature(size, modified)
+        }
+
+        private fun resolveDisplayName(
+            resolver: ContentResolver,
+            uri: Uri,
+            fallback: String,
+        ): String {
+            if (uri.scheme == ContentResolver.SCHEME_FILE) {
+                uri.path
+                    ?.let(::File)
+                    ?.name
+                    ?.takeIf(String::isNotBlank)
+                    ?.let { return it }
+            } else if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
+                        if (rows.moveToFirst() && !rows.isNull(0)) {
+                            rows.getString(0)?.takeIf(String::isNotBlank)?.let { return it }
+                        }
+                    }
+                }
+            }
+            return uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.takeIf(String::isNotBlank)
+                ?: fallback
+        }
+
+        private fun resolveCanonicalIdentity(
+            resolver: ContentResolver,
+            uri: Uri,
+        ): CanonicalFileIdentity? {
+            if (uri.scheme == ContentResolver.SCHEME_FILE) {
+                val rawPath = uri.path ?: return null
+                val path = runCatching { File(rawPath).canonicalPath }.getOrNull() ?: rawPath
+                val relative =
+                    when {
+                        path.startsWith("/storage/emulated/0/") -> path.removePrefix("/storage/emulated/0/")
+                        path.startsWith("/sdcard/") -> path.removePrefix("/sdcard/")
+                        else -> return null
+                    }.trim('/')
+                val fileName = relative.substringAfterLast('/')
+                if (fileName.isEmpty()) return null
+                val dir = relative.substringBeforeLast('/', "")
+                return CanonicalFileIdentity("primary", dir, fileName)
+            }
+            if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
+            if (DocumentsContract.isDocumentUri(context, uri) && uri.authority == "com.android.externalstorage.documents") {
+                val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
+                val parsed = MediaDeduplicator.externalFolder(uri.authority, docId) ?: return null
+                val fileName = parsed.relativePath.substringAfterLast('/')
+                if (fileName.isEmpty()) return null
+                val dir = parsed.relativePath.substringBeforeLast('/', "")
+                return CanonicalFileIdentity(parsed.bucketKey, dir, fileName)
+            }
+            if (uri.authority == MediaStore.AUTHORITY) {
+                val volume = runCatching { MediaStore.getVolumeName(uri) }.getOrNull() ?: return null
+                return runCatching {
+                    resolver
+                        .query(
+                            uri,
+                            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH),
+                            null,
+                            null,
+                            null,
+                        )?.use { rows ->
+                            if (!rows.moveToFirst() || rows.isNull(0) || rows.isNull(1)) return@use null
+                            val name = rows.getString(0) ?: return@use null
+                            val dir = rows.getString(1) ?: return@use null
+                            MediaDeduplicator.identity(volume, dir, name)
+                        }
+                }.getOrNull()
+            }
+            return null
         }
 
         private fun fileNode(uri: String): FileNode? =

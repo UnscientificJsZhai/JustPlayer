@@ -820,6 +820,27 @@ class PlaybackControls(
         }
     }
 
+    /**
+     * 复用现有播放窗口打开新媒体时，替换或清空当前的播放队列绑定。
+     *
+     * @param playlistId 新播放列表主键，未关联播放列表时为非正数。
+     * @param itemId 可选的起始条目标识。
+     */
+    fun replaceQueue(
+        playlistId: Long,
+        itemId: Long?,
+    ) {
+        if (playlistId > 0L) {
+            observeQueue(playlistId, itemId?.takeIf { it > 0L })
+        } else {
+            queue?.cancel()
+            selectingQueueItem = null
+            if (state.value.queueId != null || state.value.queue.isNotEmpty() || state.value.itemId != null) {
+                change { it.copy(queueId = null, queue = emptyList(), itemId = null) }
+            }
+        }
+    }
+
     private fun observeQueue(
         id: Long,
         selectedItem: Long?,

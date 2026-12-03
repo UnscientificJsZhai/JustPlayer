@@ -55,14 +55,18 @@ data class PlayerRoute(
 @Serializable
 data object PlaylistsRoute : AppDestination
 
+/** 进入全局设置的分类列表或宽屏双栏布局。 */
+@Serializable
+data object SettingsRoute : AppDestination
+
 /**
- * 进入全局设置并可预选分类。
+ * 进入窄屏设置分类详情。
  *
- * @property initialCategory 初次进入时显示的分类名称，为空时采用当前窗口的默认布局。
+ * @property category 对应设置分类的名称。
  */
 @Serializable
-data class SettingsRoute(
-    val initialCategory: String? = null,
+internal data class SettingsCategoryRoute(
+    val category: String,
 ) : AppDestination
 
 /** 进入本地目录授权管理页面。 */

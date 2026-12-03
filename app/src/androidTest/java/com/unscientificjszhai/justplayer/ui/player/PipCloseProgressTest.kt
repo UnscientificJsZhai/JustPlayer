@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.view.SurfaceView
 import androidx.activity.compose.setContent
@@ -18,7 +19,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
@@ -287,7 +288,7 @@ class PipCloseProgressTest {
         }
 
     private class PipFixture(
-        val scenario: ActivityScenario<MainActivity>,
+        val scenario: ActivityScenario<PlayerActivity>,
         val model: PlayerViewModel,
         val library: PlaylistRepositoryImpl,
         val source: MediaSource,
@@ -355,7 +356,8 @@ class PipCloseProgressTest {
             }
 
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val hostIntent = Intent(context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { scenario ->
                 lateinit var model: PlayerViewModel
                 val library = PlaylistRepositoryImpl(db)
                 val windowMounted = CompletableDeferred<Unit>()

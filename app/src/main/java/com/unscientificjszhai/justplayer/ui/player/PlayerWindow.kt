@@ -26,7 +26,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.PlayerWindowEvents
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
@@ -49,7 +49,7 @@ internal fun canRequestPlayerOrientation(lockCurrent: Boolean = false): Boolean 
     val activity =
         generateSequence(context) {
             (it as? android.content.ContextWrapper)?.baseContext
-        }.filterIsInstance<MainActivity>().firstOrNull()
+        }.filterIsInstance<android.app.Activity>().firstOrNull()
     if (activity?.isInMultiWindowMode == true) return false
     if (lockCurrent || Build.VERSION.SDK_INT < 36 || activity == null) return true
     val bounds = activity.windowManager.maximumWindowMetrics.bounds
@@ -64,7 +64,7 @@ internal fun canRequestPlayerOrientation(lockCurrent: Boolean = false): Boolean 
  * @param model 接收后台策略、画中画状态及播放控制事件的视图模型。
  */
 class PlayerWindow(
-    private val activity: MainActivity,
+    private val activity: PlayerActivity,
     private val model: PlayerViewModel,
 ) : PlayerWindowEvents {
     private var pendingPip = false
@@ -283,7 +283,7 @@ class PlayerWindow(
  */
 @Composable
 fun rememberPlayerWindow(
-    activity: MainActivity,
+    activity: PlayerActivity,
     model: PlayerViewModel,
     state: PlayerUiState,
     controls: ControlState,

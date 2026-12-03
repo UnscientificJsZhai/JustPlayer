@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
- * 同一任务内全屏 Activity 的四个过渡，对应导航栈的前进和返回。
+ * 同一任务内普通前进和返回的页面过渡。
  *
  * @property openEnter 前进时新页面的进入动画。
  * @property openExit 前进时原页面的退出动画。
@@ -38,23 +38,14 @@ internal data class ActivityRouteTransitions(
     val closeExit: ExitTransition,
 )
 
-/**
- * 在 Compose 导航中匹配 AOSP 同一任务内的默认 Activity 切换动效。
- *
- * @return 当前系统版本和布局方向对应的页面过渡。
- */
+/** 根据系统版本和布局方向选择普通页面切换过渡。 */
 @Composable
 internal fun rememberActivityRouteTransitions(): ActivityRouteTransitions {
-    val context = LocalContext.current
-    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val easing = rememberSystemEmphasizedEasing()
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
     val fixedSlideDistance = with(LocalDensity.current) { 96.dp.roundToPx() }
-
-    return remember(context, isRtl, fixedSlideDistance) {
-        val interpolator = AnimationUtils.loadInterpolator(context, android.R.interpolator.fast_out_extra_slow_in)
-        val easing = Easing(interpolator::getInterpolation)
+    return remember(easing, direction, fixedSlideDistance) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // Android 13–14 按窗口宽度的 10% 位移，Android 15 起改用 96 dp。
-            val direction = if (isRtl) -1 else 1
             val endOffset: (Int) -> Int =
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                     { fixedSlideDistance * direction }
@@ -79,5 +70,15 @@ internal fun rememberActivityRouteTransitions(): ActivityRouteTransitions {
                 closeExit = scaleOut(motion, targetScale = 0.9f) + fadeOut(tween(50, delayMillis = 33, easing = LinearEasing)),
             )
         }
+    }
+}
+
+/** 返回 Android 系统 `fast_out_extra_slow_in` 曲线。 */
+@Composable
+internal fun rememberSystemEmphasizedEasing(): Easing {
+    val context = LocalContext.current
+    return remember(context) {
+        val interpolator = AnimationUtils.loadInterpolator(context, android.R.interpolator.fast_out_extra_slow_in)
+        Easing(interpolator::getInterpolation)
     }
 }

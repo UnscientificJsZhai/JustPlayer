@@ -55,7 +55,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
@@ -112,7 +112,7 @@ fun PlayerDestination(
         }
     val controls by model.controlState.collectAsStateWithLifecycle()
     val activity =
-        remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<MainActivity>().first() }
+        remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<PlayerActivity>().first() }
     val window = rememberPlayerWindow(activity, model, state, controls)
     LaunchedEffect(model, resources) {
         model.effect.collect { effect ->

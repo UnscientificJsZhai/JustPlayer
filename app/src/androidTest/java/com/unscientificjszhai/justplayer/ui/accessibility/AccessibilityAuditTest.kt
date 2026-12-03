@@ -189,7 +189,7 @@ class AccessibilityAuditTest {
                     }
 
                     else -> {
-                        SettingsScreen(SettingsState(settings = AppSettings()), screen, {}, {}, {})
+                        SettingsScreen(SettingsState(settings = AppSettings()), screen, {}, {}, {}, {})
                     }
                 }
             }
