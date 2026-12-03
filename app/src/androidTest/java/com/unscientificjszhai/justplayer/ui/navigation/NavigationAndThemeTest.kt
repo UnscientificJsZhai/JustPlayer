@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
 import android.os.Build
+import android.view.View
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
@@ -23,12 +24,15 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -43,6 +47,35 @@ class NavigationAndThemeTest {
         compose.waitUntil(timeoutMillis = 5_000) {
             compose.onAllNodes(hasText("深色") and isSelected()).fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    /** 从真实首页打开设置再点击返回，验证两次切换中的目标页面分别从布局末端和起始端移入，且首页回到原位。 */
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
+    fun settingsNavigation_slidesInOppositeDirectionsWhenOpeningAndReturning() {
+        val activity = compose.activity
+        val settingsLabel = activity.getString(R.string.settings)
+        val homeTitle = compose.onNodeWithText(activity.getString(R.string.app_name))
+        val settingsTitle = compose.onNodeWithText(settingsLabel)
+        val homeLeft = homeTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
+        val endDirection = if (activity.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
+        val sampleTimeMillis = 100L
+
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithContentDescription(settingsLabel).performClick()
+        compose.mainClock.advanceTimeBy(sampleTimeMillis)
+        val enteringSettingsLeft = settingsTitle.getUnclippedBoundsInRoot().left
+        compose.mainClock.autoAdvance = true
+        val settingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
+        assertTrue("设置页应从布局末端移入", (enteringSettingsLeft.value - settingsLeft.value) * endDirection > 0f)
+
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
+        compose.mainClock.advanceTimeBy(sampleTimeMillis)
+        val returningHomeLeft = homeTitle.getUnclippedBoundsInRoot().left
+        compose.mainClock.autoAdvance = true
+        assertEquals(homeLeft, homeTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
+        assertTrue("首页应从布局起始端移入", (returningHomeLeft.value - homeLeft.value) * endDirection < 0f)
     }
 
     /** 在设置中选择深色主题并重建 Activity，检查主题得以保留，并按系统版本验证动态颜色开关的可用性和状态。 */

@@ -1,6 +1,11 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -34,7 +39,19 @@ fun AppNavHost(
 ) {
     val open: (AppDestination) -> Unit = { navController.navigate(it) }
     val back: () -> Unit = { navController.popBackStack() }
-    NavHost(navController = navController, startDestination = HomeRoute) {
+    val transitions = rememberActivityRouteTransitions()
+    NavHost(
+        navController = navController,
+        startDestination = HomeRoute,
+        modifier =
+            Modifier.background(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) MaterialTheme.colorScheme.background else Color.Black,
+            ),
+        enterTransition = { transitions.openEnter },
+        exitTransition = { transitions.openExit },
+        popEnterTransition = { transitions.closeEnter },
+        popExitTransition = { transitions.closeExit },
+    ) {
         composable<HomeRoute> { HomeDestination(open) }
         composable<LocalFolderRoute> { LocalFolderDestination(open, back) }
         composable<LanFolderRoute> { LanFolderDestination(open, back) }
