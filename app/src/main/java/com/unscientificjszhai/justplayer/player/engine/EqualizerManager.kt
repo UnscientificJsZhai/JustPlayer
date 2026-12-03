@@ -122,7 +122,7 @@ class EqualizerManager
                 val native =
                     curve?.let { values ->
                         MediaPlayer.Equalizer.create().apply {
-                            setPreAmp(values.preAmp)
+                            preAmp = values.preAmp
                             values.bands.forEachIndexed(::setAmp)
                         }
                     }

@@ -62,6 +62,7 @@ import java.nio.charset.IllegalCharsetNameException
 import java.nio.charset.UnsupportedCharsetException
 import javax.inject.Inject
 import javax.net.ssl.SSLException
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 描述当前视频、原生播放状态以及可供用户选择的轨道与续播操作。
@@ -399,9 +400,7 @@ class PlayerViewModel
                     }
                 }
 
-                BackgroundDecision.KEEP_PLAYING -> {
-                    Unit
-                }
+                BackgroundDecision.KEEP_PLAYING -> {}
 
                 BackgroundDecision.END_SESSION -> {
                     leave()
@@ -434,7 +433,7 @@ class PlayerViewModel
             viewModelScope.launch { engine.state.collect(::onPlayback) }
             viewModelScope.launch {
                 while (true) {
-                    delay(3000)
+                    delay(3.seconds)
                     if (engine.state.value.status == PlaybackStatus.PLAYING) save()
                 }
             }
@@ -592,9 +591,7 @@ class PlayerViewModel
                             engine.play()
                         }
 
-                        else -> {
-                            Unit
-                        }
+                        else -> {}
                     }
                 }
 

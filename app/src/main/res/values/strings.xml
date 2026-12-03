@@ -1,9 +1,9 @@
 <resources>
     <string name="app_name">JustPlayer</string>
+    <string name="save">保存</string>
     <string name="back">返回</string>
     <string name="settings">设置</string>
     <string name="appearance">外观与媒体来源</string>
-    <string name="playback">播放</string>
     <string name="controls">操控</string>
     <string name="subtitles">字幕</string>
     <string name="advanced">高级播放</string>
@@ -15,7 +15,6 @@
     <string name="dynamic_color">使用设备动态颜色</string>
     <string name="dynamic_unavailable">Android 12 及以上可用，当前使用应用配色。</string>
     <string name="settings_write_error">设置保存失败，请重试。</string>
-    <string name="no_options">此分类暂无可调整的选项。</string>
     <string name="manage_local">管理本地目录</string>
     <string name="manage_lan">管理局域网服务器</string>
     <string name="local_media">本地视频文件夹</string>
@@ -25,5 +24,4 @@
     <string name="no_videos">此目录中没有可以浏览的视频。</string>
     <string name="player">播放器</string>
     <string name="licenses">开源组件许可与归属声明</string>
-    <string name="no_licenses">暂无组件信息。</string>
 </resources>

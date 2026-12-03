@@ -1,6 +1,5 @@
 package com.unscientificjszhai.justplayer.player.engine
 
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -41,6 +40,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证前台起播等待视频输出，而纯音频模式能继续播放下一项并在重绑表面和局域网逐帧场景保持正常呈现。 */
 class BackgroundAudioPlaybackTest {
@@ -67,16 +67,16 @@ class BackgroundAudioPlaybackTest {
             try {
                 runBlocking {
                     withContext(Dispatchers.Main) { engine.open(first, AppSettings()) }
-                    delay(300)
+                    delay(300.milliseconds)
                     assertEquals(PlaybackStatus.OPENING, engine.state.value.status)
                     withContext(Dispatchers.Main) { engine.attach(video, subtitles) }
-                    withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 0 } }
+                    withTimeout(15_000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 0 } }
                     withContext(Dispatchers.Main) {
                         engine.setAudioOnly(true)
                         engine.open(next, AppSettings())
                     }
                     val audio =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first { it.audioTracks.size >= 2 && (it.confirmedPositionMs ?: 0L) > 0 }
                         }
                     withContext(Dispatchers.Main) {
@@ -84,7 +84,7 @@ class BackgroundAudioPlaybackTest {
                         engine.attach(video, subtitles)
                     }
                     val audioTime = checkNotNull(audio.confirmedPositionMs)
-                    withTimeout(15_000) {
+                    withTimeout(15_000.milliseconds) {
                         engine.state.first { it.videoWidth > 0 && (it.confirmedPositionMs ?: 0L) > audioTime }
                     }
                 }
@@ -140,16 +140,16 @@ class BackgroundAudioPlaybackTest {
                 try {
                     runBlocking {
                         withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 150
                             }
                         }
                         var initialLitRatio = 0f
-                        withTimeout(4_000) {
+                        withTimeout(4_000.milliseconds) {
                             while (initialLitRatio < 0.5f) {
                                 initialLitRatio = sampleVideoArea(video).litRatio
-                                if (initialLitRatio < 0.5f) delay(50)
+                                if (initialLitRatio < 0.5f) delay(50.milliseconds)
                             }
                         }
 
@@ -158,14 +158,14 @@ class BackgroundAudioPlaybackTest {
                             video.visibility = View.GONE
                             subtitles.visibility = View.GONE
                         }
-                        withTimeout(5_000) {
+                        withTimeout(5_000.milliseconds) {
                             while (withContext(Dispatchers.Main) { video.holder.surface.isValid }) {
-                                delay(25)
+                                delay(25.milliseconds)
                             }
                         }
                         val beforeAudioMs = engine.state.value.confirmedPositionMs ?: 0L
                         val afterAudioState =
-                            withTimeout(10_000) {
+                            withTimeout(10_000.milliseconds) {
                                 engine.state.first { (it.confirmedPositionMs ?: 0L) >= beforeAudioMs + 300 }
                             }
                         val audioTime = checkNotNull(afterAudioState.confirmedPositionMs)
@@ -185,7 +185,7 @@ class BackgroundAudioPlaybackTest {
                             if (restored.litRatio > 0.5f && (engine.state.value.confirmedPositionMs ?: 0L) > audioTime) {
                                 break
                             }
-                            delay(80)
+                            delay(80.milliseconds)
                         }
                         assertTrue(
                             "后台音频返回后画面未恢复非黑输出：litRatio=${restored.litRatio}, " +
@@ -279,7 +279,7 @@ class BackgroundAudioPlaybackTest {
                     runBlocking {
                         // 先正常打开播放一次预热进程内原生库与回环桥接线程。
                         withContext(Dispatchers.Main) { engine.open(lanSource, AppSettings()) }
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0L) > 500
                             }
@@ -293,7 +293,7 @@ class BackgroundAudioPlaybackTest {
                         withContext(Dispatchers.Main) {
                             engine.open(lanSource, settings, positionMs = 1_000L, startPaused = true)
                         }
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.seekable && it.status == PlaybackStatus.PAUSED && it.durationMs > 0
                             }
@@ -312,7 +312,7 @@ class BackgroundAudioPlaybackTest {
                         while (SystemClock.elapsedRealtime() < deadline) {
                             sample = sampleVideoArea(video)
                             if (sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
-                            delay(50)
+                            delay(50.milliseconds)
                         }
                         assertTrue(
                             "第 31 帧应呈现亮青蓝色画面，实际 rgb=(${sample.avgRed},${sample.avgGreen},${sample.avgBlue})",
@@ -557,16 +557,12 @@ class BackgroundAudioPlaybackTest {
             vVal: Int,
         ): Int {
             val image = codec.getInputImage(index)
-            if (image != null) {
-                try {
-                    val planes = image.planes
-                    fillPlane(planes[0].buffer, WIDTH, HEIGHT, planes[0].rowStride, planes[0].pixelStride, yVal.toByte())
-                    fillPlane(planes[1].buffer, WIDTH / 2, HEIGHT / 2, planes[1].rowStride, planes[1].pixelStride, uVal.toByte())
-                    fillPlane(planes[2].buffer, WIDTH / 2, HEIGHT / 2, planes[2].rowStride, planes[2].pixelStride, vVal.toByte())
-                    return WIDTH * HEIGHT * 3 / 2
-                } finally {
-                    image.close()
-                }
+            image?.use { image ->
+                val planes = image.planes
+                fillPlane(planes[0].buffer, WIDTH, HEIGHT, planes[0].rowStride, planes[0].pixelStride, yVal.toByte())
+                fillPlane(planes[1].buffer, WIDTH / 2, HEIGHT / 2, planes[1].rowStride, planes[1].pixelStride, uVal.toByte())
+                fillPlane(planes[2].buffer, WIDTH / 2, HEIGHT / 2, planes[2].rowStride, planes[2].pixelStride, vVal.toByte())
+                return WIDTH * HEIGHT * 3 / 2
             }
             val buf = checkNotNull(codec.getInputBuffer(index))
             buf.clear()

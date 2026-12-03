@@ -30,6 +30,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 在 Compose 中验证独立播放列表管理界面的起播、重命名、重排、移除条目与删表确认。 */
 @RunWith(AndroidJUnit4::class)
@@ -61,7 +62,7 @@ class PlaylistsScreenTest {
                     }
                 val model = withContext(Dispatchers.Main) { PlaylistsViewModel(slow) }
                 try {
-                    withTimeout(5000) {
+                    withTimeout(5000.milliseconds) {
                         val oldItem =
                             model.uiState
                                 .first { it.items.isNotEmpty() }

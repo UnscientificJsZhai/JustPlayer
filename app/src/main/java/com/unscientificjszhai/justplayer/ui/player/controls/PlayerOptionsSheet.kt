@@ -37,7 +37,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
-import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
@@ -49,6 +48,7 @@ import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
 import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 标识更多操作面板中可切换的子页面。
@@ -111,32 +111,32 @@ internal fun PlayerOptionsSheet(
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
             val memory = state.settings.playback
             val scopeLabel =
-                when {
-                    panel == Panel.PICTURE -> {
+                when (panel) {
+                    Panel.PICTURE -> {
                         R.string.picture_scope
                     }
 
-                    panel == Panel.TIMING && memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
+                    Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
                         R.string.speed_delay_memory_scope
                     }
 
-                    panel == Panel.TIMING && memory.rememberPlaybackSpeedPerMedia -> {
+                    Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> {
                         R.string.speed_memory_scope
                     }
 
-                    panel == Panel.TIMING && memory.rememberAudioDelayPerMedia -> {
+                    Panel.TIMING if memory.rememberAudioDelayPerMedia -> {
                         R.string.delay_memory_scope
                     }
 
-                    panel == Panel.EQUALIZER -> {
+                    Panel.EQUALIZER -> {
                         R.string.equalizer_scope
                     }
 
-                    panel == Panel.LISTS -> {
+                    Panel.LISTS -> {
                         R.string.playlist_scope
                     }
 
-                    panel == Panel.MEDIA || panel == Panel.OPTIONS -> {
+                    Panel.MEDIA, Panel.OPTIONS -> {
                         null
                     }
 
@@ -195,7 +195,7 @@ internal fun PlayerOptionsSheet(
                         val now by produceState(System.currentTimeMillis(), until) {
                             while (true) {
                                 value = System.currentTimeMillis()
-                                kotlinx.coroutines.delay(1000)
+                                kotlinx.coroutines.delay(1.seconds)
                             }
                         }
                         val remainingMs = (until - now).coerceAtLeast(0L)
@@ -430,7 +430,7 @@ private fun EqualizerPanel(
     ToggleSetting(stringResource(R.string.equalizer), curve != null) { send(ControlAction.Equalize(if (it) EqualizerCurve() else null)) }
     if (curve == null) return
     if (control.presets.isNotEmpty()) {
-        ChoiceSetting<EqualizerPreset?>(
+        ChoiceSetting(
             stringResource(R.string.eq_presets),
             control.selectedPreset,
             control.presets,
@@ -579,7 +579,7 @@ private fun PlaylistPanel(
                 )
             },
             confirmButton = {
-                AccessibleIconButton(R.drawable.ic_check, R.string.save_setting, enabled = valid) {
+                AccessibleIconButton(R.drawable.ic_check, R.string.save, enabled = valid) {
                     send(ControlAction.RenamePlaylist(id, renamingText))
                     renamingId = null
                 }

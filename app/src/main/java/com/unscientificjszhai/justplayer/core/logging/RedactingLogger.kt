@@ -33,7 +33,9 @@ object RedactingLogger {
         tag: String,
         message: String,
     ) {
-        runCatching { Log.i(tag, sanitize(message)) }
+        runCatching {
+            if (Log.isLoggable(tag, Log.INFO)) Log.i(tag, sanitize(message))
+        }
     }
 
     /**

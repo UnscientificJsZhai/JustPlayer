@@ -30,6 +30,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 用双视频、双音频、双字幕的 Matroska 样片验收视频和字幕选轨后的实际设备画面。 */
 class MatroskaTrackOutputTest {
@@ -64,7 +65,7 @@ class MatroskaTrackOutputTest {
                         )
                     }
                     val ready =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.status == PlaybackStatus.PLAYING && it.seekable &&
                                     (it.confirmedPositionMs ?: 0L) >= 3000 &&
@@ -97,7 +98,7 @@ class MatroskaTrackOutputTest {
                     }
                     val pausedBlue = awaitVideo(engine, blue.id, PlaybackStatus.PAUSED)
                     val blueStill = assertOutput(video, evidence, "06-paused-blue-top", Picture.BLUE, Caption.TOP)
-                    delay(300)
+                    delay(300.milliseconds)
                     val blueTime = checkNotNull(pausedBlue.confirmedPositionMs)
                     assertTrue(
                         "暂停换轨从 ${paused.confirmedPositionMs} 移到了 $blueTime ms",
@@ -153,7 +154,7 @@ class MatroskaTrackOutputTest {
                     ) { it == anchorBlueMarker.markerX }
 
                     withContext(Dispatchers.Main) { engine.play() }
-                    withTimeout(15_000) {
+                    withTimeout(15_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 12_450L
                         }
@@ -164,7 +165,7 @@ class MatroskaTrackOutputTest {
                     awaitVideo(engine, blue.id, PlaybackStatus.PAUSED)
                     val steppedMs = (step(engine, FrameStepDirection.FORWARD) + 999) / 1000
                     withContext(Dispatchers.Main.immediate) {
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             launch(start = CoroutineStart.UNDISPATCHED) {
                                 engine.state.first {
                                     it.status == PlaybackStatus.PAUSED && it.preparingPausedFrame &&
@@ -177,7 +178,7 @@ class MatroskaTrackOutputTest {
                             engine.selectVideo(red.id)
                         }
                     }
-                    withTimeout(15_000) {
+                    withTimeout(15_000.milliseconds) {
                         engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > steppedMs + 400 }
                     }
                     assertOutput(video, evidence, "18-fast-resume-red-bottom", Picture.RED, Caption.BOTTOM)
@@ -193,7 +194,7 @@ class MatroskaTrackOutputTest {
         id: String,
         status: PlaybackStatus,
     ): PlaybackSessionState =
-        withTimeoutOrNull(15_000) {
+        withTimeoutOrNull(15_000.milliseconds) {
             engine.state.first {
                 it.status == status && !it.preparingPausedFrame && it.confirmedPositionMs != null &&
                     it.videoTracks.singleOrNull(EngineTrack::selected)?.id == id
@@ -204,7 +205,7 @@ class MatroskaTrackOutputTest {
         engine: VlcPlayerEngine,
         direction: FrameStepDirection,
     ): Long =
-        withTimeout(15_000) {
+        withTimeout(15_000.milliseconds) {
             val result = withContext(Dispatchers.Main) { engine.step(direction) }
             assertTrue("逐帧 $direction 实际结果 $result", result is FrameStepResult.Success)
             assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
@@ -239,7 +240,7 @@ class MatroskaTrackOutputTest {
                 crop.recycle()
                 full.recycle()
             }
-            delay(100)
+            delay(100.milliseconds)
         }
         throw AssertionError("$stage 应显示 $picture 画面及 $caption 字幕，实际为 $last")
     }

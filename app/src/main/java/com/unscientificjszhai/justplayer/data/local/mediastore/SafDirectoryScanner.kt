@@ -1,9 +1,9 @@
 package com.unscientificjszhai.justplayer.data.local.mediastore
 
 import android.content.ContentResolver
-import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -58,10 +58,11 @@ internal class SafDirectoryScanner(
     internal suspend fun scanGranted(directories: List<AuthorizedDirectory>): Result {
         val files = mutableListOf<LocatedVideo>()
         val roots = mutableMapOf<LocalFolderId, String>()
-        for (entry in directories) {
-            val tree = Uri.parse(entry.treeUri)
+        for ((treeUri, displayName) in directories) {
+            val tree = treeUri.toUri()
             val rootId = DocumentsContract.getTreeDocumentId(tree)
-            val rootFolder = MediaDeduplicator.externalFolder(tree.authority, rootId) ?: LocalFolderId(entry.treeUri, "")
+            val rootFolder =
+                MediaDeduplicator.externalFolder(tree.authority, rootId) ?: LocalFolderId(treeUri, "")
             val root = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
             val exists =
                 readDirectory {
@@ -78,7 +79,7 @@ internal class SafDirectoryScanner(
                 val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
                 readDirectory {
                     resolver.query(children, projection, null, null, null)?.use { rows ->
-                        if (parentId == rootId) roots[rootFolder] = entry.displayName
+                        if (parentId == rootId) roots[rootFolder] = displayName
                         while (rows.moveToNext()) {
                             currentCoroutineContext().ensureActive()
                             val id = rows.getString(0) ?: continue
@@ -101,7 +102,7 @@ internal class SafDirectoryScanner(
                                         signature = ContentSignature(rows.getLong(3), rows.getLong(4)),
                                         playbackUri = uri,
                                         canonicalIdentity = identity,
-                                        safParentTreeUri = entry.treeUri,
+                                        safParentTreeUri = treeUri,
                                         durationMs = null,
                                         safParentDocumentId = parentId,
                                     )

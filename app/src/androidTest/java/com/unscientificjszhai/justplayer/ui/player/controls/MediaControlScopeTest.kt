@@ -29,6 +29,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 在实际 VLC 会话与控制面板间验证当前媒体的控制作用域和循环回跳。 */
 class MediaControlScopeTest {
@@ -55,7 +56,7 @@ class MediaControlScopeTest {
                         val control = fixture.controls
                         control.onPlayback(playback)
                         control.dispatch(ControlAction.Step(FrameStepDirection.FORWARD))
-                        withTimeout(5000) { control.state.first { !it.stepping && it.frame == lastFrame } }
+                        withTimeout(5000.milliseconds) { control.state.first { !it.stepping && it.frame == lastFrame } }
 
                         control.onPlayback(playback.copy(videoTracks = listOf(first.copy(selected = false), second)))
                         assertEquals(lastFrame, control.state.value.frame)
@@ -80,7 +81,7 @@ class MediaControlScopeTest {
             val duplicate = fixture.library.add(list, one)
             for (index in 0..2) {
                 engine.open(one, AppSettings())
-                withTimeout(15000) { engine.state.first { it.status == PlaybackStatus.PLAYING } }
+                withTimeout(15000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PLAYING } }
                 fixture.open(one)
                 when (index) {
                     0 -> {
@@ -92,7 +93,7 @@ class MediaControlScopeTest {
                         assertTrue(fixture.controls.state.value.orientationLocked)
                         assertEquals(145, engine.softwareVolumePercent)
                         fixture.controls.dispatch(ControlAction.Queue(list))
-                        withTimeout(5000) { fixture.controls.state.first { it.queue.size == 2 } }
+                        withTimeout(5000.milliseconds) { fixture.controls.state.first { it.queue.size == 2 } }
                         fixture.controls.dispatch(ControlAction.Move(1))
                         assertEquals(duplicate, fixture.controls.state.value.itemId)
                         assertEquals(one, fixture.switchedMedia.single())
@@ -117,16 +118,16 @@ class MediaControlScopeTest {
             val settings = AppSettings(playback = PlaybackSettings(fastSeekEnabled = true))
             engine.open(source, settings)
             fixture.open(source, settings)
-            withTimeout(15000) { engine.state.first { it.seekable && (it.confirmedPositionMs ?: 0) > 1450 } }
+            withTimeout(15000.milliseconds) { engine.state.first { it.seekable && (it.confirmedPositionMs ?: 0) > 1450 } }
             fixture.controls.dispatch(ControlAction.LoopMarker)
             val a = requireNotNull(fixture.controls.state.value.a)
-            withTimeout(10000) { engine.state.first { (it.confirmedPositionMs ?: 0) > a + 1350 } }
+            withTimeout(10000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0) > a + 1350 } }
             fixture.controls.dispatch(ControlAction.LoopMarker)
             val b = requireNotNull(fixture.controls.state.value.b)
             fixture.controls.onPlayback(engine.state.value)
             assertEquals(listOf(a to true), seeks)
             val landed =
-                withTimeout(10000) {
+                withTimeout(10000.milliseconds) {
                     engine.state.first { it.status == PlaybackStatus.PLAYING && it.confirmedPositionMs in 0L..(b - 400) }
                 }
             assertTrue("A=$a, B=$b, 实际回跳=${landed.confirmedPositionMs}", landed.confirmedPositionMs in (a - 60)..(a + 370))

@@ -21,9 +21,13 @@ internal fun preferredInternalSubtitle(
     internal.firstOrNull { SubtitleLanguageMatcher.matches(it.language, language) }?.let { return it }
 
     val locale = Locale.forLanguageTag(language)
-    val labels = listOf(locale.displayLanguage, locale.getDisplayLanguage(Locale.ENGLISH), locale.language)
-    val alternatives = labels.filter(String::isNotBlank).distinct().joinToString("|") { Regex.escape(it) }
-    val name = Regex("""(?<![\p{L}\p{N}])(?:$alternatives)(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
+    val labels = listOf(locale.displayLanguage, locale.getDisplayLanguage(Locale.ENGLISH), locale.language).filter(String::isNotBlank)
+    if (labels.isEmpty()) return null
+    val alternatives =
+        labels.distinct().joinToString("|") {
+            """(?<![\p{L}\p{N}])${Regex.escape(it)}(?![\p{L}\p{N}])"""
+        }
+    val name = Regex(alternatives, RegexOption.IGNORE_CASE)
     return internal.firstOrNull { track ->
         SubtitleLanguageMatcher.parseLanguageSuffix(track.language.orEmpty()) == null && name.containsMatchIn(track.label)
     }

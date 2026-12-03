@@ -7,13 +7,16 @@ import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceControl
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -25,9 +28,9 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCUtil
 import java.io.File
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** 使用 VLC 的字幕解码、样式及附件，在一黑一白的静止画面上还原原始字幕透明度。 */
 internal object PausedCaptionMask {
@@ -68,24 +71,23 @@ internal object PausedCaptionMask {
                 requireCue: Boolean,
             ): IntArray? {
                 // 两个原生读取器各持一份独立授权和读取位置；fd:// 由 VLC 直接复制描述符。
-                var local: android.os.ParcelFileDescriptor? = null
+                var local: ParcelFileDescriptor? = null
                 try {
                     if (uri.scheme == "content") {
                         withContext(Dispatchers.IO) { local = context.contentResolver.openFileDescriptor(uri, "r") }
                         if (local == null) return null
                     }
                     val source = local?.let { "fd://${it.fd}".toUri() } ?: uri
-                    val photo =
-                        if (embedded) {
-                            null
-                        } else {
+                    var photo: File? = null
+                    try {
+                        if (!embedded) {
                             withContext(Dispatchers.IO) {
                                 File.createTempFile("paused-subtitle-", ".png", context.cacheDir).also {
+                                    photo = it
                                     writeBackground(it, width, height, color)
                                 }
                             }
                         }
-                    try {
                         // adjust 只改变视频，在 VLC 合成字幕之前把输入变为已知底色。
                         // VLC 在每个播放器安装独立的滤镜链，避免更改正在播放的主实例。
                         val sampler =
@@ -112,7 +114,7 @@ internal object PausedCaptionMask {
                             expectCue = requireCue,
                         )
                     } finally {
-                        if (photo != null) withContext(Dispatchers.IO) { photo.delete() }
+                        photo?.let { withContext(NonCancellable + Dispatchers.IO) { it.delete() } }
                     }
                 } finally {
                     local?.close()
@@ -139,21 +141,19 @@ internal object PausedCaptionMask {
                 background: Int,
             ): Boolean = withContext(Dispatchers.Default) { pixels.any { it != background } }
 
-            var whiteHasPixels = hasDrawnPixels(white, Color.WHITE)
-            var blackHasPixels = hasDrawnPixels(black, Color.BLACK)
+            val whiteHasPixels = hasDrawnPixels(white, Color.WHITE)
+            val blackHasPixels = hasDrawnPixels(black, Color.BLACK)
             if (whiteHasPixels != blackHasPixels) {
                 if (!whiteHasPixels) {
                     read(Color.WHITE, requireCue = true)?.let {
                         white = it
-                        whiteHasPixels = hasDrawnPixels(it, Color.WHITE)
                     }
                 } else {
                     read(Color.BLACK, requireCue = true)?.let {
                         black = it
-                        blackHasPixels = hasDrawnPixels(it, Color.BLACK)
                     }
                 }
-            } else if (expectCue && !whiteHasPixels && !blackHasPixels) {
+            } else if (expectCue && !whiteHasPixels) {
                 val retryPair =
                     coroutineScope {
                         val light = async { read(Color.WHITE, requireCue = true) }
@@ -273,22 +273,23 @@ internal object PausedCaptionMask {
             session.vlcVout.attachViews()
             session.vlcVout.setWindowSize(width, height)
             session.play()
-            return withTimeoutOrNull(5_000) {
+            return withTimeoutOrNull(5.seconds) {
                 if (embedded) {
                     // 在主输入上完成解码与字幕预滚后冻结，不在暂停时对容器再次 seek。
                     while (session.time * 1000 < timeUs - startUs || !selected()) {
-                        delay(4)
+                        delay(4.milliseconds)
                     }
                     session.pause()
                 }
                 while (session.playerState != IMedia.State.Paused || !selected()) {
-                    delay(20)
+                    delay(20.milliseconds)
                 }
                 // 两个输出就绪的时刻可能不同。轨道就绪后都精确定位到同一帧的时间原点。
                 if (!embedded) session.setTime(0, false)
                 // 首次 Paused 与选轨会早于 GLES 对同一暂停时间的字幕合成。等待原生渲染队列提交后读回。
-                delay(350)
+                delay(350.milliseconds)
                 val bmp = createBitmap(width, height)
+                var pendingCopy: CompletableDeferred<Int>? = null
                 try {
                     val handler = Handler(Looper.getMainLooper())
                     var code = PixelCopy.ERROR_SOURCE_NO_DATA
@@ -299,7 +300,11 @@ internal object PausedCaptionMask {
                     val attempts = if (embedded) 14 else 22
                     val emptyLimit = if (expectCue) attempts else 6
                     repeat(attempts) { pass ->
-                        code = suspendCoroutine { wait -> PixelCopy.request(surface, bmp, { wait.resume(it) }, handler) }
+                        val copy = CompletableDeferred<Int>()
+                        PixelCopy.request(surface, bmp, { copy.complete(it) }, handler)
+                        pendingCopy = copy
+                        code = copy.await()
+                        pendingCopy = null
                         if (code == PixelCopy.SUCCESS) {
                             val hasCaption =
                                 withContext(Dispatchers.Default) {
@@ -317,11 +322,13 @@ internal object PausedCaptionMask {
                             // start-time 是此媒体的时间原点。要求再呈现原点，不推进字幕。
                             session.setTime(0L, false)
                         }
-                        delay(80)
+                        delay(80.milliseconds)
                     }
                     RedactingLogger.w("FrameStep", "暂停字幕缓冲读取失败，PixelCopy=$code")
                     null
                 } finally {
+                    // PixelCopy 没有取消入口。超时后仍需等原生回调交还位图再回收。
+                    pendingCopy?.let { copy -> withContext(NonCancellable) { copy.await() } }
                     bmp.recycle()
                 }
             }

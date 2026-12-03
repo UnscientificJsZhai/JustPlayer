@@ -118,7 +118,7 @@ class SafDirectoryScannerTest {
         override fun insert(
             uri: Uri,
             values: ContentValues?,
-        ): Uri? = throw UnsupportedOperationException()
+        ): Uri = throw UnsupportedOperationException()
 
         override fun update(
             uri: Uri,

@@ -157,10 +157,10 @@ class AccessibilityAuditTest {
                                 host = "fixture.invalid",
                                 shareOrBasePath = "media",
                             ),
-                            false,
-                            false,
-                            false,
-                            null,
+                            login = false,
+                            existing = false,
+                            busy = false,
+                            error = null,
                         ) {
                         }
                     }
@@ -212,7 +212,17 @@ class AccessibilityAuditTest {
         compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, true, {}, {}) {} }
         compose.onNode(state("已到达首帧") and hasContentDescription("上一帧")).assertIsNotEnabled()
         audit("播放器与首帧", iconButtonsOnly = true)
-        compose.runOnIdle { control = control.copy(frame = FrameStepResult.Success(9_000_000, false, true)) }
+        compose.runOnIdle {
+            control =
+                control.copy(
+                    frame =
+                        FrameStepResult.Success(
+                            9_000_000,
+                            atFirstFrame = false,
+                            atLastFrame = true,
+                        ),
+                )
+        }
         compose.onNode(state("已到达尾帧") and hasContentDescription("下一帧")).assertIsNotEnabled()
         compose.runOnIdle { control = control.copy(locked = true) }
         compose.onNode(state("控制层已锁定") and hasContentDescription("解锁控制层")).assertExists()

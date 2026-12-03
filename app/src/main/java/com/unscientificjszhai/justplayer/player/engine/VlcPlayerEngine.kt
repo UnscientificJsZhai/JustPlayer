@@ -1,30 +1,25 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.view.Display
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
-import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
-import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
-import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
@@ -34,7 +29,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,11 +43,12 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.interfaces.IVLCVout
-import java.io.Closeable
 import java.io.File
-import java.io.IOException
 import javax.inject.Inject
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.cancel as cancelScope
 
 /**
  * 将编码尺寸转换为竖横方向、画中画与暂停帧共用的显示尺寸。
@@ -150,6 +145,8 @@ class VlcPlayerEngine
         private val externalTimelines = mutableMapOf<Uri, ExternalSubtitleTimeline?>()
         private val onLayout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> resize() }
 
+        // 回调需要通知引擎的私有状态机，保留编译器生成的访问桥接。
+        @SuppressLint("SyntheticAccessor")
         private val onVoutCallback =
             object : IVLCVout.Callback {
                 override fun onSurfacesCreated(vlcVout: IVLCVout) {
@@ -159,6 +156,7 @@ class VlcPlayerEngine
                 override fun onSurfacesDestroyed(vlcVout: IVLCVout) = Unit
             }
 
+        @SuppressLint("SyntheticAccessor")
         private val onSubtitleSurface =
             object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -177,6 +175,7 @@ class VlcPlayerEngine
                 }
             }
 
+        @SuppressLint("SyntheticAccessor")
         private val onVideoSurface =
             object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -495,7 +494,7 @@ class VlcPlayerEngine
                         val baseline = readMediaStats(session)?.displayedPictures ?: lastDisplayedPictures
                         val job =
                             previewScope.launch {
-                                delay(650)
+                                delay(650.milliseconds)
                                 if (player !== session ||
                                     !playRequested ||
                                     audioOnly ||
@@ -605,7 +604,9 @@ class VlcPlayerEngine
                     (activeVideoId != null || videoTracks.size > 1)
             val paused = changed && !playRequested && previous.status == PlaybackStatus.PAUSED && !audioOnly
             // 同一暂停时刻反复切换不同帧率的轨道时，保留原始时刻，避免逐次向前一帧偏移。
-            val timeUs = pausedSeekMs?.times(1000) ?: pausedVideoSwitchTimeUs ?: frames.presented ?: previous.positionMs * 1000
+            val timeUs =
+                pausedSeekMs?.times(1000) ?: pausedVideoSwitchTimeUs ?: frames.presented
+                    ?: (previous.positionMs * 1000)
             if (video != null) activeVideoId = video.id
             if (changed) {
                 resetFrameTrack()
@@ -1168,8 +1169,8 @@ class VlcPlayerEngine
         private fun restoreControls(session: MediaPlayer) {
             session.rate = requestedSpeed ?: speed
             session.volume = softwareVolumePercent
-            session.setAudioDelay(audioDelay)
-            session.setSpuDelay(subtitleDelay)
+            session.audioDelay = audioDelay
+            session.spuDelay = subtitleDelay
             setScale(videoScale)
             if (equalizer != null) EqualizerManager.apply(session, equalizer)
             selectedAudioId?.let { id ->
@@ -1186,7 +1187,7 @@ class VlcPlayerEngine
             val session = player ?: return false
             val request = ++speedRequest
             val ready =
-                withTimeoutOrNull(5_000) {
+                withTimeoutOrNull(5.seconds) {
                     state.first { it.status !in setOf(PlaybackStatus.OPENING, PlaybackStatus.BUFFERING) }
                 }
             if (request != speedRequest || session !== player ||
@@ -1199,8 +1200,12 @@ class VlcPlayerEngine
                 session.rate = speed
                 // VLC 4 把变速命令提交给输入线程；立即读取通常仍是旧速率。
                 val accepted =
-                    withTimeoutOrNull(1_500) {
-                        while (request == speedRequest && player === session && kotlin.math.abs(session.rate - speed) > .005f) delay(25)
+                    withTimeoutOrNull(1500.milliseconds) {
+                        while (request == speedRequest && player === session &&
+                            kotlin.math.abs(session.rate - speed) > .005f
+                        ) {
+                            delay(25.milliseconds)
+                        }
                         request == speedRequest && player === session && kotlin.math.abs(session.rate - speed) <= .005f
                     } == true
                 if (accepted) this.speed = speed
@@ -1242,12 +1247,12 @@ class VlcPlayerEngine
 
         override fun setAudioDelay(delayUs: Long) {
             audioDelay = delayUs
-            player?.setAudioDelay(delayUs)
+            player?.audioDelay = delayUs
         }
 
         override fun setSubtitleDelay(delayUs: Long) {
             subtitleDelay = delayUs
-            player?.setSpuDelay(delayUs)
+            player?.spuDelay = delayUs
             refreshPausedSubtitles()
         }
 
@@ -1349,7 +1354,7 @@ class VlcPlayerEngine
                             null
                         } finally {
                             sidecarFile?.let { file ->
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + io) { file.delete() }
+                                withContext(kotlinx.coroutines.NonCancellable + io) { file.delete() }
                             }
                         }
                     try {
@@ -1483,7 +1488,7 @@ class VlcPlayerEngine
             videoRecoveryJob?.cancel()
             videoRecoveryJob = null
             stop()
-            previewScope.cancel()
+            previewScope.cancelScope()
             detach()
         }
     }

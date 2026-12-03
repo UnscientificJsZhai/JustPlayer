@@ -30,8 +30,9 @@ class MediaResolver
          * @return 含当前文件签名的本地或局域网媒体来源。
          */
         override suspend fun resolve(mediaKey: String): MediaSource {
-            val key = LanMediaKey.parse(mediaKey)
-            if (key == null) return local.resolveVideo(mediaKey) ?: throw FileNotFoundException("本地视频已移除或访问权限已变更")
+            val key =
+                LanMediaKey.parse(mediaKey) ?: return local.resolveVideo(mediaKey)
+                    ?: throw FileNotFoundException("本地视频已移除或访问权限已变更")
             val parent = key.relativePath.substringBeforeLast('/', "")
             val siblings =
                 try {

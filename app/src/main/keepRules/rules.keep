@@ -1,9 +1,14 @@
-# JNI 通过类名与签名回调 Java 层，包括事件、轨道、Surface 和均衡器。
--keep class org.videolan.libvlc.** { *; }
+# JNI 通过类名与签名回调 Java 层。按当前锁定的 LibVLC AAR 所含包保留类和成员。
+-keep class org.videolan.libvlc.* { *; }
+-keep class org.videolan.libvlc.interfaces.* { *; }
+-keep class org.videolan.libvlc.media.* { *; }
+-keep class org.videolan.libvlc.stubs.* { *; }
+-keep class org.videolan.libvlc.util.* { *; }
 
 # SMBJ 通过 MBassador 的运行时注解注册响应及断连事件。
 -keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,InnerClasses,EnclosingMethod,Signature
 -keepclassmembers class * {
+    #noinspection ShrinkerUnresolvedReference
     @net.engio.mbassy.listener.Handler <methods>;
 }
 
@@ -15,6 +20,8 @@
 -keep class org.bouncycastle.jcajce.provider.** extends javax.crypto.CipherSpi { public <init>(...); }
 -keep class org.bouncycastle.jcajce.provider.** extends javax.crypto.MacSpi { public <init>(...); }
 -keep class org.bouncycastle.jcajce.provider.** extends java.security.MessageDigestSpi { public <init>(...); }
+# SMBJ 的运行时依赖提供此类。
+#noinspection ShrinkerUnresolvedReference
 -keep class org.bouncycastle.jce.provider.BouncyCastleProvider { public <init>(); }
 
 # Hilt 的 Manifest 入口和 Kotlin Serialization 的具名工厂同时适用于旧数据及媒体源多态序列化。

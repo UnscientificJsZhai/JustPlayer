@@ -16,6 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 将精确解码的暂停帧叠在 VLC 的视频层上，保留其独立字幕层，并用黑底遮住画幅以外的旧帧。
@@ -143,7 +144,7 @@ internal class PausedVideoLayer(
         mode: VideoScaleMode,
     ): Boolean {
         var applied = true
-        withTimeoutOrNull(300L) {
+        withTimeoutOrNull(300.milliseconds) {
             suspendCancellableCoroutine { pending ->
                 if (!layout(width, height, mode) { if (pending.isActive) pending.resume(true) }) {
                     applied = false

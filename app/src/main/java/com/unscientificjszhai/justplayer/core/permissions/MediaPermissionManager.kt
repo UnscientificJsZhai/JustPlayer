@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.core.permissions
 import android.Manifest.permission.READ_EXTERNAL_STORAGE
 import android.Manifest.permission.READ_MEDIA_VIDEO
 import android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -45,6 +46,7 @@ class MediaPermissionManager
              * @param sdk Android API 级别。
              * @return 该版本需要申请的权限名称。
              */
+            @SuppressLint("InlinedApi") // sdk 由调用方传入，分支与权限常量的引入版本一致。
             internal fun permissionsFor(sdk: Int): Array<String> =
                 when {
                     sdk >= 34 -> arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)

@@ -115,8 +115,8 @@ internal class HdrStaticMetadata {
             val size = seiNumber(rbsp) ?: return
             if (size > rbsp.remaining()) return
             val pos = rbsp.position()
-            when {
-                kind == 137 && size == 24 && masteringPeak == null -> {
+            when (kind) {
+                137 if size == 24 && masteringPeak == null -> {
                     val peak = rbsp.getInt(pos + 16).toLong() and 0xffffffffL
                     val minimum = rbsp.getInt(pos + 20).toLong() and 0xffffffffL
                     if (peak > 0 && minimum <= peak) {
@@ -125,7 +125,7 @@ internal class HdrStaticMetadata {
                     }
                 }
 
-                kind == 144 && size == 4 -> {
+                144 if size == 4 -> {
                     if (maxCll == null) maxCll = rbsp.ushort(pos).takeIf { it > 0 }
                     if (maxFall == null) maxFall = rbsp.ushort(pos + 2).takeIf { it > 0 }
                 }

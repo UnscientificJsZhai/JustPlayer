@@ -35,14 +35,80 @@ class PlaybackPoliciesTest {
     fun homeScreenLockAndPipClosureRespectExplicitBackgroundPolicy() {
         val policy = PipAndBackgroundCoordinator
         val auto = BackgroundPlayAction.AUTO_PIP
-        assertEquals(BackgroundDecision.PAUSE, policy.leaving(BackgroundPlayAction.PAUSE_AND_SAVE, true, false, false, true))
-        assertEquals(BackgroundDecision.REQUEST_PIP, policy.leaving(auto, true, false, false, true))
-        assertEquals(BackgroundDecision.PAUSE, policy.leaving(auto, true, false, false, false))
-        assertEquals(BackgroundDecision.PAUSE, policy.leaving(auto, true, true, false, true))
-        assertEquals(BackgroundDecision.KEEP_PLAYING, policy.leaving(auto, true, false, true, false))
-        assertEquals(BackgroundDecision.CONTINUE_AUDIO, policy.leaving(BackgroundPlayAction.BACKGROUND_AUDIO, true, true, false, false))
-        assertEquals(BackgroundDecision.END_SESSION, policy.pipChanged(false, false))
-        assertEquals(BackgroundDecision.KEEP_PLAYING, policy.pipChanged(false, true))
+        assertEquals(
+            BackgroundDecision.PAUSE,
+            policy.leaving(
+                BackgroundPlayAction.PAUSE_AND_SAVE,
+                playing = true,
+                locked = false,
+                inPip = false,
+                canEnterPip = true,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.REQUEST_PIP,
+            policy.leaving(
+                auto,
+                playing = true,
+                locked = false,
+                inPip = false,
+                canEnterPip = true,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.PAUSE,
+            policy.leaving(
+                auto,
+                playing = true,
+                locked = false,
+                inPip = false,
+                canEnterPip = false,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.PAUSE,
+            policy.leaving(
+                auto,
+                playing = true,
+                locked = true,
+                inPip = false,
+                canEnterPip = true,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.KEEP_PLAYING,
+            policy.leaving(
+                auto,
+                playing = true,
+                locked = false,
+                inPip = true,
+                canEnterPip = false,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.CONTINUE_AUDIO,
+            policy.leaving(
+                BackgroundPlayAction.BACKGROUND_AUDIO,
+                playing = true,
+                locked = true,
+                inPip = false,
+                canEnterPip = false,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.END_SESSION,
+            policy.pipChanged(
+                inPip = false,
+                started = false,
+            ),
+        )
+        assertEquals(
+            BackgroundDecision.KEEP_PLAYING,
+            policy.pipChanged(
+                inPip = false,
+                started = true,
+            ),
+        )
     }
 
     /** 检查时分秒和单独秒数能换算成毫秒，非法分秒、负数与溢出的输入无法解析。 */

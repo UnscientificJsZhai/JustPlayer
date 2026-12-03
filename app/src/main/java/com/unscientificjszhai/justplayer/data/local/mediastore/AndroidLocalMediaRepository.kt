@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.di.ApplicationScope
@@ -41,6 +42,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 合并系统视频库及已授权文档树的扫描结果，生成可观察的本地目录索引。
@@ -69,7 +71,7 @@ class AndroidLocalMediaRepository
                 refreshGeneration.flatMapLatest {
                     flow {
                         emit(Unit)
-                        emitAll(context.storageChanges().drop(1).debounce(300))
+                        emitAll(context.storageChanges().drop(1).debounce(300.milliseconds))
                     }
                 },
                 directories.directories,
@@ -93,14 +95,14 @@ class AndroidLocalMediaRepository
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? {
             val indexed = library.first().video(mediaKey) ?: return null
             return withContext(dispatcher) {
-                val signature = context.contentResolver.currentSignature(Uri.parse(indexed.playbackUri))
+                val signature = context.contentResolver.currentSignature(indexed.playbackUri.toUri())
                 signature?.let { indexed.copy(signature = it) }
             }
         }
 
         private fun fileNode(uri: String): FileNode? =
             try {
-                context.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.use { fd ->
+                context.contentResolver.openFileDescriptor(uri.toUri(), "r")?.use { fd ->
                     val stat = Os.fstat(fd.fileDescriptor)
                     if (stat.st_ino != 0L && OsConstants.S_ISREG(stat.st_mode)) FileNode(stat.st_dev, stat.st_ino) else null
                 }

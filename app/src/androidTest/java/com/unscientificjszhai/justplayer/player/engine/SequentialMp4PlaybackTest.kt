@@ -18,6 +18,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 用片尾 moov 的实际音视频检查顺序共享首播、索引识别及续播。 */
 class SequentialMp4PlaybackTest {
@@ -47,7 +48,7 @@ class SequentialMp4PlaybackTest {
             val hdrFile = env.args.getString("tailMp4")
             val engine = VlcPlayerEngine(env.context, Dispatchers.IO, remote)
             withContext(Dispatchers.Main) {
-                try {
+                engine.use { engine ->
                     engine.setAudioOnly(true)
                     for (name in listOfNotNull("h264_1080p_multi_audio.mp4", hdrFile)) {
                         assertTrue("缺少含片尾索引的大文件 $name", File(directory, name).length() > 1024 * 1024)
@@ -56,7 +57,7 @@ class SequentialMp4PlaybackTest {
                             opens.set(0)
                             engine.open(source, AppSettings(), position)
                             val state =
-                                withTimeout(20_000) {
+                                withTimeout(20_000.milliseconds) {
                                     engine.state.first { it.confirmedPositionMs != null || it.status == PlaybackStatus.ERROR }
                                 }
                             assertTrue(
@@ -73,8 +74,6 @@ class SequentialMp4PlaybackTest {
                             assertEquals(1, opens.get())
                         }
                     }
-                } finally {
-                    engine.close()
                 }
             }
         }

@@ -113,24 +113,24 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
             Text(stringResource(if (result == null) R.string.licenses_loading else R.string.licenses_load_error), Modifier.padding(16.dp))
         } else {
             LazyColumn {
-                for (component in catalog.components) {
-                    val expanded = component.name == expandedName
-                    item(key = component.name) {
+                for ((name, attribution, artifacts, spdx, licenses, notices, links) in catalog.components) {
+                    val expanded = name == expandedName
+                    item(key = name) {
                         val description = stringResource(if (expanded) R.string.license_expanded else R.string.license_collapsed)
                         ListItem(
-                            headlineContent = { Text(component.name) },
-                            supportingContent = { Text(component.attribution) },
+                            headlineContent = { Text(name) },
+                            supportingContent = { Text(attribution) },
                             modifier =
                                 Modifier.fillMaxWidth().semantics { stateDescription = description }.clickable {
-                                    expandedName = if (expanded) null else component.name
+                                    expandedName = if (expanded) null else name
                                 },
                         )
                         HorizontalDivider()
                     }
                     if (expanded) {
-                        item(key = "${component.name}:artifacts") { LicenseText(component.artifacts.joinToString("\n")) }
-                        item(key = "${component.name}:spdx") { LicenseText(component.spdx.joinToString(" · ")) }
-                        component.notices.forEachIndexed { noticeIndex, notice ->
+                        item(key = "$name:artifacts") { LicenseText(artifacts.joinToString("\n")) }
+                        item(key = "$name:spdx") { LicenseText(spdx.joinToString(" · ")) }
+                        notices.forEachIndexed { noticeIndex, notice ->
                             val chunks =
                                 notice
                                     .lineSequence()
@@ -139,11 +139,11 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                                     .toList()
                             itemsIndexed(
                                 chunks,
-                                key = { chunkIndex, _ -> "${component.name}:notice:$noticeIndex:$chunkIndex" },
+                                key = { chunkIndex, _ -> "$name:notice:$noticeIndex:$chunkIndex" },
                             ) { _, chunk -> LicenseText(chunk) }
                         }
-                        if (component.links.isNotEmpty()) {
-                            item(key = "${component.name}:links-header") {
+                        if (links.isNotEmpty()) {
+                            item(key = "$name:links-header") {
                                 Text(
                                     stringResource(R.string.component_sources),
                                     Modifier.padding(16.dp),
@@ -151,15 +151,15 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                                 )
                             }
                             itemsIndexed(
-                                component.links,
-                                key = { linkIndex, _ -> "${component.name}:link:$linkIndex" },
+                                links,
+                                key = { linkIndex, _ -> "$name:link:$linkIndex" },
                             ) { _, url ->
                                 val link = buildAnnotatedString { withLink(LinkAnnotation.Url(url)) { append(url) } }
                                 Text(link, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary)
                             }
                         }
-                        for (license in component.licenses) {
-                            item(key = "${component.name}:license-header:$license") {
+                        for (license in licenses) {
+                            item(key = "$name:license-header:$license") {
                                 Text(license, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
                             }
                             val parts =
@@ -169,7 +169,7 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                                     .split("\n\n")
                             itemsIndexed(
                                 parts,
-                                key = { partIndex, _ -> "${component.name}:license:$license:$partIndex" },
+                                key = { partIndex, _ -> "$name:license:$license:$partIndex" },
                             ) { _, part -> LicenseText(part) }
                         }
                     }

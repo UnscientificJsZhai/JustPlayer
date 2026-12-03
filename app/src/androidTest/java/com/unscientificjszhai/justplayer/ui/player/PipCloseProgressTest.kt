@@ -68,6 +68,7 @@ import org.junit.runner.RunWith
 import org.videolan.libvlc.LibVLC
 import java.io.File
 import java.nio.file.Files
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 端到端验证关闭系统画中画小窗时结束播放器并持久化观看进度，覆盖先停生命周期与先退画中画两种系统回调顺序。
@@ -210,7 +211,7 @@ class PipCloseProgressTest {
             scenario.onActivity { window.onPipChanged(false) }
             scenario.moveToState(Lifecycle.State.CREATED)
         }
-        assertEquals(PlayerEffect.Leave, withTimeout(8_000) { model.effect.first() })
+        assertEquals(PlayerEffect.Leave, withTimeout(8_000.milliseconds) { model.effect.first() })
         assertEquals(1, engine.stopCalls)
         assertNull(backgroundAudio.actions)
         val reopened = history.open(source, ResumePolicy.DIRECT_RESUME)
@@ -226,9 +227,9 @@ class PipCloseProgressTest {
             val id = library.createAndAdd("画中画队列", source)
             val nextId = library.add(id, source)
             scenario.onActivity { model.dispatch(PlayerIntent.Control(ControlAction.Queue(id))) }
-            val first = withTimeout(8_000) { model.controlState.first { it.queue.size == 2 && it.itemId != null } }.itemId
+            val first = withTimeout(8_000.milliseconds) { model.controlState.first { it.queue.size == 2 && it.itemId != null } }.itemId
 
-            suspend fun select(
+            fun select(
                 action: String,
                 expected: List<String>,
                 autoEnter: Boolean,
@@ -251,12 +252,12 @@ class PipCloseProgressTest {
                 action: String,
                 targetMs: Long,
             ) {
-                withTimeout(8_000) {
+                withTimeout(8_000.milliseconds) {
                     model.controlState.first { it.itemId == itemId }
                     model.uiState.first { it.askResumeMs == 2_000L && it.playback.status == PlaybackStatus.PAUSED }
                 }
                 select(action, listOf("继续播放", "从头播放"), autoEnter = false)
-                withTimeout(8_000) {
+                withTimeout(8_000.milliseconds) {
                     model.uiState.first {
                         it.askResumeMs == null && it.playback.status == PlaybackStatus.PLAYING && it.playback.positionMs == targetMs
                     }
@@ -270,17 +271,17 @@ class PipCloseProgressTest {
                 (host.playerWindow as PlayerWindow).syncPipParams(model.uiState.value, model.controlState.value)
                 host.setContent {}
             }
-            withTimeout(5_000) {
+            withTimeout(5_000.milliseconds) {
                 var disposed = false
                 while (!disposed) {
                     scenario.onActivity { disposed = it.playerWindow == null }
-                    if (!disposed) delay(16)
+                    if (!disposed) delay(16.milliseconds)
                 }
             }
             val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
             assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            withTimeout(8_000) {
-                while (scenario.state != Lifecycle.State.CREATED) delay(50)
+            withTimeout(8_000.milliseconds) {
+                while (scenario.state != Lifecycle.State.CREATED) delay(50.milliseconds)
             }
             scenario.onActivity { assertFalse(it.isInPictureInPictureMode) }
         }
@@ -384,7 +385,7 @@ class PipCloseProgressTest {
 
                 try {
                     runBlocking {
-                        withTimeout(8_000) {
+                        withTimeout(8_000.milliseconds) {
                             windowMounted.await()
                             model.uiState.first {
                                 it.playback.status == PlaybackStatus.PLAYING && it.playback.confirmedPositionMs == positionMs

@@ -18,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 在真实 VLC 会话中验证内置和外挂字幕轨道的互斥选择。 */
 class SubtitleTrackSelectionTest {
@@ -62,7 +63,10 @@ class SubtitleTrackSelectionTest {
                     val source = env.source("subtitles/影片.mkv")
                     withContext(Dispatchers.Main) {
                         engine.open(source, AppSettings())
-                        val internal = withTimeout(15000) { engine.state.first { it.subtitleTracks.size >= 2 } }.subtitleTracks.first()
+                        val internal =
+                            withTimeout(
+                                15000.milliseconds,
+                            ) { engine.state.first { it.subtitleTracks.size >= 2 } }.subtitleTracks.first()
                         val directory = File(env.context.filesDir, "acceptance/subtitles")
 
                         suspend fun chooseFile(file: File): String {
@@ -82,11 +86,11 @@ class SubtitleTrackSelectionTest {
                         choose("影片.en.vtt")
                         chooseFile(legacySsa)
                         engine.selectSubtitle(internal.id)
-                        withTimeout(5000) {
+                        withTimeout(5000.milliseconds) {
                             engine.state.first { state -> state.subtitleTracks.singleOrNull(EngineTrack::selected)?.id == internal.id }
                         }
                         engine.selectSubtitle(null)
-                        withTimeout(5000) { engine.state.first { it.subtitleTracks.none(EngineTrack::selected) } }
+                        withTimeout(5000.milliseconds) { engine.state.first { it.subtitleTracks.none(EngineTrack::selected) } }
                         assertEquals(ass, choose("影片.zh-Hans.ass"))
                         assertEquals(
                             3,
@@ -95,11 +99,11 @@ class SubtitleTrackSelectionTest {
                         )
                         if (source is MediaSource.LocalVideo) {
                             engine.selectAudio("-1")
-                            withTimeout(5000) { engine.state.first { it.audioTracks.none(EngineTrack::selected) } }
+                            withTimeout(5000.milliseconds) { engine.state.first { it.audioTracks.none(EngineTrack::selected) } }
                             val replacement = env.source("local/h264_1080p_multi_audio.mp4") as MediaSource.LocalVideo
                             engine.open(replacement.copy(mediaKey = source.mediaKey), AppSettings())
                             val playing =
-                                withTimeout(15000) {
+                                withTimeout(15000.milliseconds) {
                                     engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0) > 500 }
                                 }
                             assertTrue(playing.audioTracks.any(EngineTrack::selected))

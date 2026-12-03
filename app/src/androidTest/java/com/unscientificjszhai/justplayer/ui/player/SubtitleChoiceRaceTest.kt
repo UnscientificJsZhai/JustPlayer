@@ -58,6 +58,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 在受控的慢速与失效共享上验证字幕选择和播放列表切换。 */
 class SubtitleChoiceRaceTest {
@@ -278,9 +279,9 @@ class SubtitleChoiceRaceTest {
                 val state = player.uiState.first { it.chosenSubtitle == matchedKey }
                 assertEquals("matched-track", state.chosenExternalTrackId)
                 val history = historyDeferred.await()
-                withTimeout(5_000) {
+                withTimeout(5_000.milliseconds) {
                     while (history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice != null) {
-                        kotlinx.coroutines.delay(50)
+                        kotlinx.coroutines.delay(50.milliseconds)
                     }
                 }
                 assertNull(history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice)
@@ -458,7 +459,7 @@ class SubtitleChoiceRaceTest {
                     )
                 }
             model = player
-            withTimeout(10_000) { scenario(player, playlists) }
+            withTimeout(10_000.milliseconds) { scenario(player, playlists) }
         } finally {
             withContext(Dispatchers.Main) {
                 model?.viewModelScope?.cancel()

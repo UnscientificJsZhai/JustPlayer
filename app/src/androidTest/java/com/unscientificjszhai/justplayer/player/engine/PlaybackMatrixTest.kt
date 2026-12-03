@@ -27,6 +27,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.io.InputStream
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 用设备上的 VLC 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
 class PlaybackMatrixTest {
@@ -74,7 +75,7 @@ class PlaybackMatrixTest {
                         val source = MediaSource.LanVideo("sequential", name, name, ContentSignature(if (hdr) -1 else fixture.length(), 0))
                         withContext(Dispatchers.Main) { engine.open(source, AppSettings(), positionMs = 4000) }
                         val first =
-                            withTimeout(20_000) {
+                            withTimeout(20_000.milliseconds) {
                                 engine.state.first {
                                     it.confirmedPositionMs != null ||
                                         it.status == PlaybackStatus.ERROR
@@ -114,13 +115,19 @@ class PlaybackMatrixTest {
                         launch(start = CoroutineStart.UNDISPATCHED) { engine.open(source, AppSettings()) }
                         engine.pause()
                     }
-                    withTimeout(15_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
-                    delay(400)
+                    withTimeout(15_000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    delay(400.milliseconds)
                     assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
                     withContext(Dispatchers.Main) { engine.play() }
-                    val playing = withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 400 && it.seekable } }
+                    val playing =
+                        withTimeout(15_000.milliseconds) {
+                            engine.state.first {
+                                (it.confirmedPositionMs ?: 0L) > 400 &&
+                                    it.seekable
+                            }
+                        }
                     withContext(Dispatchers.Main) { engine.pause() }
-                    withTimeout(5000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    withTimeout(5000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
                     val target = playing.durationMs / 2
                     withContext(Dispatchers.Main) {
                         val confirmed = engine.state.value.confirmedPositionMs
@@ -129,14 +136,14 @@ class PlaybackMatrixTest {
                         assertEquals(target, engine.state.value.positionMs)
                     }
                     val landed =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.status == PlaybackStatus.PAUSED && (it.confirmedPositionMs ?: -1L) in (target - 50)..target
                             }
                         }
                     assertEquals(landed.confirmedPositionMs, landed.positionMs)
                     withContext(Dispatchers.Main) { engine.play() }
-                    withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) >= target } }
+                    withTimeout(15_000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0L) >= target } }
                 }
             } finally {
                 activity.onActivity { engine.close() }
@@ -178,7 +185,7 @@ class PlaybackMatrixTest {
                         android.util.Log.i("JustPlayerMatrix", "打开 $path")
                         withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
                         val started =
-                            withTimeout(30_000) {
+                            withTimeout(30_000.milliseconds) {
                                 engine.state.first {
                                     it.status == PlaybackStatus.ERROR ||
                                         (it.positionMs > 400 && it.durationMs > 0 && it.seekable)
@@ -187,17 +194,17 @@ class PlaybackMatrixTest {
                         assertTrue("$path 起播失败：$started", started.status != PlaybackStatus.ERROR)
                         if (path.endsWith("multi_audio.mp4")) assertTrue(started.audioTracks.size >= 2)
                         if (path.endsWith("影片.mkv")) assertTrue(started.subtitleTracks.size >= 2)
-                        args.getString("linearMs")?.toLong()?.let { delay(it) }
+                        args.getString("linearMs")?.toLong()?.let { delay(it.milliseconds) }
                         val target = started.durationMs / 2
                         withContext(Dispatchers.Main) { engine.seek(target) }
                         val reached =
-                            kotlinx.coroutines.withTimeoutOrNull(20_000) {
+                            kotlinx.coroutines.withTimeoutOrNull(20_000.milliseconds) {
                                 engine.state.first { it.positionMs in target - 300..target + 2000 }
                             }
                         assertTrue("$path 定位 $target 毫秒失败，当前为 ${engine.state.value}", reached != null)
-                        delay(300)
+                        delay(300.milliseconds)
                         val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
-                        if (diagnosticHold > 0) delay(diagnosticHold)
+                        if (diagnosticHold > 0) delay(diagnosticHold.milliseconds)
 
                         // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面核对实际显示。
                         fun sampleLuminanceLevels(): Set<Int> {
@@ -229,7 +236,7 @@ class PlaybackMatrixTest {
                                 if ((observedLevels.size >= 4 && range > 45) || (observedLevels.size >= 2 && range > 180)) {
                                     break
                                 }
-                                delay(80)
+                                delay(80.milliseconds)
                                 observedLevels += sampleLuminanceLevels()
                             }
                         }
@@ -239,7 +246,7 @@ class PlaybackMatrixTest {
                             (observedLevels.size >= 4 && finalRange > 45) || (observedLevels.size >= 2 && finalRange > 180),
                         )
                         val hold = args.getString("holdMs")?.toLong() ?: 0
-                        if (hold > 0) delay(hold)
+                        if (hold > 0) delay(hold.milliseconds)
                     }
                 }
             } finally {

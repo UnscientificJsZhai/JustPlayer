@@ -38,6 +38,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 检查当前媒体播放选项的操作效果、设备回报与数据兼容性。 */
 class SessionOptionsTest {
@@ -121,9 +122,9 @@ class SessionOptionsTest {
                 PlaybackControlsFixture(env.context, engine, this).use { fixture ->
                     fixture.open(video("first"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
                     fixture.controls.dispatch(ControlAction.Speed(1.37f))
-                    withTimeout(5_000) { fixture.controls.state.first { it.speed == 1.37f } }
+                    withTimeout(5_000.milliseconds) { fixture.controls.state.first { it.speed == 1.37f } }
                     fixture.controls.dispatch(ControlAction.Speed(2.5f))
-                    withTimeout(5_000) { fixture.controls.state.first { it.message == R.string.rate_unavailable } }
+                    withTimeout(5_000.milliseconds) { fixture.controls.state.first { it.message == R.string.rate_unavailable } }
                     assertEquals(1.37f, fixture.controls.state.value.speed)
                     assertEquals(listOf(1.37f), fixture.recordedSpeeds)
                 }
@@ -145,7 +146,7 @@ class SessionOptionsTest {
                     val id = fixture.library.createAndAdd("列表", first)
                     fixture.library.add(id, next)
                     controls.dispatch(ControlAction.Queue(id))
-                    withTimeout(5_000) { controls.state.first { it.itemId != null && it.queue.size == 2 } }
+                    withTimeout(5_000.milliseconds) { controls.state.first { it.itemId != null && it.queue.size == 2 } }
                     controls.dispatch(ControlAction.ToggleLoop)
                     controls.dispatch(ControlAction.Sleep(5))
                     controls.dispatch(ControlAction.SleepAfterCurrent)
@@ -219,16 +220,16 @@ class SessionOptionsTest {
             val source = env.source("local/h264_1080p_multi_audio.mp4")
             val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
-                try {
+                engine.use { engine ->
                     engine.setAudioOnly(true)
                     engine.open(source, AppSettings())
 
                     suspend fun holdSegment(position: Long) =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= position + 2_400 }
                         }.positionMs
 
-                    val before = withTimeout(15_000) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 500 } }
+                    val before = withTimeout(15_000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 500 } }
                     assertTrue(engine.setSpeed(1.37f))
                     val pitchHeld = holdSegment(before.positionMs)
                     assertTrue(engine.setTimeStretching(false))
@@ -236,8 +237,6 @@ class SessionOptionsTest {
                     assertTrue(engine.setTimeStretching(true))
                     holdSegment(pitchRaised)
                     assertTrue(engine.setSpeed(1f))
-                } finally {
-                    engine.close()
                 }
             }
         }

@@ -106,8 +106,8 @@ class SubtitleBrowserViewModel
                                 it.directory ||
                                     MatchExternalSubtitlesUseCase.supported(it.name)
                             }
-                        updateState {
-                            it.copy(
+                        updateState { state ->
+                            state.copy(
                                 nodes =
                                     nodes.sortedWith(
                                         compareByDescending<LanRemoteNode> { it.directory }.thenBy { it.name.lowercase() },

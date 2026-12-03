@@ -350,26 +350,26 @@ object MatroskaHdrMetadata {
             }
             return ByteArrayOutputStream().apply { parts.forEach { write(it.second) } }.toByteArray()
         }
-    }
 
-    private fun vintWidth(first: Byte): Int = Integer.numberOfLeadingZeros(first.toInt() and 255) - 23
+        private fun vintWidth(first: Byte): Int = Integer.numberOfLeadingZeros(first.toInt() and 255) - 23
 
-    private fun void(total: Int): ByteArray {
-        val width = (1..8).first { total - 1 - it >= 0 && total - 1 - it < (1L shl (7 * it)) - 1 }
-        return element(VOID, ByteArray(total - 1 - width), width)
-    }
+        private fun void(total: Int): ByteArray {
+            val width = (1..8).first { total - 1 - it >= 0 && total - 1 - it < (1L shl (7 * it)) - 1 }
+            return element(VOID, ByteArray(total - 1 - width), width)
+        }
 
-    private fun element(
-        id: Int,
-        content: ByteArray,
-        width: Int = (1..8).first { content.size < (1L shl (7 * it)) - 1 },
-    ): ByteArray {
-        val idWidth = (32 - Integer.numberOfLeadingZeros(id) + 7) / 8
-        val size = content.size.toLong() or (1L shl (7 * width))
-        return ByteArray(idWidth + width + content.size).also { out ->
-            for (i in 0 until idWidth) out[i] = (id ushr (8 * (idWidth - i - 1))).toByte()
-            for (i in 0 until width) out[idWidth + i] = (size ushr (8 * (width - i - 1))).toByte()
-            content.copyInto(out, idWidth + width)
+        private fun element(
+            id: Int,
+            content: ByteArray,
+            width: Int = (1..8).first { content.size < (1L shl (7 * it)) - 1 },
+        ): ByteArray {
+            val idWidth = (32 - Integer.numberOfLeadingZeros(id) + 7) / 8
+            val size = content.size.toLong() or (1L shl (7 * width))
+            return ByteArray(idWidth + width + content.size).also { out ->
+                for (i in 0 until idWidth) out[i] = (id ushr (8 * (idWidth - i - 1))).toByte()
+                for (i in 0 until width) out[idWidth + i] = (size ushr (8 * (width - i - 1))).toByte()
+                content.copyInto(out, idWidth + width)
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.data.lan
 
+import android.annotation.SuppressLint
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -54,6 +55,7 @@ class WebDavProtocolClient(
          * @param credentials 此次访问提供的凭据。
          * @return 对应的 Authorization 头。
          */
+        @SuppressLint("SyntheticAccessor") // Digest 计算仅供当前协议文件使用。
         fun header(
             request: Request,
             credentials: LanCredentials,
@@ -284,8 +286,9 @@ class WebDavProtocolClient(
         file: LanRemoteNode,
     ): RandomAccessRemoteStream {
         val request = fileRequest(server, file.relativePath)
+        val send = { request: Request -> execute(request, credentials) }
         val (seekable, length) =
-            execute(request.newBuilder().header("Range", "bytes=0-0").build(), credentials).use {
+            send(request.newBuilder().header("Range", "bytes=0-0").build()).use {
                 if (!it.isSuccessful) throw IOException("无法打开 WebDAV 文件")
                 val range = it.header("Content-Range").orEmpty()
                 val partial = it.code == 206 && range.startsWith("bytes 0-0/")
@@ -308,7 +311,7 @@ class WebDavProtocolClient(
                 require(seekable && count > 0 && byteOffset in 0..length - count)
                 val end = byteOffset + count - 1
                 val get = request.newBuilder().header("Range", "bytes=$byteOffset-$end").build()
-                return execute(get, credentials).use { response ->
+                return send(get).use { response ->
                     if (response.code != 206 || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
                         throw IOException("WebDAV 未返回请求的字幕索引区间")
                     }
@@ -319,7 +322,7 @@ class WebDavProtocolClient(
             override fun openAt(byteOffset: Long): InputStream {
                 require(byteOffset >= 0 && (byteOffset == 0L || seekable))
                 val get = if (seekable) request.newBuilder().header("Range", "bytes=$byteOffset-").build() else request
-                val response = execute(get, credentials)
+                val response = send(get)
                 if (!response.isSuccessful ||
                     (
                         byteOffset > 0 &&
@@ -417,7 +420,7 @@ internal fun parseDav(
                 qualified: String,
                 attrs: Attributes,
             ) {
-                value.clear()
+                value.setLength(0)
                 if (uri != "DAV:") return
                 when (local) {
                     "response" -> {
@@ -433,12 +436,13 @@ internal fun parseDav(
                 }
             }
 
+            @SuppressLint("NoOp") // appendRange 会修改解析缓冲区，返回值仍为同一个 StringBuilder。
             override fun characters(
                 chars: CharArray,
                 start: Int,
                 count: Int,
             ) {
-                value.append(chars, start, count)
+                value.appendRange(chars, start, start + count)
             }
 
             override fun endElement(

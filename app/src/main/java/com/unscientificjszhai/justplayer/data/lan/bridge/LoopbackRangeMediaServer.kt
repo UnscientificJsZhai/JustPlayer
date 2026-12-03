@@ -215,7 +215,7 @@ class LoopbackRangeMediaServer(
         val range = parseByteRange(rangeHeader, totalLen)
         if (range == null) {
             val sb = StringBuilder("HTTP/1.1 416 Range Not Satisfiable\r\n")
-            if (totalLen >= 0L) sb.append("Content-Range: bytes */$totalLen\r\n")
+            sb.append("Content-Range: bytes */$totalLen\r\n")
             sb.append("Connection: close\r\n\r\n")
             output.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
             output.flush()
@@ -257,7 +257,7 @@ class LoopbackRangeMediaServer(
             return (totalLength - suffix).coerceAtLeast(0L) to (totalLength - 1L)
         }
         val start = startPart.toLongOrNull() ?: return null
-        if (start < 0L || (totalLength > 0L && start >= totalLength)) return null
+        if (start < 0L || (totalLength in 1..start)) return null
         if (endPart.isEmpty()) {
             return start to (if (totalLength > 0L) totalLength - 1L else null)
         }
@@ -278,7 +278,7 @@ class LoopbackRangeMediaServer(
         var retries = 0
         var source: InputStream? = null
         try {
-            while ((length < 0 || delivered < length) && !session.revoked.get() && !isClosed.get()) {
+            while ((length !in 0..delivered) && !session.revoked.get() && !isClosed.get()) {
                 val count =
                     try {
                         val upstream = source ?: remote.openAt(start + delivered).also { source = it }

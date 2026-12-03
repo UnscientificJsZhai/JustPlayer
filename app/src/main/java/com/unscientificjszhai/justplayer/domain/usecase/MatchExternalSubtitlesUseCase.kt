@@ -157,7 +157,7 @@ object MatchExternalSubtitlesUseCase {
                     }
                 }
             }.sortedWith(
-                compareBy<ExternalSubtitle>(
+                compareBy(
                     { if (it.key == explicitKey) 0 else 1 },
                     {
                         when {

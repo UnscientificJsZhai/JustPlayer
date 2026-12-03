@@ -39,5 +39,4 @@
     <string name="license_expanded">已展开许可正文</string>
     <string name="license_collapsed">已收起许可正文</string>
     <string name="component_sources">源代码与构建资料</string>
-    <string name="save_setting">保存</string>
 </resources>

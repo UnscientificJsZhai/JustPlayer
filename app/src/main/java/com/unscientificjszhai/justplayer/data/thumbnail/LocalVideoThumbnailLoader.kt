@@ -83,7 +83,7 @@ class LocalVideoThumbnailLoader
 
         private suspend fun extract(uri: Uri): Bitmap? {
             val thumbnail =
-                suspendCancellableCoroutine<Bitmap?> { continuation ->
+                suspendCancellableCoroutine { continuation ->
                     val signal = CancellationSignal()
                     continuation.invokeOnCancellation { signal.cancel() }
                     val loaded =

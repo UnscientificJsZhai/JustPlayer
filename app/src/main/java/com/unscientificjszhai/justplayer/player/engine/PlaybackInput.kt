@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
 import android.system.Os
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
@@ -23,6 +24,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
 /** 持有当前媒体输入的文件描述符或回环地址，并管理关联的远程流。 */
@@ -93,7 +95,7 @@ internal class PlaybackInput : Closeable {
                 if (exact) {
                     bind(remote, onFailure)
                 } else {
-                    val (header, size) = inspectSequential(context, remote, resume)
+                    val (header, size) = inspectSequential(context, remote, resume, currentCoroutineContext())
                     prefix = header
                     if (fd == null) {
                         val playback =
@@ -236,17 +238,18 @@ internal class PlaybackInput : Closeable {
         }
     }
 
-    private suspend fun inspectSequential(
+    private fun inspectSequential(
         context: Context,
         remote: RandomAccessRemoteStream,
         resume: Boolean,
+        opening: CoroutineContext,
     ): Pair<ByteArray, Long> {
         val header = ByteArrayOutputStream()
         val buffer = ByteArray(32 * 1024)
         val size = remote.totalLengthBytes
         remote.openAt(0).use { input ->
             while (header.size() < 1024 * 1024) {
-                currentCoroutineContext().ensureActive()
+                opening.ensureActive()
                 val count = input.read(buffer)
                 if (count < 0) {
                     if (size > header.size()) throw IOException("共享文件读取提前结束")
@@ -260,12 +263,13 @@ internal class PlaybackInput : Closeable {
             if (!trailingIndex && !(size < 0 && resume)) return prefix to size
 
             // 后置 moov 须先读到文件尾，再返回 mdat 播放。仅这类 MP4 临时保留顺读内容。
-            var cache = if (trailingIndex && size <= context.cacheDir.usableSpace) openUnlinkedCache(context) else null
+            var cache =
+                if (trailingIndex && size <= availableCacheBytes(context.cacheDir)) openUnlinkedCache(context) else null
             var length = prefix.size.toLong()
             try {
                 cache = writeCache(cache, prefix, prefix.size)
                 while (true) {
-                    currentCoroutineContext().ensureActive()
+                    opening.ensureActive()
                     val count = input.read(buffer)
                     if (count < 0) break
                     length += count
@@ -282,6 +286,14 @@ internal class PlaybackInput : Closeable {
             return prefix to length
         }
     }
+
+    // 播放缓存只使用当前可用空间，写入空间不足时由 writeCache 回退到顺读。
+    private fun availableCacheBytes(directory: File): Long =
+        try {
+            StatFs(directory.path).availableBytes
+        } catch (_: IllegalArgumentException) {
+            0L
+        }
 
     private fun hasTrailingMovieIndex(header: ByteArray): Boolean {
         val boxes = ByteBuffer.wrap(header)

@@ -103,19 +103,20 @@ class PlaybackAudioService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.background_audio), NotificationManager.IMPORTANCE_LOW),
         )
-        audio.onPlayerState = ::update
+        val updatePlayback = ::update
+        audio.onPlayerState = updatePlayback
         session =
             MediaSession(this, "JustPlayer").apply {
                 setCallback(
                     object : MediaSession.Callback() {
                         override fun onPlay() {
                             audio.actions?.playAudio()
-                            update()
+                            updatePlayback()
                         }
 
                         override fun onPause() {
                             audio.actions?.pauseAudio()
-                            update()
+                            updatePlayback()
                         }
 
                         override fun onStop() {

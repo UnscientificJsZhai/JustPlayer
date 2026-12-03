@@ -8,6 +8,7 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCUtil
 import java.security.MessageDigest
+import kotlin.time.Duration.Companion.seconds
 
 /** 按 VLC 4 外挂轨道 ID 中源 MRL 的 MD5 前缀区分外挂字幕与内置字幕。 */
 internal class VlcSubtitleSelector {
@@ -45,7 +46,7 @@ internal class VlcSubtitleSelector {
         state: StateFlow<PlaybackSessionState>,
         uri: Uri,
     ): String? =
-        withTimeoutOrNull(8000) {
+        withTimeoutOrNull(8.seconds) {
             val ready = state.first { it.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED, PlaybackStatus.ERROR) }
             if (ready.status == PlaybackStatus.ERROR) return@withTimeoutOrNull null
             val url = VLCUtil.encodeVLCUri(uri)

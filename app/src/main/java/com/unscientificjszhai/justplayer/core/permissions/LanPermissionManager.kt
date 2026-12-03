@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.core.permissions
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
@@ -39,7 +40,7 @@ class LanPermissionManager
 
         /** 记录应用已经向系统请求过局域网访问权限。 */
         fun markRequested() {
-            history.edit().putBoolean("requested_lan", true).apply()
+            history.edit { putBoolean("requested_lan", true) }
         }
 
         /** 在连接共享服务器前检查局域网权限，缺少权限时抛出安全异常。 */

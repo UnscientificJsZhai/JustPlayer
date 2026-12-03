@@ -66,15 +66,7 @@ internal fun ServerEditor(
     // 密码只在本次输入中存活，不写入 savedInstanceState。
     var password by remember(id) { mutableStateOf("") }
     var rememberPassword by rememberSaveable(id) {
-        mutableStateOf(
-            if (login &&
-                initial.anonymousAccess
-            ) {
-                true
-            } else {
-                initial.savePasswordEnabled
-            },
-        )
+        mutableStateOf((login && initial.anonymousAccess) || initial.savePasswordEnabled)
     }
     var options by remember { mutableStateOf(false) }
     val validPort = port.toIntOrNull()?.takeIf { it in 1..65535 }
@@ -181,7 +173,7 @@ internal fun ServerEditor(
         },
         confirmButton = {
             ServerDialogAction(
-                label = stringResource(if (login) R.string.login_server else R.string.save_server),
+                label = stringResource(if (login) R.string.login_server else R.string.save),
                 icon = if (iconActions) R.drawable.ic_check else null,
                 enabled = !busy && valid,
                 onClick = {

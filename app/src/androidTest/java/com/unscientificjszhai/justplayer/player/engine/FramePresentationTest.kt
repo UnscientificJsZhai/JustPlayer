@@ -26,6 +26,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 将设备合成画面与 FFmpeg 参考帧逐一比对，验证步进、边界提示与恢复播放。 */
 class FramePresentationTest {
@@ -49,7 +50,12 @@ class FramePresentationTest {
             try {
                 runBlocking {
                     withContext(Dispatchers.Main) { engine.open(source, AppSettings(), startPaused = true) }
-                    withTimeout(15_000) { engine.state.first { it.seekable && it.durationMs > 0 && it.status == PlaybackStatus.PAUSED } }
+                    withTimeout(15_000.milliseconds) {
+                        engine.state.first {
+                            it.seekable && it.durationMs > 0 &&
+                                it.status == PlaybackStatus.PAUSED
+                        }
+                    }
                     withContext(Dispatchers.Main) {
                         // 首次步进需切到 IO 读取 PTS；在主线程交还给该请求之前发出恢复播放。
                         val pending = launch(start = CoroutineStart.UNDISPATCHED) { engine.step(FrameStepDirection.FORWARD) }
@@ -58,7 +64,7 @@ class FramePresentationTest {
                         assertTrue(pending.isCancelled)
                     }
                     val playing =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 500 }
                         }
                     withContext(Dispatchers.Main) {
@@ -67,7 +73,7 @@ class FramePresentationTest {
                         assertTrue(engine.state.value.preparingPausedFrame)
                         engine.play()
                     }
-                    withTimeout(15_000) {
+                    withTimeout(15_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PLAYING && !it.preparingPausedFrame && it.positionMs > playing.positionMs + 250
                         }
@@ -102,7 +108,7 @@ class FramePresentationTest {
                         val reference = File(env.context.filesDir, "acceptance/reference/$name.rgb").readBytes()
                         for (direction in FrameStepDirection.entries) {
                             withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
-                            withTimeout(15_000) {
+                            withTimeout(15_000.milliseconds) {
                                 engine.state.first {
                                     it.status == PlaybackStatus.PLAYING && it.seekable &&
                                         (it.confirmedPositionMs ?: 0) > 500
@@ -110,7 +116,7 @@ class FramePresentationTest {
                             }
                             withContext(Dispatchers.Main) { engine.pause() }
                             val paused =
-                                withTimeout(15_000) {
+                                withTimeout(15_000.milliseconds) {
                                     engine.state.first { it.status == PlaybackStatus.PAUSED && !it.preparingPausedFrame }
                                 }
                             val before = captureClosest(video, reference)
@@ -182,7 +188,12 @@ class FramePresentationTest {
                                 true,
                             )
                         }
-                        withTimeout(15000) { engine.state.first { it.seekable && it.status == PlaybackStatus.PAUSED && it.durationMs > 0 } }
+                        withTimeout(15000.milliseconds) {
+                            engine.state.first {
+                                it.seekable && it.status == PlaybackStatus.PAUSED &&
+                                    it.durationMs > 0
+                            }
+                        }
                         val sequence =
                             when {
                                 short -> {
@@ -222,17 +233,17 @@ class FramePresentationTest {
                         if (longHold) {
                             // 稀疏视频可能在两次 VLC 时钟事件之间播完，直接检查恢复后合成的画面。
                             val presented =
-                                withTimeoutOrNull(5000) {
+                                withTimeoutOrNull(5000.milliseconds) {
                                     var actual = captureClosest(video, reference)
                                     while (actual <= index) {
-                                        delay(16)
+                                        delay(16.milliseconds)
                                         actual = captureClosest(video, reference)
                                     }
                                     actual
                                 }
                             assertTrue("$name 恢复后未呈现后续帧，最后状态 ${engine.state.value}", presented != null)
                         } else {
-                            withTimeout(12000) {
+                            withTimeout(12000.milliseconds) {
                                 engine.state.first { it.status == PlaybackStatus.PLAYING && it.positionMs >= startMs + 100 }
                             }
                         }
@@ -253,7 +264,7 @@ class FramePresentationTest {
         var actual = captureClosest(video, reference)
         val deadline = android.os.SystemClock.elapsedRealtime() + 1000
         while (actual != expected && android.os.SystemClock.elapsedRealtime() < deadline) {
-            delay(32)
+            delay(32.milliseconds)
             actual = captureClosest(video, reference)
         }
         assertEquals(message, expected, actual)

@@ -2,9 +2,9 @@ package com.unscientificjszhai.justplayer.data.local.mediastore
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.data.local.db.AuthorizedDirectoryDao
 import com.unscientificjszhai.justplayer.data.local.db.AuthorizedDirectoryEntity
 import com.unscientificjszhai.justplayer.di.IoDispatcher
@@ -52,7 +52,7 @@ class PersistedDirectoryRepository
          * @param treeUri 文档选择器返回的树 URI。
          */
         override suspend fun add(treeUri: String) {
-            val tree = Uri.parse(treeUri)
+            val tree = treeUri.toUri()
             require(DocumentsContract.isTreeUri(tree))
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
             changes.withLock {
@@ -82,7 +82,7 @@ class PersistedDirectoryRepository
          * @param treeUri 待移除目录的树 URI。
          */
         override suspend fun remove(treeUri: String) {
-            val tree = Uri.parse(treeUri)
+            val tree = treeUri.toUri()
             changes.withLock {
                 withContext(dispatcher + NonCancellable) {
                     if (resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }) {

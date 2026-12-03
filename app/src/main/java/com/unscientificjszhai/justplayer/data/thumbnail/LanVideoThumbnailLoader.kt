@@ -162,14 +162,14 @@ class LanVideoThumbnailLoader
             ): Int {
                 if (size == 0) return 0
                 val total = getSize()
-                if (pos < 0 || (total >= 0 && pos >= total)) return -1
+                if (pos < 0 || (total in 0..pos)) return -1
                 // MediaDataSource 的 JNI/Binder 回调并非应用的 IO 线程；网络短读也不能被解复用器当作文件结尾。
                 return runBlocking(io) {
                     var copied = 0
                     while (copied < size) {
                         checkActive()
                         val current = pos + copied
-                        if (total >= 0 && current >= total) break
+                        if (total in 0..current) break
                         val start = current / BLOCK_BYTES * BLOCK_BYTES
                         val block = blocks[start] ?: readBlock(start).also { blocks[start] = it }
                         val within = (current - start).toInt()

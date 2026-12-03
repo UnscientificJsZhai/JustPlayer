@@ -50,7 +50,7 @@ enum class SettingsCategory(
     @field:StringRes val title: Int,
 ) {
     APPEARANCE(R.string.appearance),
-    PLAYBACK(R.string.playback),
+    PLAYBACK(R.string.play_video),
     CONTROLS(R.string.controls),
     SUBTITLES(R.string.subtitles),
     ADVANCED(R.string.advanced),

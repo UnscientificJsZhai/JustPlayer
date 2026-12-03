@@ -151,7 +151,7 @@ internal fun SubtitlePreferences(
     }
     var customLanguage by rememberSaveable { mutableStateOf<String?>(null) }
     val languages = listOf("zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es", subtitles.preferredLanguageTag).distinct()
-    ChoiceSetting<String?>(
+    ChoiceSetting(
         stringResource(R.string.subtitle_language),
         subtitles.preferredLanguageTag,
         languages + listOf(null),
@@ -191,7 +191,7 @@ internal fun SubtitlePreferences(
                 TextButton({
                     tag?.let { value -> dispatch(SettingsIntent.Subtitles { it.copy(preferredLanguageTag = value) }) }
                     customLanguage = null
-                }, enabled = tag != null) { Text(stringResource(R.string.save_setting)) }
+                }, enabled = tag != null) { Text(stringResource(R.string.save)) }
             },
             dismissButton = { TextButton({ customLanguage = null }) { Text(stringResource(R.string.cancel)) } },
         )

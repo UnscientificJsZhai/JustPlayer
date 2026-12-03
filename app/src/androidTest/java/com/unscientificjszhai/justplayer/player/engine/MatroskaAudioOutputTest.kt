@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 class MatroskaAudioOutputTest {
     /** 录制两条音轨的双向切换和静音恢复，并核对重建暂停会话仍保持音轨关闭。 */
@@ -39,7 +40,7 @@ class MatroskaAudioOutputTest {
                 runBlocking(Dispatchers.Main) {
                     engine.open(source, AppSettings())
                     val ready =
-                        withTimeout(15_000) {
+                        withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.audioTracks.size == 2 && (it.confirmedPositionMs ?: 0) >= 400
                             }
@@ -52,7 +53,7 @@ class MatroskaAudioOutputTest {
                         val switchedAt = SystemClock.elapsedRealtime()
                         engine.selectAudio(track)
                         val start =
-                            withTimeout(5_000) {
+                            withTimeout(5_000.milliseconds) {
                                 engine.state.first { state ->
                                     val selected = state.audioTracks.filter(EngineTrack::selected).map(EngineTrack::id)
                                     if (track == "-1") selected.isEmpty() else selected == listOf(track)
@@ -62,9 +63,9 @@ class MatroskaAudioOutputTest {
                         val remainingMs =
                             if (index > 0 && track != "-1") {
                                 val baselineBuffers = checkNotNull(engine.playedAudioBuffersForTest())
-                                withTimeout(3_000) {
+                                withTimeout(3_000.milliseconds) {
                                     while ((engine.playedAudioBuffersForTest() ?: baselineBuffers) < baselineBuffers + 3) {
-                                        delay(15)
+                                        delay(15.milliseconds)
                                     }
                                 }
                                 val resumeGapMs = SystemClock.elapsedRealtime() - switchedAt
@@ -74,7 +75,7 @@ class MatroskaAudioOutputTest {
                             } else {
                                 3_000L
                             }
-                        delay(remainingMs)
+                        delay(remainingMs.milliseconds)
                         val position = engine.state.value.positionMs
                         assertTrue("$marker 阶段视频应持续播放：$start → $position", position - start >= 1_500)
                     }
@@ -83,12 +84,12 @@ class MatroskaAudioOutputTest {
                     engine.selectAudio("-1")
                     engine.open(source, AppSettings(), startPaused = true)
                     val reopened =
-                        withTimeout(10_000) {
+                        withTimeout(10_000.milliseconds) {
                             engine.state.first { it.status == PlaybackStatus.PAUSED && it.audioTracks.size == 2 }
                         }
                     assertTrue("重建暂停会话后应保持音轨关闭", reopened.audioTracks.none(EngineTrack::selected))
                     engine.selectAudio(second)
-                    withTimeout(5_000) {
+                    withTimeout(5_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PAUSED &&
                                 it.audioTracks.singleOrNull(EngineTrack::selected)?.id == second

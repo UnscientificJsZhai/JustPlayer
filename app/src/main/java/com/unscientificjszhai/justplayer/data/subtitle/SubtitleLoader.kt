@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.data.local.mediastore.MediaDeduplicator
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
@@ -28,6 +29,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import javax.inject.Inject
+import kotlin.coroutines.CoroutineContext
 
 /** 兼容同包调用方的字幕体积异常别名。 */
 internal typealias SubtitleTooLarge = com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
@@ -147,6 +149,7 @@ class SubtitleLoader
             encoding: String,
         ): File =
             withContext(io) {
+                val loading = currentCoroutineContext()
                 val lanKey = LanMediaKey.parse(key)
                 val (name, bytes) =
                     if (lanKey != null) {
@@ -155,9 +158,9 @@ class SubtitleLoader
                             remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
                                 ?: throw MissingExternalSubtitle()
                         if (file.sizeBytes > MAX_BYTES) throw SubtitleTooLarge()
-                        remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded() } }
+                        remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded(loading) } }
                     } else {
-                        val uri = Uri.parse(key)
+                        val uri = key.toUri()
                         require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "所选字幕来源无效" }
                         val resolver = context.contentResolver
                         val actualName =
@@ -165,7 +168,8 @@ class SubtitleLoader
                                 if (!rows.moveToFirst()) throw MissingExternalSubtitle()
                                 rows.getString(0)
                             } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
-                        actualName to (resolver.openInputStream(uri)?.use { it.readBounded() } ?: throw FileNotFoundException("无法打开字幕"))
+                        val bytes = resolver.openInputStream(uri)?.use { it.readBounded(loading) } ?: throw FileNotFoundException("无法打开字幕")
+                        actualName to bytes
                     }
                 val extension = name.substringAfterLast('.', "").lowercase()
                 val text = SubtitleEncodingConverter.decode(bytes, extension, encoding).toByteArray()
@@ -185,11 +189,11 @@ class SubtitleLoader
                 target
             }
 
-        private suspend fun InputStream.readBounded(): ByteArray {
+        private fun InputStream.readBounded(loading: CoroutineContext): ByteArray {
             val buffer = ByteArray(32 * 1024)
             val data = ByteArrayOutputStream()
             while (true) {
-                currentCoroutineContext().ensureActive()
+                loading.ensureActive()
                 val count = read(buffer)
                 if (count < 0) return data.toByteArray()
                 if (data.size() + count > MAX_BYTES) throw SubtitleTooLarge()

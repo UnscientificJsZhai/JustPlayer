@@ -5,7 +5,6 @@
     <string name="remove_server">移除服务器</string>
     <string name="remove_server_detail">移除“%1$s”及其保存在此设备上的凭据？</string>
     <string name="login_server">登录服务器</string>
-    <string name="save_server">保存</string>
     <string name="server_name">服务器名称</string>
     <string name="protocol_selection">协议：%1$s</string>
     <string name="server_host">主机名或 IP 地址</string>

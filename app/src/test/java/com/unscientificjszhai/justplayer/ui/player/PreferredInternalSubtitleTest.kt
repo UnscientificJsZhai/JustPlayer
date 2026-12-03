@@ -18,4 +18,12 @@ class PreferredInternalSubtitleTest {
         assertNull(preferredInternalSubtitle(listOf(french.copy(language = null)), "en"))
         assertEquals(unnamed, preferredInternalSubtitle(listOf(french, unnamed), "en"))
     }
+
+    /** 首选语言未定义且轨道无语言元数据时，不把无关的法语名称当成匹配项。 */
+    @Test
+    fun undefinedLanguageDoesNotMatchAnUnrelatedTrackLabel() {
+        val track = EngineTrack("1", "French", false)
+
+        assertNull(preferredInternalSubtitle(listOf(track), "und"))
+    }
 }

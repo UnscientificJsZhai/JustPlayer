@@ -28,6 +28,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 从系统合成画面检查暂停逐帧时的字幕和画幅。 */
 class PausedVideoOutputTest {
@@ -82,7 +83,7 @@ class PausedVideoOutputTest {
                             positionMs = 1000,
                         )
                     }
-                    withTimeout(12_000) {
+                    withTimeout(12_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0) in 1000L..6000L
                         }
@@ -92,48 +93,48 @@ class PausedVideoOutputTest {
                             assertTrue(engine.mediaInfo(), engine.mediaInfo().contains("video/mp4"))
                             checkNotNull(engine.addSubtitle(Uri.fromFile(ass)))
                         }
-                    delay(600)
+                    delay(600.milliseconds)
                     val normal = takeFrame(video, evidence, "normal-caption")
                     android.util.Log.i("PausedOutputTest", "正常字幕 " + captionPixels(normal))
                     withContext(Dispatchers.Main) {
                         engine.pause()
                     }
-                    withTimeout(12_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    withTimeout(12_000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
                     val stepped = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                     assertTrue(stepped.toString(), stepped is FrameStepResult.Success)
                     engine.awaitPausedCaptionForTest()
-                    delay(150)
+                    delay(150.milliseconds)
                     val fit = takeFrame(video, evidence, "fit-caption")
                     val fitCaption = captionPixels(fit)
                     val fitTop = topLightPixels(fit)
                     val frameTime = (stepped as FrameStepResult.Success).presentedPtsUs
                     assertTrue("本次逐帧位置应在 ASS 字幕事件内，实际为 $frameTime µs", frameTime in 500_000L until 8_000_000L)
                     redrawSubtitleAt(engine, assId, frameTime, 490L)
-                    delay(100)
+                    delay(100.milliseconds)
                     val beforeCue = captionPixels(takeFrame(video, evidence, "before-cue"))
                     assertTrue("暂停时停在字幕开始前 10 毫秒，实际字幕像素 $beforeCue", beforeCue < 100)
                     withContext(Dispatchers.Main) {
                         engine.setSubtitleDelay(0)
                         engine.setSubtitleDelay(frameTime - 510_000L)
                     }
-                    withTimeout(6_000) {
+                    withTimeout(6_000.milliseconds) {
                         do {
-                            delay(120)
+                            delay(120.milliseconds)
                         } while (captionPixels(takeFrame(video, evidence, "after-cue")) < 600)
                     }
                     withContext(Dispatchers.Main) { engine.setSubtitleDelay(frameTime - 7_990_000L) }
-                    withTimeout(6_000) {
+                    withTimeout(6_000.milliseconds) {
                         do {
-                            delay(120)
+                            delay(120.milliseconds)
                         } while (captionPixels(takeFrame(video, evidence, "before-cue-end")) < 600)
                     }
                     redrawSubtitleAt(engine, assId, frameTime, 8010L)
-                    delay(100)
+                    delay(100.milliseconds)
                     val afterEnd = captionPixels(takeFrame(video, evidence, "after-cue-end"))
                     assertTrue("暂停时停在字幕结束后 10 毫秒，实际字幕像素 $afterEnd", afterEnd < 100)
                     withContext(Dispatchers.Main) { engine.setSubtitleDelay(0) }
                     withContext(Dispatchers.Main) { engine.setScale(VideoScaleMode.RATIO_4_3) }
-                    delay(1600)
+                    delay(1600.milliseconds)
                     val wide = takeFrame(video, evidence, "four-three-caption")
                     val wideTop = topLightPixels(wide)
                     assertTrue("恢复字幕延迟并切换画幅后应有字幕", captionPixels(wide) > 600)
@@ -141,7 +142,7 @@ class PausedVideoOutputTest {
                         engine.setSubtitleDelay(0)
                         engine.selectSubtitle(null)
                     }
-                    delay(800)
+                    delay(800.milliseconds)
                     val off = takeFrame(video, evidence, "four-three-off")
                     val offCaption = captionPixels(off)
                     assertTrue("字幕色像素：开启 $fitCaption，关闭 $offCaption", fitCaption > offCaption + 600)
@@ -168,7 +169,7 @@ class PausedVideoOutputTest {
                         }
                     withContext(Dispatchers.Main) { engine.open(embedded, AppSettings(), positionMs = 1000) }
                     val tracks =
-                        withTimeout(12_000) {
+                        withTimeout(12_000.milliseconds) {
                             engine.state.first {
                                 it.seekable && it.status == PlaybackStatus.PLAYING &&
                                     it.subtitleTracks.size >= 2 &&
@@ -180,14 +181,14 @@ class PausedVideoOutputTest {
                         engine.selectSubtitle(english.id)
                         engine.pause()
                     }
-                    withTimeout(12_000) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
+                    withTimeout(12_000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
                     val advance = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                     assertTrue(advance.toString(), advance is FrameStepResult.Success)
                     engine.awaitPausedCaptionForTest()
-                    delay(150)
+                    delay(150.milliseconds)
                     val on = takeFrame(video, evidence, "embedded-on")
                     withContext(Dispatchers.Main) { engine.selectSubtitle(null) }
-                    delay(180)
+                    delay(180.milliseconds)
                     val hidden = takeFrame(video, evidence, "embedded-off")
                     val (lower, upper) = changedPixels(on, hidden)
                     android.util.Log.i(
@@ -199,12 +200,12 @@ class PausedVideoOutputTest {
                     assertTrue("第一条英文字幕基准帧 $targetUs µs", targetUs in 550_000L..4_450_000L)
                     for (cueMs in listOf(550L, 450L, 4450L, 4550L)) {
                         // 样片为 24 fps，边界各取 50 毫秒。每次回到同一帧，并等待原生字幕采样和提交完成。
-                        withTimeout(16_000) {
+                        withTimeout(16_000.milliseconds) {
                             redrawSubtitleAt(engine, english.id, targetUs, cueMs)
                             // step 已等待当前目标的字幕任务；跨两次系统合成取样，防止把换轨时短暂清空的图层当成无字幕。
                             val visible = cueMs in 500L until 4500L
                             repeat(2) {
-                                delay(100)
+                                delay(100.milliseconds)
                                 val shot = takeFrame(video, evidence, "embedded-${cueMs}ms")
                                 try {
                                     val (subtitle, background) = changedPixels(shot, hidden)
@@ -234,7 +235,7 @@ class PausedVideoOutputTest {
         targetUs: Long,
         cueMs: Long,
     ) {
-        withTimeout(16_000) {
+        withTimeout(16_000.milliseconds) {
             withContext(Dispatchers.Main) {
                 // 回到同一画面并等待原生字幕任务结束，避免在换延迟同步清层后、异步重绘前截图。
                 engine.selectSubtitle(null)

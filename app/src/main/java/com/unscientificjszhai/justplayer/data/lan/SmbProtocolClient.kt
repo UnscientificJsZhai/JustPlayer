@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.data.lan
 
+import android.annotation.SuppressLint
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
@@ -217,6 +218,7 @@ class SmbProtocolClient
                         null,
                     )
 
+                @SuppressLint("SyntheticAccessor") // 连接由客户端创建，池化句柄只对远程流可见。
                 private fun acquireHandle(): PooledHandle {
                     synchronized(lock) {
                         if (closed) throw IOException("SMB 远程流已关闭")
@@ -341,6 +343,7 @@ class SmbProtocolClient
                     }
                 }
 
+                @SuppressLint("SyntheticAccessor") // 输入流通过所属远程流的私有句柄池进行读取和释放。
                 override fun openAt(byteOffset: Long): InputStream {
                     require(byteOffset >= 0)
                     val holder = arrayOf<PooledHandle?>(acquireHandle())

@@ -44,9 +44,8 @@ object ResolveResumeActionUseCase {
         if (changed(saved.sizeBytes, current.sizeBytes)) return true
         val old = saved.lastModifiedEpochMs
         val new = current.lastModifiedEpochMs
-        if (!changed(old, new)) return false
+        return changed(old, new) && (old / 1000 != new / 1000 || (old % 1000 != 0L && new % 1000 != 0L))
         // MediaStore 只记录整秒。旧版记录未标注来源，按双方都有的精度比较。
-        return old / 1000 != new / 1000 || (old % 1000 != 0L && new % 1000 != 0L)
     }
 
     /**

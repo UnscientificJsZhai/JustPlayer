@@ -34,7 +34,6 @@
     <string name="sleep_minutes">睡眠定时（分钟）</string>
     <string name="set_timer">设置定时</string>
     <string name="cancel_timer">取消定时</string>
-    <string name="sleep_until">%1$s 暂停播放</string>
     <string name="sleep_after_current">播完当前视频后停止</string>
     <string name="rate_unavailable">当前媒体未能应用此播放速度。</string>
     <string name="time_stretch_unavailable">当前媒体无法在此位置切换音调保持。</string>
@@ -46,7 +45,6 @@
     <string name="brightness_value">亮度 %1$d%%</string>
     <string name="volume_value">音量 %1$d%%</string>
     <string name="volume_boost_value">音量增益 %1$d%%</string>
-    <string name="remembered_for_video">已开启按视频记忆</string>
     <string name="speed">播放速度</string>
     <string name="jump_to">指定时间（时:分:秒）</string>
     <string name="jump">跳转</string>
@@ -76,7 +74,7 @@
     <string name="playlist_switched">已切换至「%1$s」</string>
     <string name="no_playlists">暂无已保存的播放列表。</string>
     <string name="empty_playlist">此列表暂无视频。</string>
-    <string name="play_playlist">播放列表</string>
+    <string name="play_playlist">播放此列表</string>
     <string name="open_playlist">打开播放列表</string>
     <string name="current_playlist">当前列表</string>
     <string name="player_action_target">%1$s：%2$s</string>

@@ -35,7 +35,15 @@ class VlcEngineOptionsMapperTest {
         assertTrue("--avcodec-skip-frame=0" in exact.instanceOptions)
         assertTrue("--avcodec-skip-idct=0" in exact.instanceOptions)
         assertTrue(":codec=avcodec,dav1d,all" in exact.mediaOptions)
-        assertEquals(normal, VlcEngineOptionsMapper.map(settings, true, true, false))
+        assertEquals(
+            normal,
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = true,
+                hdrDisplay = true,
+                precise = false,
+            ),
+        )
     }
 
     /** 组合渲染器、仅硬解、字幕样式、音频保调及去块滤波设置，检查各自对应的原生选项，并确认本地媒体不带网络缓冲参数。 */
@@ -76,9 +84,31 @@ class VlcEngineOptionsMapperTest {
     @Test
     fun automaticModeUsesGlesOnlyForHdrOnSdrAndHonorsDecoderProbe() {
         val settings = AppSettings()
-        val ordinary = VlcEngineOptionsMapper.map(settings, false, false, false, hdrContent = false, automaticHardwareAvailable = false)
-        val toneMapped = VlcEngineOptionsMapper.map(settings, false, false, false, hdrContent = true)
-        val direct = VlcEngineOptionsMapper.map(settings, false, true, false, hdrContent = true)
+        val ordinary =
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = false,
+                hdrDisplay = false,
+                precise = false,
+                hdrContent = false,
+                automaticHardwareAvailable = false,
+            )
+        val toneMapped =
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = false,
+                hdrDisplay = false,
+                precise = false,
+                hdrContent = true,
+            )
+        val direct =
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = false,
+                hdrDisplay = true,
+                precise = false,
+                hdrContent = true,
+            )
         assertTrue("--vout=android_display,gles2" in ordinary.instanceOptions)
         assertFalse(ordinary.hardwareEnabled)
         assertTrue("--vout=gles2,android_display" in toneMapped.instanceOptions)
@@ -98,7 +128,13 @@ class VlcEngineOptionsMapperTest {
         assertEquals(60_000, settings.advanced.networkCachingMs)
         assertEquals("UTF-8", settings.subtitle.defaultTextEncoding)
         assertEquals(null, settings.playback.rememberedScreenBrightness)
-        val mapped = VlcEngineOptionsMapper.map(settings, true, false, false)
+        val mapped =
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = true,
+                hdrDisplay = false,
+                precise = false,
+            )
         assertTrue("--sub-text-scale=10" in mapped.instanceOptions)
         assertTrue(":network-caching=60000" in mapped.mediaOptions)
     }

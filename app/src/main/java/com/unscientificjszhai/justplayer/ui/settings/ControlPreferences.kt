@@ -132,7 +132,7 @@ private fun NetworkBufferPreference(
                 TextButton(enabled = value != null, onClick = {
                     value?.let(change)
                     input = null
-                }) { Text(stringResource(R.string.save_setting)) }
+                }) { Text(stringResource(R.string.save)) }
             },
             dismissButton = { TextButton({ input = null }) { Text(stringResource(R.string.cancel)) } },
         )

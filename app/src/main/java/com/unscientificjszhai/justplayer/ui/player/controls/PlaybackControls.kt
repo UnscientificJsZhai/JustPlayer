@@ -30,6 +30,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 
 /**
  * 保存当前播放会话的控制层、音画调节、循环及队列状态。
@@ -607,7 +609,7 @@ class PlaybackControls(
                 ) {
                     sleep =
                         scope.launch {
-                            delay(action.minutes * 60_000L)
+                            delay(action.minutes.minutes)
                             pauseAndSave()
                             change { it.copy(sleepUntil = null) }
                         }
@@ -754,7 +756,7 @@ class PlaybackControls(
         change { it.copy(hud = label) }
         hideHud =
             scope.launch {
-                delay(1200)
+                delay(1200.milliseconds)
                 change { it.copy(hud = null) }
             }
     }
@@ -770,7 +772,7 @@ class PlaybackControls(
                 ?: 5_000L
         hideUnlock =
             scope.launch {
-                delay(timeoutMs)
+                delay(timeoutMs.milliseconds)
                 change { if (it.locked) it.copy(visible = false) else it }
             }
     }

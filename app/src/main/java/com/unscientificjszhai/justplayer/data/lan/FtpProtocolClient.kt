@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.data.lan
 
+import android.annotation.SuppressLint
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
@@ -109,6 +110,7 @@ class FtpProtocolClient
          * @param file 要打开的远端文件。
          * @return 带长度和精确定位能力说明的远程媒体流。
          */
+        @SuppressLint("SyntheticAccessor") // 区间读取回调复用客户端的私有 FTP 连接辅助方法。
         override fun open(
             server: LanServerConfig,
             credentials: LanCredentials?,
@@ -149,14 +151,14 @@ class FtpProtocolClient
                             } else {
                                 var left = ahead
                                 while (left > 0) {
-                                    val skipped = checkNotNull(input).skip(left)
+                                    val skipped = input.skip(left)
                                     if (skipped <= 0) throw IOException("FTP 索引提前结束")
                                     left -= skipped
                                 }
                                 skipBudget -= ahead
                             }
                             ByteArray(count).also {
-                                checkNotNull(input).readFully(it)
+                                input.readFully(it)
                                 position = offset + count
                             }
                         }

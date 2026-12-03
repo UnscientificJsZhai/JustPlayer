@@ -201,7 +201,7 @@ fun PlaylistsScreen(
                         renamingId = null
                     },
                     enabled = valid,
-                ) { Text(stringResource(R.string.save_setting)) }
+                ) { Text(stringResource(R.string.save)) }
             },
             dismissButton = { TextButton({ renamingId = null }) { Text(stringResource(R.string.cancel)) } },
         )

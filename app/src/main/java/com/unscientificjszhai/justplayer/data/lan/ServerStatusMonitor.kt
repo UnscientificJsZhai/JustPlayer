@@ -41,6 +41,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 兼容同包调用方的服务器探测条目别名。 */
 typealias MonitoredServer = com.unscientificjszhai.justplayer.domain.model.MonitoredServer
@@ -137,7 +138,7 @@ class ServerStatusMonitor
         private val serverRetries = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
         override val servers: Flow<List<MonitoredServer>> =
-            combine(saved.servers, defaultNetworkChanges(context).debounce(200), revision) { configs, _, _ -> configs }
+            combine(saved.servers, defaultNetworkChanges(context).debounce(200.milliseconds), revision) { configs, _, _ -> configs }
                 .flatMapLatest { configs ->
                     probeSavedServers(
                         configs,
