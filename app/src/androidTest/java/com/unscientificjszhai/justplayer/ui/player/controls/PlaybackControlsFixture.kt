@@ -63,16 +63,18 @@ internal class PlaybackControlsFixture(
         )
 
     /**
-     * 使用指定来源和设置打开控制层，会话和进度通过真实仓库创建。
+     * 使用指定来源、设置与同目录列表打开控制层，会话和进度通过真实仓库创建。
      *
      * @param source 本次打开的媒体。
      * @param settings 控制层应该应用的全局设置。
+     * @param siblings 与当前媒体位于同一目录的有序视频列表。
      */
     suspend fun open(
         source: MediaSource,
         settings: AppSettings = AppSettings(),
+        siblings: List<MediaSource> = emptyList(),
     ) {
-        controls.opened(history.open(source, settings.playback.resumePolicy), settings)
+        controls.opened(history.open(source, settings.playback.resumePolicy), settings, siblings)
     }
 
     /** 注销观察任务，并在任务结束时关闭私有测试库及移除其设置文件。 */

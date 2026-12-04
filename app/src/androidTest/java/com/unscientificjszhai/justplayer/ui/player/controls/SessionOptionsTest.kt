@@ -169,6 +169,48 @@ class SessionOptionsTest {
             }
         }
 
+    /** 未绑定播放列表时按同目录媒体切换上下项且片尾不自动续播，绑定队列后优先使用队列。 */
+    @Test fun siblingNavigation_movesBetweenAdjacentMediaWhilePlaylistTakesPrecedence() =
+        runBlocking {
+            val env = PlaybackTestEnvironment()
+            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            withContext(Dispatchers.Main) {
+                PlaybackControlsFixture(env.context, actual, this).use { fixture ->
+                    val first = video("first")
+                    val second = video("second")
+                    val third = video("third")
+                    val queueOther = video("queue-other")
+                    val siblings = listOf(first, second, third)
+                    fixture.open(first, siblings = siblings)
+
+                    val controls = fixture.controls
+                    assertEquals(null, controls.state.value.adjacentMedia(-1))
+                    assertEquals(second, controls.state.value.adjacentMedia(1))
+                    assertFalse(controls.nextAtEnd())
+                    assertTrue(fixture.switchedMedia.isEmpty())
+
+                    controls.dispatch(ControlAction.Move(-1))
+                    assertTrue(fixture.switchedMedia.isEmpty())
+                    controls.dispatch(ControlAction.Move(1))
+                    assertEquals(listOf(second), fixture.switchedMedia)
+                    fixture.open(second, siblings = siblings)
+                    assertEquals(first, controls.state.value.adjacentMedia(-1))
+                    assertEquals(third, controls.state.value.adjacentMedia(1))
+
+                    val id = fixture.library.createAndAdd("队列", first)
+                    fixture.library.add(id, queueOther)
+                    fixture.switchedMedia.clear()
+                    fixture.open(first, siblings = siblings)
+                    controls.dispatch(ControlAction.Queue(id))
+                    withTimeout(5_000.milliseconds) { controls.state.first { it.queue.size == 2 && it.itemId != null } }
+                    assertEquals(queueOther, controls.state.value.adjacentMedia(1))
+                    assertTrue(controls.nextAtEnd())
+                    assertEquals(listOf(queueOther), fixture.switchedMedia)
+                }
+                actual.close()
+            }
+        }
+
     /** 从面板无障碍滑块选择非预设倍率，并从同名原生与用户预设中分别选取，检查传给控制层的实际曲线及音调开关。 */
     @Test fun timingSliderAndSameNameEqualizerEntriesDispatchDistinctActions() {
         val custom = EqualizerPreset("Rock", EqualizerCurve(2f))

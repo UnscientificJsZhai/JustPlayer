@@ -107,7 +107,7 @@ class PlayerWindow(
                     add(pipAction(ACTION_PIP_RESTART, R.string.restart_video, R.drawable.ic_restart))
                     return@buildList
                 }
-                if (!controls.locked && controls.adjacentItem(-1) != null) {
+                if (!controls.locked && controls.adjacentMedia(-1) != null) {
                     add(pipAction(ACTION_PIP_PREVIOUS, R.string.previous_video, R.drawable.ic_skip_previous))
                 }
                 add(
@@ -117,7 +117,7 @@ class PlayerWindow(
                         if (playing) R.drawable.ic_pause else R.drawable.ic_play,
                     ),
                 )
-                if (!controls.locked && controls.adjacentItem(1) != null) {
+                if (!controls.locked && controls.adjacentMedia(1) != null) {
                     add(pipAction(ACTION_PIP_NEXT, R.string.next_video, R.drawable.ic_skip_next))
                 }
             }
@@ -354,6 +354,8 @@ fun rememberPlayerWindow(
         state.askResumeMs,
         controls.queue,
         controls.itemId,
+        controls.siblings,
+        controls.currentMediaKey,
         controls.locked,
     ) {
         window.syncPipParams(state, controls)

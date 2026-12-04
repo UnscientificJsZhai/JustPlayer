@@ -503,7 +503,8 @@ class PlayerViewModel
                 viewModelScope.launch {
                     try {
                         val previous = record
-                        val source = resolver.resolve(mediaKey)
+                        val resolved = resolver.resolveWithSiblings(mediaKey)
+                        val source = resolved.source
                         val settings = repository.settings.first()
                         writeJob?.join()
                         val next = history.open(source, settings.playback.resumePolicy)
@@ -535,7 +536,7 @@ class PlayerViewModel
                         }
                         engine.open(next.source, settings, offset, startPaused = ask != null || pauseForBackground())
                         if (engine.state.value.status == PlaybackStatus.ERROR) return@launch
-                        commands.opened(next, settings)
+                        commands.opened(next, settings, resolved.siblings)
                         if (pauseForBackground()) engine.pause()
                         startSubtitles()
                     } catch (cancelled: CancellationException) {

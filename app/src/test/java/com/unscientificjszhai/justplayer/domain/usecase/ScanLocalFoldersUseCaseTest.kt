@@ -167,6 +167,24 @@ class ScanLocalFoldersUseCaseTest {
         assertFalse(sdRoot.subtitle.contains("外部存储"))
     }
 
+    /** 验证首页直属视频和子目录视频均能检索到同目录有序列表，未知键返回空列表。 */
+    @Test
+    fun siblingsOf_returnsOrderedDirectoryOrHomeVideosAndEmptyForUnknown() {
+        val homeA = video("", "a.mp4")
+        val homeB = video("", "b.mp4")
+        val sub1 = video("Movies", "first.mkv")
+        val sub2 = video("Movies", "second.mkv")
+        val library =
+            ScanLocalFoldersUseCase.build(
+                files = listOf(homeB, homeA, sub2, sub1),
+                authorizedRoots = emptyMap(),
+            )
+
+        assertEquals(listOf(homeA.video, homeB.video), library.siblingsOf(homeA.video.mediaKey))
+        assertEquals(listOf(sub1.video, sub2.video), library.siblingsOf(sub2.video.mediaKey))
+        assertTrue(library.siblingsOf("local://primary/Movies/missing.mp4").isEmpty())
+    }
+
     private fun video(
         dir: String,
         name: String,

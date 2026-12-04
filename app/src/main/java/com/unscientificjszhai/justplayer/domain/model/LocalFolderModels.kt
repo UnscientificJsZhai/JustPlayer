@@ -104,6 +104,22 @@ data class LocalLibrary(
      * @return 对应的本地视频，当前不可见时为空。
      */
     fun video(mediaKey: String): MediaSource.LocalVideo? = byMediaKey[mediaKey]
+
+    /**
+     * 查找当前扫描快照中与指定视频同处一个直接目录的有序视频列表。
+     *
+     * @param mediaKey 目标视频的稳定标识。
+     * @return 同目录有序视频列表，未命中或无所属目录时返回空列表。
+     */
+    fun siblingsOf(mediaKey: String): List<MediaSource.LocalVideo> {
+        if (homeContents.videos.any { it.mediaKey == mediaKey }) {
+            return homeContents.videos
+        }
+        return byFolder.values
+            .firstOrNull { folder -> folder.videos.any { it.mediaKey == mediaKey } }
+            ?.videos
+            .orEmpty()
+    }
 }
 
 /**

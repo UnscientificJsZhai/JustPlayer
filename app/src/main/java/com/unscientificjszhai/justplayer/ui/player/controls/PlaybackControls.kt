@@ -65,6 +65,8 @@ import kotlin.time.Duration.Companion.minutes
  * @property queue 当前选中列表中的有序条目。
  * @property itemId 当前条目标识，未在列表中选播时可为空。
  * @property queueId 当前选中的列表标识，未选列表时为空。
+ * @property siblings 与当前视频位于同一目录的有序视频列表，未绑定队列时用于相邻切换。
+ * @property currentMediaKey 当前正在播放或打开的媒体键，用于定位同目录列表中的位置。
  * @property message 控制操作反馈的字符串资源，无消息时为空。
  * @property info 当前媒体的信息面板文本。
  */
@@ -98,6 +100,8 @@ data class ControlState(
     val queue: List<PlaylistItem> = emptyList(),
     val itemId: Long? = null,
     val queueId: Long? = null,
+    val siblings: List<MediaSource> = emptyList(),
+    val currentMediaKey: String? = null,
     val message: Int? = null,
     val info: String = "",
 ) {
@@ -106,12 +110,36 @@ data class ControlState(
         val index = queue.indexOfFirst { it.itemId == itemId }
         return if (index < 0) null else queue.getOrNull(index + offset)
     }
+
+    /**
+     * 按当前播放队列或同目录相邻媒体列表寻找相对偏移的视频来源。
+     *
+     * @param offset 有符号的条目偏移，上一项为 -1，下一项为 1。
+     * @return 相邻的媒体来源；已到边界或无上下文列表时为空。
+     */
+    fun adjacentMedia(offset: Int): MediaSource? {
+        if (queueId != null || itemId != null) {
+            return adjacentItem(offset)?.source
+        }
+        val key = currentMediaKey ?: return null
+        val index = siblings.indexOfFirst { it.mediaKey == key }
+        return if (index < 0) null else siblings.getOrNull(index + offset)
+    }
 }
 
 /** 表示当前媒体控制层、手势或选项面板提交的命令。 */
 sealed interface ControlAction {
     /** 切换控制层的可见性，锁定时仅临时显示解锁入口。 */
     data object ToggleVisible : ControlAction
+
+    /**
+     * 显式设定控制层或锁屏解锁入口的可见状态，供双击手势在确认第二击后无闪烁还原首击切换。
+     *
+     * @property visible 为真时显示控制层（锁定时唤出临时解锁入口），为假时隐藏。
+     */
+    data class SetVisible(
+        val visible: Boolean,
+    ) : ControlAction
 
     /** 锁定或解锁当前媒体的触控操作。 */
     data object ToggleLock : ControlAction
@@ -412,10 +440,12 @@ class PlaybackControls(
      *
      * @param record 当前媒体对应的观看记录、签名和逐片偏好。
      * @param preferences 此次打开媒体采用的全局偏好。
+     * @param siblings 与当前媒体位于同一目录的有序视频列表。
      */
     fun opened(
         record: PlaybackSessionRecord,
         preferences: AppSettings,
+        siblings: List<MediaSource> = emptyList(),
     ) {
         frameRequest++
         selectedVideoTrackId = null
@@ -425,7 +455,14 @@ class PlaybackControls(
         if (previous?.mediaKey == record.source.mediaKey &&
             !ResolveResumeActionUseCase.replaced(previous.signature, record.source.signature)
         ) {
-            change { it.copy(frame = null, stepping = false) }
+            change {
+                it.copy(
+                    frame = null,
+                    stepping = false,
+                    siblings = siblings,
+                    currentMediaKey = record.source.mediaKey,
+                )
+            }
             return
         }
         ab.clear()
@@ -458,6 +495,8 @@ class PlaybackControls(
                 a = null,
                 b = null,
                 loop = false,
+                siblings = siblings,
+                currentMediaKey = record.source.mediaKey,
             )
         }
         if (speed != 1f) applySpeed(speed, persist = false)
@@ -495,6 +534,7 @@ class PlaybackControls(
             reopenForLoop()
             return true
         }
+        if (state.value.queueId == null && state.value.itemId == null) return false
         return move(1)
     }
 
@@ -519,13 +559,31 @@ class PlaybackControls(
      * @param action 要执行的面板或手势操作。
      */
     fun dispatch(action: ControlAction) {
-        if (state.value.locked && action !in listOf(ControlAction.ToggleLock, ControlAction.ToggleVisible, ControlAction.ShowLocked)) return
+        if (state.value.locked &&
+            action !in listOf(ControlAction.ToggleLock, ControlAction.ToggleVisible, ControlAction.ShowLocked) &&
+            action !is ControlAction.SetVisible
+        ) {
+            return
+        }
         when (action) {
             ControlAction.ToggleVisible -> {
                 if (state.value.locked) {
                     showUnlock()
                 } else {
                     change { it.copy(visible = !it.visible) }
+                }
+            }
+
+            is ControlAction.SetVisible -> {
+                if (state.value.locked) {
+                    if (action.visible) {
+                        showUnlock()
+                    } else {
+                        hideUnlock?.cancel()
+                        change { it.copy(visible = false) }
+                    }
+                } else {
+                    change { it.copy(visible = action.visible) }
                 }
             }
 
@@ -835,8 +893,13 @@ class PlaybackControls(
         } else {
             queue?.cancel()
             selectingQueueItem = null
-            if (state.value.queueId != null || state.value.queue.isNotEmpty() || state.value.itemId != null) {
-                change { it.copy(queueId = null, queue = emptyList(), itemId = null) }
+            if (state.value.queueId != null ||
+                state.value.queue.isNotEmpty() ||
+                state.value.itemId != null ||
+                state.value.siblings.isNotEmpty() ||
+                state.value.currentMediaKey != null
+            ) {
+                change { it.copy(queueId = null, queue = emptyList(), itemId = null, siblings = emptyList(), currentMediaKey = null) }
             }
         }
     }
@@ -874,6 +937,7 @@ class PlaybackControls(
                 queueId = it.queueId,
                 queue = it.queue,
                 itemId = item.itemId,
+                currentMediaKey = item.source.mediaKey,
                 sleepUntil = it.sleepUntil,
                 brightness = it.brightness,
             )
@@ -881,9 +945,34 @@ class PlaybackControls(
         mediaChanged(item.source, settings.playback.playlistTransitionToastEnabled)
     }
 
+    private fun playSibling(media: MediaSource) {
+        source = null
+        frameRequest++
+        speedChange?.cancel()
+        ab.clear()
+        hideHud?.cancel()
+        change {
+            ControlState(
+                visible = it.visible,
+                inPip = it.inPip,
+                playlists = it.playlists,
+                siblings = it.siblings,
+                currentMediaKey = media.mediaKey,
+                sleepUntil = it.sleepUntil,
+                brightness = it.brightness,
+            )
+        }
+        mediaChanged(media, settings.playback.playlistTransitionToastEnabled)
+    }
+
     private fun move(step: Int): Boolean {
-        val item = state.value.adjacentItem(step) ?: return false
-        playItem(item)
+        if (state.value.queueId != null || state.value.itemId != null) {
+            val item = state.value.adjacentItem(step) ?: return false
+            playItem(item)
+            return true
+        }
+        val media = state.value.adjacentMedia(step) ?: return false
+        playSibling(media)
         return true
     }
 }

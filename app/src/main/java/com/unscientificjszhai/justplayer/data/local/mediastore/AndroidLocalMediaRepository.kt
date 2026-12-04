@@ -176,6 +176,13 @@ class AndroidLocalMediaRepository
             return null
         }
 
+        override suspend fun siblingVideos(mediaKey: String): List<MediaSource.LocalVideo> {
+            if (externalUriGrants.containsKey(mediaKey)) return emptyList()
+            val scheme = mediaKey.toUri().scheme
+            if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) return emptyList()
+            return library.first().siblingsOf(mediaKey)
+        }
+
         private suspend fun resolveExternalUri(rawUri: String): MediaSource.LocalVideo? =
             withContext(dispatcher) {
                 val uri = rawUri.toUri()

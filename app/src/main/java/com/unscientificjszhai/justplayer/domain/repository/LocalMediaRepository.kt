@@ -21,6 +21,14 @@ interface LocalMediaRepository {
      */
     suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo?
 
+    /**
+     * 读取当前媒体索引中与目标视频同处一个目录的有序视频列表。
+     *
+     * @param mediaKey 目标视频的稳定标识。
+     * @return 同目录视频列表；未收录或外部单文件时返回空列表。
+     */
+    suspend fun siblingVideos(mediaKey: String): List<MediaSource.LocalVideo> = emptyList()
+
     /** 请求根据当前存储与授权状态重新扫描媒体库。 */
     fun refresh()
 }

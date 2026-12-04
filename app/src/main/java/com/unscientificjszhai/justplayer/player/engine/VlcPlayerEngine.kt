@@ -678,6 +678,7 @@ class VlcPlayerEngine
                 resumeUnavailable()
                 return
             }
+            var reportedTimeMs: Long? = null
             val next =
                 when (event.type) {
                     MediaPlayer.Event.Playing -> {
@@ -723,7 +724,33 @@ class VlcPlayerEngine
                         previous.copy(durationMs = event.lengthChanged.coerceAtLeast(0))
                     }
 
-                    MediaPlayer.Event.TimeChanged, MediaPlayer.Event.PositionChanged -> {
+                    MediaPlayer.Event.TimeChanged -> {
+                        val reported = event.timeChanged.takeIf { it >= 0L } ?: session.time
+                        reportedTimeMs = reported
+                        val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
+                        val status =
+                            if (playRequested && (previous.status == PlaybackStatus.PLAYING || session.isPlaying)) {
+                                PlaybackStatus.PLAYING
+                            } else {
+                                previous.status
+                            }
+                        previous.copy(
+                            positionMs = reported.takeIf { it >= 0L } ?: previous.positionMs,
+                            durationMs = duration,
+                            status = status,
+                        )
+                    }
+
+                    MediaPlayer.Event.PositionChanged -> {
+                        // 正常播放期间已有 TimeChanged 驱动进度，忽略微小的位置抖动以避免高频主线程 JNI 阻塞。
+                        if (previous.status == PlaybackStatus.PLAYING &&
+                            pendingStartMs == 0L &&
+                            awaitingStartOutputMs == null &&
+                            previous.durationMs > 0L
+                        ) {
+                            val approxMs = (event.positionChanged * previous.durationMs).toLong()
+                            if (kotlin.math.abs(approxMs - previous.positionMs) < 250L) return
+                        }
                         previous.copy(
                             positionMs = session.time.takeIf { it >= 0 } ?: previous.positionMs,
                             durationMs = maxOf(previous.durationMs, session.length),
@@ -767,7 +794,7 @@ class VlcPlayerEngine
             if (event.type == MediaPlayer.Event.TimeChanged || event.type == MediaPlayer.Event.Paused ||
                 (event.type == MediaPlayer.Event.Buffering && event.buffering >= 100f)
             ) {
-                val time = session.time
+                val time = reportedTimeMs ?: session.time
                 if (time >= 0 && pendingStartMs == 0L && recordOutput(session)) {
                     val target = awaitingStartOutputMs
                     if (target == null || time + 250 >= target) {

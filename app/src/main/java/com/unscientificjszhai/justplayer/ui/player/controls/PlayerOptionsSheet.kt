@@ -3,6 +3,13 @@ package com.unscientificjszhai.justplayer.ui.player.controls
 import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,10 +29,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,6 +55,7 @@ import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
 import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.time.Duration.Companion.seconds
@@ -106,235 +116,274 @@ internal fun PlayerOptionsSheet(
 ) {
     var panel by rememberSaveable { mutableStateOf(Panel.OPTIONS) }
     val send: (ControlAction) -> Unit = { dispatch(PlayerIntent.Control(it)) }
+    LaunchedEffect(panel) {
+        if (panel == Panel.MEDIA) send(ControlAction.MediaInfo)
+    }
     val hasAudio = state.playback.audioTracks.any { it.id != "-1" }
-    ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), sheetMaxWidth = 640.dp) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissWithAnimation: (() -> Unit) -> Unit = { afterHide ->
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) afterHide()
+        }
+    }
+    ModalBottomSheet(close, sheetState = sheetState, sheetMaxWidth = 640.dp) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
             val memory = state.settings.playback
-            val scopeLabel =
-                when (panel) {
-                    Panel.PICTURE -> {
-                        R.string.picture_scope
-                    }
+            AnimatedContent(
+                targetState = panel,
+                transitionSpec = {
+                    fadeIn(
+                        animationSpec =
+                            tween(
+                                durationMillis = 180,
+                                easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f),
+                            ),
+                    ) togetherWith
+                        fadeOut(animationSpec = tween(durationMillis = 120, easing = LinearEasing))
+                },
+                label = "player-options-panel",
+            ) { currentPanel ->
+                Column(Modifier.fillMaxWidth()) {
+                    val scopeLabel =
+                        when (currentPanel) {
+                            Panel.PICTURE -> {
+                                R.string.picture_scope
+                            }
 
-                    Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
-                        R.string.speed_delay_memory_scope
-                    }
+                            Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
+                                R.string.speed_delay_memory_scope
+                            }
 
-                    Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> {
-                        R.string.speed_memory_scope
-                    }
+                            Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> {
+                                R.string.speed_memory_scope
+                            }
 
-                    Panel.TIMING if memory.rememberAudioDelayPerMedia -> {
-                        R.string.delay_memory_scope
-                    }
+                            Panel.TIMING if memory.rememberAudioDelayPerMedia -> {
+                                R.string.delay_memory_scope
+                            }
 
-                    Panel.EQUALIZER -> {
-                        R.string.equalizer_scope
-                    }
+                            Panel.EQUALIZER -> {
+                                R.string.equalizer_scope
+                            }
 
-                    Panel.LISTS -> {
-                        R.string.playlist_scope
-                    }
+                            Panel.LISTS -> {
+                                R.string.playlist_scope
+                            }
 
-                    Panel.MEDIA, Panel.OPTIONS -> {
-                        null
-                    }
+                            Panel.MEDIA, Panel.OPTIONS -> {
+                                null
+                            }
 
-                    else -> {
-                        R.string.current_video_scope
-                    }
-                }
-            if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (panel != Panel.OPTIONS) AccessibleIconButton(R.drawable.ic_back, R.string.back) { panel = Panel.OPTIONS }
-                Text(stringResource(panel.label), style = MaterialTheme.typography.titleLarge)
-            }
-            when (panel) {
-                Panel.OPTIONS -> {
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
-                        Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
-                            AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
-                                panel = target
+                            else -> {
+                                R.string.current_video_scope
                             }
                         }
+                    if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (currentPanel != Panel.OPTIONS) AccessibleIconButton(R.drawable.ic_back, R.string.back) { panel = Panel.OPTIONS }
+                        Text(stringResource(currentPanel.label), style = MaterialTheme.typography.titleLarge)
                     }
-                    if (!hasAudio) Text(stringResource(R.string.no_audio))
-                    ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
-                    if (state.playback.seekable) {
-                        val a = control.a
-                        val b = control.b
-                        when {
-                            b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
-                            a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
-                        }
-                        Row {
-                            if (b == null) {
+                    when (currentPanel) {
+                        Panel.OPTIONS -> {
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
+                                Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
+                                    AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
+                                        panel = target
+                                    }
+                                }
+                            }
+                            if (!hasAudio) Text(stringResource(R.string.no_audio))
+                            ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
+                            if (state.playback.seekable) {
+                                val a = control.a
+                                val b = control.b
+                                when {
+                                    b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
+                                    a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
+                                }
+                                Row {
+                                    if (b == null) {
+                                        AccessibleIconButton(
+                                            if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
+                                            if (a == null) R.string.set_a else R.string.set_b,
+                                        ) { send(ControlAction.LoopMarker) }
+                                    }
+                                    if (a != null) {
+                                        AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) {
+                                            send(ControlAction.ClearMarkers)
+                                        }
+                                    }
+                                }
+                            }
+                            var sleep by rememberSaveable { mutableStateOf("30") }
+                            NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
+                            Row {
                                 AccessibleIconButton(
-                                    if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
-                                    if (a == null) R.string.set_a else R.string.set_b,
-                                ) { send(ControlAction.LoopMarker) }
+                                    R.drawable.ic_add_alarm,
+                                    R.string.set_timer,
+                                    enabled = sleep.toIntOrNull() in 1..1440,
+                                ) {
+                                    send(ControlAction.Sleep(sleep.toInt()))
+                                }
+                                if (control.sleepUntil != null || control.stopAfterCurrent) {
+                                    AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
+                                }
                             }
-                            if (a != null) AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) { send(ControlAction.ClearMarkers) }
-                        }
-                    }
-                    var sleep by rememberSaveable { mutableStateOf("30") }
-                    NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
-                    Row {
-                        AccessibleIconButton(R.drawable.ic_add_alarm, R.string.set_timer, enabled = sleep.toIntOrNull() in 1..1440) {
-                            send(ControlAction.Sleep(sleep.toInt()))
-                        }
-                        if (control.sleepUntil != null || control.stopAfterCurrent) {
-                            AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
-                        }
-                    }
-                    ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
-                        send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
-                    }
-                    control.sleepUntil?.let { until ->
-                        val now by produceState(System.currentTimeMillis(), until) {
-                            while (true) {
-                                value = System.currentTimeMillis()
-                                kotlinx.coroutines.delay(1.seconds)
+                            ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
+                                send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
+                            }
+                            control.sleepUntil?.let { until ->
+                                val now by produceState(System.currentTimeMillis(), until) {
+                                    while (true) {
+                                        value = System.currentTimeMillis()
+                                        kotlinx.coroutines.delay(1.seconds)
+                                    }
+                                }
+                                val remainingMs = (until - now).coerceAtLeast(0L)
+                                val targetTime =
+                                    java.text.DateFormat
+                                        .getTimeInstance(java.text.DateFormat.SHORT)
+                                        .format(java.util.Date(until))
+                                Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
                             }
                         }
-                        val remainingMs = (until - now).coerceAtLeast(0L)
-                        val targetTime =
-                            java.text.DateFormat
-                                .getTimeInstance(java.text.DateFormat.SHORT)
-                                .format(java.util.Date(until))
-                        Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
-                    }
-                }
 
-                Panel.PICTURE -> {
-                    if (memory.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
-                    ChoiceSetting(
-                        stringResource(R.string.picture_scale),
-                        control.scale,
-                        VideoScaleMode.entries,
-                        label = { stringResource(scaleLabel(it)) },
-                        dismissIcon = R.drawable.ic_close,
-                    ) {
-                        send(ControlAction.Scale(it))
-                    }
-                    if (canRequestPlayerOrientation(lockCurrent = true)) {
-                        ToggleSetting(
-                            stringResource(R.string.lock_orientation),
-                            control.orientationLocked,
-                        ) { send(ControlAction.ToggleOrientation) }
-                    } else {
-                        Text(stringResource(R.string.orientation_lock_multi_window))
-                    }
-                    var draggedBrightness by remember { mutableStateOf<Float?>(null) }
-                    val brightness = draggedBrightness ?: control.brightness ?: .5f
-                    val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
-                    Text(brightnessLabel)
-                    Slider(
-                        brightness,
-                        {
-                            draggedBrightness = it
-                            send(ControlAction.Brightness(it, false))
-                        },
-                        modifier = Modifier.semantics { contentDescription = brightnessLabel },
-                        valueRange = .01f..1f,
-                        onValueChangeFinished = {
-                            draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
-                            draggedBrightness = null
-                        },
-                    )
-                    val volumeLabel =
-                        stringResource(
-                            if (control.volume >
-                                100
+                        Panel.PICTURE -> {
+                            if (memory.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
+                            ChoiceSetting(
+                                stringResource(R.string.picture_scale),
+                                control.scale,
+                                VideoScaleMode.entries,
+                                label = { stringResource(scaleLabel(it)) },
+                                dismissIcon = R.drawable.ic_close,
                             ) {
-                                R.string.volume_boost_value
+                                send(ControlAction.Scale(it))
+                            }
+                            if (canRequestPlayerOrientation(lockCurrent = true)) {
+                                ToggleSetting(
+                                    stringResource(R.string.lock_orientation),
+                                    control.orientationLocked,
+                                ) { send(ControlAction.ToggleOrientation) }
                             } else {
-                                R.string.volume_value
-                            },
-                            control.volume,
-                        )
-                    Text(volumeLabel)
-                    Slider(
-                        control.volume.toFloat(),
-                        { send(ControlAction.Volume(it.roundToInt())) },
-                        modifier = Modifier.semantics { contentDescription = volumeLabel },
-                        valueRange =
-                            0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
-                    )
-                }
+                                Text(stringResource(R.string.orientation_lock_multi_window))
+                            }
+                            var draggedBrightness by remember { mutableStateOf<Float?>(null) }
+                            val brightness = draggedBrightness ?: control.brightness ?: .5f
+                            val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
+                            Text(brightnessLabel)
+                            Slider(
+                                brightness,
+                                {
+                                    draggedBrightness = it
+                                    send(ControlAction.Brightness(it, false))
+                                },
+                                modifier = Modifier.semantics { contentDescription = brightnessLabel },
+                                valueRange = .01f..1f,
+                                onValueChangeFinished = {
+                                    draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
+                                    draggedBrightness = null
+                                },
+                            )
+                            val volumeLabel =
+                                stringResource(
+                                    if (control.volume >
+                                        100
+                                    ) {
+                                        R.string.volume_boost_value
+                                    } else {
+                                        R.string.volume_value
+                                    },
+                                    control.volume,
+                                )
+                            Text(volumeLabel)
+                            Slider(
+                                control.volume.toFloat(),
+                                { send(ControlAction.Volume(it.roundToInt())) },
+                                modifier = Modifier.semantics { contentDescription = volumeLabel },
+                                valueRange =
+                                    0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
+                            )
+                        }
 
-                Panel.TIMING -> {
-                    ChoiceSetting(
-                        stringResource(
-                            R.string.speed,
-                        ),
-                        control.speed,
-                        listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f),
-                        label = {
-                            "$it×"
-                        },
-                        dismissIcon = R.drawable.ic_close,
-                    ) {
-                        send(ControlAction.Speed(it))
-                    }
-                    var draggedRate by remember { mutableStateOf<Float?>(null) }
-                    val rate = draggedRate ?: control.speed
-                    val rateLabel = stringResource(R.string.rate_value, rate)
-                    Text(rateLabel)
-                    Slider(
-                        value = rate,
-                        onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
-                        onValueChangeFinished = {
-                            draggedRate?.let { send(ControlAction.Speed(it)) }
-                            draggedRate = null
-                        },
-                        valueRange = .25f..4f,
-                        modifier = Modifier.semantics { contentDescription = rateLabel },
-                    )
-                    if (hasAudio) {
-                        ToggleSetting(
-                            stringResource(R.string.preserve_audio_pitch),
-                            control.timeStretching,
-                        ) { send(ControlAction.TimeStretch(it)) }
-                    }
-                    if (state.playback.seekable) {
-                        var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
-                        NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
-                        val parsed = parsePlaybackTime(time)
-                        AccessibleIconButton(
-                            R.drawable.ic_arrow_forward,
-                            R.string.jump,
-                            enabled = parsed != null && parsed <= state.playback.durationMs,
-                        ) {
-                            parsed?.let {
-                                dispatch(PlayerIntent.Seek(it))
-                                close()
+                        Panel.TIMING -> {
+                            ChoiceSetting(
+                                stringResource(
+                                    R.string.speed,
+                                ),
+                                control.speed,
+                                listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f),
+                                label = {
+                                    "$it×"
+                                },
+                                dismissIcon = R.drawable.ic_close,
+                            ) {
+                                send(ControlAction.Speed(it))
+                            }
+                            var draggedRate by remember { mutableStateOf<Float?>(null) }
+                            val rate = draggedRate ?: control.speed
+                            val rateLabel = stringResource(R.string.rate_value, rate)
+                            Text(rateLabel)
+                            Slider(
+                                value = rate,
+                                onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
+                                onValueChangeFinished = {
+                                    draggedRate?.let { send(ControlAction.Speed(it)) }
+                                    draggedRate = null
+                                },
+                                valueRange = .25f..4f,
+                                modifier = Modifier.semantics { contentDescription = rateLabel },
+                            )
+                            if (hasAudio) {
+                                ToggleSetting(
+                                    stringResource(R.string.preserve_audio_pitch),
+                                    control.timeStretching,
+                                ) { send(ControlAction.TimeStretch(it)) }
+                            }
+                            if (state.playback.seekable) {
+                                var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
+                                NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
+                                val parsed = parsePlaybackTime(time)
+                                AccessibleIconButton(
+                                    R.drawable.ic_arrow_forward,
+                                    R.string.jump,
+                                    enabled = parsed != null && parsed <= state.playback.durationMs,
+                                ) {
+                                    parsed?.let {
+                                        dispatch(PlayerIntent.Seek(it))
+                                        dismissWithAnimation(close)
+                                    }
+                                }
+                            }
+                            if (hasAudio) {
+                                DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
+                                AccessibleIconButton(R.drawable.ic_flag, DelayTrack.AUDIO.label) {
+                                    calibrate(DelayTrack.AUDIO)
+                                }
+                            } else {
+                                Text(stringResource(R.string.no_audio))
+                            }
+                            DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
+                            AccessibleIconButton(R.drawable.ic_flag, DelayTrack.SUBTITLE.label) {
+                                calibrate(DelayTrack.SUBTITLE)
                             }
                         }
+
+                        Panel.EQUALIZER -> {
+                            EqualizerPanel(control, send)
+                        }
+
+                        Panel.LISTS -> {
+                            PlaylistPanel(control, send)
+                        }
+
+                        Panel.MEDIA -> {
+                            Text(state.source?.displayName.orEmpty(), style = MaterialTheme.typography.titleMedium)
+                            Text(control.info)
+                            Text(stringResource(R.string.duration_info, playbackTime(state.playback.durationMs)))
+                        }
                     }
-                    if (hasAudio) {
-                        DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
-                        AccessibleIconButton(R.drawable.ic_flag, DelayTrack.AUDIO.label) { calibrate(DelayTrack.AUDIO) }
-                    } else {
-                        Text(stringResource(R.string.no_audio))
-                    }
-                    DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
-                    AccessibleIconButton(R.drawable.ic_flag, DelayTrack.SUBTITLE.label) { calibrate(DelayTrack.SUBTITLE) }
-                }
-
-                Panel.EQUALIZER -> {
-                    EqualizerPanel(control, send)
-                }
-
-                Panel.LISTS -> {
-                    PlaylistPanel(control, send)
-                }
-
-                Panel.MEDIA -> {
-                    Text(state.source?.displayName.orEmpty(), style = MaterialTheme.typography.titleMedium)
-                    Text(control.info)
-                    Text(stringResource(R.string.duration_info, playbackTime(state.playback.durationMs)))
                 }
             }
             control.message?.let { Text(stringResource(it)) }

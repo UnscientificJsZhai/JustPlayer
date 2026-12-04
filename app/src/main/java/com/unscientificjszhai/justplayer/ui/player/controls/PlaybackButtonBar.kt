@@ -3,17 +3,22 @@ package com.unscientificjszhai.justplayer.ui.player.controls
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 
-/** 将基本播放操作置于底栏中央，空间不足时将两侧操作移到上一行。 */
+/** 将上一项、快退、大号播放/暂停、快进和下一项置于底栏中央，空间不足时将两侧操作移到上一行。 */
 @Composable
 internal fun PlaybackButtonBar(
     state: PlayerUiState,
@@ -31,30 +36,48 @@ internal fun PlaybackButtonBar(
                 AccessibleIconButton(R.drawable.ic_lock, R.string.lock_controls, stateLabel = stringResource(R.string.controls_unlocked)) {
                     onIntent(PlayerIntent.Control(ControlAction.ToggleLock))
                 }
-                if (control.itemId != null) {
-                    AccessibleIconButton(R.drawable.ic_skip_previous, R.string.previous_video, enabled = control.adjacentItem(-1) != null) {
-                        onIntent(PlayerIntent.Control(ControlAction.Move(-1)))
-                    }
-                    AccessibleIconButton(R.drawable.ic_skip_next, R.string.next_video, enabled = control.adjacentItem(1) != null) {
-                        onIntent(PlayerIntent.Control(ControlAction.Move(1)))
-                    }
-                }
             }
-            FlowRow(horizontalArrangement = Arrangement.Center) {
+            FlowRow(
+                horizontalArrangement = Arrangement.Center,
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                AccessibleIconButton(
+                    R.drawable.ic_skip_previous,
+                    R.string.previous_video,
+                    enabled = control.adjacentMedia(-1) != null,
+                ) {
+                    onIntent(PlayerIntent.Control(ControlAction.Move(-1)))
+                }
                 if (showSeek) {
                     AccessibleIconButton(R.drawable.ic_replay_10, R.string.rewind_video) {
                         onIntent(PlayerIntent.Seek(playback.positionMs - 10000))
                     }
                 }
                 AccessibleIconButton(
-                    if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
-                    if (isPlaying) R.string.pause_video else R.string.play_video,
+                    icon = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
+                    label = if (isPlaying) R.string.pause_video else R.string.play_video,
+                    modifier = Modifier.size(64.dp),
                     enabled = isPlaying || playback.status == PlaybackStatus.PAUSED || playback.status == PlaybackStatus.COMPLETED,
+                    iconSize = 40.dp,
+                    colors =
+                        IconButtonDefaults.iconButtonColors(
+                            containerColor = Color.White.copy(alpha = 0.16f),
+                            contentColor = Color.White,
+                            disabledContainerColor = Color.White.copy(alpha = 0.08f),
+                            disabledContentColor = Color.White.copy(alpha = 0.38f),
+                        ),
                 ) { onIntent(PlayerIntent.TogglePlay) }
                 if (showSeek) {
                     AccessibleIconButton(R.drawable.ic_forward_10, R.string.forward_video) {
                         onIntent(PlayerIntent.Seek(playback.positionMs + 10000))
                     }
+                }
+                AccessibleIconButton(
+                    R.drawable.ic_skip_next,
+                    R.string.next_video,
+                    enabled = control.adjacentMedia(1) != null,
+                ) {
+                    onIntent(PlayerIntent.Control(ControlAction.Move(1)))
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.End) {
@@ -70,14 +93,28 @@ internal fun PlaybackButtonBar(
         val width = constraints.maxWidth
         val centerX = (width - center.width) / 2
         val endX = width - end.width
-        val endY = if (start.width <= endX) 0 else start.height
-        val sidesHeight = maxOf(start.height, endY + end.height)
         val fitsOnOneRow = start.width <= centerX && centerX + center.width <= endX
-        val centerY = if (fitsOnOneRow) 0 else sidesHeight
-        layout(width, maxOf(sidesHeight, centerY + center.height)) {
-            start.placeRelative(0, 0)
-            center.placeRelative(centerX, centerY)
-            end.placeRelative(endX, endY)
+        if (fitsOnOneRow) {
+            val totalHeight = maxOf(start.height, center.height, end.height)
+            layout(width, totalHeight) {
+                start.placeRelative(0, (totalHeight - start.height) / 2)
+                center.placeRelative(centerX, (totalHeight - center.height) / 2)
+                end.placeRelative(endX, (totalHeight - end.height) / 2)
+            }
+        } else {
+            val sidesFit = start.width <= endX
+            val sidesHeight = if (sidesFit) maxOf(start.height, end.height) else start.height + end.height
+            val totalHeight = sidesHeight + center.height
+            layout(width, totalHeight) {
+                if (sidesFit) {
+                    start.placeRelative(0, (sidesHeight - start.height) / 2)
+                    end.placeRelative(endX, (sidesHeight - end.height) / 2)
+                } else {
+                    start.placeRelative(0, 0)
+                    end.placeRelative(endX, start.height)
+                }
+                center.placeRelative(centerX, sidesHeight)
+            }
         }
     }
 }
