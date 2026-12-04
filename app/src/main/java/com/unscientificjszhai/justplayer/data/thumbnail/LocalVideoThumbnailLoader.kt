@@ -1,10 +1,12 @@
 package com.unscientificjszhai.justplayer.data.thumbnail
 
 import android.app.ActivityManager
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.CancellationSignal
 import android.util.LruCache
@@ -88,7 +90,16 @@ class LocalVideoThumbnailLoader
                     continuation.invokeOnCancellation { signal.cancel() }
                     val loaded =
                         try {
-                            context.contentResolver.loadThumbnail(uri, size, signal)
+                            if (uri.scheme == ContentResolver.SCHEME_FILE) {
+                                val file = uri.path?.let(::File)
+                                if (file != null && file.isFile) {
+                                    ThumbnailUtils.createVideoThumbnail(file, size, signal)
+                                } else {
+                                    null
+                                }
+                            } else {
+                                context.contentResolver.loadThumbnail(uri, size, signal)
+                            }
                         } catch (_: IOException) {
                             null
                         } catch (_: RuntimeException) {

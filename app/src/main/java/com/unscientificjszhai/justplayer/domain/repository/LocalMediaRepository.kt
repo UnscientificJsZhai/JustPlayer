@@ -3,10 +3,15 @@ package com.unscientificjszhai.justplayer.domain.repository
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** 提供可观察的本地媒体索引以及主动刷新入口。 */
 interface LocalMediaRepository {
     val library: Flow<LocalLibrary>
+
+    /** 当前是否正在执行本地媒体索引扫描。 */
+    val scanning: StateFlow<Boolean> get() = MutableStateFlow(false)
 
     /**
      * 根据索引定位视频，并在打开时向提供方读取当前文件签名。

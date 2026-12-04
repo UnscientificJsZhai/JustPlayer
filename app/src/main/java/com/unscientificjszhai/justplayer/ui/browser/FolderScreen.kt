@@ -1,21 +1,25 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.material3.ElevatedCard
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -23,18 +27,17 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
-import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.components.AppPage
-import com.unscientificjszhai.justplayer.ui.components.isWideWindow
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
- * 表示文件夹网格中可打开的一个项目。
+ * 表示文件夹列表中可打开的一个项目。
  *
- * @property key 用于在网格重组时识别项目的稳定键。
- * @property title 卡片上显示的名称。
- * @property destination 用户点击卡片后打开的目的地。
- * @property subtitle 卡片的补充说明，无需说明时为空。
+ * @property key 用于在列表重组时识别项目的稳定键。
+ * @property title 列表行上显示的名称。
+ * @property destination 用户点击该行后打开的目的地。
+ * @property subtitle 列表行的补充说明，无需说明时为空。
  * @property video 本地视频的播放来源，目录或远程条目为空。
  */
 data class BrowserEntry(
@@ -46,20 +49,24 @@ data class BrowserEntry(
 )
 
 /**
- * 描述文件夹浏览页的标题与当前可见项目。
+ * 描述文件夹浏览页的标题、刷新态与当前可见项目。
  *
  * @property title 文件夹标题。
- * @property entries 按显示顺序排列的项目，空列表显示空目录文案。
+ * @property entries 按显示顺序排列的项目，空列表显示空目录或 `.nomedia` 提示。
  * @property loading 正在等待目录的首批数据时为真。
+ * @property refreshing 用户触发下拉刷新尚未完成时为真。
+ * @property isNomedia 当前目录是否因包含 `.nomedia` 而未扫描内部。
  */
 @Immutable
 data class FolderState(
     val title: String,
     val entries: List<BrowserEntry> = emptyList(),
     val loading: Boolean = false,
+    val refreshing: Boolean = false,
+    val isNomedia: Boolean = false,
 ) : UiState
 
-/** 表示用户在文件夹浏览页发起的导航操作。 */
+/** 表示用户在文件夹浏览页发起的导航与刷新操作。 */
 sealed interface FolderIntent : UiIntent {
     /** 返回此文件夹的上一层导航页面。 */
     data object Back : FolderIntent
@@ -81,57 +88,122 @@ sealed interface FolderIntent : UiIntent {
 }
 
 /**
- * 按窗口宽度排列可浏览项目，并将返回和打开操作交给导航层。
+ * 以无卡片整行水波纹样式渲染文件夹和视频列表，并通过下拉刷新重新扫描目录。
  *
- * @param state 当前目录的标题和项目。
- * @param gridState 网格滚动状态，也供调用方判断哪些远程缩略图进入视口。
- * @param leadingContent 绘制在各卡片名称之前的缩略图或目录图标。
- * @param onIntent 接收用户返回或打开项目的操作。
+ * @param state 当前目录的标题、刷新状态和项目。
+ * @param listState 列表滚动状态，也供调用方判断哪些远程缩略图进入视口。
+ * @param leadingContent 绘制在各行名称之前的缩略图或目录图标。
+ * @param onIntent 接收用户返回、下拉刷新或打开项目的操作。
  */
 @Composable
 fun FolderScreen(
     state: FolderState,
-    gridState: LazyGridState = rememberLazyGridState(),
+    listState: LazyListState = rememberLazyListState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     onIntent: (FolderIntent) -> Unit,
 ) {
     AppPage(
         state.title,
         onBack = { onIntent(FolderIntent.Back) },
-        actions = {
-            AccessibleIconButton(
-                R.drawable.ic_refresh,
-                stringResource(R.string.refresh_folder),
-                onClick = { onIntent(FolderIntent.Refresh) },
-            )
-        },
     ) {
-        if (state.entries.isEmpty()) {
-            Text(stringResource(if (state.loading) R.string.scanning_local else R.string.no_videos), Modifier.padding(16.dp))
-        } else {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = if (isWideWindow()) GridCells.Adaptive(240.dp) else GridCells.Fixed(1),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        PullToRefreshBox(
+            isRefreshing = state.refreshing,
+            onRefresh = { onIntent(FolderIntent.Refresh) },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding =
+                    PaddingValues(
+                        top = 8.dp,
+                        bottom = LocalBottomSystemInset.current + 24.dp,
+                    ),
             ) {
-                items(state.entries, key = { it.key }) { entry ->
-                    ElevatedCard(onClick = { onIntent(FolderIntent.Open(entry.destination)) }) {
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                if (state.entries.isEmpty()) {
+                    item(key = "empty") {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .fillParentMaxSize()
+                                    .padding(24.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            leadingContent(entry)
-                            Column {
-                                Text(entry.title)
-                                entry.subtitle?.let { Text(it, style = androidx.compose.material3.MaterialTheme.typography.bodySmall) }
-                            }
+                            val message =
+                                when {
+                                    state.loading -> R.string.scanning_local
+                                    state.isNomedia -> R.string.nomedia_folder_empty
+                                    else -> R.string.empty_folder
+                                }
+                            Text(
+                                stringResource(message),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
+                    }
+                } else {
+                    items(state.entries, key = { it.key }) { entry ->
+                        MediaBrowserRow(
+                            title = entry.title,
+                            subtitle = entry.subtitle,
+                            leading = { leadingContent(entry) },
+                            onClick = { onIntent(FolderIntent.Open(entry.destination)) },
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+/**
+ * 渲染无卡片背景的全宽可点击列表行，保留整行触摸水波纹反馈并支持可选长按及尾部操作。
+ *
+ * @param title 主标题文本。
+ * @param leading 左侧图标或缩略图内容。
+ * @param onClick 点击整行时执行的回调。
+ * @param modifier 附加到整行根布局的修饰符。
+ * @param subtitle 可选副标题文本。
+ * @param trailing 可选右侧附加控件。
+ * @param enabled 是否允许点击触发操作。
+ * @param onLongClick 可选长按整行时执行的回调。
+ */
+@Composable
+internal fun MediaBrowserRow(
+    title: String,
+    leading: @Composable () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+) {
+    Row(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    enabled = enabled,
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                ).heightIn(min = 64.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        leading()
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            subtitle?.takeIf(String::isNotEmpty)?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        trailing?.invoke()
     }
 }

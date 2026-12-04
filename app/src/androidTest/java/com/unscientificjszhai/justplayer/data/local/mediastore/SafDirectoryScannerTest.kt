@@ -12,9 +12,11 @@ import android.provider.DocumentsContract.Document
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 在 Android 文档 URI 与游标上验证单个子目录失效时的扫描结果。 */
@@ -73,7 +75,11 @@ class SafDirectoryScannerTest {
                         it.folder.relativePath
                 },
             )
+            assertTrue(LocalFolderId(treeUriFor("root"), "private") in result.nomediaFolders)
+            assertTrue(LocalFolderId(treeUriFor("root"), "private/nested") !in result.discoveredFolders)
         }
+
+    private fun treeUriFor(root: String): String = DocumentsContract.buildTreeDocumentUri("fixture.documents", root).toString()
 
     /** 提供可读子树、权限拒绝和已消失的根，用于执行真实 ContentResolver 查询。 */
     private class TreeProvider : ContentProvider() {
@@ -100,6 +106,7 @@ class SafDirectoryScannerTest {
                     rows.addRow(arrayOf<Any>("first", "first.mp4", "video/mp4", 20, 30))
                     rows.addRow(arrayOf<Any>("blocked", "blocked", Document.MIME_TYPE_DIR, 0, 0))
                     rows.addRow(arrayOf<Any>("ok", "ok", Document.MIME_TYPE_DIR, 0, 0))
+                    rows.addRow(arrayOf<Any>("private", "private", Document.MIME_TYPE_DIR, 0, 0))
                 }
 
                 "blocked" -> {
@@ -108,6 +115,16 @@ class SafDirectoryScannerTest {
 
                 "ok" -> {
                     rows.addRow(arrayOf<Any>("second", "second.mp4", "video/mp4", 10, 40))
+                }
+
+                "private" -> {
+                    rows.addRow(arrayOf<Any>("secret", "secret.mp4", "video/mp4", 10, 40))
+                    rows.addRow(arrayOf<Any>("nomedia", ".nomedia", "application/octet-stream", 0, 0))
+                    rows.addRow(arrayOf<Any>("nested", "nested", Document.MIME_TYPE_DIR, 0, 0))
+                }
+
+                "nested" -> {
+                    rows.addRow(arrayOf<Any>("deep", "deep.mp4", "video/mp4", 10, 40))
                 }
             }
             return rows

@@ -1,43 +1,70 @@
 package com.unscientificjszhai.justplayer.ui.home
 
+import android.app.Activity
+import android.graphics.Bitmap
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionGateway
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /**
- * 描述首页可浏览的本地来源及其授权范围。
+ * 描述首页根列表的本地目录、直属视频、加载刷新态及其存储/媒体授权范围。
  *
- * @property folders 当前授权范围内的本地目录摘要。
- * @property permission 系统当前授予的视频访问范围。
+ * @property folders 首页本地根层级展示的目录摘要。
+ * @property videos 首页内置存储根目录直属的视频列表。
+ * @property permission 系统当前授予的存储或视频访问范围。
+ * @property usesLegacyStoragePermission 当前设备是否使用 Android 13 以下的存储空间权限模型。
+ * @property canRequestDialog 系统是否仍允许弹出运行时授权窗口（未授权且不再询问时为假）。
+ * @property hasRequestedPermission 应用此前是否已经请求过媒体或存储权限。
  * @property loading 首次媒体索引结果尚未到达时为真。
+ * @property refreshing 用户触发下拉刷新且本地扫描尚未结束时为真。
  */
 @Immutable
 data class HomeState(
     val folders: List<LocalFolderSummary> = emptyList(),
+    val videos: List<MediaSource.LocalVideo> = emptyList(),
     val permission: MediaPermissionState,
+    val usesLegacyStoragePermission: Boolean = false,
+    val canRequestDialog: Boolean = true,
+    val hasRequestedPermission: Boolean = false,
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
 ) : UiState
 
 /** 表示首页发起的本地媒体刷新、授权或导航操作。 */
 sealed interface HomeIntent : UiIntent {
-    /** 重新读取媒体授权范围并请求刷新本地索引。 */
+    /**
+     * 启动或回到前台时同步权限状态、按需触发一次启动权限弹窗并静默刷新本地索引。
+     *
+     * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统权限弹窗。
+     */
+    data class EnsureLoaded(
+        val canRequestDialog: Boolean = true,
+    ) : HomeIntent
+
+    /** 用户手动下拉刷新，重新读取权限并触发本地索引扫描。 */
     data object Refresh : HomeIntent
 
-    /** 请求系统显示与当前 Android 版本相应的视频权限弹窗。 */
+    /** 请求系统显示与当前 Android 版本相应的存储空间或视频权限弹窗。 */
     data object RequestPermission : HomeIntent
 
-    /** 要求前往系统应用详情页以调整媒体权限。 */
+    /** 要求前往系统应用详情页以调整媒体或存储权限。 */
     data object OpenSystemSettings : HomeIntent
 
     /**
@@ -53,7 +80,7 @@ sealed interface HomeIntent : UiIntent {
 /** 由首页执行的权限弹窗、系统设置或页面跳转。 */
 sealed interface HomeEffect : UiEffect {
     /**
-     * 启动系统媒体权限申请。
+     * 启动系统存储空间或媒体权限申请。
      *
      * @property permissions 本次交给系统申请的权限名称。
      */
@@ -75,47 +102,143 @@ sealed interface HomeEffect : UiEffect {
 }
 
 /**
- * 订阅本地媒体目录并在权限或内容变化后更新首页。
+ * 订阅本地媒体索引并在权限或内容变化后更新首页，同时在启动时按系统能力自动尝试请求授权。
  *
- * @param library 提供首页目录并刷新本地媒体索引。
- * @param permissions 查询系统授予的媒体范围并构造权限申请。
+ * @param library 提供首页目录及直属视频并刷新本地媒体索引。
+ * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
+ * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
  */
 @HiltViewModel
-class HomeViewModel
+class HomeViewModel internal constructor(
+    private val library: LocalMediaRepository,
+    private val permissions: MediaPermissionGateway,
+    private val thumbnails: LocalThumbnailRepository,
+) : MviViewModel<HomeState, HomeIntent, HomeEffect>(
+        HomeState(
+            permission = permissions.currentState(),
+            usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
+            canRequestDialog = permissions.canRequestDialog(null),
+            hasRequestedPermission = permissions.hasRequestedBefore(),
+        ),
+    ) {
+    /**
+     * 供 Hilt 注入真实本地仓库和系统权限管理器的主构造入口。
+     *
+     * @param library 提供首页目录及直属视频并刷新本地媒体索引。
+     * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
+     * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
+     */
     @Inject
     constructor(
-        private val library: LocalMediaRepository,
-        private val permissions: MediaPermissionManager,
-    ) : MviViewModel<HomeState, HomeIntent, HomeEffect>(HomeState(permission = permissions.currentState())) {
-        init {
-            viewModelScope.launch {
-                library.library.collect { snapshot -> updateState { it.copy(folders = snapshot.homeFolders, loading = false) } }
-            }
-        }
+        library: LocalMediaRepository,
+        permissions: MediaPermissionManager,
+        thumbnails: LocalThumbnailRepository,
+    ) : this(library, permissions as MediaPermissionGateway, thumbnails)
 
-        /**
-         * 执行首页刷新，或将需要系统及导航处理的操作转交给页面。
-         *
-         * @param intent 用户动作或前台刷新请求。
-         */
-        override fun dispatch(intent: HomeIntent) {
-            when (intent) {
-                HomeIntent.Refresh -> {
-                    updateState { it.copy(permission = permissions.currentState()) }
-                    library.refresh()
-                }
+    private var emissions = 0L
+    private var refreshJob: Job? = null
+    private var startupPermissionChecked = false
 
-                HomeIntent.RequestPermission -> {
-                    sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
-                }
-
-                HomeIntent.OpenSystemSettings -> {
-                    sendEffect(HomeEffect.OpenSystemSettings)
-                }
-
-                is HomeIntent.Open -> {
-                    sendEffect(HomeEffect.Navigate(intent.destination))
+    init {
+        viewModelScope.launch {
+            library.library.collect { snapshot ->
+                emissions += 1
+                updateState {
+                    it.copy(
+                        folders = snapshot.homeContents.folders,
+                        videos = snapshot.homeContents.videos,
+                        loading = false,
+                    )
                 }
             }
         }
     }
+
+    /**
+     * 判断当前宿主窗口是否允许弹出系统存储或媒体权限弹窗。
+     *
+     * @param activity 承载首页的宿主 Activity，未获取到时按请求历史估算。
+     * @return 可弹出系统权限对话框时返回真，必须进系统设置修改时返回假。
+     */
+    fun canRequestDialog(activity: Activity?): Boolean = permissions.canRequestDialog(activity)
+
+    /**
+     * 执行首页刷新，首次打开未授权时自动尝试弹窗，或将系统与导航操作转交给页面。
+     *
+     * @param intent 用户动作或生命周期触发的刷新请求。
+     */
+    override fun dispatch(intent: HomeIntent) {
+        when (intent) {
+            is HomeIntent.EnsureLoaded -> {
+                val currentPermission = permissions.currentState()
+                val shouldAutoRequest =
+                    !startupPermissionChecked &&
+                        currentPermission == MediaPermissionState.DENIED &&
+                        intent.canRequestDialog
+                startupPermissionChecked = true
+                if (shouldAutoRequest) {
+                    permissions.markRequested()
+                }
+                updateState {
+                    it.copy(
+                        permission = currentPermission,
+                        usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
+                        canRequestDialog = intent.canRequestDialog,
+                        hasRequestedPermission = permissions.hasRequestedBefore(),
+                    )
+                }
+                library.refresh()
+                if (shouldAutoRequest) {
+                    sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+                }
+            }
+
+            HomeIntent.Refresh -> {
+                refreshJob?.cancel()
+                refreshJob =
+                    viewModelScope.launch {
+                        val baseline = emissions
+                        updateState {
+                            it.copy(
+                                permission = permissions.currentState(),
+                                usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
+                                hasRequestedPermission = permissions.hasRequestedBefore(),
+                                refreshing = true,
+                            )
+                        }
+                        library.refresh()
+                        withTimeoutOrNull(5_000L) {
+                            library.scanning.first { it }
+                            library.scanning.first { !it }
+                        } ?: withTimeoutOrNull(1_500L) {
+                            library.library.first { emissions > baseline }
+                        }
+                        updateState { it.copy(refreshing = false) }
+                    }
+            }
+
+            HomeIntent.RequestPermission -> {
+                permissions.markRequested()
+                updateState { it.copy(hasRequestedPermission = true) }
+                sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+            }
+
+            HomeIntent.OpenSystemSettings -> {
+                sendEffect(HomeEffect.OpenSystemSettings)
+            }
+
+            is HomeIntent.Open -> {
+                sendEffect(HomeEffect.Navigate(intent.destination))
+            }
+        }
+    }
+
+    /**
+     * 按视频签名加载首页内置存储根目录直属视频的缩略图。
+     *
+     * @param video 需要预览的本地视频。
+     * @return 可显示的视频帧，无法生成预览时为空。
+     */
+    suspend fun thumbnail(video: MediaSource.LocalVideo): Bitmap? =
+        thumbnails.load(video.mediaKey, video.playbackUri, video.signature.lastModifiedEpochMs, video.signature.sizeBytes)
+}

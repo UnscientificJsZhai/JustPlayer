@@ -36,12 +36,14 @@ internal fun treeLocation(treeUri: String): String {
  *
  * @property id 打开该目录的标识。
  * @property title 显示给用户的目录名。
- * @property subtitle 视频数量及必要的路径提示。
+ * @property subtitle 视频与含视频子目录数量、来源提示或 `.nomedia` 未扫描说明。
+ * @property isNomedia 该目录是否因包含 `.nomedia` 而跳过内部扫描。
  */
 data class LocalFolderSummary(
     val id: LocalFolderId,
     val title: String,
     val subtitle: String,
+    val isNomedia: Boolean = false,
 )
 
 /**
@@ -64,24 +66,29 @@ data class AuthorizedDirectory(
  *
  * @property folders 可继续进入的子目录。
  * @property videos 直接位于本目录的视频。
+ * @property isNomedia 当前目录是否包含 `.nomedia` 而未扫描内部。
  */
 data class LocalBrowserContents(
     val folders: List<LocalFolderSummary> = emptyList(),
     val videos: List<MediaSource.LocalVideo> = emptyList(),
+    val isNomedia: Boolean = false,
 )
 
 /**
- * 一次扫描生成的首页入口、目录内容和媒体标识索引。
+ * 一次扫描生成的首页根内容、目录内容和媒体标识索引。
  *
- * @property homeFolders 在首页显示的本地目录。
+ * @property homeContents 在首页本地根层级直接展示的子目录与直属视频。
  * @property byFolder 按目录标识索引的浏览内容。
  * @property byMediaKey 按稳定标识索引的视频。
  */
 data class LocalLibrary(
-    val homeFolders: List<LocalFolderSummary> = emptyList(),
+    val homeContents: LocalBrowserContents = LocalBrowserContents(),
     private val byFolder: Map<LocalFolderId, LocalBrowserContents> = emptyMap(),
     private val byMediaKey: Map<String, MediaSource.LocalVideo> = emptyMap(),
 ) {
+    /** 首页本地根层级显示的目录列表。 */
+    val homeFolders: List<LocalFolderSummary> get() = homeContents.folders
+
     /**
      * 读取指定目录在当前扫描快照中的内容。
      *

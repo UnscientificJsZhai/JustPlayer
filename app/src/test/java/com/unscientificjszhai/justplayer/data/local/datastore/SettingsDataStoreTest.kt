@@ -43,7 +43,7 @@ class SettingsDataStoreTest {
         runTest {
             val expected =
                 AppSettings(
-                    appearance = AppearanceSettings(themeMode = ThemeMode.DARK, useDynamicColor = false),
+                    appearance = AppearanceSettings(themeMode = ThemeMode.DARK, useDynamicColor = false, showAllFolders = true),
                     playback =
                         PlaybackSettings(
                             hardwareAcceleration = HardwareAccelerationMode.DECODING_ONLY,

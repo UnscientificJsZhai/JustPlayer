@@ -17,11 +17,10 @@
     <string name="settings_write_error">设置保存失败，请重试。</string>
     <string name="manage_local">管理本地目录</string>
     <string name="manage_lan">管理局域网服务器</string>
-    <string name="local_media">本地视频文件夹</string>
-    <string name="lan_servers">局域网服务器</string>
-    <string name="no_folders">暂无可以浏览的文件夹。</string>
+    <string name="show_all_folders">显示所有目录</string>
+    <string name="empty_folder">目录为空</string>
+    <string name="nomedia_folder_empty">包含 .nomedia，未扫描此目录</string>
     <string name="no_servers">尚未添加服务器。</string>
-    <string name="no_videos">此目录中没有可以浏览的视频。</string>
     <string name="player">播放器</string>
     <string name="licenses">开源组件许可与归属声明</string>
 </resources>

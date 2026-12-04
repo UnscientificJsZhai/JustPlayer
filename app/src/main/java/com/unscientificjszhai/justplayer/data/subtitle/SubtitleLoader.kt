@@ -3,6 +3,8 @@ package com.unscientificjszhai.justplayer.data.subtitle
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
@@ -70,11 +72,15 @@ class SubtitleLoader
                         }
 
                         is MediaSource.LocalVideo -> {
-                            val access = localDirectory(source) ?: return@withContext SubtitleScan(needsDirectoryPermission = true)
-                            try {
-                                localChildren(access.first, access.second)
-                            } catch (_: SecurityException) {
-                                return@withContext SubtitleScan(needsDirectoryPermission = true)
+                            val access = localDirectory(source)
+                            if (access != null) {
+                                try {
+                                    localChildren(access.first, access.second)
+                                } catch (_: SecurityException) {
+                                    return@withContext SubtitleScan(needsDirectoryPermission = true)
+                                }
+                            } else {
+                                localFileChildren(source) ?: return@withContext SubtitleScan(needsDirectoryPermission = true)
                             }
                         }
                     }
@@ -111,6 +117,39 @@ class SubtitleLoader
                         Triple(tree, rootId.substringBefore(':'), path)
                     }.maxByOrNull { it.third.length } ?: return null
             return selected.first to "${selected.second}:$parent"
+        }
+
+        private fun localFileChildren(source: MediaSource.LocalVideo): List<ExternalSubtitle>? {
+            val playback = source.playbackUri.toUri()
+            val dir =
+                when {
+                    playback.scheme == ContentResolver.SCHEME_FILE -> {
+                        playback.path?.let(::File)?.parentFile
+                    }
+
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+                        source.canonicalIdentity?.normalizedVolumeId == "primary" -> {
+                        @Suppress("DEPRECATION")
+                        val root = Environment.getExternalStorageDirectory()
+                        val rel = source.canonicalIdentity.normalizedRelativeDir
+                        if (rel.isEmpty()) root else File(root, rel)
+                    }
+
+                    else -> {
+                        null
+                    }
+                } ?: return null
+            if (!dir.isDirectory) return null
+            val files =
+                try {
+                    dir.listFiles()
+                } catch (_: SecurityException) {
+                    null
+                } ?: return null
+            return files.mapNotNull { file ->
+                if (!file.isFile || !MatchExternalSubtitlesUseCase.supported(file.name)) return@mapNotNull null
+                ExternalSubtitle(Uri.fromFile(file).toString(), file.name)
+            }
         }
 
         private suspend fun localChildren(
@@ -161,15 +200,30 @@ class SubtitleLoader
                         remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded(loading) } }
                     } else {
                         val uri = key.toUri()
-                        require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "所选字幕来源无效" }
                         val resolver = context.contentResolver
-                        val actualName =
-                            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
-                                if (!rows.moveToFirst()) throw MissingExternalSubtitle()
-                                rows.getString(0)
-                            } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
-                        val bytes = resolver.openInputStream(uri)?.use { it.readBounded(loading) } ?: throw FileNotFoundException("无法打开字幕")
-                        actualName to bytes
+                        when (uri.scheme) {
+                            ContentResolver.SCHEME_FILE -> {
+                                val file = uri.path?.let(::File) ?: throw MissingExternalSubtitle()
+                                if (!file.isFile) throw MissingExternalSubtitle()
+                                val bytes = file.inputStream().use { it.readBounded(loading) }
+                                (file.name.takeIf(String::isNotBlank) ?: displayName ?: "subtitle") to bytes
+                            }
+
+                            ContentResolver.SCHEME_CONTENT -> {
+                                val actualName =
+                                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
+                                        if (!rows.moveToFirst()) throw MissingExternalSubtitle()
+                                        rows.getString(0)
+                                    } ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
+                                val bytes =
+                                    resolver.openInputStream(uri)?.use { it.readBounded(loading) } ?: throw FileNotFoundException("无法打开字幕")
+                                actualName to bytes
+                            }
+
+                            else -> {
+                                throw IllegalArgumentException("所选字幕来源无效")
+                            }
+                        }
                     }
                 val extension = name.substringAfterLast('.', "").lowercase()
                 val text = SubtitleEncodingConverter.decode(bytes, extension, encoding).toByteArray()

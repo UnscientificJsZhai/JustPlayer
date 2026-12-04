@@ -4,6 +4,8 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -14,13 +16,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfo
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.dp
 import androidx.window.core.layout.WindowSizeClass
 import com.unscientificjszhai.justplayer.R
+
+/** 向页面内部滚动容器提供底部系统导航栏/手势条的安全高度。 */
+val LocalBottomSystemInset = compositionLocalOf { 0.dp }
 
 /**
  * 检查当前窗口是否达到 Material 自适应布局的中等宽度断点。
@@ -73,11 +82,13 @@ internal fun AccessibleIconButton(
 }
 
 /**
- * 提供带标题栏的页面框架，并为正文预留系统栏和应用栏空间。
+ * 提供带标题栏的页面框架，保留顶部应用栏与水平安全边距，并将底部系统栏或底部栏避让高度透传给内部滚动内容实现边到边渲染。
  *
  * @param title 顶部应用栏中的页面名称。
  * @param onBack 返回回调，为空时隐藏返回按钮。
  * @param actions 顶部应用栏末端的操作。
+ * @param bottomBar 固定于屏幕底部并延伸至系统导航栏区域的底部栏内容，默认不显示。
+ * @param floatingActionButton 悬浮操作按钮，默认不显示。
  * @param content 在页面内容区域绘制的纵向布局。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -86,8 +97,11 @@ fun AppPage(
     title: String,
     onBack: (() -> Unit)? = null,
     actions: @Composable () -> Unit = {},
+    bottomBar: @Composable () -> Unit = {},
+    floatingActionButton: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val direction = LocalLayoutDirection.current
     Scaffold(
         topBar = {
             TopAppBar(
@@ -100,7 +114,20 @@ fun AppPage(
                 actions = { actions() },
             )
         },
+        bottomBar = bottomBar,
+        floatingActionButton = floatingActionButton,
     ) { insets ->
-        Column(Modifier.fillMaxSize().padding(insets), content = content)
+        CompositionLocalProvider(LocalBottomSystemInset provides insets.calculateBottomPadding()) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = insets.calculateStartPadding(direction),
+                        top = insets.calculateTopPadding(),
+                        end = insets.calculateEndPadding(direction),
+                    ),
+                content = content,
+            )
+        }
     }
 }

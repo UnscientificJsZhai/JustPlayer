@@ -24,14 +24,18 @@ internal class SafDirectoryScanner(
     private val resolver: ContentResolver,
 ) {
     /**
-     * 一次 SAF 扫描得到的视频与授权根目录。
+     * 一次 SAF 扫描得到的视频、授权根目录、已发现目录及 `.nomedia` 目录。
      *
      * @property videos 按所在目录记录的文档树视频。
      * @property roots 授权根目录标识及其显示名称。
+     * @property discoveredFolders 扫描到的未包含 `.nomedia` 的目录。
+     * @property nomediaFolders 因包含 `.nomedia` 而跳过内部扫描的目录。
      */
     data class Result(
         val videos: List<LocatedVideo>,
         val roots: Map<LocalFolderId, String>,
+        val discoveredFolders: Set<LocalFolderId> = emptySet(),
+        val nomediaFolders: Set<LocalFolderId> = emptySet(),
     )
 
     /**
@@ -50,14 +54,16 @@ internal class SafDirectoryScanner(
     }
 
     /**
-     * 枚举当前仍持有读权限的文档树。目录失效时继续访问同一树的兄弟目录。
+     * 枚举当前仍持有读权限的文档树。目录失效时继续访问同一树的兄弟目录，并在遇到 `.nomedia` 时停止扫描该目录内部。
      *
      * @param directories 已与当前持久权限取交集的目录。
-     * @return 仍能访问的根目录和实际读到的视频。
+     * @return 仍能访问的根目录、目录集合、`.nomedia` 目录和实际读到的视频。
      */
     internal suspend fun scanGranted(directories: List<AuthorizedDirectory>): Result {
         val files = mutableListOf<LocatedVideo>()
         val roots = mutableMapOf<LocalFolderId, String>()
+        val discovered = linkedSetOf<LocalFolderId>()
+        val nomedia = linkedSetOf<LocalFolderId>()
         for ((treeUri, displayName) in directories) {
             val tree = treeUri.toUri()
             val rootId = DocumentsContract.getTreeDocumentId(tree)
@@ -77,44 +83,74 @@ internal class SafDirectoryScanner(
                 val (parentId, folder) = queue.removeFirst()
                 if (!visited.add(parentId)) continue
                 val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
-                readDirectory {
-                    resolver.query(children, projection, null, null, null)?.use { rows ->
-                        if (parentId == rootId) roots[rootFolder] = displayName
-                        while (rows.moveToNext()) {
-                            currentCoroutineContext().ensureActive()
-                            val id = rows.getString(0) ?: continue
-                            val name = rows.getString(1) ?: continue
-                            val mime = rows.getString(2).orEmpty()
-                            if (mime == Document.MIME_TYPE_DIR) {
-                                val path = listOf(folder.relativePath, name).filter(String::isNotEmpty).joinToString("/")
-                                queue.add(id to folder.copy(relativePath = path))
-                            } else if (mime.startsWith("video/") || isVideoFileName(name)) {
-                                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
-                                val external = MediaDeduplicator.externalFolder(tree.authority, id)
-                                val identity =
-                                    external?.let {
-                                        CanonicalFileIdentity(it.bucketKey, it.relativePath.substringBeforeLast('/', ""), it.name)
-                                    }
-                                val video =
-                                    MediaSource.LocalVideo(
-                                        mediaKey = identity?.key() ?: uri,
-                                        displayName = name,
-                                        signature = ContentSignature(rows.getLong(3), rows.getLong(4)),
-                                        playbackUri = uri,
-                                        canonicalIdentity = identity,
-                                        safParentTreeUri = treeUri,
-                                        durationMs = null,
-                                        safParentDocumentId = parentId,
-                                    )
-                                files += LocatedVideo(video, folder)
+                val entries =
+                    readDirectory {
+                        resolver.query(children, projection, null, null, null)?.use { rows ->
+                            if (parentId == rootId) roots[rootFolder] = displayName
+                            val list = mutableListOf<ChildEntry>()
+                            while (rows.moveToNext()) {
+                                currentCoroutineContext().ensureActive()
+                                val id = rows.getString(0) ?: continue
+                                val name = rows.getString(1) ?: continue
+                                val mime = rows.getString(2).orEmpty()
+                                val size = rows.getLong(3)
+                                val modified = rows.getLong(4)
+                                list += ChildEntry(id, name, mime, size, modified)
                             }
+                            list
                         }
+                    } ?: continue
+                if (entries.any { it.mime != Document.MIME_TYPE_DIR && it.name.equals(NOMEDIA_FILE_NAME, ignoreCase = true) }) {
+                    nomedia += folder
+                    continue
+                }
+                discovered += folder
+                for (entry in entries) {
+                    if (entry.mime == Document.MIME_TYPE_DIR) {
+                        val path = listOf(folder.relativePath, entry.name).filter(String::isNotEmpty).joinToString("/")
+                        queue.add(entry.id to folder.copy(relativePath = path))
+                    } else if (entry.mime.startsWith("video/") || isVideoFileName(entry.name)) {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id).toString()
+                        val external = MediaDeduplicator.externalFolder(tree.authority, entry.id)
+                        val identity =
+                            external?.let {
+                                CanonicalFileIdentity(it.bucketKey, it.relativePath.substringBeforeLast('/', ""), it.name)
+                            }
+                        val video =
+                            MediaSource.LocalVideo(
+                                mediaKey = identity?.key() ?: uri,
+                                displayName = entry.name,
+                                signature = ContentSignature(entry.size, entry.modified),
+                                playbackUri = uri,
+                                canonicalIdentity = identity,
+                                safParentTreeUri = treeUri,
+                                durationMs = null,
+                                safParentDocumentId = parentId,
+                            )
+                        files += LocatedVideo(video, folder)
                     }
                 }
             }
         }
-        return Result(files, roots)
+        return Result(files, roots, discovered, nomedia)
     }
+
+    /**
+     * 暂存单条 SAF 子文档查询记录，便于先判定 `.nomedia` 再收集内部条目。
+     *
+     * @property id 文档在提供方中的唯一标识。
+     * @property name 文档显示名称。
+     * @property mime 文档的 MIME 类型。
+     * @property size 文件大小，单位为字节。
+     * @property modified 最后修改时间，单位为毫秒时间戳。
+     */
+    private data class ChildEntry(
+        val id: String,
+        val name: String,
+        val mime: String,
+        val size: Long,
+        val modified: Long,
+    )
 
     private inline fun <T> readDirectory(read: () -> T?): T? =
         try {
@@ -127,8 +163,9 @@ internal class SafDirectoryScanner(
             null
         }
 
-    /** 集中声明枚举 SAF 子文档时查询的元数据列。 */
+    /** 集中声明枚举 SAF 子文档时查询的元数据列及 `.nomedia` 文件名。 */
     companion object {
+        private const val NOMEDIA_FILE_NAME = ".nomedia"
         private val projection =
             arrayOf(
                 Document.COLUMN_DOCUMENT_ID,

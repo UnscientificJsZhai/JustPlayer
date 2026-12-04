@@ -39,6 +39,7 @@ import javax.net.ssl.SSLException
  * @property remove 等待用户确认移除的配置。
  * @property busy 正在提交配置或登录操作时为真。
  * @property error 最近操作失败时显示的字符串资源，成功时为空。
+ * @property showPermissionPrompt 当系统未授予局域网访问权限且无法继续弹窗时展示设置引导对话框。
  */
 @Immutable
 data class ServersState(
@@ -50,6 +51,7 @@ data class ServersState(
     val remove: LanServerConfig? = null,
     val busy: Boolean = false,
     val error: Int? = null,
+    val showPermissionPrompt: Boolean = false,
 ) : UiState
 
 /** 表示服务器管理、访问授权和共享浏览操作。 */
@@ -69,11 +71,26 @@ sealed interface ServersIntent : UiIntent {
     /** 请求 Android 局域网访问权限。 */
     data object Authorize : ServersIntent
 
+    /**
+     * 接收系统局域网权限对话框的授权结果。
+     *
+     * @property granted 系统回调是否已授予局域网权限。
+     */
+    data class PermissionResult(
+        val granted: Boolean,
+    ) : ServersIntent
+
+    /** 关闭局域网权限引导提示弹窗。 */
+    data object DismissPermissionPrompt : ServersIntent
+
     /** 前往系统应用详情页调整权限。 */
     data object OpenSettings : ServersIntent
 
     /** 进入服务器管理列表。 */
     data object Manage : ServersIntent
+
+    /** 点击新增服务器入口：若无局域网权限则先请求授权，授权后自动打开新增窗口。 */
+    data object RequestAdd : ServersIntent
 
     /** 创建一份供新增服务器填写的配置草稿。 */
     data object Add : ServersIntent
@@ -189,6 +206,8 @@ class LanServersViewModel
         private val repository: LanServerRepository,
         private val permissions: LanPermissionManager,
     ) : MviViewModel<ServersState, ServersIntent, ServersEffect>(ServersState(permissions.currentState())) {
+        private var pendingAddAfterPermission = false
+
         init {
             viewModelScope.launch { monitor.servers.collect { servers -> updateState { it.copy(servers = servers) } } }
         }
@@ -215,12 +234,42 @@ class LanServersViewModel
                     sendEffect(ServersEffect.Permission)
                 }
 
+                is ServersIntent.PermissionResult -> {
+                    val currentPermission = permissions.currentState()
+                    val granted = intent.granted || currentPermission == LanPermissionState.GRANTED
+                    updateState { it.copy(permission = currentPermission) }
+                    monitor.refresh()
+                    val shouldOpenAdd = pendingAddAfterPermission
+                    pendingAddAfterPermission = false
+                    if (granted) {
+                        if (shouldOpenAdd) dispatch(ServersIntent.Add)
+                    } else {
+                        updateState { it.copy(showPermissionPrompt = true) }
+                    }
+                }
+
+                ServersIntent.DismissPermissionPrompt -> {
+                    pendingAddAfterPermission = false
+                    updateState { it.copy(showPermissionPrompt = false) }
+                }
+
                 ServersIntent.OpenSettings -> {
                     sendEffect(ServersEffect.SystemSettings)
                 }
 
                 ServersIntent.Manage -> {
                     sendEffect(ServersEffect.Navigate(LanServersManageRoute))
+                }
+
+                ServersIntent.RequestAdd -> {
+                    val currentPermission = permissions.currentState()
+                    updateState { it.copy(permission = currentPermission) }
+                    if (currentPermission == LanPermissionState.GRANTED) {
+                        dispatch(ServersIntent.Add)
+                    } else {
+                        pendingAddAfterPermission = true
+                        dispatch(ServersIntent.Authorize)
+                    }
                 }
 
                 ServersIntent.Add -> {

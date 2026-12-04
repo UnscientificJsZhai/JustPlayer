@@ -6,8 +6,10 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +34,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.components.isWideWindow
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
@@ -113,11 +116,13 @@ private fun SettingsPage(
         if (state.writeFailed) {
             Text(stringResource(R.string.settings_write_error), color = MaterialTheme.colorScheme.error)
         }
-        Row(Modifier.fillMaxWidth()) {
+        val bottomPadding = LocalBottomSystemInset.current + 24.dp
+        Row(Modifier.weight(1f).fillMaxWidth()) {
             if (wide || detail == null) {
                 Column(
                     (if (wide) Modifier.widthIn(max = 256.dp) else Modifier)
                         .fillMaxWidth()
+                        .fillMaxHeight()
                         .verticalScroll(categoriesScroll)
                         .selectableGroup(),
                 ) {
@@ -132,11 +137,12 @@ private fun SettingsPage(
                         headlineContent = { Text(stringResource(R.string.licenses)) },
                         modifier = Modifier.clickable { onOpen(OpenSourceLicensesRoute) },
                     )
+                    Spacer(Modifier.height(bottomPadding))
                 }
             }
             if (wide) VerticalDivider(Modifier.fillMaxHeight())
             if (detail != null) {
-                Column(Modifier.weight(1f).verticalScroll(detailScroll)) {
+                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(detailScroll)) {
                     if (wide) {
                         Text(
                             stringResource(detail.title),
@@ -153,6 +159,7 @@ private fun SettingsPage(
                             SettingsCategory.ADVANCED -> AdvancedPreferences(settings.advanced, onIntent)
                         }
                     }
+                    Spacer(Modifier.height(bottomPadding))
                 }
             }
         }
@@ -190,6 +197,9 @@ private fun AppearanceControls(
         modifier = Modifier.toggleable(checked, enabled = available, role = Role.Switch) { onIntent(SettingsIntent.UseDynamicColor(it)) },
     )
     HorizontalDivider()
+    ToggleSetting(stringResource(R.string.show_all_folders), appearance.showAllFolders) {
+        onIntent(SettingsIntent.ShowAllFolders(it))
+    }
     ListItem(
         headlineContent = { Text(stringResource(R.string.manage_local)) },
         modifier = Modifier.clickable { onOpen(LocalDirectoriesManageRoute) },

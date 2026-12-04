@@ -88,7 +88,6 @@
     <string name="delete_preset">删除预设</string>
     <string name="sleep_remaining">剩余 %1$s · %2$s 暂停播放</string>
     <string name="scrub_preview">%1$s · %2$s / %3$s</string>
-    <string name="refresh_folder">刷新目录</string>
     <string name="player_operation_failed">操作失败，请重试。</string>
     <string name="duration_info">媒体时长：%1$s</string>
     <string name="scale_best">最佳适配</string>

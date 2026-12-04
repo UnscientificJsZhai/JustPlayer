@@ -2,6 +2,8 @@ package com.unscientificjszhai.justplayer.ui.settings
 
 import android.content.Context
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,6 +29,7 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -112,7 +115,10 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
         if (catalog == null) {
             Text(stringResource(if (result == null) R.string.licenses_loading else R.string.licenses_load_error), Modifier.padding(16.dp))
         } else {
-            LazyColumn {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = LocalBottomSystemInset.current + 24.dp),
+            ) {
                 for ((name, attribution, artifacts, spdx, licenses, notices, links) in catalog.components) {
                     val expanded = name == expandedName
                     item(key = name) {

@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.data.local.mediastore
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -16,10 +17,12 @@ import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ScanLocalFoldersUseCase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
@@ -29,19 +32,24 @@ import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -49,10 +57,11 @@ import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * 合并系统视频库及已授权文档树的扫描结果，生成可观察的本地目录索引。
+ * 合并系统视频库、文件系统与已授权文档树的扫描结果，生成可观察的本地目录索引。
  *
  * @param context 读取媒体库和监听存储变化的应用上下文。
  * @param directories 提供当前授权文档树的仓库。
+ * @param settings 提供是否显示空目录等外观设置。
  * @param permissions 查询系统视频库访问范围的权限管理器。
  * @param dispatcher 执行扫描和文件元数据读取的调度器。
  * @param scope 共享媒体索引流的应用级作用域。
@@ -64,12 +73,15 @@ class AndroidLocalMediaRepository
     constructor(
         @param:ApplicationContext private val context: Context,
         directories: AuthorizedDirectoryRepository,
+        settings: SettingsRepository,
         private val permissions: MediaPermissionManager,
         @param:IoDispatcher private val dispatcher: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
     ) : LocalMediaRepository {
         private val refreshGeneration = MutableStateFlow(0L)
         private val externalUriGrants = ConcurrentHashMap<String, String>()
+        private val _scanning = MutableStateFlow(false)
+        override val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
 
         override val library: Flow<LocalLibrary> =
             combine(
@@ -80,19 +92,67 @@ class AndroidLocalMediaRepository
                     }
                 },
                 directories.directories,
-            ) { _, grants -> grants }
-                .mapLatest { grants ->
-                    val system =
-                        if (permissions.currentState() == MediaPermissionState.DENIED) {
-                            emptyList()
-                        } else {
-                            MediaStoreScanner(context).scan()
-                        }
-                    val saf = SafDirectoryScanner(context.contentResolver).scan(grants)
-                    val videos = MediaDeduplicator.merge(system, saf.videos, ::fileNode)
-                    ScanLocalFoldersUseCase.build(videos, saf.roots)
+                settings.settings.map { it.appearance.showAllFolders }.distinctUntilChanged(),
+            ) { _, grants, showAllFolders -> grants to showAllFolders }
+                .mapLatest { (grants, showAllFolders) ->
+                    _scanning.value = true
+                    try {
+                        val permissionState = permissions.currentState()
+                        val legacyFullStorage =
+                            permissionState == MediaPermissionState.FULL && Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                        val system =
+                            if (permissionState == MediaPermissionState.DENIED) {
+                                emptyList()
+                            } else {
+                                MediaStoreScanner(context).scan()
+                            }
+                        val fileSystemScanner = FileSystemScanner()
+                        val scanVolumes = legacyFullStorage || (permissionState == MediaPermissionState.FULL && showAllFolders)
+                        val fsResult =
+                            if (scanVolumes) {
+                                fileSystemScanner.scanMountedVolumes(context, collectVideos = legacyFullStorage)
+                            } else {
+                                FileSystemScanner.Result()
+                            }
+                        val saf = SafDirectoryScanner(context.contentResolver).scan(grants)
+                        val systemFolders = system.mapTo(linkedSetOf(), LocatedVideo::folder)
+                        val ancestorNomedia =
+                            if (!scanVolumes && systemFolders.isNotEmpty()) {
+                                fileSystemScanner.findNomediaInAncestors(context, systemFolders)
+                            } else {
+                                emptySet()
+                            }
+                        val mergedSystemAndFs = mergeSystemAndFileSystem(system, fsResult.videos)
+                        val videos = MediaDeduplicator.merge(mergedSystemAndFs, saf.videos, ::fileNode)
+                        val discoveredFolders = fsResult.discoveredFolders + saf.discoveredFolders
+                        val nomediaFolders = fsResult.nomediaFolders + ancestorNomedia + saf.nomediaFolders
+                        ScanLocalFoldersUseCase.build(
+                            files = videos,
+                            authorizedRoots = saf.roots,
+                            discoveredFolders = discoveredFolders,
+                            nomediaFolders = nomediaFolders,
+                            showAllFolders = showAllFolders,
+                        )
+                    } finally {
+                        _scanning.value = false
+                    }
                 }.flowOn(dispatcher)
                 .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000, replayExpirationMillis = 0), replay = 1)
+
+        private fun mergeSystemAndFileSystem(
+            system: List<LocatedVideo>,
+            fileSystem: List<LocatedVideo>,
+        ): List<LocatedVideo> {
+            if (fileSystem.isEmpty()) return system
+            if (system.isEmpty()) return fileSystem
+            val merged = system.associateByTo(linkedMapOf()) { it.video.mediaKey }
+            for (entry in fileSystem) {
+                if (entry.video.mediaKey !in merged) {
+                    merged[entry.video.mediaKey] = entry
+                }
+            }
+            return merged.values.toList()
+        }
 
         /** 推进刷新计数，触发重新扫描本地媒体。 */
         override fun refresh() = refreshGeneration.update { it + 1 }
@@ -282,11 +342,17 @@ internal fun ContentResolver.currentSignature(uri: Uri): ContentSignature? {
     val document = DocumentsContract.isTreeUri(uri)
     if (!document) {
         // 同路径覆盖后 MediaStore 的行可能尚未重扫。普通文件直接读取当前节点。
-        openFileDescriptor(uri, "r")?.use {
-            val stat = Os.fstat(it.fileDescriptor)
-            if (OsConstants.S_ISREG(stat.st_mode)) {
-                return ContentSignature(stat.st_size, stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000)
+        try {
+            openFileDescriptor(uri, "r")?.use {
+                val stat = Os.fstat(it.fileDescriptor)
+                if (OsConstants.S_ISREG(stat.st_mode)) {
+                    return ContentSignature(stat.st_size, stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000)
+                }
             }
+        } catch (_: FileNotFoundException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
         }
     }
     val columns =

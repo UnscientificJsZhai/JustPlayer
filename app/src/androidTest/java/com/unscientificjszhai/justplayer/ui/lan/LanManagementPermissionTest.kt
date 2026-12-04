@@ -10,15 +10,19 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.SavedStateHandle
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.core.security.CredentialStore
 import com.unscientificjszhai.justplayer.data.lan.AuthenticationRequired
 import com.unscientificjszhai.justplayer.data.lan.LanClientRegistry
@@ -34,6 +38,8 @@ import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
+import com.unscientificjszhai.justplayer.ui.home.HomeScreen
+import com.unscientificjszhai.justplayer.ui.home.HomeState
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +72,45 @@ class LanManagementPermissionTest {
         compose.onNodeWithText("授权访问局域网").performClick()
         compose.onNodeWithText("打开系统应用设置").performClick()
         compose.runOnIdle { assertEquals(listOf(ServersIntent.Authorize, ServersIntent.OpenSettings), intents) }
+    }
+
+    /** 首页在无局域网权限时点击添加按钮先请求授权；已保存服务器遇撤权时在顶部服务器行提示权限并支持长按编辑。 */
+    @Test fun homeLanSection_promptsPermissionOnRevokedServersAndRequestsOnAdd() {
+        val server = LanServerConfig(displayName = "卧室 NAS", protocol = LanProtocol.SMB, host = "nas.local", shareOrBasePath = "video")
+        val intents = mutableListOf<ServersIntent>()
+        compose.setContent {
+            HomeScreen(
+                state = HomeState(permission = MediaPermissionState.FULL, loading = false),
+                onIntent = {},
+                refreshing = false,
+                onRefresh = {},
+                onAddServer = { intents.add(ServersIntent.RequestAdd) },
+                hasServers = true,
+                serverItems = { expanded, toggle ->
+                    lanServerItems(
+                        ServersState(LanPermissionState.DENIED_OR_REVOKED, listOf(MonitoredServer(server, null))),
+                        expanded,
+                        toggle,
+                        intents::add,
+                    )
+                },
+            )
+        }
+        compose.onNodeWithText("卧室 NAS").assertIsDisplayed()
+        compose.onNodeWithText("需要局域网访问权限 · 点击授权").assertIsDisplayed()
+        compose.onNodeWithContentDescription("添加服务器").performClick()
+        compose.onNodeWithText("卧室 NAS").performClick()
+        compose.onNodeWithText("卧室 NAS").performTouchInput { longClick() }
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    ServersIntent.RequestAdd,
+                    ServersIntent.Authorize,
+                    ServersIntent.Edit(server),
+                ),
+                intents,
+            )
+        }
     }
 
     /** 在真实端到端界面链路中拒绝错误密码、保存正确密码打开目录，重建仓库和界面模拟冷重启后无需重新登录即可直接浏览目录。 */

@@ -9,7 +9,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
@@ -20,8 +22,10 @@ import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
@@ -31,6 +35,8 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
@@ -48,9 +54,9 @@ import com.unscientificjszhai.justplayer.ui.home.HomeIntent
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
-import com.unscientificjszhai.justplayer.ui.lan.LanServersSection
 import com.unscientificjszhai.justplayer.ui.lan.ServerEditor
 import com.unscientificjszhai.justplayer.ui.lan.ServersState
+import com.unscientificjszhai.justplayer.ui.lan.lanServerItems
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
@@ -98,7 +104,7 @@ class AccessibilityAuditTest {
 
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
-    /** 依次模拟全部、部分及未授权的视频访问状态和不同局域网权限，检查首页读屏说明、离线区展开状态与操作名称。 */
+    /** 依次模拟全部、部分、可弹窗未授权及不可弹窗未授权的媒体/存储状态与不同局域网权限，检查首页底部提醒与顶部服务器权限提示。 */
     @Test fun homePermissionsAndOfflineFoldExposeAllStates() {
         val offline =
             MonitoredServer(
@@ -107,13 +113,29 @@ class AccessibilityAuditTest {
             )
         var request: HomeIntent? = null
         var media by mutableStateOf(MediaPermissionState.FULL)
+        var legacyStorage by mutableStateOf(false)
+        var canRequestDialog by mutableStateOf(true)
+        var hasRequested by mutableStateOf(false)
         var lan by mutableStateOf(LanPermissionState.GRANTED)
         compose.setContent {
-            HomeScreen(HomeState(permission = media, loading = false), false, { request = it }, false, {}) {
-                LanServersSection(ServersState(lan, listOf(offline))) {}
-            }
+            HomeScreen(
+                state =
+                    HomeState(
+                        permission = media,
+                        usesLegacyStoragePermission = legacyStorage,
+                        canRequestDialog = canRequestDialog,
+                        hasRequestedPermission = hasRequested,
+                        loading = false,
+                    ),
+                onIntent = { request = it },
+                refreshing = false,
+                onRefresh = {},
+                hasServers = true,
+                serverItems = { expanded, toggle ->
+                    lanServerItems(ServersState(lan, listOf(offline)), expanded, toggle) {}
+                },
+            )
         }
-        compose.onNode(state("已授予全部视频访问权限")).assertExists()
         compose.onNode(state("已折叠，包含 1 台离线服务器")).performClick()
         compose.onNode(state("已展开，包含 1 台离线服务器")).assertExists()
         audit("首页服务器")
@@ -121,6 +143,8 @@ class AccessibilityAuditTest {
             media = MediaPermissionState.PARTIAL
         }
         compose.onNode(state("仅显示已授权的部分视频")).assertExists()
+        compose.onNodeWithText("调整授权范围").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestPermission, request) }
         compose.onNodeWithText("打开系统应用设置").performClick()
         compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
         compose.runOnIdle { lan = LanPermissionState.DENIED_OR_REVOKED }
@@ -128,11 +152,60 @@ class AccessibilityAuditTest {
         audit("部分授权")
         compose.runOnIdle {
             media = MediaPermissionState.DENIED
+            legacyStorage = false
+            canRequestDialog = true
+            hasRequested = false
             lan = LanPermissionState.NOT_REQUESTED
         }
         compose.onNode(state("尚未获得系统视频库访问权限。仍可浏览手动授权的目录。")).assertExists()
+        compose.onNodeWithText("授权读取视频").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestPermission, request) }
         compose.onNode(state("尚未申请局域网访问权限")).assertExists()
-        audit("尚未授权")
+        audit("高版本未授权")
+        compose.runOnIdle {
+            legacyStorage = true
+            canRequestDialog = false
+            hasRequested = true
+        }
+        compose.onNode(state("尚未获得存储空间访问权限。仍可浏览手动授权的目录。")).assertExists()
+        compose.onNodeWithText("授权访问存储空间").assertDoesNotExist()
+        compose.onNodeWithText("打开系统应用设置").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        audit("低版本不可弹窗未授权")
+    }
+
+    /** 在短列表与长列表场景下验证权限栏固定贴靠页面底边，且长列表滚动到底部时末项与悬浮按钮均避让该权限栏高度。 */
+    @Test fun homePermissionBar_staysPinnedAtBottomAndListClearsItsHeightWhenScrolledToEnd() {
+        val thirtyFolders =
+            (1..30).map { index ->
+                LocalFolderSummary(LocalFolderId("primary", "Folder$index"), "目录 $index", "$index 个视频")
+            }
+        var folders by mutableStateOf(thirtyFolders.take(1))
+        compose.setContent {
+            HomeScreen(
+                state =
+                    HomeState(
+                        folders = folders,
+                        permission = MediaPermissionState.PARTIAL,
+                        loading = false,
+                    ),
+                onIntent = {},
+                refreshing = false,
+                onRefresh = {},
+            )
+        }
+        val rootBounds = compose.onRoot().getUnclippedBoundsInRoot()
+        val barBounds = compose.onNode(state("仅显示已授权的部分视频")).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val firstBounds = compose.onNodeWithText("目录 1").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val fabBounds = compose.onNodeWithContentDescription("添加服务器").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals("权限栏应固定贴齐底部边缘", rootBounds.bottom.value, barBounds.bottom.value, 1f)
+        assertTrue("短列表中权限栏应位于底部而非紧接首行下方", barBounds.top > firstBounds.bottom)
+        assertTrue("悬浮添加按钮应避让到底部权限栏上方", fabBounds.bottom <= barBounds.top)
+
+        compose.runOnIdle { folders = thirtyFolders }
+        compose.onNode(hasScrollAction()).performScrollToIndex(29)
+        val lastBounds = compose.onNodeWithText("目录 30").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("滚动到底部后末项应完整位于底部权限栏上方", lastBounds.bottom <= barBounds.top)
     }
 
     /** 依次显示本地和远程目录、目录授权、服务器管理与编辑、各设置页和展开的许可证，检查所有可操作节点都有可读名称。 */

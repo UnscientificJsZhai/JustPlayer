@@ -4,42 +4,147 @@ import android.Manifest.permission.READ_EXTERNAL_STORAGE
 import android.Manifest.permission.READ_MEDIA_VIDEO
 import android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.app.ActivityCompat
+import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
 /** 系统视频库对应用可见的授权范围。 */
 enum class MediaPermissionState { FULL, PARTIAL, DENIED }
 
+/** 抽象存储与媒体权限查询及历史记录能力，便于在视图模型中独立测试。 */
+interface MediaPermissionGateway {
+    /**
+     * 判断当前设备是否使用旧版外部存储空间读取权限（Android 10～12L）。
+     *
+     * @return 系统版本低于 Android 13 时返回真。
+     */
+    fun usesLegacyStoragePermission(): Boolean
+
+    /**
+     * 检查设备上已授予的存储或视频访问权限。
+     *
+     * @return 当前视频库的完整、部分或拒绝授权状态。
+     */
+    fun currentState(): MediaPermissionState
+
+    /**
+     * 按设备版本选择需要申请的存储空间权限或媒体视频权限。
+     *
+     * @return 可传给系统权限请求入口的权限名称数组。
+     */
+    fun requestedPermissions(): Array<String>
+
+    /**
+     * 查询此前是否已经向系统发起过媒体或存储权限弹窗请求。
+     *
+     * @return 曾发起过权限申请时返回真。
+     */
+    fun hasRequestedBefore(): Boolean
+
+    /** 记录应用已经向系统发起过媒体或存储权限申请。 */
+    fun markRequested()
+
+    /**
+     * 判断当前是否允许通过系统弹窗请求权限，或已被系统限制必须跳转设置。
+     *
+     * @param activity 用于查询 `shouldShowRequestPermissionRationale` 的宿主 Activity，未传入时按请求历史估算。
+     * @return 允许弹出系统权限窗口时返回真；已被拒绝且不再询问时返回假。
+     */
+    fun canRequestDialog(activity: Activity?): Boolean
+}
+
 /**
- * 按当前 Android 版本查询媒体授权并构造运行时权限请求。
+ * 按当前 Android 版本查询存储或媒体权限、记录请求历史并判断是否允许弹出系统授权窗口。
  *
- * @param context 用于查询运行时权限的应用上下文。
+ * @param context 用于查询运行时权限及读写请求历史的应用上下文。
  */
 class MediaPermissionManager
     @Inject
     constructor(
         @param:ApplicationContext private val context: Context,
-    ) {
+    ) : MediaPermissionGateway {
+        private val history = context.getSharedPreferences(HISTORY_PREFS, Context.MODE_PRIVATE)
+
         /**
-         * 检查设备上已授予的媒体权限。
+         * 判断当前设备是否使用旧版外部存储空间读取权限（Android 10～12L）。
+         *
+         * @return 系统版本低于 Android 13 时返回真。
+         */
+        override fun usesLegacyStoragePermission(): Boolean = usesLegacyStoragePermissionFor(Build.VERSION.SDK_INT)
+
+        /**
+         * 检查设备上已授予的存储或视频访问权限。
          *
          * @return 当前视频库的完整、部分或拒绝授权状态。
          */
-        fun currentState(): MediaPermissionState =
-            stateFor(Build.VERSION.SDK_INT) { permission -> context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED }
+        override fun currentState(): MediaPermissionState =
+            stateFor(Build.VERSION.SDK_INT) { permission ->
+                context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            }
 
         /**
-         * 按设备版本选择需要一起申请的视频权限。
+         * 按设备版本选择需要申请的存储空间权限或媒体视频权限。
          *
          * @return 可传给系统权限请求入口的权限名称数组。
          */
-        fun requestedPermissions(): Array<String> = permissionsFor(Build.VERSION.SDK_INT)
+        override fun requestedPermissions(): Array<String> = permissionsFor(Build.VERSION.SDK_INT)
 
-        /** 封装各 Android 版本的视频访问权限映射。 */
+        /**
+         * 查询此前是否已经向系统发起过媒体或存储权限弹窗请求。
+         *
+         * @return 曾发起过权限申请时返回真。
+         */
+        override fun hasRequestedBefore(): Boolean = history.getBoolean(KEY_REQUESTED_MEDIA, false)
+
+        /** 记录应用已经向系统发起过媒体或存储权限申请。 */
+        override fun markRequested() {
+            history.edit { putBoolean(KEY_REQUESTED_MEDIA, true) }
+        }
+
+        /**
+         * 判断当前是否允许通过系统弹窗请求权限，或已被系统限制必须跳转设置。
+         *
+         * @param activity 用于查询 `shouldShowRequestPermissionRationale` 的宿主 Activity，未传入时按请求历史估算。
+         * @return 允许弹出系统权限窗口时返回真；已被拒绝且不再询问时返回假。
+         */
+        override fun canRequestDialog(activity: Activity?): Boolean {
+            if (currentState() != MediaPermissionState.DENIED) return true
+            if (activity == null) return !hasRequestedBefore()
+            val primary = requestedPermissions().first()
+            val rationale = ActivityCompat.shouldShowRequestPermissionRationale(activity, primary)
+            return canRequestDialogFor(hasRequestedBefore(), rationale)
+        }
+
+        /** 封装各 Android 版本的存储与媒体权限映射及弹窗可行性判定。 */
         companion object {
+            private const val HISTORY_PREFS = "permission_history"
+            private const val KEY_REQUESTED_MEDIA = "requested_media"
+
+            /**
+             * 判断指定系统版本是否应提示和申请存储空间访问权限而非视频媒体权限。
+             *
+             * @param sdk Android API 级别。
+             * @return API 低于 33 时返回真。
+             */
+            internal fun usesLegacyStoragePermissionFor(sdk: Int): Boolean = sdk < Build.VERSION_CODES.TIRAMISU
+
+            /**
+             * 根据是否曾请求过以及系统是否展示权限说明，判断是否还能弹出系统权限框。
+             *
+             * @param hasRequestedBefore 是否曾发起过运行时权限请求。
+             * @param shouldShowRationale 系统 `shouldShowRequestPermissionRationale` 返回值。
+             * @return 首次请求或系统允许继续展示说明时返回真，永久拒绝必须进设置时返回假。
+             */
+            internal fun canRequestDialogFor(
+                hasRequestedBefore: Boolean,
+                shouldShowRationale: Boolean,
+            ): Boolean = !hasRequestedBefore || shouldShowRationale
+
             /**
              * 为指定系统版本选择媒体读取和部分授权相关权限。
              *

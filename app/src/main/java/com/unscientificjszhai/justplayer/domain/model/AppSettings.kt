@@ -27,15 +27,17 @@ enum class VideoRendererOption { AUTO, OPENGL_ES2, ANDROID_SURFACE }
 enum class DeblockingMode { AUTO, DISABLED, LOW, MEDIUM, FULL }
 
 /**
- * 应用主题与系统动态配色偏好。
+ * 应用主题、系统动态配色与目录展示偏好。
  *
  * @property themeMode 应用界面的明暗模式。
  * @property useDynamicColor 设备支持时是否使用系统动态配色。
+ * @property showAllFolders 是否显示不含视频及包含 .nomedia 的本地目录。
  */
 @Serializable
 data class AppearanceSettings(
     val themeMode: ThemeMode = ThemeMode.FOLLOW_SYSTEM,
     val useDynamicColor: Boolean = true,
+    val showAllFolders: Boolean = false,
 )
 
 /**

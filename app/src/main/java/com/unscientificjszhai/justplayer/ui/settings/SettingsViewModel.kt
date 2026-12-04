@@ -88,6 +88,15 @@ sealed interface SettingsIntent : UiIntent {
     data class UseDynamicColor(
         val enabled: Boolean,
     ) : SettingsIntent
+
+    /**
+     * 更改是否在本地文件夹视图中显示所有目录（包括空目录和包含 .nomedia 的目录）。
+     *
+     * @property enabled 为真时展示所有扫描到的目录入口。
+     */
+    data class ShowAllFolders(
+        val enabled: Boolean,
+    ) : SettingsIntent
 }
 
 /**
@@ -129,6 +138,12 @@ class SettingsViewModel
                                 is SettingsIntent.UseDynamicColor -> {
                                     current.copy(
                                         appearance = current.appearance.copy(useDynamicColor = intent.enabled),
+                                    )
+                                }
+
+                                is SettingsIntent.ShowAllFolders -> {
+                                    current.copy(
+                                        appearance = current.appearance.copy(showAllFolders = intent.enabled),
                                     )
                                 }
 

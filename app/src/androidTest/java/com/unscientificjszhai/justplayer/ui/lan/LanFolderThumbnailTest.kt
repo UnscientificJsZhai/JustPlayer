@@ -1,7 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.performScrollToIndex
@@ -15,7 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
-/** 使用实际滚动的目录网格检查远程缩略图的可见优先级和请求生命周期。 */
+/** 使用实际滚动的目录列表检查远程缩略图的可见优先级和请求生命周期。 */
 class LanFolderThumbnailTest {
     @get:Rule
     val compose = createComposeRule()
@@ -26,10 +26,10 @@ class LanFolderThumbnailTest {
         val entries = files.map { BrowserEntry(it.relativePath, it.name, PlayerRoute(it.relativePath)) }
         val state = LanDirectoryState(FolderState("影片", entries), files.associateBy { it.relativePath })
         val active = mutableSetOf<Pair<String, Boolean>>()
-        lateinit var grid: LazyGridState
+        lateinit var listState: LazyListState
         compose.setContent {
-            grid = rememberLazyGridState()
-            LanFolderGrid(state, grid, { node, visible ->
+            listState = rememberLazyListState()
+            LanFolderGrid(state, listState, { node, visible ->
                 val request = node.relativePath to visible
                 active += request
                 try {
@@ -41,7 +41,7 @@ class LanFolderThumbnailTest {
         }
 
         fun assertViewport() {
-            val visible = grid.layoutInfo.visibleItemsInfo.map { it.index }
+            val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
             val expected = visible.map { "$it" to true } + (visible.last() + 1..visible.last() + 4).map { "$it" to false }
             assertEquals(expected.toSet(), active)
         }

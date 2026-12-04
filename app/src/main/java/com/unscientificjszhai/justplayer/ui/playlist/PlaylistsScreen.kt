@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,6 +39,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
@@ -83,7 +85,17 @@ fun PlaylistsScreen(
     var deletingId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     AppPage(stringResource(R.string.playlists), onBack) {
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding =
+                PaddingValues(
+                    start = 16.dp,
+                    top = 16.dp,
+                    end = 16.dp,
+                    bottom = LocalBottomSystemInset.current + 24.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             state.error?.let { message ->
                 item { Text(stringResource(message), color = MaterialTheme.colorScheme.error) }
             }

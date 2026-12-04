@@ -73,12 +73,12 @@ class LanFolderViewModel
             when (intent) {
                 FolderIntent.Back -> sendEffect(FolderEffect.Back)
                 is FolderIntent.Open -> sendEffect(FolderEffect.Open(intent.destination))
-                FolderIntent.EnsureLoaded -> if (!loaded || lastPermission != permissions.currentState()) reload()
-                FolderIntent.Refresh -> reload()
+                FolderIntent.EnsureLoaded -> if (!loaded || lastPermission != permissions.currentState()) reload(showRefreshing = false)
+                FolderIntent.Refresh -> reload(showRefreshing = true)
             }
         }
 
-        private fun reload() {
+        private fun reload(showRefreshing: Boolean) {
             listing?.cancel()
             val permission = permissions.currentState()
             lastPermission = permission
@@ -89,7 +89,12 @@ class LanFolderViewModel
             }
             listing =
                 viewModelScope.launch {
-                    updateState { it.copy(folder = it.folder.copy(loading = true), error = null) }
+                    updateState {
+                        it.copy(
+                            folder = it.folder.copy(loading = !showRefreshing, refreshing = showRefreshing),
+                            error = null,
+                        )
+                    }
                     try {
                         val nodes = browser.list(route.serverId, route.remotePath)
                         val files = mutableMapOf<String, LanRemoteNode>()

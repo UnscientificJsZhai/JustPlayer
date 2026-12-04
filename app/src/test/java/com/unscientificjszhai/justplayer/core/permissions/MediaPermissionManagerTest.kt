@@ -5,27 +5,31 @@ import android.Manifest.permission.READ_MEDIA_VIDEO
 import android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 验证系统版本和当前授权范围如何决定视频库的访问状态。 */
+/** 验证按系统版本区分存储与媒体权限、部分授权状态及系统弹窗可行性判定。 */
 class MediaPermissionManagerTest {
-    /** 在 API 29、32、33 上检查各自需要的完整读取权限，并确认仅授予媒体选择权限时访问仍被拒绝。 */
+    /** 在 API 29、32、33 上检查各自需要的完整读取权限及高低版本归属，确认低版本仅请求存储空间权限、高版本仅请求媒体权限。 */
     @Test
     fun preAndroid14Permissions_doNotGrantPartialAccess() {
         for (sdk in listOf(29, 32, 33)) {
             val full = if (sdk >= 33) READ_MEDIA_VIDEO else READ_EXTERNAL_STORAGE
             assertArrayEquals(arrayOf(full), MediaPermissionManager.permissionsFor(sdk))
+            assertEquals(sdk < 33, MediaPermissionManager.usesLegacyStoragePermissionFor(sdk))
             assertEquals(MediaPermissionState.FULL, MediaPermissionManager.stateFor(sdk) { it == full })
             assertEquals(MediaPermissionState.DENIED, MediaPermissionManager.stateFor(sdk) { it == READ_MEDIA_VISUAL_USER_SELECTED })
         }
     }
 
-    /** 在 API 35 依次授予部分视频、完整视频权限再撤销，确认访问状态随实际授权变化。 */
+    /** 在 API 35 依次授予部分视频与完整视频权限再撤销，确认访问状态随实际授权变化且不再使用旧存储空间分支。 */
     @Test
     fun permissionChanges_reflectCurrentSelectedVideoScope() {
         val granted = mutableSetOf<String>()
 
         fun state() = MediaPermissionManager.stateFor(35, granted::contains)
+        assertFalse(MediaPermissionManager.usesLegacyStoragePermissionFor(35))
         assertArrayEquals(arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED), MediaPermissionManager.permissionsFor(35))
         assertEquals(MediaPermissionState.DENIED, state())
         granted += READ_MEDIA_VISUAL_USER_SELECTED
@@ -34,5 +38,13 @@ class MediaPermissionManagerTest {
         assertEquals(MediaPermissionState.FULL, state())
         granted.clear()
         assertEquals(MediaPermissionState.DENIED, state())
+    }
+
+    /** 检查首次未请求、拒绝一次可显示说明以及不再询问不可弹窗三种状态，确认不再询问时返回假以免跳转设置。 */
+    @Test
+    fun canRequestDialogFor_distinguishesPromptableAndSettingsRequiredStates() {
+        assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = false, shouldShowRationale = false))
+        assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = true))
+        assertFalse(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = false))
     }
 }

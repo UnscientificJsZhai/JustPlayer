@@ -1,36 +1,52 @@
 package com.unscientificjszhai.justplayer.ui.home
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.material3.ElevatedCard
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -43,22 +59,26 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
+import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserRow
+import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.components.AppPage
-import com.unscientificjszhai.justplayer.ui.components.isWideWindow
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
-import com.unscientificjszhai.justplayer.ui.lan.LanServersSection
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
+import com.unscientificjszhai.justplayer.ui.lan.lanServerItems
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
-import com.unscientificjszhai.justplayer.ui.navigation.LocalDirectoriesManageRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
+import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlaylistsRoute
 import com.unscientificjszhai.justplayer.ui.navigation.SettingsRoute
 
 /**
- * 连接首页状态、系统媒体权限请求与导航，并在回到前台时重新检查访问范围。
+ * 连接首页状态、按系统版本划分的存储或媒体权限请求及导航，并在每次打开时尝试自动请求未授予的权限。
  *
- * @param onOpen 打开设置、来源管理或媒体目录。
+ * @param onOpen 打开设置、播放列表、本地目录、局域网目录或播放器。
  * @param model 观察本地媒体索引并处理权限变化的视图模型。
  */
 @Composable
@@ -69,14 +89,13 @@ fun HomeDestination(
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
     val context = LocalContext.current
-    var requested by rememberSaveable { mutableStateOf(false) }
+    val activity = context.findActivity()
     val launcher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            requested = true
-            model.dispatch(HomeIntent.Refresh)
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = model.canRequestDialog(activity)))
         }
-    LifecycleStartEffect(model) {
-        model.dispatch(HomeIntent.Refresh)
+    LifecycleStartEffect(model, activity) {
+        model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = model.canRequestDialog(activity)))
         onStopOrDispose {}
     }
     LaunchedEffect(model, context) {
@@ -100,37 +119,57 @@ fun HomeDestination(
     }
     LanServersHost(onOpen) { servers, dispatch ->
         HomeScreen(
-            state,
-            requested,
-            model::dispatch,
-            refreshing = servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null },
+            state = state,
+            onIntent = model::dispatch,
+            refreshing =
+                state.refreshing ||
+                    (servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null }),
             onRefresh = {
                 model.dispatch(HomeIntent.Refresh)
                 dispatch(ServersIntent.Refresh)
             },
-        ) { LanServersSection(servers, dispatch) }
+            onAddServer = { dispatch(ServersIntent.RequestAdd) },
+            hasServers = servers.servers.isNotEmpty(),
+            videoThumbnail = { video ->
+                key(video.mediaKey, video.signature) {
+                    val bitmap by produceState<Bitmap?>(null) { value = model.thumbnail(video) }
+                    bitmap
+                }
+            },
+            serverItems = { expandedOffline, onToggleOffline ->
+                lanServerItems(servers, expandedOffline, onToggleOffline, dispatch)
+            },
+        )
     }
 }
 
 /**
- * 展示本地和局域网媒体入口，并提供设置及来源管理导航。
+ * 展示位于顶部的新增服务器与局域网服务器列表、紧随其后的本地文件树根目录内容，以及底部的存储/媒体权限提醒与右下角新增服务器按钮。
  *
- * @param state 本地目录列表、加载进度及媒体授权状态。
- * @param requestedPermission 本页面是否已经收到过媒体权限申请结果，用于决定是否显示系统设置入口。
- * @param onIntent 接收本地权限、目录选择或设置操作。
+ * @param state 本地目录列表、根目录直属视频、加载进度及媒体授权状态。
+ * @param onIntent 接收本地权限、目录或设置操作。
  * @param refreshing 是否显示下拉刷新指示。
  * @param onRefresh 请求重新扫描本地目录并探测服务器状态。
- * @param servers 绘制首页局域网来源区域的内容。
+ * @param onAddServer 点击右下角新增局域网服务器按钮的回调。
+ * @param hasServers 当前是否已添加至少一台局域网服务器，用于判断是否处于完全空列表状态。
+ * @param videoThumbnail 为首页根目录直属视频提供缩略图。
+ * @param serverItems 向首页列表顶部填充局域网服务器条目的扩展函数。
  */
 @Composable
 fun HomeScreen(
     state: HomeState,
-    requestedPermission: Boolean,
     onIntent: (HomeIntent) -> Unit,
     refreshing: Boolean,
     onRefresh: () -> Unit,
-    servers: @Composable () -> Unit,
+    onAddServer: () -> Unit = {},
+    hasServers: Boolean = false,
+    videoThumbnail: @Composable (MediaSource.LocalVideo) -> Bitmap? = { null },
+    serverItems: LazyListScope.(expandedOffline: Boolean, onToggleOffline: () -> Unit) -> Unit = { _, _ -> },
 ) {
+    var expandedOffline by rememberSaveable { mutableStateOf(false) }
+    val showBottomPermissionNotice = state.permission != MediaPermissionState.FULL
+    val isEmptyContent = !hasServers && state.folders.isEmpty() && state.videos.isEmpty()
+
     AppPage(
         stringResource(R.string.app_name),
         actions = {
@@ -139,79 +178,163 @@ fun HomeScreen(
                 stringResource(R.string.playlists),
                 { onIntent(HomeIntent.Open(PlaylistsRoute)) },
             )
-            AccessibleIconButton(R.drawable.ic_settings, stringResource(R.string.settings), { onIntent(HomeIntent.Open(SettingsRoute)) })
+            AccessibleIconButton(
+                R.drawable.ic_settings,
+                stringResource(R.string.settings),
+                { onIntent(HomeIntent.Open(SettingsRoute)) },
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = onAddServer) {
+                Icon(painterResource(R.drawable.ic_add), contentDescription = stringResource(R.string.add_server))
+            }
+        },
+        bottomBar = {
+            if (showBottomPermissionNotice) {
+                MediaPermissionBottomBar(
+                    state = state,
+                    onIntent = onIntent,
+                )
+            }
         },
     ) {
-        PullToRefreshBox(isRefreshing = refreshing, onRefresh = onRefresh) {
-            LazyVerticalGrid(
-                columns = if (isWideWindow()) GridCells.Adaptive(240.dp) else GridCells.Fixed(1),
-                contentPadding = PaddingValues(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 8.dp, bottom = LocalBottomSystemInset.current + 88.dp),
             ) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val permissionText =
-                            stringResource(
-                                when (state.permission) {
-                                    MediaPermissionState.FULL -> R.string.all_media_granted
-                                    MediaPermissionState.PARTIAL -> R.string.partial_media
-                                    MediaPermissionState.DENIED -> R.string.denied_media
-                                },
-                            )
-                        Text(
-                            stringResource(R.string.local_media),
-                            modifier =
-                                Modifier.semantics {
-                                    stateDescription = permissionText
-                                },
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                        if (state.permission == MediaPermissionState.FULL) Text(permissionText)
-                        if (state.permission != MediaPermissionState.FULL) {
-                            val partial = state.permission == MediaPermissionState.PARTIAL
-                            Text(stringResource(if (partial) R.string.partial_media else R.string.denied_media))
-                            OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
-                                Text(stringResource(if (partial) R.string.adjust_media else R.string.allow_media))
-                            }
-                            if (requestedPermission || partial) {
-                                TextButton(
-                                    { onIntent(HomeIntent.OpenSystemSettings) },
-                                ) { Text(stringResource(R.string.system_app_settings)) }
-                            }
-                        }
-                        TextButton(
-                            { onIntent(HomeIntent.Open(LocalDirectoriesManageRoute)) },
-                        ) { Text(stringResource(R.string.manage_local)) }
-                        if (state.loading || state.folders.isEmpty()) {
-                            Text(stringResource(if (state.loading) R.string.scanning_local else R.string.no_folders))
-                        }
-                    }
-                }
-                items(state.folders, key = { listOf(it.id.bucketKey, it.id.relativePath) }) { folder ->
-                    ElevatedCard(
+                serverItems(expandedOffline) { expandedOffline = !expandedOffline }
+                items(state.folders, key = { "folder:${it.id.bucketKey}:${it.id.relativePath}" }) { folder ->
+                    MediaBrowserRow(
+                        title = folder.title,
+                        subtitle = folder.subtitle,
+                        leading = { FolderIcon() },
                         onClick = {
                             onIntent(
                                 HomeIntent.Open(LocalFolderRoute(folder.id.bucketKey, folder.id.relativePath, folder.title)),
                             )
                         },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(16.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(painterResource(R.drawable.ic_folder), contentDescription = null)
-                                Column {
-                                    Text(folder.title, style = MaterialTheme.typography.titleMedium)
-                                    Text(folder.subtitle, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
+                    )
+                }
+                items(state.videos, key = { "video:${it.mediaKey}" }) { video ->
+                    val bitmap = videoThumbnail(video)
+                    MediaBrowserRow(
+                        title = video.displayName,
+                        leading = { VideoThumbnail(bitmap) },
+                        onClick = { onIntent(HomeIntent.Open(PlayerRoute(video.mediaKey))) },
+                    )
+                }
+                if (isEmptyContent) {
+                    item(key = "home-empty") {
+                        Box(
+                            modifier = Modifier.fillParentMaxSize().padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                stringResource(if (state.loading) R.string.scanning_local else R.string.empty_folder),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
-                }
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    servers()
                 }
             }
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MediaPermissionBottomBar(
+    state: HomeState,
+    onIntent: (HomeIntent) -> Unit,
+) {
+    val partial = state.permission == MediaPermissionState.PARTIAL
+    val permissionText =
+        stringResource(
+            when {
+                partial -> R.string.partial_media
+                state.usesLegacyStoragePermission -> R.string.denied_storage
+                else -> R.string.denied_media
+            },
+        )
+    val containerColor =
+        if (MaterialTheme.colorScheme.background.luminance() > 0.5f) {
+            Color.White
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        }
+    Surface(
+        color = containerColor,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .semantics { stateDescription = permissionText },
+    ) {
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(
+                        ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                    ),
+        ) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    permissionText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    when {
+                        partial -> {
+                            OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
+                                Text(stringResource(R.string.adjust_media))
+                            }
+                            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                                Text(stringResource(R.string.system_app_settings))
+                            }
+                        }
+
+                        state.canRequestDialog -> {
+                            val actionLabel =
+                                if (state.usesLegacyStoragePermission) R.string.allow_storage else R.string.allow_media
+                            OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
+                                Text(stringResource(actionLabel))
+                            }
+                            if (state.hasRequestedPermission) {
+                                TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                                    Text(stringResource(R.string.system_app_settings))
+                                }
+                            }
+                        }
+
+                        else -> {
+                            OutlinedButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                                Text(stringResource(R.string.system_app_settings))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }

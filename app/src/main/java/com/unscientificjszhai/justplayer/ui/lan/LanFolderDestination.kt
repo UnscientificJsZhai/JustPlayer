@@ -2,12 +2,16 @@ package com.unscientificjszhai.justplayer.ui.lan
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -32,6 +36,7 @@ import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 
@@ -69,58 +74,79 @@ fun LanFolderDestination(
             model.dispatch(FolderIntent.EnsureLoaded)
             onStopOrDispose {}
         }
-        val grid = rememberLazyGridState()
+        val listState = rememberLazyListState()
         if (servers.permission != LanPermissionState.GRANTED || state.error != null) {
             AppPage(state.folder.title, onBack) {
-                Column(Modifier.padding(16.dp)) {
-                    if (servers.permission != LanPermissionState.GRANTED) {
-                        Text(stringResource(R.string.lan_permission_needed))
-                        Button({ handleServer(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
-                        if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
-                            TextButton({ handleServer(ServersIntent.OpenSettings) }) { Text(stringResource(R.string.system_app_settings)) }
-                        }
-                    } else {
-                        Text(stringResource(state.error ?: R.string.lan_connection_failed))
-                        Button({ model.dispatch(FolderIntent.Refresh) }) { Text(stringResource(R.string.retry_lan)) }
-                        if (state.error == R.string.lan_login_failed) {
-                            servers.servers.find { it.config.serverId == model.route.serverId }?.let {
-                                TextButton(
-                                    { handleServer(ServersIntent.Authenticate(it.config, LanLoginTarget(model.route.remotePath))) },
-                                ) { Text(stringResource(R.string.login_server)) }
+                PullToRefreshBox(
+                    isRefreshing = state.folder.refreshing,
+                    onRefresh = {
+                        handleServer(ServersIntent.Refresh)
+                        model.dispatch(FolderIntent.Refresh)
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(
+                                start = 16.dp,
+                                top = 16.dp,
+                                end = 16.dp,
+                                bottom = LocalBottomSystemInset.current + 24.dp,
+                            ),
+                    ) {
+                        if (servers.permission != LanPermissionState.GRANTED) {
+                            Text(stringResource(R.string.lan_permission_needed))
+                            Button({ handleServer(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
+                            if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
+                                TextButton({ handleServer(ServersIntent.OpenSettings) }) {
+                                    Text(stringResource(R.string.system_app_settings))
+                                }
+                            }
+                        } else {
+                            Text(stringResource(state.error ?: R.string.lan_connection_failed))
+                            Button({ model.dispatch(FolderIntent.Refresh) }) { Text(stringResource(R.string.retry_lan)) }
+                            if (state.error == R.string.lan_login_failed) {
+                                servers.servers.find { it.config.serverId == model.route.serverId }?.let {
+                                    TextButton(
+                                        { handleServer(ServersIntent.Authenticate(it.config, LanLoginTarget(model.route.remotePath))) },
+                                    ) { Text(stringResource(R.string.login_server)) }
+                                }
                             }
                         }
                     }
                 }
             }
         } else {
-            LanFolderGrid(state, grid, model::thumbnail, model::dispatch)
+            LanFolderGrid(state, listState, model::thumbnail, model::dispatch)
         }
     }
 }
 
 /**
- * 为屏幕中的卡片及后续四个视频加载预览。视口变更会取消离开的任务并以新优先级提交进入的项。
+ * 为屏幕中的列表项及后续四个视频加载预览。视口变更会取消离开的任务并以新优先级提交进入的项。
  *
- * @param state 目录卡片和相应的远程文件。
- * @param grid 提供当前实际布局的网格。
+ * @param state 目录列表项和相应的远程文件。
+ * @param listState 提供当前实际布局的列表状态。
  * @param thumbnail 按当前可见性加载缩略图。
  * @param onIntent 处理目录刷新及导航操作。
  */
 @Composable
 internal fun LanFolderGrid(
     state: LanDirectoryState,
-    grid: LazyGridState,
+    listState: LazyListState,
     thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap?,
     onIntent: (FolderIntent) -> Unit,
 ) {
-    val visible by remember(grid, state.files) {
-        derivedStateOf { grid.layoutInfo.visibleItemsInfo.mapNotNull { state.files[it.key] } }
+    val visible by remember(listState, state.files) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapNotNull { state.files[it.key] } }
     }
-    val ahead by remember(grid, state.folder.entries, state.files) {
+    val ahead by remember(listState, state.folder.entries, state.files) {
         derivedStateOf {
             val entries = state.folder.entries
             val last =
-                grid.layoutInfo.visibleItemsInfo
+                listState.layoutInfo.visibleItemsInfo
                     .lastOrNull()
                     ?.index ?: return@derivedStateOf emptyList()
             entries
@@ -140,7 +166,7 @@ internal fun LanFolderGrid(
     }
     FolderScreen(
         state.folder,
-        grid,
+        listState,
         leadingContent = { entry ->
             val node = state.files[entry.key]
             if (node == null) {

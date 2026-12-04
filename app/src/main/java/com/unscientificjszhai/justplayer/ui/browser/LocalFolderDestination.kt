@@ -42,7 +42,7 @@ fun LocalFolderDestination(
     val navigate by rememberUpdatedState(onOpen)
     val back by rememberUpdatedState(onBack)
     LifecycleResumeEffect(model) {
-        model.dispatch(FolderIntent.Refresh)
+        model.dispatch(FolderIntent.EnsureLoaded)
         onPauseOrDispose {}
     }
     LaunchedEffect(model) {
@@ -70,11 +70,11 @@ fun LocalFolderDestination(
     )
 }
 
-/** 在目录卡片前显示固定尺寸的文件夹图标。 */
+/** 在目录列表行前显示无底色的居中文件夹图标。 */
 @Composable
 fun FolderIcon() {
     Box(
-        modifier = Modifier.size(width = 96.dp, height = 54.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        modifier = Modifier.size(40.dp),
         contentAlignment = Alignment.Center,
     ) {
         Icon(painterResource(R.drawable.ic_folder), contentDescription = null)

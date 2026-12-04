@@ -17,6 +17,9 @@
     <string name="forget_password">清除已保存密码</string>
     <string name="anonymous_access">匿名或访客访问</string>
     <string name="lan_permission_needed">需要局域网访问权限才能连接已添加的服务器。</string>
+    <string name="lan_permission_row_hint">需要局域网访问权限 · 点击授权</string>
+    <string name="lan_permission_dialog_title">需要局域网访问权限</string>
+    <string name="lan_permission_dialog_message">请先授予局域网访问权限，再添加或访问局域网服务器。</string>
     <string name="lan_invalid_config">请检查服务器地址、端口、起始路径和登录信息。</string>
     <string name="lan_connection_failed">无法连接服务器，请检查网络、地址和共享路径后重试。</string>
     <string name="lan_login_failed">服务器未接受登录凭据，请检查用户名和密码。</string>

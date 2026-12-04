@@ -1,6 +1,4 @@
 <resources>
-    <string name="all_media_granted">已授予全部视频访问权限</string>
-    <string name="lan_granted">已允许访问局域网</string>
     <string name="lan_not_requested">尚未申请局域网访问权限</string>
     <string name="lan_denied">局域网访问权限已拒绝或撤销</string>
     <string name="offline_expanded">已展开，包含 %1$d 台离线服务器</string>

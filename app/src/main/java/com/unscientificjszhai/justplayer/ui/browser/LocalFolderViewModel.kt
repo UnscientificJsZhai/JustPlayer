@@ -14,7 +14,10 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 /** 表示目录视图模型要求导航层执行的一次性跳转。 */
@@ -49,11 +52,15 @@ class LocalFolderViewModel
     ) : MviViewModel<FolderState, FolderIntent, FolderEffect>(
             FolderState(savedState.toRoute<LocalFolderRoute>().title, loading = true),
         ) {
+        private var emissions = 0L
+        private var refreshJob: Job? = null
+
         init {
             val route = savedState.toRoute<LocalFolderRoute>()
             val folderId = LocalFolderId(route.bucketKey, route.currentRelativePath)
             viewModelScope.launch {
                 repository.library.collect { library ->
+                    emissions += 1
                     val contents = library.contents(folderId)
                     val entries =
                         contents.folders.map { folder ->
@@ -63,7 +70,7 @@ class LocalFolderViewModel
                             contents.videos.map { video ->
                                 BrowserEntry(video.mediaKey, video.displayName, PlayerRoute(video.mediaKey), video = video)
                             }
-                    updateState { it.copy(entries = entries, loading = false) }
+                    updateState { it.copy(entries = entries, loading = false, isNomedia = contents.isNomedia) }
                 }
             }
         }
@@ -75,10 +82,34 @@ class LocalFolderViewModel
          */
         override fun dispatch(intent: FolderIntent) {
             when (intent) {
-                FolderIntent.Back -> sendEffect(FolderEffect.Back)
-                FolderIntent.EnsureLoaded -> Unit
-                FolderIntent.Refresh -> repository.refresh()
-                is FolderIntent.Open -> sendEffect(FolderEffect.Open(intent.destination))
+                FolderIntent.Back -> {
+                    sendEffect(FolderEffect.Back)
+                }
+
+                FolderIntent.EnsureLoaded -> {
+                    repository.refresh()
+                }
+
+                FolderIntent.Refresh -> {
+                    refreshJob?.cancel()
+                    refreshJob =
+                        viewModelScope.launch {
+                            val baseline = emissions
+                            updateState { it.copy(refreshing = true) }
+                            repository.refresh()
+                            withTimeoutOrNull(5_000L) {
+                                repository.scanning.first { it }
+                                repository.scanning.first { !it }
+                            } ?: withTimeoutOrNull(1_500L) {
+                                repository.library.first { emissions > baseline }
+                            }
+                            updateState { it.copy(refreshing = false) }
+                        }
+                }
+
+                is FolderIntent.Open -> {
+                    sendEffect(FolderEffect.Open(intent.destination))
+                }
             }
         }
 
