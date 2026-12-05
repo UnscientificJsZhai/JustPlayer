@@ -162,6 +162,17 @@ interface PlayerEngine : Closeable {
     suspend fun step(direction: FrameStepDirection): FrameStepResult
 
     /**
+     * 显式进入逐帧查看模式：精准锚定当前暂停画面并启动前后帧双向预载。
+     *
+     * @return 成功时返回当前锚点帧的时间戳与首尾帧标记，不支持或受限时返回不可用原因。
+     */
+    suspend fun enterFrameStepMode(): FrameStepResult =
+        FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+
+    /** 保持当前暂停位置退出逐帧查看模式，并释放逐帧缓存与覆盖层资源。 */
+    fun exitFrameStepMode() = Unit
+
+    /**
      * 调整播放速率。
      *
      * @param speed 相对于原速的倍率，1 表示原速。

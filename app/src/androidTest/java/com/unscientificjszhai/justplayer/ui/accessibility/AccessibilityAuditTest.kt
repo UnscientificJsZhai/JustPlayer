@@ -278,16 +278,22 @@ class AccessibilityAuditTest {
         }
     }
 
-    /** 模拟播放暂停于首尾帧及锁定控制层，确认越界的逐帧按钮不可用并说明原因，解锁入口能报告锁定状态。 */
+    /** 模拟播放暂停于首尾帧及锁定控制层，确认默认暂停不展开逐帧栏、启用逐帧后越界按钮不可用并说明原因，解锁入口能报告锁定状态。 */
     @Test fun playerControlsLockedStateAndBothFrameBoundariesAreAnnounced() {
         var control by mutableStateOf(ControlState())
         val playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, durationMs = 9_000, seekable = true)
         compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, true, {}, {}) {} }
+        compose.onNode(state("已关闭") and hasContentDescription("逐帧查看")).assertExists()
+        compose.onNodeWithContentDescription("上一帧").assertDoesNotExist()
+        audit("播放器默认暂停", iconButtonsOnly = true)
+        compose.runOnIdle { control = control.copy(frameStepEnabled = true) }
+        compose.onNode(state("已开启") and hasContentDescription("逐帧查看")).assertExists()
         compose.onNode(state("已到达首帧") and hasContentDescription("上一帧")).assertIsNotEnabled()
         audit("播放器与首帧", iconButtonsOnly = true)
         compose.runOnIdle {
             control =
                 control.copy(
+                    frameStepEnabled = true,
                     frame =
                         FrameStepResult.Success(
                             9_000_000,

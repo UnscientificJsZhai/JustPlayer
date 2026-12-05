@@ -57,6 +57,7 @@ import kotlin.time.Duration.Companion.minutes
  * @property scrubPreviewMs 横向手势拖动预览的目标播放位置，未拖动时为空。
  * @property scrubDeltaMs 横向手势拖动相对于起跳点的有符号偏移，单位为毫秒。
  * @property frame 最近一次逐帧操作的结果。
+ * @property frameStepEnabled 当前是否启用逐帧查看模式。
  * @property stepping 是否正在等待一次逐帧操作返回。
  * @property equalizer 当前均衡器曲线，为空表示关闭。
  * @property presets 可选择的引擎内置及自定义均衡器预设。
@@ -89,6 +90,7 @@ data class ControlState(
     val sleepUntil: Long? = null,
     val stopAfterCurrent: Boolean = false,
     val frame: FrameStepResult? = null,
+    val frameStepEnabled: Boolean = false,
     val stepping: Boolean = false,
     val equalizer: EqualizerCurve? = null,
     val presets: List<EqualizerPreset> = emptyList(),
@@ -164,6 +166,9 @@ sealed interface ControlAction {
     data class Step(
         val direction: FrameStepDirection,
     ) : ControlAction
+
+    /** 开启或关闭逐帧查看模式。 */
+    data object ToggleFrameStepMode : ControlAction
 
     /**
      * 改变当前媒体的播放速率。
@@ -458,6 +463,7 @@ class PlaybackControls(
             change {
                 it.copy(
                     frame = null,
+                    frameStepEnabled = false,
                     stepping = false,
                     siblings = siblings,
                     currentMediaKey = record.source.mediaKey,
@@ -488,6 +494,7 @@ class PlaybackControls(
                 orientationLocked = false,
                 volume = engine.softwareVolumePercent.takeIf { gain -> gain > 100 } ?: systemVolume(),
                 frame = null,
+                frameStepEnabled = false,
                 stepping = false,
                 equalizer = null,
                 presets = builtIns + custom,
@@ -514,7 +521,11 @@ class PlaybackControls(
         // 原生切换可能暂时没有选中轨道，保留上次确认的标识用于比较。
         if (videoTrackId != null) selectedVideoTrackId = videoTrackId
         val control = state.value
-        if (videoTrackChanged || (control.frame != null && playback.status == PlaybackStatus.PLAYING && !control.stepping)) resetFrame()
+        if (videoTrackChanged ||
+            ((control.frame != null || control.frameStepEnabled) && playback.status == PlaybackStatus.PLAYING && !control.stepping)
+        ) {
+            resetFrame(keepMode = false)
+        }
         if (playback.status != PlaybackStatus.PLAYING || control.stopAfterCurrent) return
         ab.seekTarget(playback.positionMs)?.let { engine.seek(it, precise = true) }
     }
@@ -538,10 +549,14 @@ class PlaybackControls(
         return move(1)
     }
 
-    /** 清除上次逐帧操作留下的结果显示。 */
-    fun resetFrame() {
+    /**
+     * 清除上次逐帧操作留下的结果显示，可按需保留逐帧查看模式开关。
+     *
+     * @param keepMode 为真时保留当前已开启的逐帧查看模式，仅重置帧结果。
+     */
+    fun resetFrame(keepMode: Boolean = false) {
         frameRequest++
-        change { it.copy(frame = null, stepping = false) }
+        change { it.copy(frame = null, frameStepEnabled = if (keepMode) it.frameStepEnabled else false, stepping = false) }
     }
 
     /**
@@ -767,6 +782,10 @@ class PlaybackControls(
             is ControlAction.Step -> {
                 step(action.direction)
             }
+
+            ControlAction.ToggleFrameStepMode -> {
+                toggleFrameStepMode()
+            }
         }
     }
 
@@ -833,6 +852,34 @@ class PlaybackControls(
                 delay(timeoutMs.milliseconds)
                 change { if (it.locked) it.copy(visible = false) else it }
             }
+    }
+
+    private fun toggleFrameStepMode() {
+        val current = state.value
+        if (current.frameStepEnabled) {
+            frameRequest++
+            engine.exitFrameStepMode()
+            change { it.copy(frameStepEnabled = false, frame = null, stepping = false) }
+            return
+        }
+        val playback = engine.state.value
+        if (playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)) {
+            pauseAndSave()
+        }
+        val request = ++frameRequest
+        change { it.copy(frameStepEnabled = true, frame = null, stepping = true) }
+        scope.launch {
+            try {
+                val result = engine.enterFrameStepMode()
+                if (request == frameRequest) {
+                    change { it.copy(frame = result, stepping = false) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (request == frameRequest) change { it.copy(stepping = false) }
+            }
+        }
     }
 
     private fun step(direction: FrameStepDirection) {

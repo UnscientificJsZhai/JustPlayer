@@ -15,6 +15,7 @@
     <string name="forward_video">快进 10 秒</string>
     <string name="double_tap_rewind_seconds">-%1$d 秒</string>
     <string name="double_tap_forward_seconds">+%1$d 秒</string>
+    <string name="frame_step_mode">逐帧查看</string>
     <string name="previous_frame">上一帧</string>
     <string name="next_frame">下一帧</string>
     <string name="first_frame">已到达首帧</string>

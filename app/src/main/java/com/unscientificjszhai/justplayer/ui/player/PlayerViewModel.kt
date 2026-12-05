@@ -351,6 +351,11 @@ class PlayerViewModel
         /** 暂停引擎并保存当前位置，供系统通知或后台策略调用。 */
         override fun pauseAudio() {
             engine.pause()
+            if (!leaving && record != null && uiState.value.error == null) {
+                val snapshot = engine.state.value
+                commands.onPlayback(snapshot)
+                updateState { it.copy(playback = snapshot) }
+            }
             save()
         }
 
@@ -631,6 +636,9 @@ class PlayerViewModel
                     when (engine.state.value.status) {
                         PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING -> {
                             engine.pause()
+                            val snapshot = engine.state.value
+                            commands.onPlayback(snapshot)
+                            updateState { it.copy(playback = snapshot) }
                             save()
                         }
 
@@ -640,6 +648,9 @@ class PlayerViewModel
 
                         PlaybackStatus.PAUSED -> {
                             engine.play()
+                            val snapshot = engine.state.value
+                            commands.onPlayback(snapshot)
+                            updateState { it.copy(playback = snapshot) }
                         }
 
                         else -> {}
@@ -779,12 +790,14 @@ class PlayerViewModel
                         engine.state.value.durationMs
                             .coerceAtLeast(0),
                     )
-                commands.resetFrame()
+                val keepFrameMode = controlState.value.frameStepEnabled && engine.state.value.status == PlaybackStatus.PAUSED
+                commands.resetFrame(keepMode = keepFrameMode)
                 if (completed || engine.state.value.status == PlaybackStatus.COMPLETED) {
                     open(startPosition = position)
                     return
                 }
                 engine.seek(position)
+                updateState { it.copy(playback = engine.state.value) }
                 completed = false
             }
         }

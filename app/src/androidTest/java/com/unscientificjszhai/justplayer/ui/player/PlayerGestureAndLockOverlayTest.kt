@@ -1051,4 +1051,193 @@ class PlayerGestureAndLockOverlayTest {
         compose.runOnIdle { controlState = controlState.copy(visible = true) }
         compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = true) }
     }
+
+    /** 验证顶部返回按钮下方存在逐帧查看按钮区，默认暂停不显示逐帧条，点击后启用逐帧并展示前后帧控制，播放与暂停态不展示状态前缀文案。 */
+    @Test
+    fun topActionStripFrameStepToggle_andMinimalStatusTextAndSmoothSliderSeek() {
+        var enteredCount = 0
+        var exitedCount = 0
+        val engineState =
+            MutableStateFlow(
+                PlaybackSessionState(
+                    status = PlaybackStatus.PLAYING,
+                    positionMs = 10_000L,
+                    durationMs = 100_000L,
+                    seekable = true,
+                ),
+            )
+        val stubEngine =
+            object : PlayerEngine {
+                override val state = engineState.asStateFlow()
+                override val softwareVolumePercent = 100
+
+                override suspend fun open(
+                    source: MediaSource,
+                    settings: AppSettings,
+                    positionMs: Long,
+                    startPaused: Boolean,
+                ) = Unit
+
+                override fun attach(
+                    video: SurfaceView,
+                    subtitles: SurfaceView,
+                ) = Unit
+
+                override fun detach() = Unit
+
+                override fun setAudioOnly(enabled: Boolean) = Unit
+
+                override fun play() {
+                    engineState.value = engineState.value.copy(status = PlaybackStatus.PLAYING)
+                }
+
+                override fun restart() = true
+
+                override fun pause() {
+                    engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED)
+                }
+
+                override fun seek(
+                    positionMs: Long,
+                    precise: Boolean,
+                ) {
+                    engineState.value = engineState.value.copy(positionMs = positionMs)
+                }
+
+                override fun selectVideo(id: String) = Unit
+
+                override fun selectAudio(id: String) = Unit
+
+                override fun selectSubtitle(id: String?) = Unit
+
+                override suspend fun step(direction: FrameStepDirection) =
+                    FrameStepResult.Success(10_033_333L, atFirstFrame = false, atLastFrame = false)
+
+                override suspend fun enterFrameStepMode(): FrameStepResult {
+                    enteredCount++
+                    engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED)
+                    return FrameStepResult.Success(engineState.value.positionMs * 1_000L, atFirstFrame = false, atLastFrame = false)
+                }
+
+                override fun exitFrameStepMode() {
+                    exitedCount++
+                }
+
+                override suspend fun setSpeed(speed: Float) = true
+
+                override fun setTimeStretching(enabled: Boolean) = true
+
+                override fun setVolume(percent: Int) = Unit
+
+                override fun setAudioDelay(delayUs: Long) = Unit
+
+                override fun setSubtitleDelay(delayUs: Long) = Unit
+
+                override fun setScale(mode: VideoScaleMode) = Unit
+
+                override fun setEqualizer(curve: EqualizerCurve?) = Unit
+
+                override fun mediaInfo() = ""
+
+                override suspend fun addSubtitle(uri: android.net.Uri): String? = null
+
+                override fun stop() = Unit
+
+                override fun close() = Unit
+            }
+        var fixture: PlaybackControlsFixture? = null
+        try {
+            compose.setContent {
+                val context = LocalContext.current
+                val scope = rememberCoroutineScope()
+                val holder = remember { PlaybackControlsFixture(context, stubEngine, scope).also { fixture = it } }
+                val control by holder.controls.state.collectAsState()
+                val playback by stubEngine.state.collectAsState()
+                PlayerScreen(
+                    PlayerUiState(playback = playback),
+                    control,
+                    false,
+                    {},
+                    { intent ->
+                        when (intent) {
+                            is PlayerIntent.Control -> {
+                                holder.controls.dispatch(intent.action)
+                            }
+
+                            is PlayerIntent.Seek -> {
+                                stubEngine.seek(intent.position)
+                            }
+
+                            PlayerIntent.TogglePlay -> {
+                                if (stubEngine.state.value.status == PlaybackStatus.PLAYING) {
+                                    stubEngine.pause()
+                                } else {
+                                    stubEngine.play()
+                                    holder.controls.onPlayback(stubEngine.state.value)
+                                }
+                            }
+
+                            else -> {
+                                Unit
+                            }
+                        }
+                    },
+                ) {}
+            }
+
+            // 播放、缓冲与暂停态下时间进度旁均不显示多余状态文案。
+            compose.onNodeWithText("00:10 / 01:40").assertIsDisplayed()
+            compose.onNodeWithText("播放中", substring = true).assertDoesNotExist()
+            compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.BUFFERING, buffering = 50f) }
+            compose.onNodeWithText("缓冲中", substring = true).assertDoesNotExist()
+            compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED) }
+            compose.onNodeWithText("已暂停", substring = true).assertDoesNotExist()
+            compose.onNodeWithContentDescription("上一帧").assertDoesNotExist()
+
+            // 验证顶部按钮区位于返回按钮下方。
+            val backBounds =
+                compose
+                    .onNodeWithContentDescription("返回")
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInWindow
+            val stripBounds =
+                compose
+                    .onNodeWithTag("player-top-action-strip")
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInWindow
+            val frameToggleBounds =
+                compose
+                    .onNodeWithContentDescription("逐帧查看")
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInWindow
+            assertTrue("顶部按钮区应位于返回按钮下方", stripBounds.top >= backBounds.bottom - 1f)
+            assertEquals("逐帧查看按钮应与返回按钮左侧对齐", backBounds.left, frameToggleBounds.left, 2f)
+
+            // 点击逐帧查看按钮启用功能并展示底部逐帧控制。
+            compose.onNodeWithContentDescription("逐帧查看").performClick()
+            compose.waitUntil(timeoutMillis = 3_000L) { enteredCount == 1 }
+            compose.onNodeWithContentDescription("上一帧").assertIsDisplayed()
+            compose.onNodeWithContentDescription("下一帧").assertIsDisplayed()
+
+            // 再次点击逐帧查看按钮关闭功能并隐藏底部逐帧控制。
+            compose.onNodeWithContentDescription("逐帧查看").performClick()
+            compose.runOnIdle { assertEquals(1, exitedCount) }
+            compose.onNodeWithContentDescription("上一帧").assertDoesNotExist()
+
+            // 在播放态下拖动进度条至 70%，松手后进度直接保持在目标位置而不闪回 00:10。
+            compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.PLAYING, positionMs = 10_000L) }
+            compose.onNodeWithContentDescription("播放进度").performTouchInput {
+                click(Offset(width * 0.7f, centerY))
+            }
+            compose.runOnIdle {
+                assertTrue("定位后的进度应保持在目标位置附近", engineState.value.positionMs in 60_000L..80_000L)
+            }
+            compose.onNodeWithText("00:10 / 01:40").assertDoesNotExist()
+        } finally {
+            compose.runOnUiThread { fixture?.close() }
+        }
+    }
 }

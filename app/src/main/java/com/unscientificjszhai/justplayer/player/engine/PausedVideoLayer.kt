@@ -36,6 +36,14 @@ internal class PausedVideoLayer(
     private var captions: SurfaceControl? = null
     private var captionBounds = Rect()
     private var targetBounds = Rect()
+    private val framePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val drawLock = Any()
+
+    @Volatile private var closed = false
+
+    /** 暂停覆盖层是否已向屏幕显示过至少一帧画面。 */
+    var isRevealed: Boolean = false
+        private set
     val surface = Surface(picture)
 
     init {
@@ -51,6 +59,7 @@ internal class PausedVideoLayer(
             it
                 .setLayer(backdrop, 1)
                 .setLayer(picture, 2)
+                .setVisibility(backdrop, false)
                 .setVisibility(picture, false)
                 .apply()
         }
@@ -121,6 +130,7 @@ internal class PausedVideoLayer(
         if (onVisible != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             view.postOnAnimation { view.postOnAnimation { onVisible() } }
         }
+        isRevealed = true
         return true
     }
 
@@ -194,15 +204,42 @@ internal class PausedVideoLayer(
         }
     }
 
+    /**
+     * 将缓存中的精确帧位图直接提交到暂停画面图层，供逐帧查看缓存命中时快速上屏。
+     *
+     * @param bitmap 已解码并方向校正的帧位图。
+     * @return 是否成功将位图提交至图层表面。
+     */
+    fun drawFrame(bitmap: Bitmap): Boolean =
+        synchronized(drawLock) {
+            if (closed || !view.holder.surface.isValid || !surface.isValid || bitmap.isRecycled) return false
+            val canvas = surface.lockHardwareCanvas()
+            try {
+                updateBufferSize(canvas.width, canvas.height)
+                if (canvas.width == bitmap.width && canvas.height == bitmap.height) {
+                    canvas.drawBitmap(bitmap, 0f, 0f, null)
+                } else {
+                    canvas.drawBitmap(bitmap, null, Rect(0, 0, canvas.width, canvas.height), framePaint)
+                }
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+            }
+            true
+        }
+
     /** 从视频视图移除覆盖层并释放其缓冲区。 */
     override fun close() {
-        SurfaceControl.Transaction().use {
-            captions?.let { overlay -> it.reparent(overlay, null) }
-            it.reparent(picture, null).reparent(backdrop, null).apply()
+        synchronized(drawLock) {
+            if (closed) return
+            closed = true
+            SurfaceControl.Transaction().use {
+                captions?.let { overlay -> it.reparent(overlay, null) }
+                it.reparent(picture, null).reparent(backdrop, null).apply()
+            }
+            captions?.release()
+            surface.release()
+            picture.release()
+            backdrop.release()
         }
-        captions?.release()
-        surface.release()
-        picture.release()
-        backdrop.release()
     }
 }

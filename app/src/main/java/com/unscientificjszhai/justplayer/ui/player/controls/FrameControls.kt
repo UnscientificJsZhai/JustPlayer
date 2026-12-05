@@ -34,21 +34,40 @@ fun FrameControls(
     val success = control.frame as? FrameStepResult.Success
     val unavailable = control.frame as? FrameStepResult.Unavailable
     val at = success?.presentedPtsUs?.div(1000) ?: session.positionMs
+    val atFirst = success?.atFirstFrame ?: (at == 0L)
     val reason =
         when {
             !session.seekable -> FrameStepUnavailableReason.STREAM_NOT_SEEKABLE
             unavailable != null -> unavailable.reason
-            success?.atFirstFrame == true || at == 0L -> FrameStepUnavailableReason.AT_FIRST_FRAME
+            atFirst -> FrameStepUnavailableReason.AT_FIRST_FRAME
             success?.atLastFrame == true -> FrameStepUnavailableReason.AT_LAST_FRAME
             else -> null
         }
     val status =
         when (reason) {
-            FrameStepUnavailableReason.AT_FIRST_FRAME -> stringResource(R.string.first_frame)
-            FrameStepUnavailableReason.AT_LAST_FRAME -> stringResource(R.string.last_frame)
-            FrameStepUnavailableReason.STREAM_NOT_SEEKABLE -> stringResource(R.string.frame_not_seekable)
-            FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED -> stringResource(R.string.frame_restricted)
-            null -> playbackTime(at) + String.format(Locale.ROOT, ".%03d", at % 1000)
+            FrameStepUnavailableReason.AT_FIRST_FRAME -> {
+                stringResource(R.string.first_frame)
+            }
+
+            FrameStepUnavailableReason.AT_LAST_FRAME -> {
+                stringResource(R.string.last_frame)
+            }
+
+            FrameStepUnavailableReason.STREAM_NOT_SEEKABLE -> {
+                stringResource(R.string.frame_not_seekable)
+            }
+
+            FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED -> {
+                stringResource(R.string.frame_restricted)
+            }
+
+            null -> {
+                if (success == null && (control.stepping || session.preparingPausedFrame)) {
+                    playbackTime(at)
+                } else {
+                    playbackTime(at) + String.format(Locale.ROOT, ".%03d", at % 1000)
+                }
+            }
         }
     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         listOf(FrameStepDirection.BACKWARD, FrameStepDirection.FORWARD).forEach { direction ->
@@ -57,7 +76,7 @@ fun FrameControls(
             val disabled =
                 !session.seekable || session.preparingPausedFrame || control.stepping || unavailable?.direction == direction ||
                     (forward && success?.atLastFrame == true) ||
-                    (!forward && (success?.atFirstFrame == true || (at == 0L && unavailable == null)))
+                    (!forward && (atFirst && unavailable == null))
             val label = if (session.preparingPausedFrame || control.stepping) stringResource(R.string.frame_seeking) else status
             AccessibleIconButton(
                 if (forward) R.drawable.ic_frame_next else R.drawable.ic_frame_prev,

@@ -21,6 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -70,8 +71,12 @@ class FramePresentationTest {
                     withContext(Dispatchers.Main) {
                         engine.pause()
                         assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
+                        assertFalse(engine.state.value.preparingPausedFrame)
+                        val entering = launch(start = CoroutineStart.UNDISPATCHED) { engine.enterFrameStepMode() }
                         assertTrue(engine.state.value.preparingPausedFrame)
                         engine.play()
+                        entering.join()
+                        assertTrue(entering.isCancelled)
                     }
                     withTimeout(15_000.milliseconds) {
                         engine.state.first {

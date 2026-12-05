@@ -238,8 +238,8 @@ fun PlayerGestures(
                             if (control.locked) return@detectDragGestures
                             if (axis == true && seekable && preferences.seekDragGestureEnabled) {
                                 val target = scrubTargetMs(originMs, distance.x, size.width, duration)
-                                dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
                                 dispatch(PlayerIntent.Seek(target))
+                                dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
                             } else if (axis == false && start.x < size.width / 2 && preferences.brightnessGestureEnabled) {
                                 dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, true)))
                             }

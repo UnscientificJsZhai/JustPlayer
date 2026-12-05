@@ -61,9 +61,9 @@ internal fun PlaybackButtonBar(
                     iconSize = 40.dp,
                     colors =
                         IconButtonDefaults.iconButtonColors(
-                            containerColor = Color.White.copy(alpha = 0.16f),
+                            containerColor = Color.Transparent,
                             contentColor = Color.White,
-                            disabledContainerColor = Color.White.copy(alpha = 0.08f),
+                            disabledContainerColor = Color.Transparent,
                             disabledContentColor = Color.White.copy(alpha = 0.38f),
                         ),
                 ) { onIntent(PlayerIntent.TogglePlay) }

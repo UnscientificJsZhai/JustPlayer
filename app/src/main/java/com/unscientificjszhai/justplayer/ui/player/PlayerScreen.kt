@@ -21,6 +21,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,7 +37,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -482,26 +485,31 @@ private fun PlayerControlsOverlay(
             color = Color.Transparent,
             contentColor = Color.White,
         ) {
-            Row(
+            Column(
                 Modifier
                     .fillMaxWidth()
                     .testTag("player-top-scrim")
                     .background(topGradient)
                     .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                    .padding(bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(bottom = 8.dp),
             ) {
-                AccessibleIconButton(R.drawable.ic_back, R.string.back) { onIntent(PlayerIntent.Leave) }
-                Text(
-                    state.source?.displayName ?: stringResource(R.string.player),
-                    Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (pipAvailable && playback.videoWidth > 0 && playback.videoHeight > 0) {
-                    AccessibleIconButton(R.drawable.ic_pip, R.string.enter_pip, onClick = enterPip)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AccessibleIconButton(R.drawable.ic_back, R.string.back) { onIntent(PlayerIntent.Leave) }
+                    Text(
+                        state.source?.displayName ?: stringResource(R.string.player),
+                        Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (pipAvailable && playback.videoWidth > 0 && playback.videoHeight > 0) {
+                        AccessibleIconButton(R.drawable.ic_pip, R.string.enter_pip, onClick = enterPip)
+                    }
+                    AccessibleIconButton(R.drawable.ic_more_horiz, R.string.more_player, onClick = onOpenOptions)
                 }
-                AccessibleIconButton(R.drawable.ic_more_horiz, R.string.more_player, onClick = onOpenOptions)
+                PlayerTopActionStrip(playback = playback, control = control, onIntent = onIntent)
             }
         }
         state.error?.let { error ->
@@ -539,11 +547,52 @@ private fun PlayerControlsOverlay(
                     .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                     .padding(top = 16.dp, start = 12.dp, end = 12.dp),
             ) {
-                if (playback.status == PlaybackStatus.PAUSED) FrameControls(playback, control, onIntent)
+                if (control.frameStepEnabled && playback.status == PlaybackStatus.PAUSED) {
+                    FrameControls(playback, control, onIntent)
+                }
                 PlaybackProgressSection(state, control, onDraggingChanged, onIntent)
                 PlaybackButtonBar(state, control, onIntent, onTracks = onOpenTracks)
             }
         }
+    }
+}
+
+@Composable
+private fun PlayerTopActionStrip(
+    playback: com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState,
+    control: ControlState,
+    onIntent: (PlayerIntent) -> Unit,
+) {
+    val readyForFrameStep =
+        playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING, PlaybackStatus.PAUSED)
+    val canEnableFrameStep = playback.seekable && readyForFrameStep
+    val frameStepStateLabel =
+        when {
+            !playback.seekable && readyForFrameStep -> stringResource(R.string.frame_not_seekable)
+            control.frameStepEnabled -> stringResource(R.string.setting_enabled)
+            else -> stringResource(R.string.setting_disabled)
+        }
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .testTag("player-top-action-strip")
+                .horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AccessibleIconButton(
+            icon = R.drawable.ic_frame_inspect,
+            label = R.string.frame_step_mode,
+            enabled = canEnableFrameStep || control.frameStepEnabled,
+            stateLabel = frameStepStateLabel,
+            colors =
+                IconButtonDefaults.iconButtonColors(
+                    containerColor = if (control.frameStepEnabled) Color.White.copy(alpha = 0.24f) else Color.Transparent,
+                    contentColor = Color.White,
+                    disabledContainerColor = Color.Transparent,
+                    disabledContentColor = Color.White.copy(alpha = 0.38f),
+                ),
+        ) { onIntent(PlayerIntent.Control(ControlAction.ToggleFrameStepMode)) }
     }
 }
 
@@ -558,9 +607,7 @@ private fun PlaybackProgressSection(
     val label =
         when (playback.status) {
             PlaybackStatus.IDLE, PlaybackStatus.OPENING -> stringResource(R.string.opening_video)
-            PlaybackStatus.BUFFERING -> stringResource(R.string.buffering_video, playback.buffering.toInt())
-            PlaybackStatus.PLAYING -> stringResource(R.string.playing_video)
-            PlaybackStatus.PAUSED -> stringResource(R.string.paused_video)
+            PlaybackStatus.BUFFERING, PlaybackStatus.PLAYING, PlaybackStatus.PAUSED -> null
             PlaybackStatus.COMPLETED -> stringResource(R.string.completed_video)
             PlaybackStatus.ERROR -> stringResource(R.string.player_network_or_file_error)
         }
@@ -573,9 +620,10 @@ private fun PlaybackProgressSection(
     }
     val duration = playback.durationMs.coerceAtLeast(0)
     val shown = drag?.let { (it * duration).toLong() } ?: control.scrubPreviewMs ?: playback.positionMs
+    val prefix = if (label != null) "$label   " else ""
+    val suffix = message?.let { "   " + stringResource(it) }.orEmpty()
     Text(
-        "$label   ${playbackTime(shown)} / ${playbackTime(duration)}" +
-            (message?.let { "   " + stringResource(it) }.orEmpty()),
+        "$prefix${playbackTime(shown)} / ${playbackTime(duration)}$suffix",
         style = MaterialTheme.typography.labelMedium,
     )
     val progress = stringResource(R.string.video_progress)

@@ -19,9 +19,6 @@
     <string name="subtitle_grant_failed">无法读取所选目录，请重新授权。</string>
     <string name="retry_player">重试播放</string>
     <string name="opening_video">正在打开视频…</string>
-    <string name="buffering_video">缓冲中 %1$d%%</string>
-    <string name="playing_video">播放中</string>
-    <string name="paused_video">已暂停</string>
     <string name="completed_video">已播完</string>
     <string name="pause_video">暂停</string>
     <string name="play_video">播放</string>

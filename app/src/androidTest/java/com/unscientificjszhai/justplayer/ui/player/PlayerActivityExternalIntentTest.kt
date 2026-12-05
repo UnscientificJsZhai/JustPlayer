@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -115,7 +116,7 @@ class PlayerActivityExternalIntentTest {
                 }
                 compose.waitUntil(timeoutMillis = 15_000) {
                     compose
-                        .onAllNodes(hasText("播放中", substring = true))
+                        .onAllNodes(hasContentDescription(context.getString(R.string.pause_video)))
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -161,7 +162,7 @@ class PlayerActivityExternalIntentTest {
                 }
                 compose.waitUntil(timeoutMillis = 15_000) {
                     compose
-                        .onAllNodes(hasText("播放中", substring = true))
+                        .onAllNodes(hasContentDescription(context.getString(R.string.pause_video)))
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
