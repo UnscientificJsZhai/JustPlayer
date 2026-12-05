@@ -115,4 +115,22 @@ class ActiveSeekAndAnchorTest {
         val seekDense = calibratedFrameSeekMs(targetPtsUs = 16_667L, nextFramePtsUs = 33_333L)
         assertTrue("60fps 校准毫秒 $seekDense 应落在目标帧区间内", seekDense * 1_000L in 16_667L until 33_333L)
     }
+
+    /** 模拟连按快进（10s → 20s → 30s）期间沿用首次起跳前的真实起点，确认未落地的旧时钟事件仍被可靠拦截。 */
+    @Test fun activeSeekGuard_preservesOriginalOriginAcrossRapidConsecutiveSeeks() {
+        val guard = ActiveSeekGuard()
+        guard.start(targetMs = 20_000L, originMs = 10_000L, precise = false, nowElapsedMs = 1_000L)
+        assertEquals(10_000L, guard.currentOriginMs)
+
+        // 首次定位尚未完成即再次快进 10 秒，传入 currentOriginMs 保留真实起跳点 10 秒。
+        guard.start(targetMs = 30_000L, originMs = guard.currentOriginMs, precise = false, nowElapsedMs = 1_120L)
+        assertEquals(10_000L, guard.currentOriginMs)
+
+        // 收到旧起点 10 秒附近的在途时钟事件时，仍锁定在最新目标 30 秒，直到新目标落地输出。
+        guard.onBuffering(100f)
+        assertEquals(30_000L, guard.resolveTimeChanged(reportedMs = 10_040L, hasPostBufferOutput = true, nowElapsedMs = 1_200L))
+        assertTrue(guard.isActive)
+        assertEquals(29_500L, guard.resolveTimeChanged(reportedMs = 29_500L, hasPostBufferOutput = true, nowElapsedMs = 1_320L))
+        assertFalse(guard.isActive)
+    }
 }

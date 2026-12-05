@@ -138,4 +138,13 @@ class VlcEngineOptionsMapperTest {
         assertTrue("--sub-text-scale=10" in mapped.instanceOptions)
         assertTrue(":network-caching=60000" in mapped.mediaOptions)
     }
+
+    /** 验证默认局域网配置采用低门控 400 毫秒缓冲，配合应用层双层分块缓存缩短定位后起播等待。 */
+    @Test
+    fun defaultLanSettings_useLowLatencyNetworkCachingMs() {
+        val defaults = AppSettings()
+        assertEquals(400, defaults.advanced.networkCachingMs)
+        val mapped = VlcEngineOptionsMapper.map(defaults, isLan = true, hdrDisplay = false, precise = false)
+        assertTrue(":network-caching=400" in mapped.mediaOptions)
+    }
 }

@@ -125,6 +125,8 @@ class VlcPlayerEngine
         private var videoRecoveryJob: Job? = null
         private var resumeRevealJob: Job? = null
         private var exitFrameStepJob: Job? = null
+        private var progressWatchdogJob: Job? = null
+        private var lastTimeChangedElapsedMs = 0L
         private var lastDisplayedPictures = 0L
         private var lastPlayedAudioBuffers = 0L
         private val frames = FrameStepController(this)
@@ -298,7 +300,13 @@ class VlcPlayerEngine
             val prepared = PlaybackInput()
             try {
                 withContext(io) {
-                    prepared.prepare(context, source, browser, resume = positionMs > 0) { failure ->
+                    prepared.prepare(
+                        context = context,
+                        source = source,
+                        browser = browser,
+                        resume = positionMs > 0,
+                        networkCachingMs = settings.advanced.networkCachingMs,
+                    ) { failure ->
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             if (generation == opening && input === prepared) {
                                 pause()
@@ -351,6 +359,7 @@ class VlcPlayerEngine
             playRequested = !paused
             lastDisplayedPictures = 0L
             lastPlayedAudioBuffers = 0L
+            lastTimeChangedElapsedMs = 0L
             pendingStartMs = positionMs
             initialPausedPositionMs = positionMs.takeIf { paused }
             pausedVideoSwitchTimeUs = null
@@ -414,6 +423,7 @@ class VlcPlayerEngine
             }
             attachViews()
             if (videoView != null || audioOnly) session.play()
+            startProgressWatchdog(session)
         }
 
         private fun hdrDisplay(): Boolean {
@@ -759,12 +769,22 @@ class VlcPlayerEngine
                         }
                         previous.copy(
                             status =
-                                if (event.buffering < 100 &&
-                                    previous.status != PlaybackStatus.PAUSED
-                                ) {
-                                    PlaybackStatus.BUFFERING
-                                } else {
-                                    previous.status
+                                when {
+                                    event.buffering < 100f && previous.status != PlaybackStatus.PAUSED -> {
+                                        PlaybackStatus.BUFFERING
+                                    }
+
+                                    event.buffering >= 100f &&
+                                        previous.status == PlaybackStatus.BUFFERING &&
+                                        playRequested &&
+                                        (videoView != null || audioOnly) &&
+                                        session.isPlaying -> {
+                                        PlaybackStatus.PLAYING
+                                    }
+
+                                    else -> {
+                                        previous.status
+                                    }
                                 },
                             buffering = event.buffering,
                             positionMs = if (activeSeekGuard.isActive) activeSeekGuard.targetMs else previous.positionMs,
@@ -776,6 +796,7 @@ class VlcPlayerEngine
                     }
 
                     MediaPlayer.Event.TimeChanged -> {
+                        lastTimeChangedElapsedMs = SystemClock.elapsedRealtime()
                         val reported = event.timeChanged.takeIf { it >= 0L } ?: session.time
                         reportedTimeMs = reported
                         val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
@@ -1178,7 +1199,7 @@ class VlcPlayerEngine
             pendingStartMs = 0
             awaitingStartOutputMs = null
             val time = positionMs.coerceIn(0, current.value.durationMs.coerceAtLeast(0))
-            val origin = current.value.positionMs
+            val origin = if (activeSeekGuard.isActive) activeSeekGuard.currentOriginMs else current.value.positionMs
             val session = player
             if (session != null) {
                 recordOutput(session)
@@ -1917,7 +1938,82 @@ class VlcPlayerEngine
             }
         }
 
+        private fun startProgressWatchdog(session: MediaPlayer) {
+            progressWatchdogJob?.cancel()
+            val job =
+                previewScope.launch {
+                    while (player === session) {
+                        delay(PROGRESS_WATCHDOG_INTERVAL_MS.milliseconds)
+                        if (player !== session) break
+                        val previous = current.value
+                        if (!playRequested ||
+                            (videoView == null && !audioOnly) ||
+                            showingSingleFrame ||
+                            frameStepModeActive ||
+                            pendingStartMs != 0L ||
+                            pausedSeekMs != null ||
+                            previous.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
+                        ) {
+                            continue
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastTimeChangedElapsedMs < PROGRESS_WATCHDOG_SILENCE_MS) {
+                            continue
+                        }
+                        if (!session.isPlaying) continue
+                        val time = session.time
+                        if (time < 0L) continue
+                        val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
+                        if (activeSeekGuard.isActive) {
+                            val readyForOutput = activeSeekGuard.isReadyForOutputConfirmation(now)
+                            val hasPostBufferOutput = readyForOutput && recordOutput(session)
+                            if (!hasPostBufferOutput) continue
+                            val resolved = activeSeekGuard.resolveTimeChanged(time, hasPostBufferOutput = true, nowElapsedMs = now)
+                            val nextStatus =
+                                if (previous.status == PlaybackStatus.BUFFERING && previous.buffering >= 100f) {
+                                    PlaybackStatus.PLAYING
+                                } else {
+                                    previous.status
+                                }
+                            current.value =
+                                if (!activeSeekGuard.isActive) {
+                                    previous.copy(
+                                        status = nextStatus,
+                                        durationMs = duration,
+                                        positionMs = resolved,
+                                        confirmedPositionMs = resolved,
+                                    )
+                                } else {
+                                    previous.copy(
+                                        status = nextStatus,
+                                        durationMs = duration,
+                                        positionMs = resolved,
+                                    )
+                                }
+                            continue
+                        }
+                        if (recordOutput(session)) {
+                            val target = awaitingStartOutputMs
+                            if (target == null || time + 250 >= target) {
+                                awaitingStartOutputMs = null
+                                current.value =
+                                    previous.copy(
+                                        status = PlaybackStatus.PLAYING,
+                                        durationMs = duration,
+                                        positionMs = time,
+                                        confirmedPositionMs = time,
+                                    )
+                            }
+                        }
+                    }
+                }
+            progressWatchdogJob = job
+            job.invokeOnCompletion { if (progressWatchdogJob === job) progressWatchdogJob = null }
+        }
+
         private fun releaseDecoder() {
+            progressWatchdogJob?.cancel()
+            progressWatchdogJob = null
             val session = player
             player = null
             session?.vlcVout?.removeCallback(onVoutCallback)
@@ -2000,5 +2096,7 @@ class VlcPlayerEngine
             const val RESUME_REVEAL_TIMEOUT_MS = 800L
             const val EXIT_FRAME_SETTLE_DELAY_MS = 50L
             const val EXIT_FRAME_SYNC_TIMEOUT_MS = 750L
+            const val PROGRESS_WATCHDOG_INTERVAL_MS = 200L
+            const val PROGRESS_WATCHDOG_SILENCE_MS = 350L
         }
     }

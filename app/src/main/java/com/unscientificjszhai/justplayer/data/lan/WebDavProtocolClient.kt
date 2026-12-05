@@ -308,12 +308,13 @@ class WebDavProtocolClient(
                 byteOffset: Long,
                 count: Int,
             ): ByteArray {
-                require(seekable && count > 0 && byteOffset in 0..length - count)
+                require(seekable && count >= 0 && byteOffset >= 0 && byteOffset + count <= length)
+                if (count == 0) return ByteArray(0)
                 val end = byteOffset + count - 1
                 val get = request.newBuilder().header("Range", "bytes=$byteOffset-$end").build()
                 return send(get).use { response ->
                     if (response.code != 206 || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
-                        throw IOException("WebDAV 未返回请求的字幕索引区间")
+                        throw IOException("WebDAV 未返回请求的字节区间")
                     }
                     ByteArray(count).also { DataInputStream(response.body!!.byteStream()).readFully(it) }
                 }

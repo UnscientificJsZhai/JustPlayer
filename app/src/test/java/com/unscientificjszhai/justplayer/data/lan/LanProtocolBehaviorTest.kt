@@ -1,24 +1,34 @@
 package com.unscientificjszhai.justplayer.data.lan
 
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
+import com.unscientificjszhai.justplayer.data.lan.bridge.SegmentedRemoteStreamCache
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 通过本机协议端点检查服务器状态、WebDAV 目录认证和播放器实际收到的字节范围。 */
 class LanProtocolBehaviorTest {
@@ -148,6 +158,202 @@ class LanProtocolBehaviorTest {
                     }
                 }
             }
+        }
+    }
+
+    /** 将 WebDAV 流接入分块缓存与回环桥，确认多次有界区间定位复用同一条 Keep-Alive 连接且回退直接命中本地缓存。 */
+    @Test fun webDavWithSegmentedCache_reusesKeepAliveConnectionAndServesRewindFromCache() {
+        val sample = ByteArray(1024 * 1024) { index -> ((index * 17) and 0xff).toByte() }
+        val sequenceNumbers = CopyOnWriteArrayList<Int>()
+        val requestCount = AtomicInteger()
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        requestCount.incrementAndGet()
+                        sequenceNumbers += request.sequenceNumber
+                        val range = request.getHeader("Range").orEmpty().removePrefix("bytes=")
+                        val start = range.substringBefore('-').toInt()
+                        val end = range.substringAfter('-').toIntOrNull() ?: sample.lastIndex
+                        val slice = sample.copyOfRange(start, end + 1)
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .addHeader("Content-Range", "bytes $start-$end/${sample.size}")
+                            .setBody(Buffer().write(slice))
+                    }
+                }
+            server.start()
+            val client = WebDavProtocolClient()
+            val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
+            val remote = client.open(endpoint(server.port), null, file)
+            SegmentedRemoteStreamCache(
+                upstream = remote,
+                cacheDirectory = null,
+                maxMemoryBytes = 4L * 1024 * 1024,
+                maxDiskBytes = 0L,
+                prefetchAheadBytes = 0L,
+            ).use { cached ->
+                val shared =
+                    object : RandomAccessRemoteStream by cached {
+                        override fun close() = Unit
+                    }
+                LoopbackRangeMediaServer().use { bridge ->
+                    val url = bridge.registerSession { shared }.loopbackUrl
+
+                    fun fetch(
+                        start: Int,
+                        end: Int,
+                    ): ByteArray {
+                        val connection = URI(url).toURL().openConnection() as HttpURLConnection
+                        try {
+                            connection.setRequestProperty("Range", "bytes=$start-$end")
+                            assertEquals(206, connection.responseCode)
+                            return connection.inputStream.use { it.readBytes() }
+                        } finally {
+                            connection.disconnect()
+                        }
+                    }
+
+                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetch(0, 65_535))
+                    assertArrayEquals(sample.copyOfRange(524_288, 589_824), fetch(524_288, 589_823))
+                    val requestsBeforeRewind = requestCount.get()
+
+                    // 回退重读前段区间应 100% 命中缓存，不向 WebDAV 发起新请求。
+                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetch(0, 65_535))
+                    assertArrayEquals(sample.copyOfRange(131_072, 196_608), fetch(131_072, 196_607))
+                    assertEquals(requestsBeforeRewind, requestCount.get())
+                    assertTrue("有界 Range 请求应复用已有 Keep-Alive 连接：$sequenceNumbers", sequenceNumbers.any { it > 0 })
+                }
+            }
+        }
+    }
+
+    /** 搭建本机模拟 FTP 服务验证 open 阶段登录后的控制连接在连续多次随机 readRange 与 openAt 定位中仅认证一次。 */
+    @Test fun ftpOpen_reusesControlSessionAcrossMultipleRandomReads() {
+        val sample = ByteArray(512 * 1024) { index -> ((index * 13 + 7) and 0xff).toByte() }
+        val userCommands = AtomicInteger()
+        ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).use { controlListener ->
+            val serverThread =
+                Thread {
+                    while (!controlListener.isClosed) {
+                        val socket =
+                            try {
+                                controlListener.accept()
+                            } catch (_: IOException) {
+                                break
+                            }
+                        Thread {
+                            socket.use { clientSocket ->
+                                val reader = BufferedReader(InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))
+                                val writer = OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8)
+
+                                fun reply(line: String) {
+                                    writer.write("$line\r\n")
+                                    writer.flush()
+                                }
+
+                                var restartOffset = 0L
+                                var dataListener: ServerSocket? = null
+                                reply("220 Mock FTP Ready")
+                                try {
+                                    while (true) {
+                                        val line = reader.readLine() ?: break
+                                        val verb = line.substringBefore(' ').uppercase()
+                                        val arg = line.substringAfter(' ', "")
+                                        when (verb) {
+                                            "USER" -> {
+                                                userCommands.incrementAndGet()
+                                                reply("331 Password required")
+                                            }
+
+                                            "PASS" -> {
+                                                reply("230 Logged in")
+                                            }
+
+                                            "OPTS" -> {
+                                                reply("200 UTF8 enabled")
+                                            }
+
+                                            "TYPE" -> {
+                                                reply("200 Binary mode")
+                                            }
+
+                                            "FEAT" -> {
+                                                writer.write("211-Features:\r\n REST STREAM\r\n211 End\r\n")
+                                                writer.flush()
+                                            }
+
+                                            "NOOP" -> {
+                                                reply("200 OK")
+                                            }
+
+                                            "PASV" -> {
+                                                dataListener?.close()
+                                                val listener = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+                                                dataListener = listener
+                                                val p = listener.localPort
+                                                reply("227 Entering Passive Mode (127,0,0,1,${p / 256},${p % 256}).")
+                                            }
+
+                                            "REST" -> {
+                                                restartOffset = arg.toLongOrNull() ?: 0L
+                                                reply("350 Restarting at $restartOffset")
+                                            }
+
+                                            "RETR" -> {
+                                                val listener = dataListener ?: continue
+                                                val offset = restartOffset.toInt().coerceIn(0, sample.size)
+                                                restartOffset = 0L
+                                                reply("150 Opening binary data connection")
+                                                val aborted =
+                                                    try {
+                                                        listener.accept().use { dataSocket ->
+                                                            dataSocket.getOutputStream().write(sample, offset, sample.size - offset)
+                                                            dataSocket.getOutputStream().flush()
+                                                        }
+                                                        false
+                                                    } catch (_: IOException) {
+                                                        true
+                                                    } finally {
+                                                        runCatching { listener.close() }
+                                                        dataListener = null
+                                                    }
+                                                reply(if (aborted) "426 Transfer aborted" else "226 Transfer complete")
+                                            }
+
+                                            "QUIT" -> {
+                                                reply("221 Bye")
+                                                break
+                                            }
+
+                                            else -> {
+                                                reply("200 OK")
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    runCatching { dataListener?.close() }
+                                }
+                            }
+                        }.apply { isDaemon = true }.start()
+                    }
+                }.apply { isDaemon = true }
+            serverThread.start()
+
+            val config = endpoint(controlListener.localPort, LanProtocol.FTP)
+            val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
+            FtpProtocolClient().open(config, null, file).use { stream ->
+                assertTrue(stream.isExactSeekSupported)
+                assertArrayEquals(sample.copyOfRange(0, 4096), stream.readRange(0L, 4096))
+                assertArrayEquals(sample.copyOfRange(262_144, 266_240), stream.readRange(262_144L, 4096))
+                assertArrayEquals(sample.copyOfRange(1024, 5120), stream.readRange(1024L, 4096))
+                val fromOpenAt =
+                    stream.openAt(400_000L).use { input ->
+                        ByteArray(4096).also { java.io.DataInputStream(input).readFully(it) }
+                    }
+                assertArrayEquals(sample.copyOfRange(400_000, 404_096), fromOpenAt)
+            }
+            assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.app.ActivityManager
 import android.content.Context
 import android.media.MediaDataSource
 import android.media.MediaExtractor
@@ -10,6 +11,7 @@ import android.os.StatFs
 import android.system.Os
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
+import com.unscientificjszhai.justplayer.data.lan.bridge.SegmentedRemoteStreamCache
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
@@ -64,6 +66,7 @@ internal class PlaybackInput : Closeable {
      * @param source 当前要打开的本地视频或共享文件。
      * @param browser 打开已保存服务器上媒体的共享浏览仓库。
      * @param resume 是否需要恢复到已保存的位置。
+     * @param networkCachingMs 用户配置的局域网缓冲毫秒数，用于协同计算超前预读窗口。
      * @param onFailure 回环服务读取远端数据失败时的回调。
      */
     suspend fun prepare(
@@ -71,6 +74,7 @@ internal class PlaybackInput : Closeable {
         source: MediaSource,
         browser: LanFileBrowserRepository,
         resume: Boolean,
+        networkCachingMs: Int = DEFAULT_NETWORK_CACHING_MS,
         onFailure: (Exception) -> Unit,
     ) {
         val local = (source as? MediaSource.LocalVideo)?.playbackUri?.toUri()
@@ -93,7 +97,22 @@ internal class PlaybackInput : Closeable {
                 stream = remote
                 exact = remote.isExactSeekSupported
                 if (exact) {
-                    bind(remote, onFailure)
+                    val playbackStream =
+                        if (remote.totalLengthBytes > 0L) {
+                            val diskBudget = computeDiskCacheBudgetBytes(context.cacheDir, remote.totalLengthBytes)
+                            SegmentedRemoteStreamCache(
+                                upstream = remote,
+                                cacheDirectory = context.cacheDir,
+                                maxMemoryBytes = resolveMemoryCacheBudgetBytes(context),
+                                maxDiskBytes = diskBudget,
+                                prefetchAheadBytes = resolvePrefetchBytes(networkCachingMs),
+                                deferInitialZeroPrefetch = resume,
+                            )
+                        } else {
+                            remote
+                        }
+                    stream = playbackStream
+                    bind(playbackStream, onFailure)
                 } else {
                     val (header, size) = inspectSequential(context, remote, resume, currentCoroutineContext())
                     prefix = header
@@ -294,6 +313,26 @@ internal class PlaybackInput : Closeable {
         } catch (_: IllegalArgumentException) {
             0L
         }
+
+    private fun resolveMemoryCacheBudgetBytes(context: Context): Long {
+        val memoryClassMb = context.getSystemService(ActivityManager::class.java)?.memoryClass ?: 256
+        return (memoryClassMb.toLong() * 1024L * 1024L / 8L).coerceIn(MIN_MEMORY_CACHE_BYTES, MAX_MEMORY_CACHE_BYTES)
+    }
+
+    private fun computeDiskCacheBudgetBytes(
+        directory: File,
+        fileSizeBytes: Long,
+    ): Long {
+        val available = availableCacheBytes(directory)
+        val usable = (available - MIN_FREE_DISK_RESERVE_BYTES).coerceAtLeast(0L) / 2L
+        return minOf(SegmentedRemoteStreamCache.DEFAULT_DISK_CACHE_BYTES, usable, fileSizeBytes)
+    }
+
+    private fun resolvePrefetchBytes(networkCachingMs: Int): Long =
+        maxOf(
+            SegmentedRemoteStreamCache.DEFAULT_PREFETCH_AHEAD_BYTES,
+            networkCachingMs.coerceAtLeast(0).toLong() * 4L * 1024L,
+        )
 
     private fun hasTrailingMovieIndex(header: ByteArray): Boolean {
         val boxes = ByteBuffer.wrap(header)
@@ -563,8 +602,9 @@ internal class PlaybackInput : Closeable {
         location = server.registerSession { served }.loopbackUrl.toUri()
     }
 
-    /** 停止为当前输入提供 HTTP Range 请求的回环服务。 */
+    /** 停止为当前输入提供 HTTP Range 请求的回环服务，并中止挂起中的远端缓存拉取。 */
     fun stopBridge() {
+        (stream as? SegmentedRemoteStreamCache)?.cancelActiveReads()
         bridge?.close()
     }
 
@@ -575,8 +615,12 @@ internal class PlaybackInput : Closeable {
         fd?.close()
     }
 
-    /** 限制读取单个 HEVC 同步样本与配置数据的容量。 */
+    /** 限制单个 HEVC 同步样本读取上限及局域网双层缓存的内存、磁盘安全预算。 */
     private companion object {
         const val MAX_HDR_SAMPLE_BYTES = 4 * 1024 * 1024
+        const val DEFAULT_NETWORK_CACHING_MS = 400
+        const val MIN_MEMORY_CACHE_BYTES = 16L * 1024 * 1024
+        const val MAX_MEMORY_CACHE_BYTES = 48L * 1024 * 1024
+        const val MIN_FREE_DISK_RESERVE_BYTES = 256L * 1024 * 1024
     }
 }

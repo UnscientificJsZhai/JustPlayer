@@ -354,8 +354,8 @@ class LoopbackRangeMediaServer(
         connectionPool.shutdown()
     }
 
-    /** 定义转发远端媒体字节时的缓冲区大小。 */
+    /** 定义转发远端媒体字节时的缓冲区大小，与分块缓存的 256 KB 块粒度对齐。 */
     private companion object {
-        const val STREAM_BUFFER_SIZE = 64 * 1024
+        const val STREAM_BUFFER_SIZE = 256 * 1024
     }
 }

@@ -39,7 +39,8 @@ class SmbProtocolClient
                     SMB2Dialect.SMB_3_0,
                     SMB2Dialect.SMB_3_0_2,
                     SMB2Dialect.SMB_3_1_1,
-                ).withTimeout(10, TimeUnit.SECONDS)
+                ).withReadBufferSize(SMB_READ_BUFFER_BYTES)
+                .withTimeout(10, TimeUnit.SECONDS)
                 .withSoTimeout(8, TimeUnit.SECONDS)
                 .build()
 
@@ -353,6 +354,27 @@ class SmbProtocolClient
                     throw IOException("SMB 读取失败")
                 }
 
+                override fun readRange(
+                    byteOffset: Long,
+                    count: Int,
+                ): ByteArray {
+                    require(count >= 0 && byteOffset >= 0 && (totalLengthBytes < 0 || byteOffset + count <= totalLengthBytes))
+                    if (count == 0) return ByteArray(0)
+                    val holder = arrayOf<PooledHandle?>(null)
+                    try {
+                        val result = ByteArray(count)
+                        var done = 0
+                        while (done < count) {
+                            val n = readWithRetry(holder, byteOffset + done, result, done, count - done)
+                            if (n <= 0) throw IOException("SMB 区间读取提前结束")
+                            done += n
+                        }
+                        return result
+                    } finally {
+                        holder[0]?.let { releaseHandle(it, broken = false) }
+                    }
+                }
+
                 override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
                     val holder = arrayOf<PooledHandle?>(null)
                     val window = ByteArray(RANGE_PREFETCH_BYTES)
@@ -476,10 +498,11 @@ class SmbProtocolClient
                 }
             }
 
-        /** 控制同一远程流复用句柄池大小、重连初始读取块与顺序预读窗口上限。 */
+        /** 控制同一远程流复用句柄池大小、SMB 读取缓冲上限、重连初始读取块与顺序预读窗口上限。 */
         private companion object {
             const val MAX_IDLE_HANDLES = 4
-            const val INITIAL_STREAM_CHUNK_BYTES = 64 * 1024
-            const val RANGE_PREFETCH_BYTES = 1024 * 1024
+            const val SMB_READ_BUFFER_BYTES = 4 * 1024 * 1024
+            const val INITIAL_STREAM_CHUNK_BYTES = 256 * 1024
+            const val RANGE_PREFETCH_BYTES = 2 * 1024 * 1024
         }
     }

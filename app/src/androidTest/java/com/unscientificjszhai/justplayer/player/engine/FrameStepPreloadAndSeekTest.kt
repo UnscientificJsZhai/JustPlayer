@@ -12,9 +12,13 @@ import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.data.lan.bridge.SegmentedRemoteStreamCache
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
+import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -22,13 +26,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 使用动态编码的本地视频端到端验证播放中滑动定位不回跳、逐帧查看双向预载 ≥ 5 fps 及恢复播放无进度抖动。 */
@@ -325,19 +337,229 @@ class FrameStepPreloadAndSeekTest {
         }
     }
 
+    /** 模拟带真实网络往返延迟的多块局域网音视频，验证双层缓存加速快进快退命中本地缓存，且逐帧查看正反向步进、退出与恢复播放零回退。 */
+    @Test fun lanVideo_fastForwardRewindHitsCacheAndFrameStepRemainsExact() {
+        val env = PlaybackTestEnvironment()
+        val sample =
+            createDistinctFrameMp4(
+                cacheDir = env.context.cacheDir,
+                fileName = "lan-cache-frame-step.mp4",
+                totalFrames = 240,
+                width = 480,
+                height = 272,
+                bitRate = 2_800_000,
+                includeAudio = true,
+                textured = true,
+            )
+        val payload = sample.readBytes()
+        assertTrue("局域网多块样片体积应超过 512 KB，实际=${payload.size}", payload.size > SegmentedRemoteStreamCache.BLOCK_BYTES * 2)
+        val upstreamReadCount = AtomicInteger()
+        val upstreamBytesRead = AtomicLong()
+        val fakeRemote =
+            object : LanFileBrowserRepository by env.remote {
+                override suspend fun open(
+                    serverId: String,
+                    file: LanRemoteNode,
+                ): RandomAccessRemoteStream =
+                    object : RandomAccessRemoteStream {
+                        override val totalLengthBytes = payload.size.toLong()
+                        override val isExactSeekSupported = true
+
+                        override fun openAt(byteOffset: Long): InputStream {
+                            upstreamReadCount.incrementAndGet()
+                            Thread.sleep(15L)
+                            val raw = payload.inputStream(byteOffset.toInt(), payload.size - byteOffset.toInt())
+                            return object : FilterInputStream(raw) {
+                                override fun read(): Int =
+                                    super.read().also { value ->
+                                        if (value >= 0) upstreamBytesRead.incrementAndGet()
+                                    }
+
+                                override fun read(
+                                    b: ByteArray,
+                                    off: Int,
+                                    len: Int,
+                                ): Int =
+                                    super.read(b, off, len).also { count ->
+                                        if (count > 0) upstreamBytesRead.addAndGet(count.toLong())
+                                    }
+                            }
+                        }
+
+                        override fun readRange(
+                            byteOffset: Long,
+                            count: Int,
+                        ): ByteArray {
+                            upstreamReadCount.incrementAndGet()
+                            Thread.sleep(15L)
+                            upstreamBytesRead.addAndGet(count.toLong())
+                            return payload.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
+                        }
+                    }
+            }
+        val source =
+            MediaSource.LanVideo(
+                serverId = "mock-lan-cache",
+                relativePath = sample.name,
+                displayName = sample.name,
+                signature = ContentSignature(sample.length(), sample.lastModified()),
+            )
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            lateinit var engine: VlcPlayerEngine
+            activity.onActivity { host ->
+                val root = FrameLayout(host)
+                val video = SurfaceView(host)
+                val subtitles = SurfaceView(host)
+                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 272, Gravity.CENTER)) }
+                host.setContentView(root)
+                engine = VlcPlayerEngine(env.context, Dispatchers.IO, fakeRemote)
+                engine.attach(video, subtitles)
+            }
+            try {
+                runBlocking {
+                    withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                    val observedStartup = mutableListOf<String>()
+                    val started =
+                        withTimeoutOrNull(15_000.milliseconds) {
+                            engine.state.first {
+                                observedStartup +=
+                                    "${it.status}(seek=${it.seekable},pos=${it.positionMs},conf=${it.confirmedPositionMs},buf=${it.buffering})"
+                                it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0L) in 350L..2_500L
+                            }
+                        }
+                    assertTrue(
+                        "局域网起播等待超时，最后状态=${engine.state.value}，远端读次数=${upstreamReadCount.get()}，状态轨迹=$observedStartup",
+                        started != null,
+                    )
+                    // 确定性等待后台预读线程把全部 256 KB 分块拉入本地缓存，避免预读竞态干扰后续零远端读断言。
+                    withTimeout(5_000.milliseconds) {
+                        while (upstreamBytesRead.get() < payload.size.toLong()) {
+                            delay(25.milliseconds)
+                        }
+                    }
+                    delay(50.milliseconds)
+                    val readsAfterWarmup = upstreamReadCount.get()
+                    assertTrue("起播与后台预读应至少触发一次远端读取", readsAfterWarmup >= 1)
+
+                    // 1. 连续快进与快退定位验证：不回跳、响应迅速且零额外远端请求。
+                    val forwardTargetMs = 5_000L
+                    val observedForward = mutableListOf<Long>()
+                    val forwardCollector = launch(Dispatchers.Main.immediate) { engine.state.collect { observedForward += it.positionMs } }
+                    try {
+                        withContext(Dispatchers.Main) {
+                            observedForward.clear()
+                            engine.seek(forwardTargetMs)
+                        }
+                        val landedForward =
+                            withTimeoutOrNull(15_000.milliseconds) {
+                                engine.state.first {
+                                    it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= forwardTargetMs - 400L
+                                }
+                            }
+                        assertTrue("局域网快进超时，最后状态=${engine.state.value}", landedForward != null)
+                    } finally {
+                        forwardCollector.cancel()
+                    }
+                    assertTrue("局域网快进不应回跳至起播点：$observedForward", observedForward.none { it < 2_500L })
+
+                    val rewindTargetMs = 2_000L
+                    withContext(Dispatchers.Main) { engine.seek(rewindTargetMs) }
+                    val landedRewind =
+                        withTimeoutOrNull(15_000.milliseconds) {
+                            engine.state.first {
+                                it.status == PlaybackStatus.PLAYING &&
+                                    (it.confirmedPositionMs ?: 0L) in (rewindTargetMs - 400L)..(rewindTargetMs + 1_200L)
+                            }
+                        }
+                    assertTrue("局域网快退超时，最后状态=${engine.state.value}", landedRewind != null)
+                    assertEquals("已预读覆盖的局域网快进快退不应触发额外远端拉取", readsAfterWarmup, upstreamReadCount.get())
+
+                    // 2. 暂停并显式进入逐帧查看，验证正反向各 10 帧（跨关键帧）精确步进、速率 >= 5 fps 且退出/恢复无抖动。
+                    withContext(Dispatchers.Main) {
+                        engine.pause()
+                        assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
+                        assertFalse(engine.state.value.preparingPausedFrame)
+                    }
+                    val entered = withContext(Dispatchers.Main) { engine.enterFrameStepMode() }
+                    assertTrue("局域网启用逐帧查看失败：$entered", entered is FrameStepResult.Success)
+                    val anchorPts = (entered as FrameStepResult.Success).presentedPtsUs
+
+                    val forwardPts = mutableListOf(anchorPts)
+                    val forwardStart = SystemClock.elapsedRealtime()
+                    repeat(10) {
+                        val next = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
+                        assertTrue("局域网正向逐帧失败：$next", next is FrameStepResult.Success)
+                        val pts = (next as FrameStepResult.Success).presentedPtsUs
+                        assertTrue("正向逐帧 PTS 应严格递增：$pts <= ${forwardPts.last()}", pts > forwardPts.last())
+                        forwardPts += pts
+                    }
+                    val forwardElapsedMs = SystemClock.elapsedRealtime() - forwardStart
+
+                    val backwardStart = SystemClock.elapsedRealtime()
+                    for (expected in forwardPts.dropLast(1).reversed()) {
+                        val prev = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.BACKWARD) }
+                        assertTrue("局域网反向逐帧失败：$prev", prev is FrameStepResult.Success)
+                        assertEquals(expected, (prev as FrameStepResult.Success).presentedPtsUs)
+                    }
+                    val backwardElapsedMs = SystemClock.elapsedRealtime() - backwardStart
+                    val avgStepMs = (forwardElapsedMs + backwardElapsedMs) / 20.0
+                    assertTrue(
+                        "局域网双向逐帧平均单步耗时 ${avgStepMs}ms 超过 200ms (5fps) 目标（正向 ${forwardElapsedMs}ms，反向 ${backwardElapsedMs}ms）",
+                        avgStepMs <= 200.0,
+                    )
+                    assertEquals("逐帧查看已缓存 GOP 不应额外访问远端网络", readsAfterWarmup, upstreamReadCount.get())
+
+                    // 3. 前进 4 帧后恢复播放，确认恢复期间单调前进无回跳。
+                    var resumeTargetUs = anchorPts
+                    repeat(4) {
+                        val next = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
+                        assertTrue(next is FrameStepResult.Success)
+                        resumeTargetUs = (next as FrameStepResult.Success).presentedPtsUs
+                    }
+                    val resumeTargetMs = resumeTargetUs / 1_000L
+                    val resumeObserved = mutableListOf<Long>()
+                    val resumeCollector = launch(Dispatchers.Main.immediate) { engine.state.collect { resumeObserved += it.positionMs } }
+                    try {
+                        withContext(Dispatchers.Main) {
+                            resumeObserved.clear()
+                            engine.play()
+                        }
+                        withTimeout(15_000.milliseconds) {
+                            engine.state.first {
+                                it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= resumeTargetMs + 250L
+                            }
+                        }
+                    } finally {
+                        resumeCollector.cancel()
+                    }
+                    assertTrue(
+                        "局域网逐帧恢复播放不应回跳（目标 $resumeTargetMs ms，实际序列 $resumeObserved）",
+                        resumeObserved.none { it < resumeTargetMs - 150L },
+                    )
+                }
+            } finally {
+                activity.onActivity { engine.close() }
+                sample.delete()
+            }
+        }
+    }
+
     private fun createDistinctFrameMp4(
         cacheDir: File,
         fileName: String,
         totalFrames: Int,
+        width: Int = 320,
+        height: Int = 192,
+        bitRate: Int = 600_000,
+        includeAudio: Boolean = false,
+        textured: Boolean = false,
     ): File {
-        val width = 320
-        val height = 192
         val fps = 30
         val output = File(cacheDir, fileName).apply { delete() }
         val format =
             MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                setInteger(MediaFormat.KEY_BIT_RATE, 600_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
@@ -359,7 +581,7 @@ class FrameStepPreloadAndSeekTest {
                             codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            val size = writePatternYuvFrame(codec, inIndex, width, height, frame)
+                            val size = writePatternYuvFrame(codec, inIndex, width, height, frame, textured)
                             codec.queueInputBuffer(inIndex, 0, size, frame * 1_000_000L / fps, 0)
                             frame++
                         }
@@ -398,12 +620,35 @@ class FrameStepPreloadAndSeekTest {
             codec.stop()
             codec.release()
         }
+        val audioTrackData = if (includeAudio) encodeAacAudioTrack((totalFrames + fps - 1) / fps) else null
         val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         try {
-            val track = muxer.addTrack(checkNotNull(outputFormat))
+            val videoTrack = muxer.addTrack(checkNotNull(outputFormat))
+            val audioTrack = audioTrackData?.let { muxer.addTrack(it.first) }
             muxer.start()
-            for ((bytes, sampleInfo) in samples) {
-                muxer.writeSampleData(track, ByteBuffer.wrap(bytes), sampleInfo)
+            if (audioTrack != null) {
+                val audioSamples = checkNotNull(audioTrackData).second
+                var vIdx = 0
+                var aIdx = 0
+                while (vIdx < samples.size || aIdx < audioSamples.size) {
+                    val writeVideo =
+                        when {
+                            aIdx >= audioSamples.size -> true
+                            vIdx >= samples.size -> false
+                            else -> samples[vIdx].second.presentationTimeUs <= audioSamples[aIdx].second.presentationTimeUs
+                        }
+                    if (writeVideo) {
+                        val (bytes, sampleInfo) = samples[vIdx++]
+                        muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
+                    } else {
+                        val (bytes, sampleInfo) = audioSamples[aIdx++]
+                        muxer.writeSampleData(audioTrack, ByteBuffer.wrap(bytes), sampleInfo)
+                    }
+                }
+            } else {
+                for ((bytes, sampleInfo) in samples) {
+                    muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
+                }
             }
             muxer.stop()
         } finally {
@@ -412,14 +657,93 @@ class FrameStepPreloadAndSeekTest {
         return output
     }
 
+    private fun encodeAacAudioTrack(durationSeconds: Int): Pair<MediaFormat, List<Pair<ByteArray, MediaCodec.BufferInfo>>> {
+        val sampleRate = 44_100
+        val format =
+            MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            }
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        val samples = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
+        var outputFormat: MediaFormat? = null
+        try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            val info = MediaCodec.BufferInfo()
+            val totalSamples = sampleRate * durationSeconds
+            var sampleCursor = 0
+            var inputDone = false
+            var outputDone = false
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIndex = codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        if (sampleCursor >= totalSamples) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val count = minOf(1024, totalSamples - sampleCursor)
+                            val buf = checkNotNull(codec.getInputBuffer(inIndex))
+                            buf.clear()
+                            buf.order(ByteOrder.LITTLE_ENDIAN)
+                            for (i in 0 until count) {
+                                val t = (sampleCursor + i).toDouble() / sampleRate
+                                val amp = (sin(2.0 * PI * 440.0 * t) * 12_000.0).toInt().toShort()
+                                buf.putShort(amp)
+                            }
+                            val ptsUs = sampleCursor * 1_000_000L / sampleRate
+                            codec.queueInputBuffer(inIndex, 0, count * 2, ptsUs, 0)
+                            sampleCursor += count
+                        }
+                    }
+                }
+                when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        outputFormat = codec.outputFormat
+                    }
+
+                    MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        Unit
+                    }
+
+                    else -> {
+                        if (outIndex >= 0) {
+                            val buf = checkNotNull(codec.getOutputBuffer(outIndex))
+                            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                val bytes = ByteArray(info.size)
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+                                buf.get(bytes)
+                                val copyInfo =
+                                    MediaCodec.BufferInfo().apply {
+                                        set(0, bytes.size, info.presentationTimeUs, info.flags)
+                                    }
+                                samples += bytes to copyInfo
+                            }
+                            codec.releaseOutputBuffer(outIndex, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                        }
+                    }
+                }
+            }
+        } finally {
+            codec.stop()
+            codec.release()
+        }
+        return checkNotNull(outputFormat) to samples
+    }
+
     private fun writePatternYuvFrame(
         codec: MediaCodec,
         index: Int,
         width: Int,
         height: Int,
         frameIndex: Int,
+        textured: Boolean,
     ): Int {
-        val baseY = (40 + (frameIndex * 7) % 160).toByte()
+        val baseYInt = 40 + (frameIndex * 7) % 160
+        val baseY = baseYInt.toByte()
         val barX = (frameIndex * 11) % (width - 24)
         val uVal = (80 + (frameIndex * 5) % 120).toByte()
         val vVal = (190 - (frameIndex * 3) % 120).toByte()
@@ -427,7 +751,17 @@ class FrameStepPreloadAndSeekTest {
         if (image != null) {
             image.use {
                 val planes = it.planes
-                fillLumaWithMovingBar(planes[0].buffer, width, height, planes[0].rowStride, planes[0].pixelStride, baseY, barX)
+                fillLumaWithMovingBar(
+                    buffer = planes[0].buffer,
+                    width = width,
+                    height = height,
+                    rowStride = planes[0].rowStride,
+                    pixelStride = planes[0].pixelStride,
+                    baseValue = baseY,
+                    barX = barX,
+                    frameIndex = frameIndex,
+                    textured = textured,
+                )
                 fillConstantPlane(planes[1].buffer, width / 2, height / 2, planes[1].rowStride, planes[1].pixelStride, uVal)
                 fillConstantPlane(planes[2].buffer, width / 2, height / 2, planes[2].rowStride, planes[2].pixelStride, vVal)
             }
@@ -438,10 +772,24 @@ class FrameStepPreloadAndSeekTest {
         val ySize = width * height
         val uvSize = ySize / 4
         val yBytes = ByteArray(ySize) { baseY }
+        val barEnd = (barX + 24).coerceAtMost(width)
         for (row in 0 until height) {
             val rowOffset = row * width
-            for (col in barX until (barX + 24).coerceAtMost(width)) {
-                yBytes[rowOffset + col] = 235.toByte()
+            val rowMix = row * 73 + frameIndex * 97
+            if (textured) {
+                for (col in 0 until width) {
+                    yBytes[rowOffset + col] =
+                        if (col in barX until barEnd) {
+                            235.toByte()
+                        } else {
+                            val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
+                            (baseYInt + delta).coerceIn(16, 230).toByte()
+                        }
+                }
+            } else {
+                for (col in barX until barEnd) {
+                    yBytes[rowOffset + col] = 235.toByte()
+                }
             }
         }
         buffer.put(yBytes)
@@ -458,12 +806,30 @@ class FrameStepPreloadAndSeekTest {
         pixelStride: Int,
         baseValue: Byte,
         barX: Int,
+        frameIndex: Int,
+        textured: Boolean,
     ) {
         val barEnd = (barX + 24).coerceAtMost(width)
+        val baseInt = baseValue.toInt() and 0xff
         for (row in 0 until height) {
             val base = row * rowStride
+            val rowMix = row * 73 + frameIndex * 97
             for (col in 0 until width) {
-                val value = if (col in barX until barEnd) 235.toByte() else baseValue
+                val value =
+                    when {
+                        col in barX until barEnd -> {
+                            235.toByte()
+                        }
+
+                        textured -> {
+                            val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
+                            (baseInt + delta).coerceIn(16, 230).toByte()
+                        }
+
+                        else -> {
+                            baseValue
+                        }
+                    }
                 buffer.put(base + col * pixelStride, value)
             }
         }

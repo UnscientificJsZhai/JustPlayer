@@ -121,7 +121,7 @@ data class SubtitleSettings(
  */
 @Serializable
 data class AdvancedPlaybackSettings(
-    val networkCachingMs: Int = 1500,
+    val networkCachingMs: Int = 400,
     val timeStretchingAudio: Boolean = true,
     val videoRenderer: VideoRendererOption = VideoRendererOption.AUTO,
     val deblockingMode: DeblockingMode = DeblockingMode.AUTO,
