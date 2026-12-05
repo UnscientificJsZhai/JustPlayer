@@ -6,15 +6,20 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2Dialect
+import com.hierynomus.mssmb2.SMB2ImpersonationLevel
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
+import com.hierynomus.smbj.share.PipeShare
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.SmbShareEnumerationUnavailable
+import kotlinx.coroutines.CancellationException
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -39,25 +44,17 @@ class SmbProtocolClient
                 .build()
 
         /**
-         * 持有已连接的 SMB 客户端、共享磁盘及配置的根路径。
+         * 持有已连接的 SMB 客户端、共享磁盘及目标在共享内的路径。
          *
          * @param client 拥有当前连接的 SMB 客户端。
          * @param disk 已连接的 SMB 磁盘共享。
-         * @param base 共享名之后的配置根路径段。
+         * @param path 使用 SMB 分隔符拼接的目标路径，空字符串表示共享根。
          */
         private class ShareConnection(
             val client: SMBClient,
             val disk: DiskShare,
-            val base: List<String>,
+            val path: String,
         ) : Closeable {
-            /**
-             * 将相对路径转成共享内的 SMB 路径。
-             *
-             * @param relative 相对配置根目录的路径。
-             * @return 以 SMB 分隔符连接的共享内路径。
-             */
-            fun path(relative: String) = (base + cleanPath(relative)).joinToString("\\")
-
             /** 关闭 SMB 客户端并释放该共享连接。 */
             override fun close() = client.close()
         }
@@ -79,17 +76,29 @@ class SmbProtocolClient
             }
         }
 
-        private fun connect(
+        private fun connectShare(
             server: LanServerConfig,
             credentials: LanCredentials?,
+            relativePath: String,
         ): ShareConnection {
-            val path = cleanPath(server.shareOrBasePath)
+            val path = cleanPath(server.shareOrBasePath) + cleanPath(relativePath)
             require(path.isNotEmpty()) { "请输入 SMB 共享名" }
+            return connect(server, credentials) { client, session ->
+                val disk = session.connectShare(path.first()) as? DiskShare ?: throw ShareUnavailable("此共享不是磁盘目录")
+                ShareConnection(client, disk, path.drop(1).joinToString("\\"))
+            }
+        }
+
+        private fun <T> connect(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+            open: (SMBClient, Session) -> T,
+        ): T {
             if (server.anonymousAccess) {
                 return try {
-                    connectShare(server, path, null)
+                    connectSession(server, null, open = open)
                 } catch (_: AuthenticationRequired) {
-                    connectShare(server, path, null, alternateGuestLogin = true)
+                    connectSession(server, null, alternateGuestLogin = true, open = open)
                 }
             }
             val auth =
@@ -100,15 +109,15 @@ class SmbProtocolClient
                         it.username.substringBefore('\\', ""),
                     )
                 }
-            return connectShare(server, path, auth)
+            return connectSession(server, auth, open = open)
         }
 
-        private fun connectShare(
+        private fun <T> connectSession(
             server: LanServerConfig,
-            path: List<String>,
             auth: AuthenticationContext?,
             alternateGuestLogin: Boolean = false,
-        ): ShareConnection {
+            open: (SMBClient, Session) -> T,
+        ): T {
             val client = SMBClient(config)
             try {
                 val connection = client.connect(server.host, server.port)
@@ -116,12 +125,17 @@ class SmbProtocolClient
                 // Samba 的 SMB 2 来宾会话与 SMB 3 使用不同的身份协商，前者优先使用空身份。
                 val smb2 = connection.negotiatedProtocol.dialect in setOf(SMB2Dialect.SMB_2_0_2, SMB2Dialect.SMB_2_1)
                 val identity = auth ?: if (smb2 != alternateGuestLogin) AuthenticationContext.anonymous() else AuthenticationContext.guest()
-                val session = connection.authenticate(identity)
+                val session =
+                    try {
+                        connection.authenticate(identity)
+                    } catch (failure: SMBApiException) {
+                        // SESSION_SETUP 的拒绝代表该认证方式不可用；共享路径尚未参与请求。
+                        throw AuthenticationRequired(cause = failure)
+                    }
                 if (!server.anonymousAccess && (session.isGuest || session.isAnonymous)) throw AuthenticationRequired()
-                val disk = session.connectShare(path.first()) as? DiskShare ?: throw ShareUnavailable("此共享不是磁盘目录")
-                return ShareConnection(client, disk, path.drop(1))
+                return open(client, session)
             } catch (e: Exception) {
-                client.close()
+                runCatching { client.close() }
                 if (e is SMBApiException &&
                     (e.status in setOf(NtStatus.STATUS_LOGON_FAILURE, NtStatus.STATUS_ACCESS_DENIED) || e.statusCode == 0xC000006AL)
                 ) {
@@ -136,11 +150,15 @@ class SmbProtocolClient
             server: LanServerConfig,
             credentials: LanCredentials?,
         ) {
-            connect(server, credentials).use { share ->
+            if (cleanPath(server.shareOrBasePath).isEmpty()) {
+                listShares(server, credentials)
+                return
+            }
+            connectShare(server, credentials, "").use { share ->
                 try {
                     share.disk
                         .openDirectory(
-                            share.path(""),
+                            share.path,
                             setOf(AccessMask.FILE_LIST_DIRECTORY),
                             null,
                             SMB2ShareAccess.ALL,
@@ -166,11 +184,14 @@ class SmbProtocolClient
             server: LanServerConfig,
             credentials: LanCredentials?,
             relativePath: String,
-        ): List<LanRemoteNode> =
-            connect(server, credentials).use { share ->
+        ): List<LanRemoteNode> {
+            if (cleanPath(server.shareOrBasePath).isEmpty() && cleanPath(relativePath).isEmpty()) {
+                return listShares(server, credentials).map { name -> LanRemoteNode(name, name, true, -1, 0) }
+            }
+            return connectShare(server, credentials, relativePath).use { share ->
                 val entries =
                     try {
-                        share.disk.list(share.path(relativePath))
+                        share.disk.list(share.path)
                     } catch (error: SMBApiException) {
                         if (error.status == NtStatus.STATUS_ACCESS_DENIED) throw AuthenticationRequired()
                         throw ShareUnavailable("SMB 服务器无法列出此目录")
@@ -184,6 +205,50 @@ class SmbProtocolClient
                         item.endOfFile,
                         item.lastWriteTime.toEpochMillis(),
                     )
+                }
+            }
+        }
+
+        private fun listShares(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+        ): List<String> =
+            connect(server, credentials) { client, session ->
+                client.use {
+                    try {
+                        val ipc = session.connectShare("IPC$") as? PipeShare ?: throw SmbShareEnumerationUnavailable()
+                        ipc
+                            .open(
+                                "srvsvc",
+                                SMB2ImpersonationLevel.Impersonation,
+                                setOf(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
+                                null,
+                                SMB2ShareAccess.ALL,
+                                SMB2CreateDisposition.FILE_OPEN,
+                                null,
+                            ).use { pipe ->
+                                val buffer = ByteArray(65_536)
+
+                                fun readPipe(): ByteArray = buffer.copyOf(pipe.read(buffer).coerceAtLeast(0))
+                                SmbShareDirectory.listShares(
+                                    transact = { request ->
+                                        if (pipe.write(request) != request.size) throw IOException("SMB 共享枚举请求未完整发送")
+                                        readPipe()
+                                    },
+                                    read = ::readPipe,
+                                )
+                            }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: SmbShareEnumerationUnavailable) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        val denied =
+                            failure is SmbShareDirectory.AccessDenied ||
+                                (failure is SMBApiException && failure.status == NtStatus.STATUS_ACCESS_DENIED)
+                        if (denied && server.anonymousAccess) throw AuthenticationRequired(cause = failure)
+                        throw SmbShareEnumerationUnavailable(failure)
+                    }
                 }
             }
 
@@ -210,7 +275,7 @@ class SmbProtocolClient
 
                 private fun fileHandle(disk: ShareConnection) =
                     disk.disk.openFile(
-                        disk.path(file.relativePath),
+                        disk.path,
                         setOf(AccessMask.GENERIC_READ),
                         null,
                         SMB2ShareAccess.ALL,
@@ -224,7 +289,7 @@ class SmbProtocolClient
                         if (closed) throw IOException("SMB 远程流已关闭")
                         if (idle.isNotEmpty()) return idle.removeLast()
                     }
-                    val connection = connect(server, credentials)
+                    val connection = connectShare(server, credentials, file.relativePath)
                     val opened =
                         try {
                             PooledHandle(connection, fileHandle(connection))

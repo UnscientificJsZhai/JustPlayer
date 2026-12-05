@@ -2,6 +2,8 @@ package com.unscientificjszhai.justplayer.ui.lan
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -14,9 +16,11 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -46,6 +50,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -110,6 +115,93 @@ class LanManagementPermissionTest {
                 ),
                 intents,
             )
+        }
+    }
+
+    /** 仅粘贴 SMB 地址后访客被拒，表单保留地址并显示登录项；登录一次即进入服务器根并可访问两个共享。 */
+    @Test fun addSmbFromAddress_guestRejectionKeepsDraftAndOneLoginOpensBothShares() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (Build.VERSION.SDK_INT >= 37) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                context.packageName,
+                LanPermissionManager.PERMISSION,
+            )
+        }
+        val database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+        val serverAddress = "smb://fixture.lan"
+        val password = "fixture-password"
+        val shares = listOf("媒体库", "下载")
+        val protocolClient =
+            object : LanProtocolClient {
+                override fun list(
+                    server: LanServerConfig,
+                    credentials: LanCredentials?,
+                    relativePath: String,
+                ): List<LanRemoteNode> {
+                    if (credentials?.username != "reader" || credentials.password != password) throw AuthenticationRequired()
+                    return if (relativePath.isEmpty()) {
+                        shares.map { LanRemoteNode(it, it, true, 0L, 0L) }
+                    } else {
+                        listOf(LanRemoteNode("$relativePath/video.mp4", "video.mp4", false, 4096L, 0L))
+                    }
+                }
+
+                override fun open(
+                    server: LanServerConfig,
+                    credentials: LanCredentials?,
+                    file: LanRemoteNode,
+                ): RandomAccessRemoteStream = error("本测试只浏览共享目录")
+            }
+        val permissions = LanPermissionManager(context)
+        val registry = LanClientRegistry(mapOf(LanProtocol.SMB to protocolClient))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val vault = CredentialStore(context)
+        val saved = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
+        val monitor = ServerStatusMonitor(context, saved, registry, permissions, Dispatchers.IO, scope)
+        val model = LanServersViewModel(monitor, saved, permissions)
+        var folder by mutableStateOf<LanFolderRoute?>(null)
+        try {
+            compose.setContent {
+                LanServersHost(onOpen = { folder = it as? LanFolderRoute }, model = model) { _, dispatch ->
+                    TextButton({ dispatch(ServersIntent.RequestAdd) }) { Text("添加服务器") }
+                }
+            }
+
+            compose.onNodeWithText("添加服务器").performClick()
+            compose.onNodeWithText("服务器地址").performTextReplacement(serverAddress)
+            compose.onNodeWithText("用户名").assertDoesNotExist()
+            compose.onNodeWithText("连接并添加").performClick()
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("用户名")).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText(serverAddress).assertIsDisplayed()
+            assertEquals(emptyList<LanServerConfig>(), runBlocking { saved.servers.first() })
+
+            compose.onNodeWithText("用户名").performScrollTo().performTextReplacement("reader")
+            compose.onNodeWithText("密码").performScrollTo().performTextReplacement(password)
+            compose
+                .onNode(hasClickAction() and hasText("在此设备上保存已验证的密码"))
+                .performScrollTo()
+                .performClick()
+            compose.onNodeWithText("连接并添加").performClick()
+            compose.waitUntil(5_000) { folder != null }
+
+            val route = compose.runOnIdle { requireNotNull(folder) }
+            val files = RemoteFiles(saved, registry, permissions, Dispatchers.IO)
+            val config = runBlocking { saved.servers.first().single() }
+            assertEquals(config.serverId, route.serverId)
+            assertEquals(false, config.savePasswordEnabled)
+            assertEquals("fixture.lan", route.title)
+            assertEquals("", route.remotePath)
+            assertEquals(shares, runBlocking { files.list(route.serverId, "").map { it.name } })
+            shares.forEach { share ->
+                assertEquals("$share/video.mp4", runBlocking { files.list(route.serverId, share).single().relativePath })
+            }
+        } finally {
+            model.viewModelScope.cancel()
+            scope.cancel()
+            runBlocking { saved.servers.first().forEach { vault.delete(it.serverId) } }
+            database.close()
         }
     }
 

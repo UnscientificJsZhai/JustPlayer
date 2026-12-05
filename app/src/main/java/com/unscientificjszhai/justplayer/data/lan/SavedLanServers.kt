@@ -9,11 +9,12 @@ import com.unscientificjszhai.justplayer.data.local.db.toEntity
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
-import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -58,6 +59,7 @@ class SavedLanServers
          * @param password 用户新输入的密码，未输入时为空。
          * @param target 需要认证的目录或文件。
          * @param requireExisting 是否拒绝已被删除或替换的旧配置。
+         * @param onCommit 通知调用方即将写入配置。
          * @return 供后续浏览使用的实际媒体源配置。
          */
         override suspend fun save(
@@ -65,10 +67,31 @@ class SavedLanServers
             password: String?,
             target: LanLoginTarget,
             requireExisting: Boolean,
+            onCommit: suspend () -> Unit,
+        ): LanServerConfig = save(config, password, target, requireExisting, verifyAnonymous = false, onCommit = onCommit)
+
+        override suspend fun add(
+            config: LanServerConfig,
+            password: String?,
+            onCommit: suspend () -> Unit,
+        ): LanServerConfig {
+            require(config.anonymousAccess || password != null) { "请输入密码" }
+            return save(config, password, LanLoginTarget(), requireExisting = false, verifyAnonymous = true, onCommit = onCommit)
+        }
+
+        private suspend fun save(
+            config: LanServerConfig,
+            password: String?,
+            target: LanLoginTarget,
+            requireExisting: Boolean,
+            verifyAnonymous: Boolean,
+            onCommit: suspend () -> Unit,
         ): LanServerConfig {
             validate(config)
             cleanPath(target.relativePath)
             return withContext(io) {
+                val secret = password?.takeUnless { config.anonymousAccess }
+                if (secret != null || (verifyAnonymous && config.anonymousAccess)) verify(config, secret, target)
                 lock.withLock {
                     val old = dao.get(config.serverId)
                     require(!requireExisting || old != null) { "服务器已移除" }
@@ -78,7 +101,7 @@ class SavedLanServers
                                 old.port != config.port || cleanPath(old.shareOrBasePath) != cleanPath(config.shareOrBasePath)
                         )
                     val saved = if (endpointChanged) config.copy(serverId = UUID.randomUUID().toString()) else config
-                    persist(saved, old, password, target)
+                    persist(saved, old, secret, onCommit)
                     saved
                 }
             }
@@ -99,7 +122,9 @@ class SavedLanServers
             withContext(io) {
                 lock.withLock {
                     val old = requireNotNull(dao.get(serverId)) { "服务器已移除" }
-                    persist(old.config().copy(anonymousAccess = false, savePasswordEnabled = savePassword), old, password)
+                    val config = old.config().copy(anonymousAccess = false, savePasswordEnabled = savePassword)
+                    verify(config, password, LanLoginTarget())
+                    persist(config, old, password) {}
                 }
             }
         }
@@ -112,16 +137,30 @@ class SavedLanServers
                 config.host.isNotBlank() && config.host.none { it.isWhitespace() || it.isISOControl() || it in "/@?#\\" },
             ) { "请输入主机名或 IP 地址" }
             require(config.username.none(Char::isISOControl)) { "用户名包含无效字符" }
-            val segments = cleanPath(config.shareOrBasePath)
-            require(config.protocol != LanProtocol.SMB || segments.isNotEmpty()) { "请输入 SMB 共享名" }
+            cleanPath(config.shareOrBasePath)
             require(config.anonymousAccess || config.username.isNotBlank()) { "请输入用户名" }
+        }
+
+        private fun verify(
+            config: LanServerConfig,
+            secret: String?,
+            target: LanLoginTarget,
+        ) {
+            permissions.requireAccess()
+            val client = clients[config.protocol]
+            val credentials = secret?.let { LanCredentials(config.username, it) }
+            if (target.isFile) {
+                client.verifyFile(config, checkNotNull(credentials), target.relativePath)
+            } else {
+                client.verify(config, credentials, target.relativePath)
+            }
         }
 
         private suspend fun persist(
             config: LanServerConfig,
             old: LanServerEntity?,
-            password: String?,
-            target: LanLoginTarget = LanLoginTarget(),
+            secret: String?,
+            onCommit: suspend () -> Unit,
         ) {
             val id = config.serverId
             val sameAccount = old?.config()?.credentialBinding() == config.credentialBinding()
@@ -131,21 +170,8 @@ class SavedLanServers
                 } else {
                     null
                 }
-            val secret = password?.takeUnless { config.anonymousAccess }
-            if (secret != null) {
-                permissions.requireAccess()
-                val client = clients[config.protocol]
-                val credentials = LanCredentials(config.username, secret)
-                if (target.isFile) {
-                    client.verifyFile(
-                        config,
-                        credentials,
-                        target.relativePath,
-                    )
-                } else {
-                    client.verify(config, credentials, target.relativePath)
-                }
-            }
+            onCommit()
+            currentCoroutineContext().ensureActive()
             withContext(NonCancellable) {
                 val verified = secret ?: priorSession
                 // 在端点变更或停用保存时先擦除旧密文；任何中断均不能使旧密码流向新端点。

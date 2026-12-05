@@ -110,6 +110,7 @@ fun LanServersHost(
             state.busy,
             state.error,
             iconActions = iconLoginActions && state.login != null,
+            cancelEnabled = state.canCancel,
             onIntent = model::dispatch,
         )
     }

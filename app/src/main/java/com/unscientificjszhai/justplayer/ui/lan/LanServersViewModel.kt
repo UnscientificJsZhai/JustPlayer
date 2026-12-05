@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.data.lan.ShareUnavailable
 import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
@@ -12,6 +13,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import com.unscientificjszhai.justplayer.domain.model.SmbShareEnumerationUnavailable
 import com.unscientificjszhai.justplayer.domain.repository.LanServerMonitor
 import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
@@ -23,7 +25,12 @@ import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import javax.inject.Inject
 import javax.net.ssl.SSLException
@@ -38,6 +45,7 @@ import javax.net.ssl.SSLException
  * @property loginTarget 当前需要认证的目录或文件。
  * @property remove 等待用户确认移除的配置。
  * @property busy 正在提交配置或登录操作时为真。
+ * @property canCancel 在请求验证期间允许取消，写入配置时为假。
  * @property error 最近操作失败时显示的字符串资源，成功时为空。
  * @property showPermissionPrompt 当系统未授予局域网访问权限且无法继续弹窗时展示设置引导对话框。
  */
@@ -50,6 +58,7 @@ data class ServersState(
     val loginTarget: LanLoginTarget = LanLoginTarget(),
     val remove: LanServerConfig? = null,
     val busy: Boolean = false,
+    val canCancel: Boolean = true,
     val error: Int? = null,
     val showPermissionPrompt: Boolean = false,
 ) : UiState
@@ -207,6 +216,7 @@ class LanServersViewModel
         private val permissions: LanPermissionManager,
     ) : MviViewModel<ServersState, ServersIntent, ServersEffect>(ServersState(permissions.currentState())) {
         private var pendingAddAfterPermission = false
+        private var submission: Job? = null
 
         init {
             viewModelScope.launch { monitor.servers.collect { servers -> updateState { it.copy(servers = servers) } } }
@@ -289,7 +299,14 @@ class LanServersViewModel
                 }
 
                 ServersIntent.Dismiss -> {
-                    if (!uiState.value.busy) updateState { it.copy(editing = null, login = null, remove = null, error = null) }
+                    val pending = submission
+                    if (uiState.value.canCancel) {
+                        submission = null
+                        pending?.cancel()
+                        updateState {
+                            it.copy(editing = null, login = null, loginTarget = LanLoginTarget(), remove = null, busy = false, error = null)
+                        }
+                    }
                 }
 
                 is ServersIntent.Authenticate -> {
@@ -324,10 +341,18 @@ class LanServersViewModel
                 }
 
                 is ServersIntent.Save -> {
-                    mutate {
-                        val target = if (intent.openAfter) uiState.value.loginTarget else LanLoginTarget()
-                        val saved = repository.save(intent.config, intent.password, target, requireExisting = intent.existing)
-                        updateState { it.copy(editing = null, login = null) }
+                    val target = if (uiState.value.login != null) uiState.value.loginTarget else LanLoginTarget()
+                    mutate(cancellable = true, attemptingGuest = intent.config.anonymousAccess) {
+                        val beginCommit: suspend () -> Unit = {
+                            withContext(Dispatchers.Main.immediate) { updateState { it.copy(canCancel = false) } }
+                        }
+                        val saved =
+                            if (intent.existing) {
+                                repository.save(intent.config, intent.password, target, requireExisting = true, onCommit = beginCommit)
+                            } else {
+                                repository.add(intent.config, intent.password, onCommit = beginCommit)
+                            }
+                        updateState { it.copy(editing = null, login = null, loginTarget = LanLoginTarget()) }
                         if (intent.openAfter) browse(saved, target.directoryPath)
                     }
                 }
@@ -364,21 +389,39 @@ class LanServersViewModel
             )
         }
 
-        private fun mutate(action: suspend () -> Unit) {
+        private fun mutate(
+            cancellable: Boolean = false,
+            attemptingGuest: Boolean = false,
+            action: suspend () -> Unit,
+        ) {
             if (uiState.value.busy) return
-            updateState { it.copy(busy = true, error = null) }
-            viewModelScope.launch {
-                try {
-                    action()
-                    monitor.refresh()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    updateState { it.copy(error = connectionError(failure)) }
-                } finally {
-                    updateState { it.copy(busy = false) }
+            updateState { it.copy(busy = true, canCancel = cancellable, error = null) }
+            val job =
+                viewModelScope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        action()
+                        monitor.refresh()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (!cancellable || submission == coroutineContext.job) {
+                            val error =
+                                if (attemptingGuest && failure is AuthenticationRequired) {
+                                    R.string.lan_authentication_required
+                                } else {
+                                    connectionError(failure)
+                                }
+                            updateState { it.copy(error = error) }
+                        }
+                    } finally {
+                        if (!cancellable || submission == coroutineContext.job) {
+                            submission = null
+                            updateState { it.copy(busy = false, canCancel = true) }
+                        }
+                    }
                 }
-            }
+            if (cancellable) submission = job
+            job.start()
         }
     }
 
@@ -391,6 +434,8 @@ class LanServersViewModel
 internal fun connectionError(error: Exception): Int =
     when (error) {
         is AuthenticationRequired -> R.string.lan_login_failed
+        is SmbShareEnumerationUnavailable -> R.string.lan_smb_shares_unavailable
+        is ShareUnavailable -> R.string.lan_browse_root_failed
         is SSLException -> R.string.lan_tls_error
         is SecurityException -> R.string.lan_permission_needed
         is IllegalArgumentException -> R.string.lan_invalid_config

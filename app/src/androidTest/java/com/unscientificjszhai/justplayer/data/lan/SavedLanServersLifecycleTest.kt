@@ -23,6 +23,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -42,6 +43,68 @@ import org.junit.runner.RunWith
 /** 验证服务器密码从登录验证、会话复用到持久化与删除的完整流程。 */
 @RunWith(AndroidJUnit4::class)
 class SavedLanServersLifecycleTest {
+    /** 以服务器根添加时先验证访客权限；拒绝和取消均不留条目，一次认证后可打开多个共享。 */
+    @Test
+    fun addingAnSmbHostVerifiesGuestBeforePersistingAndReusesTheLoginAcrossShares() =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            if (Build.VERSION.SDK_INT >= 37) {
+                InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
+                    context.packageName,
+                    LanPermissionManager.PERMISSION,
+                )
+            }
+            val database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+            val vault = CredentialStore(context)
+            val permissions = LanPermissionManager(context)
+            val client =
+                object : LanProtocolClient {
+                    override fun list(
+                        server: LanServerConfig,
+                        credentials: LanCredentials?,
+                        relativePath: String,
+                    ): List<LanRemoteNode> {
+                        if (credentials?.password != "fixture") throw AuthenticationRequired()
+                        return when (relativePath) {
+                            "" -> listOf("媒体库", "BTDownload").map { LanRemoteNode(it, it, true, -1, 0) }
+                            "媒体库", "BTDownload" -> listOf(LanRemoteNode("$relativePath/movie.mp4", "movie.mp4", false, 100, 0))
+                            else -> error("未知共享")
+                        }
+                    }
+
+                    override fun open(
+                        server: LanServerConfig,
+                        credentials: LanCredentials?,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream = error("此测试只验证目录")
+                }
+            val clients = LanClientRegistry(mapOf(LanProtocol.SMB to client))
+            val servers = SavedLanServers(database.lanServers(), vault, clients, permissions, Dispatchers.IO)
+            val files = RemoteFiles(servers, clients, permissions, Dispatchers.IO)
+            val config = LanServerConfig(displayName = "nas.local", host = "nas.local", protocol = LanProtocol.SMB, shareOrBasePath = "")
+            try {
+                assertThrows(AuthenticationRequired::class.java) { runBlocking { servers.add(config, null) } }
+                assertEquals(emptyList<LanServerConfig>(), servers.servers.first())
+                val account = config.copy(anonymousAccess = false, username = "reader")
+                assertThrows(CancellationException::class.java) {
+                    runBlocking {
+                        servers.add(account, "fixture") { throw CancellationException("用户在写入前取消") }
+                    }
+                }
+                assertEquals(emptyList<LanServerConfig>(), servers.servers.first())
+                val saved = servers.add(account, "fixture")
+                assertEquals(listOf(saved), servers.servers.first())
+                val shares = files.list(saved.serverId, "")
+                assertEquals(listOf("媒体库", "BTDownload"), shares.map { it.relativePath })
+                for (share in shares) {
+                    assertEquals("${share.relativePath}/movie.mp4", files.list(saved.serverId, share.relativePath).single().relativePath)
+                }
+                assertNull(vault.get(saved))
+            } finally {
+                database.close()
+            }
+        }
+
     /** 为服务器保存进度、列表条目与已验证凭据，修改显示名保持历史，再更换共享根，验证旧条目及进度不会指向新端点。 */
     @Test fun replacingAnEndpointSeparatesHistoryPlaylistAndCredentials() =
         runBlocking {

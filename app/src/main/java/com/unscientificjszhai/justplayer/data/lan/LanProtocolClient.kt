@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.data.lan
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
+import com.unscientificjszhai.justplayer.domain.model.SmbShareEnumerationUnavailable
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 
@@ -118,6 +119,9 @@ interface LanProtocolClient {
             com.unscientificjszhai.justplayer.domain.model.ProbeResult
                 .Online(if (credentials == null) AuthStatus.REQUIRED else AuthStatus.REJECTED)
         } catch (_: ShareUnavailable) {
+            com.unscientificjszhai.justplayer.domain.model.ProbeResult
+                .Online(AuthStatus.SHARE_UNAVAILABLE)
+        } catch (_: SmbShareEnumerationUnavailable) {
             com.unscientificjszhai.justplayer.domain.model.ProbeResult
                 .Online(AuthStatus.SHARE_UNAVAILABLE)
         } catch (_: javax.net.ssl.SSLException) {

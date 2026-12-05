@@ -25,7 +25,7 @@ enum class LanProtocol(
  * @property protocol 连接所用的共享协议。
  * @property host 服务器主机名或网络地址。
  * @property port 协议服务的端口。
- * @property shareOrBasePath SMB 共享名及子路径，或其他协议的根路径。
+ * @property shareOrBasePath SMB 共享名及子路径，留空时浏览服务器的共享列表；其他协议使用此项作为起始路径。
  * @property anonymousAccess 是否以匿名身份访问。
  * @property username 需要认证时使用的账号。
  * @property savePasswordEnabled 是否允许持久保存已验证的密码。
@@ -115,6 +115,11 @@ class AuthenticationRequired(
     val target: LanLoginTarget? = null,
     cause: Throwable? = null,
 ) : IOException("服务器需要有效凭据", cause)
+
+/** SMB 会话已建立，但服务器无法列举共享；可使用已知共享名直接连接。 */
+class SmbShareEnumerationUnavailable(
+    cause: Throwable? = null,
+) : IOException("SMB 服务器无法列出共享", cause)
 
 /**
  * 记录发生身份挑战的资源，目录通过列举验证，文件通过读取验证。

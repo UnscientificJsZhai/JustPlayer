@@ -9,6 +9,19 @@ interface LanServerRepository {
     val servers: Flow<List<LanServerConfig>>
 
     /**
+     * 在确认账号或访客可以浏览配置的入口后，添加服务器。
+     * @param config 待添加的服务器配置。
+     * @param password 用户本次输入的密码，访客访问时为空。
+     * @param onCommit 开始持久化前调用，连接验证或取消失败时不会进入持久化。
+     * @return 已验证并保存的服务器。
+     */
+    suspend fun add(
+        config: LanServerConfig,
+        password: String?,
+        onCommit: suspend () -> Unit = {},
+    ): LanServerConfig = save(config, password, LanLoginTarget(), requireExisting = false, onCommit = onCommit)
+
+    /**
      * 验证并保存新增或编辑后的共享配置。
      *
      * @param config 待验证的连接与认证设置。
@@ -31,6 +44,7 @@ interface LanServerRepository {
      * @param password 用户本次输入的密码。
      * @param target 要验证凭据的具体资源及访问方式。
      * @param requireExisting 是否要求服务器配置仍存在。
+     * @param onCommit 开始持久化前调用，用于结束可取消的连接验证阶段。
      * @return 已保存的服务器配置。
      */
     suspend fun save(
@@ -38,6 +52,7 @@ interface LanServerRepository {
         password: String?,
         target: LanLoginTarget,
         requireExisting: Boolean,
+        onCommit: suspend () -> Unit = {},
     ): LanServerConfig
 
     /**
