@@ -50,6 +50,7 @@ import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserLeadingSize
 import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserRow
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
@@ -280,7 +281,7 @@ internal fun LanPermissionActions(
 
 @Composable
 private fun ServerIcon() {
-    Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.size(MediaBrowserLeadingSize), contentAlignment = Alignment.Center) {
         Icon(painterResource(R.drawable.ic_server), contentDescription = null)
     }
 }

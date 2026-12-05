@@ -18,7 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -26,7 +25,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
- * 订阅当前目录内容，在页面可见时刷新本地媒体索引，并加载卡片缩略图。
+ * 订阅当前目录内容，在页面可见时刷新本地媒体索引，并加载视频缩略图。
  *
  * @param onOpen 打开选择的子目录或视频。
  * @param onBack 返回上一级页面。
@@ -74,7 +73,7 @@ fun LocalFolderDestination(
 @Composable
 fun FolderIcon() {
     Box(
-        modifier = Modifier.size(40.dp),
+        modifier = Modifier.size(MediaBrowserLeadingSize),
         contentAlignment = Alignment.Center,
     ) {
         Icon(painterResource(R.drawable.ic_folder), contentDescription = null)
@@ -82,14 +81,14 @@ fun FolderIcon() {
 }
 
 /**
- * 在固定比例的卡片预览区域显示视频帧，尚无图像时显示视频图标。
+ * 在与目录图标等大的正方形预览区域显示视频帧，尚无图像时显示视频图标。
  *
  * @param bitmap 已生成的缩略图，加载中或读取失败时可为空。
  */
 @Composable
 fun VideoThumbnail(bitmap: Bitmap?) {
     Box(
-        modifier = Modifier.size(width = 96.dp, height = 54.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        modifier = Modifier.size(MediaBrowserLeadingSize).background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap == null) {

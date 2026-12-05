@@ -160,6 +160,9 @@ fun FolderScreen(
     }
 }
 
+/** 文件浏览列表行左侧图标容器与视频缩略图的统一边长，确保各行文字左边缘对齐。 */
+internal val MediaBrowserLeadingSize = 54.dp
+
 /**
  * 渲染无卡片背景的全宽可点击列表行，保留整行触摸水波纹反馈并支持可选长按及尾部操作。
  *
