@@ -19,6 +19,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 import java.security.MessageDigest
 import javax.net.ssl.SSLHandshakeException
 
@@ -109,19 +110,21 @@ class WebDavTest {
 
     /** 向同一 HTTPS 服务分别使用默认信任配置和显式测试证书发起枚举，确认前者握手失败、后者能读到目标文件。 */
     @Test fun untrustedCertificateFailsAndExplicitTestRootAcceptsSameServer() {
+        val host = "127.0.0.1"
         val cert =
             HeldCertificate
                 .Builder()
-                .commonName("localhost")
-                .addSubjectAlternativeName("localhost")
+                .commonName(host)
+                .addSubjectAlternativeName(host)
                 .build()
         val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
         MockWebServer().use { server ->
             server.useHttps(serverCertificates.sslSocketFactory(), false)
-            server.start()
-            val endpoint = config(server, true)
-            val failure = runCatching { WebDavProtocolClient().list(endpoint, null, "") }.exceptionOrNull()
-            assertTrue(failure is SSLHandshakeException)
+            server.start(InetAddress.getByName(host), 0)
+            val endpoint = config(server, true).copy(host = host)
+            assertThrows(SSLHandshakeException::class.java) {
+                WebDavProtocolClient().list(endpoint, null, "")
+            }
             val root = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
             val client = OkHttpClient.Builder().sslSocketFactory(root.sslSocketFactory(), root.trustManager).build()
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))

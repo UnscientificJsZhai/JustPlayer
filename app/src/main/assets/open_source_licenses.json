@@ -1417,9 +1417,9 @@
       "name": "AndroidX · activity",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.activity:activity-compose:1.8.2",
-        "androidx.activity:activity-ktx:1.8.2",
-        "androidx.activity:activity:1.8.2"
+        "androidx.activity:activity-compose:1.13.0",
+        "androidx.activity:activity-ktx:1.13.0",
+        "androidx.activity:activity:1.13.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1437,7 +1437,7 @@
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
         "androidx.annotation:annotation-experimental:1.5.1",
-        "androidx.annotation:annotation-jvm:1.9.1"
+        "androidx.annotation:annotation-jvm:1.10.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1506,8 +1506,8 @@
       "name": "AndroidX · collection",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.collection:collection-jvm:1.5.0",
-        "androidx.collection:collection-ktx:1.5.0"
+        "androidx.collection:collection-jvm:1.6.0",
+        "androidx.collection:collection-ktx:1.6.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1524,8 +1524,8 @@
       "name": "AndroidX · compose.animation",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.animation:animation-android:1.10.0",
-        "androidx.compose.animation:animation-core-android:1.10.0"
+        "androidx.compose.animation:animation-android:1.12.1",
+        "androidx.compose.animation:animation-core-android:1.12.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1542,8 +1542,8 @@
       "name": "AndroidX · compose.foundation",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.foundation:foundation-android:1.10.0",
-        "androidx.compose.foundation:foundation-layout-android:1.10.0"
+        "androidx.compose.foundation:foundation-android:1.12.1",
+        "androidx.compose.foundation:foundation-layout-android:1.12.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1560,7 +1560,7 @@
       "name": "AndroidX · compose.material",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.material:material-ripple-android:1.10.0"
+        "androidx.compose.material:material-ripple-android:1.12.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1595,7 +1595,7 @@
       "name": "AndroidX · compose.material3.adaptive",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.material3.adaptive:adaptive-android:1.2.0"
+        "androidx.compose.material3.adaptive:adaptive-android:1.3.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1612,10 +1612,10 @@
       "name": "AndroidX · compose.runtime",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.runtime:runtime-android:1.10.0",
-        "androidx.compose.runtime:runtime-annotation-android:1.10.0",
-        "androidx.compose.runtime:runtime-retain-android:1.10.0",
-        "androidx.compose.runtime:runtime-saveable-android:1.10.0"
+        "androidx.compose.runtime:runtime-android:1.12.1",
+        "androidx.compose.runtime:runtime-annotation-android:1.12.1",
+        "androidx.compose.runtime:runtime-retain-android:1.12.1",
+        "androidx.compose.runtime:runtime-saveable-android:1.12.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1632,13 +1632,13 @@
       "name": "AndroidX · compose.ui",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.compose.ui:ui-android:1.10.0",
-        "androidx.compose.ui:ui-geometry-android:1.10.0",
-        "androidx.compose.ui:ui-graphics-android:1.10.0",
-        "androidx.compose.ui:ui-text-android:1.10.0",
-        "androidx.compose.ui:ui-tooling-preview-android:1.10.0",
-        "androidx.compose.ui:ui-unit-android:1.10.0",
-        "androidx.compose.ui:ui-util-android:1.10.0"
+        "androidx.compose.ui:ui-android:1.12.1",
+        "androidx.compose.ui:ui-geometry-android:1.12.1",
+        "androidx.compose.ui:ui-graphics-android:1.12.1",
+        "androidx.compose.ui:ui-text-android:1.12.1",
+        "androidx.compose.ui:ui-tooling-preview-android:1.12.1",
+        "androidx.compose.ui:ui-unit-android:1.12.1",
+        "androidx.compose.ui:ui-util-android:1.12.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1689,9 +1689,9 @@
       "name": "AndroidX · core",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.core:core-ktx:1.16.0",
+        "androidx.core:core-ktx:1.19.1",
         "androidx.core:core-viewtree:1.0.0",
-        "androidx.core:core:1.16.0"
+        "androidx.core:core:1.19.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1743,13 +1743,13 @@
       "name": "AndroidX · datastore",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.datastore:datastore-android:1.1.4",
-        "androidx.datastore:datastore-core-android:1.1.4",
-        "androidx.datastore:datastore-core-okio-jvm:1.1.4",
-        "androidx.datastore:datastore-preferences-android:1.1.4",
-        "androidx.datastore:datastore-preferences-core-jvm:1.1.4",
-        "androidx.datastore:datastore-preferences-external-protobuf:1.1.4",
-        "androidx.datastore:datastore-preferences-proto:1.1.4"
+        "androidx.datastore:datastore-android:1.3.0",
+        "androidx.datastore:datastore-core-android:1.3.0",
+        "androidx.datastore:datastore-core-okio-jvm:1.3.0",
+        "androidx.datastore:datastore-preferences-android:1.3.0",
+        "androidx.datastore:datastore-preferences-core-android:1.3.0",
+        "androidx.datastore:datastore-preferences-external-protobuf:1.3.0",
+        "androidx.datastore:datastore-preferences-proto:1.3.0"
       ],
       "licenses": [
         "Apache-2.0",
@@ -1799,23 +1799,6 @@
       ]
     },
     {
-      "name": "AndroidX · dynamicanimation",
-      "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
-      "artifacts": [
-        "androidx.dynamicanimation:dynamicanimation:1.0.0"
-      ],
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "links": [
-        "https://android.googlesource.com/platform/frameworks/support/"
-      ],
-      "notices": [],
-      "spdx": [
-        "Apache-2.0"
-      ]
-    },
-    {
       "name": "AndroidX · emoji2",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
@@ -1836,7 +1819,7 @@
       "name": "AndroidX · fragment",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.fragment:fragment:1.5.1"
+        "androidx.fragment:fragment:1.5.4"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1870,8 +1853,8 @@
       "name": "AndroidX · hilt",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.hilt:hilt-navigation-compose:1.2.0",
-        "androidx.hilt:hilt-navigation:1.2.0"
+        "androidx.hilt:hilt-lifecycle-viewmodel-compose:1.4.0",
+        "androidx.hilt:hilt-lifecycle-viewmodel:1.4.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -1924,20 +1907,20 @@
       "name": "AndroidX · lifecycle",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.lifecycle:lifecycle-common-java8:2.9.4",
-        "androidx.lifecycle:lifecycle-common-jvm:2.9.4",
-        "androidx.lifecycle:lifecycle-livedata-core-ktx:2.9.4",
-        "androidx.lifecycle:lifecycle-livedata-core:2.9.4",
-        "androidx.lifecycle:lifecycle-livedata:2.9.4",
-        "androidx.lifecycle:lifecycle-process:2.9.4",
-        "androidx.lifecycle:lifecycle-runtime-android:2.9.4",
-        "androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4",
-        "androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4",
-        "androidx.lifecycle:lifecycle-viewmodel-android:2.9.4",
-        "androidx.lifecycle:lifecycle-viewmodel-compose-android:2.9.4",
-        "androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4",
-        "androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4",
-        "androidx.lifecycle:lifecycle-viewmodel:2.9.4"
+        "androidx.lifecycle:lifecycle-common-java8:2.11.1",
+        "androidx.lifecycle:lifecycle-common-jvm:2.11.1",
+        "androidx.lifecycle:lifecycle-livedata-core-ktx:2.11.1",
+        "androidx.lifecycle:lifecycle-livedata-core:2.11.1",
+        "androidx.lifecycle:lifecycle-livedata:2.11.1",
+        "androidx.lifecycle:lifecycle-process:2.11.1",
+        "androidx.lifecycle:lifecycle-runtime-android:2.11.1",
+        "androidx.lifecycle:lifecycle-runtime-compose-android:2.11.1",
+        "androidx.lifecycle:lifecycle-runtime-ktx-android:2.11.1",
+        "androidx.lifecycle:lifecycle-viewmodel-android:2.11.1",
+        "androidx.lifecycle:lifecycle-viewmodel-compose-android:2.11.1",
+        "androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1",
+        "androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.11.1",
+        "androidx.lifecycle:lifecycle-viewmodel:2.11.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2005,11 +1988,27 @@
       "name": "AndroidX · navigation",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.navigation:navigation-common-ktx:2.8.9",
-        "androidx.navigation:navigation-common:2.8.9",
-        "androidx.navigation:navigation-compose:2.8.9",
-        "androidx.navigation:navigation-runtime-ktx:2.8.9",
-        "androidx.navigation:navigation-runtime:2.8.9"
+        "androidx.navigation:navigation-common-android:2.10.2",
+        "androidx.navigation:navigation-compose-android:2.10.2",
+        "androidx.navigation:navigation-runtime-android:2.10.2"
+      ],
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "links": [
+        "https://android.googlesource.com/platform/frameworks/support/"
+      ],
+      "notices": [],
+      "spdx": [
+        "Apache-2.0"
+      ]
+    },
+    {
+      "name": "AndroidX · navigationevent",
+      "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
+      "artifacts": [
+        "androidx.navigationevent:navigationevent-android:1.1.2",
+        "androidx.navigationevent:navigationevent-compose-android:1.1.2"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2060,9 +2059,8 @@
       "name": "AndroidX · room",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.room:room-common-jvm:2.7.0",
-        "androidx.room:room-ktx:2.7.0",
-        "androidx.room:room-runtime-android:2.7.0"
+        "androidx.room:room-common-jvm:2.8.5",
+        "androidx.room:room-runtime-android:2.8.5"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2079,9 +2077,9 @@
       "name": "AndroidX · savedstate",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.savedstate:savedstate-android:1.3.2",
-        "androidx.savedstate:savedstate-compose-android:1.3.2",
-        "androidx.savedstate:savedstate-ktx:1.3.2"
+        "androidx.savedstate:savedstate-android:1.5.0",
+        "androidx.savedstate:savedstate-compose-android:1.5.0",
+        "androidx.savedstate:savedstate-ktx:1.5.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2115,8 +2113,8 @@
       "name": "AndroidX · sqlite",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.sqlite:sqlite-android:2.5.0",
-        "androidx.sqlite:sqlite-framework-android:2.5.0"
+        "androidx.sqlite:sqlite-android:2.6.2",
+        "androidx.sqlite:sqlite-framework-android:2.6.2"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2133,7 +2131,7 @@
       "name": "AndroidX · startup",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.startup:startup-runtime:1.1.1"
+        "androidx.startup:startup-runtime:1.2.0"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2167,24 +2165,7 @@
       "name": "AndroidX · tracing",
       "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
       "artifacts": [
-        "androidx.tracing:tracing:1.2.0"
-      ],
-      "licenses": [
-        "Apache-2.0"
-      ],
-      "links": [
-        "https://android.googlesource.com/platform/frameworks/support/"
-      ],
-      "notices": [],
-      "spdx": [
-        "Apache-2.0"
-      ]
-    },
-    {
-      "name": "AndroidX · transition",
-      "attribution": "The Android Open Source Project 与各 AndroidX 组件作者",
-      "artifacts": [
-        "androidx.transition:transition:1.6.0"
+        "androidx.tracing:tracing-android:2.0.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2270,16 +2251,16 @@
       "name": "Dagger 与 Hilt",
       "attribution": "Google LLC、Square, Inc. 和 Dagger 作者",
       "artifacts": [
-        "com.google.dagger:dagger-lint-aar:2.59.2",
-        "com.google.dagger:dagger:2.59.2",
-        "com.google.dagger:hilt-android:2.59.2",
-        "com.google.dagger:hilt-core:2.59.2"
+        "com.google.dagger:dagger-lint-aar:2.61",
+        "com.google.dagger:dagger:2.61",
+        "com.google.dagger:hilt-android:2.61",
+        "com.google.dagger:hilt-core:2.61"
       ],
       "licenses": [
         "Apache-2.0"
       ],
       "links": [
-        "https://github.com/google/dagger/tree/dagger-2.59.2"
+        "https://github.com/google/dagger/tree/dagger-2.61"
       ],
       "notices": [],
       "spdx": [
@@ -2360,15 +2341,12 @@
       "name": "Kotlin 与 kotlinx 运行库",
       "attribution": "JetBrains s.r.o. 和各项目贡献者",
       "artifacts": [
-        "org.jetbrains.kotlin:kotlin-android-extensions-runtime:1.9.22",
-        "org.jetbrains.kotlin:kotlin-parcelize-runtime:1.9.22",
-        "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.10",
-        "org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.10",
-        "org.jetbrains.kotlin:kotlin-stdlib:2.2.20",
-        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0",
-        "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.9.0",
-        "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.8.0",
-        "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.8.0",
+        "org.jetbrains.kotlin:kotlin-stdlib:2.4.21",
+        "org.jetbrains.kotlinx:atomicfu-jvm:0.28.0",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0",
+        "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.13.0",
+        "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.13.0",
         "org.jetbrains:annotations:23.0.0"
       ],
       "licenses": [
@@ -2377,7 +2355,8 @@
       "links": [
         "https://github.com/JetBrains/kotlin",
         "https://github.com/Kotlin/kotlinx.coroutines",
-        "https://github.com/Kotlin/kotlinx.serialization"
+        "https://github.com/Kotlin/kotlinx.serialization",
+        "https://github.com/Kotlin/kotlinx-atomicfu"
       ],
       "notices": [],
       "spdx": [
@@ -2405,7 +2384,7 @@
       "name": "OkHttp",
       "attribution": "Square, Inc. 和贡献者",
       "artifacts": [
-        "com.squareup.okhttp3:okhttp:4.12.0"
+        "com.squareup.okhttp3:okhttp-android:5.5.1"
       ],
       "licenses": [
         "Apache-2.0",
@@ -2415,7 +2394,7 @@
         "https://github.com/square/okhttp"
       ],
       "notices": [
-        "Note that publicsuffixes.gz is compiled from The Public Suffix List:\nhttps://publicsuffix.org/list/public_suffix_list.dat\n\nIt is subject to the terms of the Mozilla Public License, v. 2.0:\nhttps://mozilla.org/MPL/2.0/"
+        "Note that PublicSuffixDatabase.list is compiled from The Public Suffix List:\nhttps://publicsuffix.org/list/public_suffix_list.dat\n\nIt is subject to the terms of the Mozilla Public License, v. 2.0:\nhttps://mozilla.org/MPL/2.0/"
       ],
       "spdx": [
         "Apache-2.0",
@@ -2426,7 +2405,7 @@
       "name": "Okio",
       "attribution": "Square, Inc. 和贡献者",
       "artifacts": [
-        "com.squareup.okio:okio-jvm:3.6.0"
+        "com.squareup.okio:okio-jvm:3.18.1"
       ],
       "licenses": [
         "Apache-2.0"
@@ -2443,7 +2422,7 @@
       "name": "SLF4J",
       "attribution": "Copyright (c) 2004–2022 QOS.ch Sarl (Switzerland)",
       "artifacts": [
-        "org.slf4j:slf4j-api:2.0.18"
+        "org.slf4j:slf4j-api:2.0.20"
       ],
       "licenses": [
         "MIT-SLF4J"
@@ -2549,11 +2528,11 @@
       "name": "构建工具和编译器",
       "attribution": "Google LLC、The Android Open Source Project、JetBrains s.r.o. 与各工具作者",
       "artifacts": [
-        "com.google.devtools.ksp:2.3.12",
-        "com.google.dagger.hilt.android:2.59.2",
-        "androidx.room:room-compiler:2.7.0",
-        "org.jetbrains.kotlin.plugin.serialization:2.2.10",
-        "org.jetbrains.kotlin.plugin.compose:2.2.10",
+        "com.google.devtools.ksp:2.3.15",
+        "com.google.dagger.hilt.android:2.61",
+        "androidx.room:room-compiler:2.8.5",
+        "org.jetbrains.kotlin.plugin.serialization:2.4.21",
+        "org.jetbrains.kotlin.plugin.compose:2.4.21",
         "com.android.application:9.5.3"
       ],
       "licenses": [

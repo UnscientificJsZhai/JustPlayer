@@ -265,7 +265,7 @@ class WebDavProtocolClient(
         return execute(request, credentials, verifyIdentity).use { response ->
             if (response.code != 207) throw ShareUnavailable("服务器未返回 WebDAV 目录")
             try {
-                parseDav(directory, relativePath, response.body?.byteStream() ?: throw ShareUnavailable("目录响应为空"))
+                parseDav(directory, relativePath, response.body.byteStream())
             } catch (_: org.xml.sax.SAXException) {
                 throw ShareUnavailable("服务器返回了无效的 WebDAV 目录")
             }
@@ -295,7 +295,7 @@ class WebDavProtocolClient(
                 val size =
                     when {
                         partial -> range.substringAfter('/').toLongOrNull()?.takeIf { total -> total > 0 }
-                        it.code == 200 -> it.body?.contentLength()?.takeIf { total -> total >= 0 }
+                        it.code == 200 -> it.body.contentLength().takeIf { total -> total >= 0 }
                         else -> null
                     } ?: file.sizeBytes
                 (partial && size > 0) to size
@@ -316,7 +316,7 @@ class WebDavProtocolClient(
                     if (response.code != 206 || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
                         throw IOException("WebDAV 未返回请求的字节区间")
                     }
-                    ByteArray(count).also { DataInputStream(response.body!!.byteStream()).readFully(it) }
+                    ByteArray(count).also { DataInputStream(response.body.byteStream()).readFully(it) }
                 }
             }
 
@@ -333,7 +333,7 @@ class WebDavProtocolClient(
                     response.close()
                     throw IOException("WebDAV 随机读取失败")
                 }
-                return response.body!!.byteStream()
+                return response.body.byteStream()
             }
         }
     }
