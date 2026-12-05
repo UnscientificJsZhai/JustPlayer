@@ -23,6 +23,7 @@ import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -91,12 +92,13 @@ class LanFolderViewModel
                 viewModelScope.launch {
                     updateState {
                         it.copy(
-                            folder = it.folder.copy(loading = !showRefreshing, refreshing = showRefreshing),
+                            folder = it.folder.copy(loading = it.folder.entries.isEmpty(), refreshing = showRefreshing),
                             error = null,
                         )
                     }
                     try {
                         val nodes = browser.list(route.serverId, route.remotePath)
+                        ensureActive()
                         val files = mutableMapOf<String, LanRemoteNode>()
                         val entries =
                             nodes
@@ -119,6 +121,7 @@ class LanFolderViewModel
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
+                        ensureActive()
                         loaded = false
                         updateState { LanDirectoryState(FolderState(route.title), error = connectionError(error)) }
                     }

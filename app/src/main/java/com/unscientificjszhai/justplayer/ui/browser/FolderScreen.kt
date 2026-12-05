@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -93,6 +94,7 @@ sealed interface FolderIntent : UiIntent {
  * @param state 当前目录的标题、刷新状态和项目。
  * @param listState 列表滚动状态，也供调用方判断哪些远程缩略图进入视口。
  * @param leadingContent 绘制在各行名称之前的缩略图或目录图标。
+ * @param loadingMessage 等待目录数据时显示的提示资源。
  * @param onIntent 接收用户返回、下拉刷新或打开项目的操作。
  */
 @Composable
@@ -100,6 +102,7 @@ fun FolderScreen(
     state: FolderState,
     listState: LazyListState = rememberLazyListState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
+    @StringRes loadingMessage: Int = R.string.scanning_local,
     onIntent: (FolderIntent) -> Unit,
 ) {
     AppPage(
@@ -131,7 +134,7 @@ fun FolderScreen(
                         ) {
                             val message =
                                 when {
-                                    state.loading -> R.string.scanning_local
+                                    state.loading -> loadingMessage
                                     state.isNomedia -> R.string.nomedia_folder_empty
                                     else -> R.string.empty_folder
                                 }

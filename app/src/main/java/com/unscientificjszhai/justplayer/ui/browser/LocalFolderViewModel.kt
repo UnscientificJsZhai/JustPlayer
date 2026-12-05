@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 表示目录视图模型要求导航层执行的一次性跳转。 */
 sealed interface FolderEffect : UiEffect {
@@ -97,10 +98,10 @@ class LocalFolderViewModel
                             val baseline = emissions
                             updateState { it.copy(refreshing = true) }
                             repository.refresh()
-                            withTimeoutOrNull(5_000L) {
+                            withTimeoutOrNull(5_000L.milliseconds) {
                                 repository.scanning.first { it }
                                 repository.scanning.first { !it }
-                            } ?: withTimeoutOrNull(1_500L) {
+                            } ?: withTimeoutOrNull(1_500L.milliseconds) {
                                 repository.library.first { emissions > baseline }
                             }
                             updateState { it.copy(refreshing = false) }

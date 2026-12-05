@@ -48,6 +48,7 @@ import javax.net.ssl.SSLException
  * @property canCancel 在请求验证期间允许取消，写入配置时为假。
  * @property error 最近操作失败时显示的字符串资源，成功时为空。
  * @property showPermissionPrompt 当系统未授予局域网访问权限且无法继续弹窗时展示设置引导对话框。
+ * @property offlineServerIds 最近一次完成的探测判定为离线的服务器标识，等待重新探测期间保留。
  */
 @Immutable
 data class ServersState(
@@ -61,6 +62,7 @@ data class ServersState(
     val canCancel: Boolean = true,
     val error: Int? = null,
     val showPermissionPrompt: Boolean = false,
+    val offlineServerIds: Set<String> = emptySet(),
 ) : UiState
 
 /** 表示服务器管理、访问授权和共享浏览操作。 */
@@ -219,7 +221,22 @@ class LanServersViewModel
         private var submission: Job? = null
 
         init {
-            viewModelScope.launch { monitor.servers.collect { servers -> updateState { it.copy(servers = servers) } } }
+            viewModelScope.launch {
+                monitor.servers.collect { servers ->
+                    updateState { state ->
+                        val offlineIds =
+                            servers.mapNotNullTo(mutableSetOf()) { server ->
+                                val id = server.config.serverId
+                                when (server.status) {
+                                    is ProbeResult.Offline -> id
+                                    is ProbeResult.Online -> null
+                                    null -> id.takeIf { it in state.offlineServerIds }
+                                }
+                            }
+                        state.copy(servers = servers, offlineServerIds = offlineIds)
+                    }
+                }
+            }
         }
 
         /**

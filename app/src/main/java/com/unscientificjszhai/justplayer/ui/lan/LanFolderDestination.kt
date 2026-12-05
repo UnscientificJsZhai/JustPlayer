@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -20,8 +21,10 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -75,43 +78,63 @@ fun LanFolderDestination(
             onStopOrDispose {}
         }
         val listState = rememberLazyListState()
-        if (servers.permission != LanPermissionState.GRANTED || state.error != null) {
+        val hasPermission = servers.permission == LanPermissionState.GRANTED
+        val serverId = model.route.serverId
+        val error =
+            if (serverId in servers.offlineServerIds && state.error != R.string.lan_tls_error) {
+                R.string.lan_connection_failed
+            } else {
+                state.error
+            }
+        if (!hasPermission || error != null) {
+            val retry = {
+                handleServer(ServersIntent.Retry(serverId))
+                model.dispatch(FolderIntent.Refresh)
+            }
             AppPage(state.folder.title, onBack) {
                 PullToRefreshBox(
                     isRefreshing = state.folder.refreshing,
                     onRefresh = {
-                        handleServer(ServersIntent.Refresh)
-                        model.dispatch(FolderIntent.Refresh)
+                        if (hasPermission) retry() else handleServer(ServersIntent.Refresh)
                     },
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    Column(
+                    Box(
                         Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
                             .padding(
                                 start = 16.dp,
                                 top = 16.dp,
                                 end = 16.dp,
-                                bottom = LocalBottomSystemInset.current + 24.dp,
+                                bottom = LocalBottomSystemInset.current + 16.dp,
                             ),
+                        contentAlignment = if (hasPermission) Alignment.Center else Alignment.TopStart,
                     ) {
-                        if (servers.permission != LanPermissionState.GRANTED) {
-                            Text(stringResource(R.string.lan_permission_needed))
-                            Button({ handleServer(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
-                            if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
-                                TextButton({ handleServer(ServersIntent.OpenSettings) }) {
-                                    Text(stringResource(R.string.system_app_settings))
+                        Column(
+                            Modifier.verticalScroll(rememberScrollState()),
+                            horizontalAlignment = if (hasPermission) Alignment.CenterHorizontally else Alignment.Start,
+                        ) {
+                            if (!hasPermission) {
+                                Text(stringResource(R.string.lan_permission_needed))
+                                Button({ handleServer(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
+                                if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
+                                    TextButton({ handleServer(ServersIntent.OpenSettings) }) {
+                                        Text(stringResource(R.string.system_app_settings))
+                                    }
                                 }
-                            }
-                        } else {
-                            Text(stringResource(state.error ?: R.string.lan_connection_failed))
-                            Button({ model.dispatch(FolderIntent.Refresh) }) { Text(stringResource(R.string.retry_lan)) }
-                            if (state.error == R.string.lan_login_failed) {
-                                servers.servers.find { it.config.serverId == model.route.serverId }?.let {
-                                    TextButton(
-                                        { handleServer(ServersIntent.Authenticate(it.config, LanLoginTarget(model.route.remotePath))) },
-                                    ) { Text(stringResource(R.string.login_server)) }
+                            } else {
+                                Text(
+                                    stringResource(error ?: R.string.lan_connection_failed),
+                                    textAlign = TextAlign.Center,
+                                )
+                                Button(onClick = retry, enabled = !state.folder.refreshing) { Text(stringResource(R.string.retry_lan)) }
+                                if (state.error == R.string.lan_login_failed) {
+                                    servers.servers.find { it.config.serverId == serverId }?.let { server ->
+                                        val loginTarget = LanLoginTarget(model.route.remotePath)
+                                        TextButton({ handleServer(ServersIntent.Authenticate(server.config, loginTarget)) }) {
+                                            Text(stringResource(R.string.login_server))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -175,6 +198,7 @@ internal fun LanFolderGrid(
                 VideoThumbnail(images[node])
             }
         },
+        loadingMessage = R.string.lan_loading_folder,
         onIntent = onIntent,
     )
 }
