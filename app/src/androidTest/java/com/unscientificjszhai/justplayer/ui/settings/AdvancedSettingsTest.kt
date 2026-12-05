@@ -1,30 +1,50 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
+import android.Manifest
+import android.os.Build
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
 
 /** 通过真实 Activity 验证高级缓冲设置的输入限制以及离线许可页面的展开状态。 */
 class AdvancedSettingsTest {
-    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    @get:Rule(order = 0)
+    val mediaPermission =
+        object : ExternalResource() {
+            override fun before() {
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                val permission =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Manifest.permission.READ_MEDIA_VIDEO
+                    } else {
+                        Manifest.permission.READ_EXTERNAL_STORAGE
+                    }
+                instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, permission)
+            }
+        }
+
+    @get:Rule(order = 1)
+    val compose = createAndroidComposeRule<MainActivity>()
 
     /** 分别输入过小、过大和有效的局域网缓冲值，确认仅有效值可保存，重建 Activity 后仍显示已保存的毫秒数。 */
     @Test fun invalidBuffersCannotBeSavedAndValidChangesSurviveRecreation() {
-        compose.onNodeWithContentDescription("设置").performClick()
+        openSettings()
         compose.onNode(hasClickAction() and hasText("高级播放")).performClick()
         compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
         val field = compose.onNode(hasSetTextAction())
@@ -47,16 +67,29 @@ class AdvancedSettingsTest {
         }
     }
 
-    /** 在设置中展开 LibVLC 的离线许可，核对确切构件版本，确认重建 Activity 后保持展开，收起后隐藏版本详情。 */
-    @Test fun offlineLicenseDisclosureIncludesExactVersionAndExpandableText() {
-        compose.onNodeWithContentDescription("设置").performClick()
+    /** 展开 LibVLC 的离线许可，确认使用声明可见、重建 Activity 后保持展开，收起后隐藏许可证正文。 */
+    @Test fun libVlcUseNoticeAndOfflineLicenseSurviveActivityRecreation() {
+        openSettings()
         compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo().performClick()
         val name = hasText("LibVLC for Android")
+        val useNotice = compose.onNodeWithText("JustPlayer 使用 LibVLC。", substring = true, useUnmergedTree = true)
+        val terms = compose.onNodeWithText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
         compose.waitUntil(8_000) { compose.onAllNodes(name).fetchSemanticsNodes().isNotEmpty() }
+        useNotice.assertIsDisplayed()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).performClick()
-        compose.onNodeWithText("org.videolan.android:libvlc-all:4.0.0-eap29").assertIsDisplayed()
+        terms.assertIsDisplayed()
+        compose.onNodeWithText("org.videolan.android:libvlc-all", substring = true).assertDoesNotExist()
         compose.activityRule.scenario.recreate()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).assertExists().performClick()
-        compose.onNodeWithText("org.videolan.android:libvlc-all:4.0.0-eap29").assertDoesNotExist()
+        terms.assertDoesNotExist()
+        useNotice.assertIsDisplayed()
+    }
+
+    private fun openSettings() {
+        val settings = hasContentDescription("设置")
+        compose.waitUntil(8_000) {
+            compose.onAllNodes(settings).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        }
+        compose.onNode(settings).performClick()
     }
 }

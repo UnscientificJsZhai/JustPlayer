@@ -38,5 +38,5 @@
     <string name="licenses_load_error">无法读取组件许可。</string>
     <string name="license_expanded">已展开许可正文</string>
     <string name="license_collapsed">已收起许可正文</string>
-    <string name="component_sources">源代码与构建资料</string>
+    <string name="libvlc_usage_notice">JustPlayer 使用 LibVLC。LibVLC 及其在本应用中的使用受 GNU LGPL 2.1 或更高版本约束。</string>
 </resources>

@@ -23,9 +23,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.components.AppPage
@@ -75,29 +72,23 @@ private data class LicenseCatalog(
 )
 
 /**
- * 记录一个开源组件的依赖坐标、归属、许可证及来源。
+ * 记录一个开源组件的许可材料。
  *
  * @property name 组件显示名称。
- * @property attribution 作者、版权或组织归属说明。
- * @property artifacts 属于该组件的构件及依赖坐标。
- * @property spdx 清单列出的 SPDX 许可证标识。
  * @property licenses 用于在目录中查找对应正文的许可证键。
- * @property notices 随组件展示的第三方声明。
- * @property links 用户可打开的项目或来源链接。
+ * @property notices 随组件展示的版权和归属声明原文。
+ * @property usageNotice 是否展示该组件随应用分发的使用声明。
  */
 @Serializable
 private data class LicenseComponent(
     val name: String,
-    val attribution: String,
-    val artifacts: List<String>,
-    val spdx: List<String>,
     val licenses: List<String>,
-    val notices: List<String>,
-    val links: List<String>,
+    val notices: List<String> = emptyList(),
+    val usageNotice: Boolean = false,
 )
 
 /**
- * 离线读取应用附带的许可目录，支持从组件列表查看版权、来源与许可证全文。
+ * 离线读取应用附带的许可目录，支持从组件列表查看版权声明与许可证全文。
  *
  * @param onBack 返回上一级设置页面。
  */
@@ -119,13 +110,13 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = LocalBottomSystemInset.current + 24.dp),
             ) {
-                for ((name, attribution, artifacts, spdx, licenses, notices, links) in catalog.components) {
+                for ((name, licenses, notices, usageNotice) in catalog.components) {
                     val expanded = name == expandedName
                     item(key = name) {
                         val description = stringResource(if (expanded) R.string.license_expanded else R.string.license_collapsed)
                         ListItem(
                             headlineContent = { Text(name) },
-                            supportingContent = { Text(attribution) },
+                            supportingContent = if (usageNotice) ({ Text(stringResource(R.string.libvlc_usage_notice)) }) else null,
                             modifier =
                                 Modifier.fillMaxWidth().semantics { stateDescription = description }.clickable {
                                     expandedName = if (expanded) null else name
@@ -134,49 +125,18 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                         HorizontalDivider()
                     }
                     if (expanded) {
-                        item(key = "$name:artifacts") { LicenseText(artifacts.joinToString("\n")) }
-                        item(key = "$name:spdx") { LicenseText(spdx.joinToString(" · ")) }
-                        notices.forEachIndexed { noticeIndex, notice ->
+                        val documents = licenses.map(catalog.licenses::getValue) + notices
+                        documents.forEachIndexed { documentIndex, document ->
                             val chunks =
-                                notice
+                                document
                                     .lineSequence()
                                     .chunked(18)
                                     .map { it.joinToString("\n") }
                                     .toList()
                             itemsIndexed(
                                 chunks,
-                                key = { chunkIndex, _ -> "$name:notice:$noticeIndex:$chunkIndex" },
+                                key = { chunkIndex, _ -> "$name:document:$documentIndex:$chunkIndex" },
                             ) { _, chunk -> LicenseText(chunk) }
-                        }
-                        if (links.isNotEmpty()) {
-                            item(key = "$name:links-header") {
-                                Text(
-                                    stringResource(R.string.component_sources),
-                                    Modifier.padding(16.dp),
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                            }
-                            itemsIndexed(
-                                links,
-                                key = { linkIndex, _ -> "$name:link:$linkIndex" },
-                            ) { _, url ->
-                                val link = buildAnnotatedString { withLink(LinkAnnotation.Url(url)) { append(url) } }
-                                Text(link, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                        for (license in licenses) {
-                            item(key = "$name:license-header:$license") {
-                                Text(license, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
-                            }
-                            val parts =
-                                catalog.licenses
-                                    .getValue(license)
-                                    .trim()
-                                    .split("\n\n")
-                            itemsIndexed(
-                                parts,
-                                key = { partIndex, _ -> "$name:license:$license:$partIndex" },
-                            ) { _, part -> LicenseText(part) }
                         }
                     }
                 }
