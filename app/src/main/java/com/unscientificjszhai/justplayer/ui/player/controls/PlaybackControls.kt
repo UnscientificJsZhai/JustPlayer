@@ -21,6 +21,7 @@ import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
+import com.unscientificjszhai.justplayer.player.engine.UNITY_VOLUME_PERCENT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -384,6 +385,25 @@ sealed interface ControlAction {
 }
 
 /**
+ * 播放控制动作中由当前会话或持久化层执行的操作。
+ *
+ * @property mediaChanged 向播放器请求切换到指定媒体来源。
+ * @property reopenForLoop 引擎无法原位循环时，以当前媒体的控制设置从头重新打开。
+ * @property pauseAndSave 定时结束时暂停并保存观看位置。
+ * @property rememberAudio 保存当前媒体的音频延迟微秒值。
+ * @property rememberSpeed 保存当前媒体的播放倍率。
+ * @property rememberBrightness 保存用户选择的窗口亮度。
+ */
+data class PlaybackControlCallbacks(
+    val mediaChanged: (MediaSource, Boolean) -> Unit,
+    val reopenForLoop: () -> Unit,
+    val pauseAndSave: () -> Unit,
+    val rememberAudio: (Long) -> Unit,
+    val rememberSpeed: (Float) -> Unit,
+    val rememberBrightness: (Float) -> Unit,
+)
+
+/**
  * 将当前会话的设置面板和手势操作应用到引擎，并协调循环、定时器及播放列表。
  *
  * @param context 用于读取系统媒体音量和屏幕亮度的上下文。
@@ -391,12 +411,7 @@ sealed interface ControlAction {
  * @param library 存取播放列表和条目的仓库。
  * @param equalizers 管理原生及自定义均衡器预设。
  * @param scope 绑定当前播放会话的异步任务与定时器。
- * @param mediaChanged 向播放器请求切换到指定媒体来源。
- * @param reopenForLoop 引擎无法原位循环时，以当前媒体的控制设置从头重新打开。
- * @param pauseAndSave 定时结束时暂停并保存观看位置。
- * @param rememberAudio 保存当前媒体的音频延迟微秒值。
- * @param rememberSpeed 保存当前媒体的播放倍率。
- * @param rememberBrightness 保存用户选择的窗口亮度。
+ * @param callbacks 交给播放会话处理的媒体切换、保存和记忆操作。
  */
 class PlaybackControls(
     context: Context,
@@ -404,12 +419,7 @@ class PlaybackControls(
     private val library: PlaylistRepository,
     private val equalizers: EqualizerManager,
     private val scope: CoroutineScope,
-    private val mediaChanged: (MediaSource, Boolean) -> Unit,
-    private val reopenForLoop: () -> Unit,
-    private val pauseAndSave: () -> Unit,
-    private val rememberAudio: (Long) -> Unit,
-    private val rememberSpeed: (Float) -> Unit,
-    private val rememberBrightness: (Float) -> Unit,
+    private val callbacks: PlaybackControlCallbacks,
 ) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
@@ -492,7 +502,7 @@ class PlaybackControls(
                 scale = VideoScaleMode.BEST_FIT,
                 brightness = brightness,
                 orientationLocked = false,
-                volume = engine.softwareVolumePercent.takeIf { gain -> gain > 100 } ?: systemVolume(),
+                volume = engine.softwareVolumePercent.takeIf { gain -> gain > UNITY_VOLUME_PERCENT } ?: systemVolume(),
                 frame = null,
                 frameStepEnabled = false,
                 stepping = false,
@@ -521,9 +531,8 @@ class PlaybackControls(
         // 原生切换可能暂时没有选中轨道，保留上次确认的标识用于比较。
         if (videoTrackId != null) selectedVideoTrackId = videoTrackId
         val control = state.value
-        if (videoTrackChanged ||
-            ((control.frame != null || control.frameStepEnabled) && playback.status == PlaybackStatus.PLAYING && !control.stepping)
-        ) {
+        val leavingFramePreview = (control.frame != null || control.frameStepEnabled) && playback.status == PlaybackStatus.PLAYING
+        if (videoTrackChanged || (leavingFramePreview && !control.stepping)) {
             resetFrame(keepMode = false)
         }
         if (playback.status != PlaybackStatus.PLAYING || control.stopAfterCurrent) return
@@ -542,7 +551,7 @@ class PlaybackControls(
         }
         if (state.value.loop) {
             if (engine.restart()) return true
-            reopenForLoop()
+            callbacks.reopenForLoop()
             return true
         }
         if (state.value.queueId == null && state.value.itemId == null) return false
@@ -581,82 +590,40 @@ class PlaybackControls(
             return
         }
         when (action) {
-            ControlAction.ToggleVisible -> {
-                if (state.value.locked) {
-                    showUnlock()
-                } else {
-                    change { it.copy(visible = !it.visible) }
-                }
-            }
+            ControlAction.ToggleVisible -> toggleVisibility()
 
-            is ControlAction.SetVisible -> {
-                if (state.value.locked) {
-                    if (action.visible) {
-                        showUnlock()
-                    } else {
-                        hideUnlock?.cancel()
-                        change { it.copy(visible = false) }
-                    }
-                } else {
-                    change { it.copy(visible = action.visible) }
-                }
-            }
+            is ControlAction.SetVisible -> setVisibility(action)
 
             ControlAction.ToggleLock -> {
                 hideUnlock?.cancel()
                 change { it.copy(locked = !it.locked, visible = it.locked, message = null) }
             }
 
-            ControlAction.ShowLocked -> {
-                showUnlock()
-            }
+            ControlAction.ShowLocked -> showUnlock()
 
-            ControlAction.ToggleOrientation -> {
-                change { it.copy(orientationLocked = !it.orientationLocked) }
-            }
+            ControlAction.ToggleOrientation -> change { it.copy(orientationLocked = !it.orientationLocked) }
 
             is ControlAction.Scale -> {
                 engine.setScale(action.mode)
                 change { it.copy(scale = action.mode) }
             }
 
-            is ControlAction.Speed -> {
-                applySpeed(action.value, settings.playback.rememberPlaybackSpeedPerMedia)
-            }
+            is ControlAction.Speed -> applySpeed(action.value, settings.playback.rememberPlaybackSpeedPerMedia)
 
-            is ControlAction.TimeStretch -> {
-                if (engine.setTimeStretching(action.enabled)) {
-                    change { it.copy(timeStretching = action.enabled, message = null) }
-                } else {
-                    change { it.copy(message = R.string.time_stretch_unavailable) }
-                }
-            }
+            is ControlAction.TimeStretch -> changeTimeStretch(action)
 
-            is ControlAction.AudioDelay -> {
-                engine.setAudioDelay(action.us)
-                change { it.copy(audioDelayUs = action.us) }
-                if (settings.playback.rememberAudioDelayPerMedia) rememberAudio(action.us)
-            }
+            is ControlAction.AudioDelay -> changeAudioDelay(action)
 
             is ControlAction.SubtitleDelay -> {
                 engine.setSubtitleDelay(action.us)
                 change { it.copy(subtitleDelayUs = action.us) }
             }
 
-            is ControlAction.Volume -> {
-                volume(action.percent)
-            }
+            is ControlAction.Volume -> volume(action.percent)
 
-            is ControlAction.Brightness -> {
-                val level = action.value.coerceIn(0.01f, 1f)
-                change { it.copy(brightness = level) }
-                feedback(R.string.brightness_value)
-                if (action.persist && settings.playback.rememberBrightness) rememberBrightness(level)
-            }
+            is ControlAction.Brightness -> changeBrightness(action)
 
-            ControlAction.ToggleLoop -> {
-                change { it.copy(loop = !it.loop) }
-            }
+            ControlAction.ToggleLoop -> change { it.copy(loop = !it.loop) }
 
             ControlAction.ClearMarkers -> {
                 ab.clear()
@@ -673,119 +640,157 @@ class PlaybackControls(
                 change { it.copy(stopAfterCurrent = true, sleepUntil = null) }
             }
 
-            is ControlAction.Sleep -> {
-                sleep?.cancel()
-                val until = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null
-                change { it.copy(stopAfterCurrent = false, sleepUntil = until) }
-                if (action.minutes >
-                    0
-                ) {
-                    sleep =
-                        scope.launch {
-                            delay(action.minutes.minutes)
-                            pauseAndSave()
-                            change { it.copy(sleepUntil = null) }
-                        }
-                }
-            }
+            is ControlAction.Sleep -> scheduleSleep(action)
 
             is ControlAction.Equalize -> {
                 engine.setEqualizer(action.curve)
                 change { it.copy(equalizer = action.curve, selectedPreset = action.preset) }
             }
 
-            is ControlAction.SavePreset -> {
-                val label = action.name.trim()
-                edit {
-                    equalizers.saveCustom(label, action.curve)
-                    change { it.copy(selectedPreset = EqualizerPreset(label, action.curve, builtIn = false)) }
+            is ControlAction.SavePreset -> savePreset(action)
+
+            is ControlAction.DeletePreset -> deletePreset(action)
+
+            is ControlAction.ScrubPreview -> change { it.copy(scrubPreviewMs = action.targetMs, scrubDeltaMs = action.deltaMs) }
+
+            is ControlAction.NewPlaylist -> createPlaylist(action)
+
+            is ControlAction.AddToPlaylist -> addToPlaylist(action)
+
+            is ControlAction.Queue -> observeQueue(action.id, null)
+
+            is ControlAction.RenamePlaylist -> edit { library.rename(action.id, action.name) }
+
+            is ControlAction.DeletePlaylist -> deletePlaylist(action)
+
+            is ControlAction.RemovePlaylistItem -> removePlaylistItem(action)
+
+            is ControlAction.MovePlaylistItem -> edit { library.moveItem(action.playlistId, action.itemId, action.newIndex) }
+
+            is ControlAction.PlayItem -> playItem(action.item)
+
+            is ControlAction.Move -> move(action.step)
+
+            ControlAction.MediaInfo -> change { it.copy(info = engine.mediaInfo()) }
+
+            is ControlAction.Step -> step(action.direction)
+
+            ControlAction.ToggleFrameStepMode -> toggleFrameStepMode()
+        }
+    }
+
+    private fun toggleVisibility() {
+        if (state.value.locked) {
+            showUnlock()
+        } else {
+            change { it.copy(visible = !it.visible) }
+        }
+    }
+
+    private fun setVisibility(action: ControlAction.SetVisible) {
+        if (state.value.locked) {
+            if (action.visible) {
+                showUnlock()
+            } else {
+                hideUnlock?.cancel()
+                change { it.copy(visible = false) }
+            }
+        } else {
+            change { it.copy(visible = action.visible) }
+        }
+    }
+
+    private fun changeTimeStretch(action: ControlAction.TimeStretch) {
+        if (engine.setTimeStretching(action.enabled)) {
+            change { it.copy(timeStretching = action.enabled, message = null) }
+        } else {
+            change { it.copy(message = R.string.time_stretch_unavailable) }
+        }
+    }
+
+    private fun changeAudioDelay(action: ControlAction.AudioDelay) {
+        engine.setAudioDelay(action.us)
+        change { it.copy(audioDelayUs = action.us) }
+        if (settings.playback.rememberAudioDelayPerMedia) callbacks.rememberAudio(action.us)
+    }
+
+    private fun changeBrightness(action: ControlAction.Brightness) {
+        val level = action.value.coerceIn(0.01f, 1f)
+        change { it.copy(brightness = level) }
+        feedback(R.string.brightness_value)
+        if (action.persist && settings.playback.rememberBrightness) callbacks.rememberBrightness(level)
+    }
+
+    private fun scheduleSleep(action: ControlAction.Sleep) {
+        sleep?.cancel()
+        val until = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null
+        change { it.copy(stopAfterCurrent = false, sleepUntil = until) }
+        if (action.minutes >
+            0
+        ) {
+            sleep =
+                scope.launch {
+                    delay(action.minutes.minutes)
+                    callbacks.pauseAndSave()
+                    change { it.copy(sleepUntil = null) }
+                }
+        }
+    }
+
+    private fun savePreset(action: ControlAction.SavePreset) {
+        val label = action.name.trim()
+        edit {
+            equalizers.saveCustom(label, action.curve)
+            change { it.copy(selectedPreset = EqualizerPreset(label, action.curve, builtIn = false)) }
+        }
+    }
+
+    private fun deletePreset(action: ControlAction.DeletePreset) {
+        edit {
+            equalizers.deleteCustom(action.name)
+            change { current ->
+                if (current.selectedPreset?.builtIn == false && current.selectedPreset.name == action.name) {
+                    current.copy(selectedPreset = null)
+                } else {
+                    current
                 }
             }
+        }
+    }
 
-            is ControlAction.DeletePreset -> {
-                edit {
-                    equalizers.deleteCustom(action.name)
-                    change { current ->
-                        if (current.selectedPreset?.builtIn == false && current.selectedPreset.name == action.name) {
-                            current.copy(selectedPreset = null)
-                        } else {
-                            current
-                        }
-                    }
-                }
+    private fun createPlaylist(action: ControlAction.NewPlaylist) {
+        source?.let { media ->
+            edit {
+                val id = library.createAndAdd(action.name, media)
+                observeQueue(id, null)
             }
+        }
+    }
 
-            is ControlAction.ScrubPreview -> {
-                change { it.copy(scrubPreviewMs = action.targetMs, scrubDeltaMs = action.deltaMs) }
+    private fun addToPlaylist(action: ControlAction.AddToPlaylist) {
+        source?.let { media ->
+            edit {
+                val item = library.add(action.id, media)
+                observeQueue(action.id, item)
             }
+        }
+    }
 
-            is ControlAction.NewPlaylist -> {
-                source?.let { media ->
-                    edit {
-                        val id = library.createAndAdd(action.name, media)
-                        observeQueue(id, null)
-                    }
-                }
+    private fun deletePlaylist(action: ControlAction.DeletePlaylist) {
+        edit {
+            library.remove(action.id)
+            if (state.value.queueId == action.id) {
+                queue?.cancel()
+                selectingQueueItem = null
+                change { it.copy(queueId = null, queue = emptyList(), itemId = null) }
             }
+        }
+    }
 
-            is ControlAction.AddToPlaylist -> {
-                source?.let { media ->
-                    edit {
-                        val item = library.add(action.id, media)
-                        observeQueue(action.id, item)
-                    }
-                }
-            }
-
-            is ControlAction.Queue -> {
-                observeQueue(action.id, null)
-            }
-
-            is ControlAction.RenamePlaylist -> {
-                edit { library.rename(action.id, action.name) }
-            }
-
-            is ControlAction.DeletePlaylist -> {
-                edit {
-                    library.remove(action.id)
-                    if (state.value.queueId == action.id) {
-                        queue?.cancel()
-                        selectingQueueItem = null
-                        change { it.copy(queueId = null, queue = emptyList(), itemId = null) }
-                    }
-                }
-            }
-
-            is ControlAction.RemovePlaylistItem -> {
-                edit {
-                    library.removeItem(action.itemId)
-                    if (selectingQueueItem == action.itemId) selectingQueueItem = null
-                }
-            }
-
-            is ControlAction.MovePlaylistItem -> {
-                edit { library.moveItem(action.playlistId, action.itemId, action.newIndex) }
-            }
-
-            is ControlAction.PlayItem -> {
-                playItem(action.item)
-            }
-
-            is ControlAction.Move -> {
-                move(action.step)
-            }
-
-            ControlAction.MediaInfo -> {
-                change { it.copy(info = engine.mediaInfo()) }
-            }
-
-            is ControlAction.Step -> {
-                step(action.direction)
-            }
-
-            ControlAction.ToggleFrameStepMode -> {
-                toggleFrameStepMode()
-            }
+    private fun removePlaylistItem(action: ControlAction.RemovePlaylistItem) {
+        edit {
+            library.removeItem(action.itemId)
+            if (selectingQueueItem == action.itemId) selectingQueueItem = null
         }
     }
 
@@ -801,7 +806,7 @@ class PlaybackControls(
                 if (source !== media) return@launch
                 if (accepted) {
                     change { it.copy(speed = rate, message = null) }
-                    if (persist) rememberSpeed(rate)
+                    if (persist) callbacks.rememberSpeed(rate)
                 } else {
                     change { it.copy(message = R.string.rate_unavailable) }
                 }
@@ -810,7 +815,7 @@ class PlaybackControls(
 
     private fun systemVolume(): Int {
         val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        return audio.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / maximum
+        return audio.getStreamVolume(AudioManager.STREAM_MUSIC) * UNITY_VOLUME_PERCENT / maximum
     }
 
     private fun volume(request: Int) {
@@ -819,13 +824,13 @@ class PlaybackControls(
         if (!audio.isVolumeFixed) {
             audio.setStreamVolume(
                 AudioManager.STREAM_MUSIC,
-                (level.coerceAtMost(100) * maximum / 100f).roundToInt(),
+                (level.coerceAtMost(UNITY_VOLUME_PERCENT) * maximum / UNITY_VOLUME_PERCENT.toFloat()).roundToInt(),
                 0,
             )
         }
-        engine.setVolume(level.coerceAtLeast(100))
-        change { it.copy(volume = if (level > 100) level else systemVolume()) }
-        feedback(if (level > 100) R.string.volume_boost_value else R.string.volume_value)
+        engine.setVolume(level.coerceAtLeast(UNITY_VOLUME_PERCENT))
+        change { it.copy(volume = if (level > UNITY_VOLUME_PERCENT) level else systemVolume()) }
+        feedback(if (level > UNITY_VOLUME_PERCENT) R.string.volume_boost_value else R.string.volume_value)
     }
 
     private fun feedback(label: Int) {
@@ -864,7 +869,7 @@ class PlaybackControls(
         }
         val playback = engine.state.value
         if (playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)) {
-            pauseAndSave()
+            callbacks.pauseAndSave()
         }
         val request = ++frameRequest
         change { it.copy(frameStepEnabled = true, frame = null, stepping = true) }
@@ -940,12 +945,10 @@ class PlaybackControls(
         } else {
             queue?.cancel()
             selectingQueueItem = null
-            if (state.value.queueId != null ||
-                state.value.queue.isNotEmpty() ||
-                state.value.itemId != null ||
-                state.value.siblings.isNotEmpty() ||
-                state.value.currentMediaKey != null
-            ) {
+            val control = state.value
+            val hasQueue = control.queueId != null || control.queue.isNotEmpty() || control.itemId != null
+            val hasSiblingSelection = control.siblings.isNotEmpty() || control.currentMediaKey != null
+            if (hasQueue || hasSiblingSelection) {
                 change { it.copy(queueId = null, queue = emptyList(), itemId = null, siblings = emptyList(), currentMediaKey = null) }
             }
         }
@@ -989,7 +992,7 @@ class PlaybackControls(
                 brightness = it.brightness,
             )
         }
-        mediaChanged(item.source, settings.playback.playlistTransitionToastEnabled)
+        callbacks.mediaChanged(item.source, settings.playback.playlistTransitionToastEnabled)
     }
 
     private fun playSibling(media: MediaSource) {
@@ -1009,7 +1012,7 @@ class PlaybackControls(
                 brightness = it.brightness,
             )
         }
-        mediaChanged(media, settings.playback.playlistTransitionToastEnabled)
+        callbacks.mediaChanged(media, settings.playback.playlistTransitionToastEnabled)
     }
 
     private fun move(step: Int): Boolean {

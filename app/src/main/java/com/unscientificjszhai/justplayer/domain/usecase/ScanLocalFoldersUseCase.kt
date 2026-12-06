@@ -36,20 +36,7 @@ internal object ScanLocalFoldersUseCase {
         fun isStrictDescendantOfNomedia(id: LocalFolderId): Boolean =
             generateSequence(id.parent, LocalFolderId::parent).any { it in nomediaFolders }
 
-        val visibleVideos = mutableListOf<MediaSource.LocalVideo>()
-        val directVideoBuckets = mutableMapOf<LocalFolderId, MutableList<MediaSource.LocalVideo>>()
-        for (located in files) {
-            val folders = (located.otherFolders + located.folder).filterNot(::isSelfOrDescendantOfNomedia)
-            if (folders.isEmpty()) continue
-            visibleVideos += located.video
-            folders.forEach { folder ->
-                directVideoBuckets.getOrPut(folder) { mutableListOf() } += located.video
-            }
-        }
-        val directVideos: Map<LocalFolderId, List<MediaSource.LocalVideo>> =
-            directVideoBuckets.mapValues { (_, list) ->
-                list.distinctBy(MediaSource.LocalVideo::mediaKey).sortedBy { it.displayName.lowercase() }
-            }
+        val (visibleVideos, directVideos) = indexVisibleVideos(files, ::isSelfOrDescendantOfNomedia)
 
         val hasVideosInSubtree =
             directVideos.keys
@@ -111,17 +98,13 @@ internal object ScanLocalFoldersUseCase {
         }
 
         val primaryRoot = LocalFolderId(PRIMARY_BUCKET, "")
-        val homeFoldersSource =
-            if (primaryRoot in nomediaFolders) {
-                if (showAllFolders) listOf(primaryRoot) + children[null].orEmpty().filter { it != primaryRoot } else emptyList()
-            } else {
-                children[primaryRoot].orEmpty() + children[null].orEmpty().filter { it.bucketKey != PRIMARY_BUCKET }
-            }
+        val hiddenPrimary = primaryRoot in nomediaFolders
+        val homeFoldersSource = homeFolderIds(primaryRoot, children, hiddenPrimary, showAllFolders)
         val homeContents =
             LocalBrowserContents(
                 folders = summarize(homeFoldersSource),
-                videos = if (primaryRoot in nomediaFolders) emptyList() else directVideos[primaryRoot].orEmpty(),
-                isNomedia = primaryRoot in nomediaFolders,
+                videos = if (hiddenPrimary) emptyList() else directVideos[primaryRoot].orEmpty(),
+                isNomedia = hiddenPrimary,
             )
 
         val contents =
@@ -137,5 +120,47 @@ internal object ScanLocalFoldersUseCase {
                 }
             }
         return LocalLibrary(homeContents, contents, visibleVideos.associateBy(MediaSource.LocalVideo::mediaKey))
+    }
+
+    private fun homeFolderIds(
+        primaryRoot: LocalFolderId,
+        children: Map<LocalFolderId?, List<LocalFolderId>>,
+        hiddenPrimary: Boolean,
+        showAllFolders: Boolean,
+    ): List<LocalFolderId> {
+        return if (hiddenPrimary) {
+                if (showAllFolders) listOf(primaryRoot) + children[null].orEmpty().filter { it != primaryRoot } else emptyList()
+            } else {
+                children[primaryRoot].orEmpty() + children[null].orEmpty().filter { it.bucketKey != PRIMARY_BUCKET }
+            }
+    }
+
+    /**
+     * 所有可见视频及它们在文件树中的直接父目录映射。
+     *
+     * @property videos 忽略隐藏目录后可浏览的视频。
+     * @property directVideos 各目录直接包含并去重排序的视频。
+     */
+    private data class VideoIndex(
+        val videos: List<MediaSource.LocalVideo>,
+        val directVideos: Map<LocalFolderId, List<MediaSource.LocalVideo>>,
+    )
+
+    private fun indexVisibleVideos(files: List<LocatedVideo>, hidden: (LocalFolderId) -> Boolean): VideoIndex {
+        val visibleVideos = mutableListOf<MediaSource.LocalVideo>()
+        val directVideoBuckets = mutableMapOf<LocalFolderId, MutableList<MediaSource.LocalVideo>>()
+        for ((video, folder, otherFolders) in files) {
+            val folders = (otherFolders + folder).filterNot(hidden)
+            if (folders.isEmpty()) continue
+            visibleVideos += video
+            folders.forEach { folder ->
+                directVideoBuckets.getOrPut(folder) { mutableListOf() } += video
+            }
+        }
+        val directVideos: Map<LocalFolderId, List<MediaSource.LocalVideo>> =
+            directVideoBuckets.mapValues { (_, list) ->
+                list.distinctBy(MediaSource.LocalVideo::mediaKey).sortedBy { it.displayName.lowercase() }
+            }
+        return VideoIndex(visibleVideos, directVideos)
     }
 }

@@ -30,6 +30,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
 
+internal const val WEBP_THUMBNAIL_QUALITY = 80
+
 /**
  * 按媒体标识与文件签名缓存本地视频缩略图。
  *
@@ -133,7 +135,7 @@ class LocalVideoThumbnailLoader
                 directory.mkdirs()
                 val tmp = File.createTempFile("thumbnail-", ".part", directory)
                 try {
-                    if (tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.WEBP, 80, it) }) {
+                    if (tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.WEBP, WEBP_THUMBNAIL_QUALITY, it) }) {
                         tmp.renameTo(file)
                     }
                 } finally {

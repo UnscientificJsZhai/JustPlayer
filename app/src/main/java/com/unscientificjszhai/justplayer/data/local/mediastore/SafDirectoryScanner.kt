@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.local.mediastore
 
 import android.content.ContentResolver
+import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.core.net.toUri
@@ -81,24 +82,13 @@ internal class SafDirectoryScanner(
             while (queue.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val (parentId, folder) = queue.removeFirst()
-                if (!visited.add(parentId)) continue
-                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
                 val entries =
-                    readDirectory {
-                        resolver.query(children, projection, null, null, null)?.use { rows ->
+                    if (visited.add(parentId)) {
+                        readChildren(tree, parentId) {
                             if (parentId == rootId) roots[rootFolder] = displayName
-                            val list = mutableListOf<ChildEntry>()
-                            while (rows.moveToNext()) {
-                                currentCoroutineContext().ensureActive()
-                                val id = rows.getString(0) ?: continue
-                                val name = rows.getString(1) ?: continue
-                                val mime = rows.getString(2).orEmpty()
-                                val size = rows.getLong(3)
-                                val modified = rows.getLong(4)
-                                list += ChildEntry(id, name, mime, size, modified)
-                            }
-                            list
                         }
+                    } else {
+                        null
                     } ?: continue
                 if (entries.any { it.mime != Document.MIME_TYPE_DIR && it.name.equals(NOMEDIA_FILE_NAME, ignoreCase = true) }) {
                     nomedia += folder
@@ -110,29 +100,58 @@ internal class SafDirectoryScanner(
                         val path = listOf(folder.relativePath, entry.name).filter(String::isNotEmpty).joinToString("/")
                         queue.add(entry.id to folder.copy(relativePath = path))
                     } else if (entry.mime.startsWith("video/") || isVideoFileName(entry.name)) {
-                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id).toString()
-                        val external = MediaDeduplicator.externalFolder(tree.authority, entry.id)
-                        val identity =
-                            external?.let {
-                                CanonicalFileIdentity(it.bucketKey, it.relativePath.substringBeforeLast('/', ""), it.name)
-                            }
-                        val video =
-                            MediaSource.LocalVideo(
-                                mediaKey = identity?.key() ?: uri,
-                                displayName = entry.name,
-                                signature = ContentSignature(entry.size, entry.modified),
-                                playbackUri = uri,
-                                canonicalIdentity = identity,
-                                safParentTreeUri = treeUri,
-                                durationMs = null,
-                                safParentDocumentId = parentId,
-                            )
-                        files += LocatedVideo(video, folder)
+                        files += LocatedVideo(entry.toVideo(tree, treeUri, parentId), folder)
                     }
                 }
             }
         }
         return Result(files, roots, discovered, nomedia)
+    }
+
+    private suspend fun readChildren(
+        tree: Uri,
+        parentId: String,
+        onOpen: () -> Unit,
+    ): List<ChildEntry>? {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
+        return readDirectory {
+            resolver.query(children, projection, null, null, null)?.use { rows ->
+                onOpen()
+                buildList {
+                    while (rows.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val id = rows.getString(0) ?: continue
+                        val name = rows.getString(1) ?: continue
+                        val mime = rows.getString(2).orEmpty()
+                        val size = rows.getLong(3)
+                        val modified = rows.getLong(4)
+                        add(ChildEntry(id, name, mime, size, modified))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ChildEntry.toVideo(
+        tree: Uri,
+        treeUri: String,
+        parentId: String,
+    ): MediaSource.LocalVideo {
+        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
+        val identity =
+            MediaDeduplicator.externalFolder(tree.authority, id)?.let {
+                CanonicalFileIdentity(it.bucketKey, it.relativePath.substringBeforeLast('/', ""), it.name)
+            }
+        return MediaSource.LocalVideo(
+            mediaKey = identity?.key() ?: uri,
+            displayName = name,
+            signature = ContentSignature(size, modified),
+            playbackUri = uri,
+            canonicalIdentity = identity,
+            safParentTreeUri = treeUri,
+            durationMs = null,
+            safParentDocumentId = parentId,
+        )
     }
 
     /**

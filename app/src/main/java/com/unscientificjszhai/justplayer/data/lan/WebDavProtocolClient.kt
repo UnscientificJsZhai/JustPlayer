@@ -17,6 +17,10 @@ import org.xml.sax.helpers.DefaultHandler
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection.HTTP_FORBIDDEN
+import java.net.HttpURLConnection.HTTP_OK
+import java.net.HttpURLConnection.HTTP_PARTIAL
+import java.net.HttpURLConnection.HTTP_UNAUTHORIZED
 import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -26,6 +30,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.xml.parsers.SAXParserFactory
+
+private const val HTTP_MULTI_STATUS = 207
+private const val DIGEST_COUNT_DIGITS = 8
+private const val HEX_RADIX = 16
+private const val CONNECT_TIMEOUT_SECONDS = 4L
+private const val READ_TIMEOUT_SECONDS = 10L
 
 /**
  * 使用 HTTP 或 HTTPS 的 WebDAV 请求列目录、验证共享并读取文件。
@@ -67,9 +77,9 @@ class WebDavProtocolClient(
                 val nc =
                     session.count
                         .incrementAndGet()
-                        .toString(16)
-                        .padStart(8, '0')
-                if (nc.length > 8) throw IOException("Digest 请求计数已用尽")
+                        .toString(HEX_RADIX)
+                        .padStart(DIGEST_COUNT_DIGITS, '0')
+                if (nc.length > DIGEST_COUNT_DIGITS) throw IOException("Digest 请求计数已用尽")
                 digestAuthorization(request, credentials, digestParams, session.cnonce, nc)
             }
     }
@@ -80,8 +90,8 @@ class WebDavProtocolClient(
     constructor() : this(
         OkHttpClient
             .Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build(),
@@ -113,63 +123,71 @@ class WebDavProtocolClient(
     ): Response {
         val key = credentials?.let { cacheKey(request, it) }
         val cached = key?.let(authCache::get)
-        val challenge =
-            if (!verifyIdentity && cached?.verified == true) {
-                val header = cached.header(request, credentials)
-                val response = http.newCall(request.newBuilder().header("Authorization", header).build()).execute()
-                if (response.code != 401 && response.code != 403) return response
-                cached.verified = false
-                if (cached.digestParams != null && response.code == 401 && response.challenges().isNotEmpty()) {
-                    response
-                } else {
-                    response.close()
-                    http.newCall(request).execute()
-                }
-            } else {
-                http.newCall(request).execute()
+        val challenge = initialChallenge(request, credentials, cached, verifyIdentity)
+        if (challenge.code != HTTP_UNAUTHORIZED) {
+            if (challenge.code == HTTP_FORBIDDEN) {
+                challenge.close()
+                throw AuthenticationRequired()
             }
-        if (challenge.code == 403) {
-            challenge.close()
-            throw AuthenticationRequired()
-        }
-        if (challenge.code != 401) {
             if (verifyIdentity && challenge.isSuccessful) {
                 challenge.close()
                 throw IOException("此资源支持匿名访问，服务器未验证输入的密码")
             }
             return challenge
         }
-        val auth =
-            challenge.use {
-                if (credentials == null || key == null) throw AuthenticationRequired()
-                val options = it.challenges()
-                val params = options.firstOrNull { option -> option.scheme.equals("Digest", ignoreCase = true) }?.authParams
-                if (params == null && options.none { option -> option.scheme.equals("Basic", ignoreCase = true) }) {
-                    throw AuthenticationRequired()
-                }
-                authCache.compute(key) { _, previous ->
-                    when {
-                        previous != null && previous.digestParams == params -> {
-                            previous
-                        }
+        val auth = challenge.use { resolveAuth(it, key) }
+        return authenticatedResponse(request, checkNotNull(credentials), auth)
+    }
 
-                        params == null -> {
-                            CachedAuth(null, null)
-                        }
+    private fun initialChallenge(
+        request: Request,
+        credentials: LanCredentials?,
+        cached: CachedAuth?,
+        verifyIdentity: Boolean,
+    ): Response {
+        if (verifyIdentity || credentials == null || cached?.verified != true) return http.newCall(request).execute()
+        val response = sendAuthorization(request, credentials, cached)
+        if (response.code != HTTP_UNAUTHORIZED && response.code != HTTP_FORBIDDEN) return response
+        cached.verified = false
+        if (cached.digestParams != null && response.code == HTTP_UNAUTHORIZED && response.challenges().isNotEmpty()) {
+            return response
+        }
+        response.close()
+        return http.newCall(request).execute()
+    }
 
-                        else -> {
-                            val sameNonce =
-                                previous?.digestParams?.let { old ->
-                                    old["nonce"] == params["nonce"] && old["realm"] == params["realm"]
-                                } == true
-                            CachedAuth(params, if (sameNonce) previous.nonce else DigestNonce())
-                        }
+    private fun resolveAuth(
+        challenge: Response,
+        key: String?,
+    ): CachedAuth {
+        if (key == null) throw AuthenticationRequired()
+        val options = challenge.challenges()
+        val params = options.firstOrNull { it.scheme.equals("Digest", ignoreCase = true) }?.authParams
+        if (params == null && options.none { it.scheme.equals("Basic", ignoreCase = true) }) throw AuthenticationRequired()
+        return checkNotNull(
+            authCache.compute(key) { _, previous ->
+                when {
+                    previous != null && previous.digestParams == params -> previous
+                    params == null -> CachedAuth(null, null)
+                    else -> {
+                        val previousParams = previous?.digestParams
+                        val sameNonce =
+                            previousParams != null && previousParams["nonce"] == params["nonce"] &&
+                                previousParams["realm"] == params["realm"]
+                        CachedAuth(params, if (sameNonce) previous.nonce else DigestNonce())
                     }
-                }!!
-            }
-        val authorization = auth.header(request, checkNotNull(credentials))
-        val result = http.newCall(request.newBuilder().header("Authorization", authorization).build()).execute()
-        if (result.code == 401 || result.code == 403) {
+                }
+            },
+        )
+    }
+
+    private fun authenticatedResponse(
+        request: Request,
+        credentials: LanCredentials,
+        auth: CachedAuth,
+    ): Response {
+        val result = sendAuthorization(request, credentials, auth)
+        if (result.code == HTTP_UNAUTHORIZED || result.code == HTTP_FORBIDDEN) {
             auth.verified = false
             result.close()
             throw AuthenticationRequired()
@@ -177,6 +195,13 @@ class WebDavProtocolClient(
         auth.verified = result.isSuccessful
         return result
     }
+
+    private fun sendAuthorization(
+        request: Request,
+        credentials: LanCredentials,
+        auth: CachedAuth,
+    ): Response =
+        http.newCall(request.newBuilder().header("Authorization", auth.header(request, credentials)).build()).execute()
 
     override fun probeEndpoint(
         server: LanServerConfig,
@@ -192,7 +217,7 @@ class WebDavProtocolClient(
                 .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
                 .build()
         execute(request, credentials, verifyIdentity = false).use { response ->
-            if (response.code != 207) throw ShareUnavailable("服务器未返回 WebDAV 目录")
+            if (response.code != HTTP_MULTI_STATUS) throw ShareUnavailable("服务器未返回 WebDAV 目录")
         }
     }
 
@@ -232,7 +257,7 @@ class WebDavProtocolClient(
     ) {
         val request = fileRequest(server, relativePath).newBuilder().header("Range", "bytes=0-0").build()
         execute(request, credentials, verifyIdentity = true).use { response ->
-            if (response.code != 200 && response.code != 206) throw IOException("服务器未允许读取此 WebDAV 文件")
+            if (response.code != HTTP_OK && response.code != HTTP_PARTIAL) throw IOException("服务器未允许读取此 WebDAV 文件")
         }
     }
 
@@ -263,7 +288,7 @@ class WebDavProtocolClient(
                 .method("PROPFIND", body.toRequestBody("application/xml".toMediaType()))
                 .build()
         return execute(request, credentials, verifyIdentity).use { response ->
-            if (response.code != 207) throw ShareUnavailable("服务器未返回 WebDAV 目录")
+            if (response.code != HTTP_MULTI_STATUS) throw ShareUnavailable("服务器未返回 WebDAV 目录")
             try {
                 parseDav(directory, relativePath, response.body.byteStream())
             } catch (_: org.xml.sax.SAXException) {
@@ -291,11 +316,11 @@ class WebDavProtocolClient(
             send(request.newBuilder().header("Range", "bytes=0-0").build()).use {
                 if (!it.isSuccessful) throw IOException("无法打开 WebDAV 文件")
                 val range = it.header("Content-Range").orEmpty()
-                val partial = it.code == 206 && range.startsWith("bytes 0-0/")
+                val partial = it.code == HTTP_PARTIAL && range.startsWith("bytes 0-0/")
                 val size =
                     when {
                         partial -> range.substringAfter('/').toLongOrNull()?.takeIf { total -> total > 0 }
-                        it.code == 200 -> it.body.contentLength().takeIf { total -> total >= 0 }
+                        it.code == HTTP_OK -> it.body.contentLength().takeIf { total -> total >= 0 }
                         else -> null
                     } ?: file.sizeBytes
                 (partial && size > 0) to size
@@ -313,7 +338,7 @@ class WebDavProtocolClient(
                 val end = byteOffset + count - 1
                 val get = request.newBuilder().header("Range", "bytes=$byteOffset-$end").build()
                 return send(get).use { response ->
-                    if (response.code != 206 || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
+                    if (response.code != HTTP_PARTIAL || response.header("Content-Range") != "bytes $byteOffset-$end/$length") {
                         throw IOException("WebDAV 未返回请求的字节区间")
                     }
                     ByteArray(count).also { DataInputStream(response.body.byteStream()).readFully(it) }
@@ -327,7 +352,7 @@ class WebDavProtocolClient(
                 if (!response.isSuccessful ||
                     (
                         byteOffset > 0 &&
-                            (response.code != 206 || !response.header("Content-Range").orEmpty().startsWith("bytes $byteOffset-"))
+                            (response.code != HTTP_PARTIAL || !response.header("Content-Range").orEmpty().startsWith("bytes $byteOffset-"))
                     )
                 ) {
                     response.close()
@@ -339,6 +364,8 @@ class WebDavProtocolClient(
     }
 }
 
+private fun Map<String?, String>.requiredDigestField(name: String): String = get(name) ?: throw AuthenticationRequired()
+
 private fun digestAuthorization(
     request: Request,
     credentials: LanCredentials,
@@ -346,8 +373,8 @@ private fun digestAuthorization(
     cnonce: String,
     nc: String,
 ): String {
-    val realm = params["realm"] ?: throw AuthenticationRequired()
-    val nonce = params["nonce"] ?: throw AuthenticationRequired()
+    val realm = params.requiredDigestField("realm")
+    val nonce = params.requiredDigestField("nonce")
     val algorithm = params["algorithm"] ?: "MD5"
     val hashName = algorithm.uppercase().removeSuffix("-SESS")
     if (hashName !in setOf("MD5", "SHA-256", "SHA-512-256")) throw IOException("服务器使用了不支持的 Digest 算法")
@@ -477,10 +504,8 @@ internal fun parseDav(
                     "response" -> {
                         val resolved = base.resolve(href) ?: return
                         val parts = resolved.pathSegments.filter(String::isNotEmpty)
-                        if (resolved.host != base.host || resolved.port != base.port || resolved.scheme != base.scheme ||
-                            parts.size != parentPath.size + 1 ||
-                            parts.dropLast(1) != parentPath
-                        ) {
+                        val sameOrigin = resolved.host == base.host && resolved.port == base.port && resolved.scheme == base.scheme
+                        if (!sameOrigin || parts.size != parentPath.size + 1 || parts.dropLast(1) != parentPath) {
                             return
                         }
                         val name = parts.last()

@@ -19,6 +19,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
+private const val FALLBACK_CAPTURE_WIDTH = 640
+private const val FALLBACK_CAPTURE_HEIGHT = 360
+
 /**
  * 暂停逐帧查看的双向预载解码渲染器。
  *
@@ -87,14 +90,7 @@ internal class PausedFrameRenderer(
             if (closed) return false
             mergeKnownPtsLocked(windowPtsUs, targetUs)
             anchorPtsUs = targetUs
-            val cached = frameCache[targetUs]
-            if (cached != null && !cached.isRecycled) {
-                val drawn = layer.drawFrame(cached)
-                if (drawn) {
-                    scheduleWorkerLocked()
-                    return true
-                }
-            }
+            if (drawCachedFrameLocked(targetUs)) return true
             val deferred = CompletableDeferred<Boolean>()
             pendingWaiters.getOrPut(targetUs) { mutableListOf() }.add(deferred)
             highPriorityTargetUs = targetUs
@@ -104,13 +100,14 @@ internal class PausedFrameRenderer(
         }
         val ready = withTimeoutOrNull(DECODE_WAIT_TIMEOUT_MS.milliseconds) { waiter.await() } == true
         if (!ready || closed) return false
-        synchronized(cacheLock) {
-            if (closed) return false
-            val cached = frameCache[targetUs] ?: return false
-            val drawn = layer.drawFrame(cached)
-            if (drawn) scheduleWorkerLocked()
-            return drawn
-        }
+        return synchronized(cacheLock) { !closed && drawCachedFrameLocked(targetUs) }
+    }
+
+    private fun drawCachedFrameLocked(targetUs: Long): Boolean {
+        val cached = frameCache[targetUs]?.takeUnless(Bitmap::isRecycled) ?: return false
+        val drawn = layer.drawFrame(cached)
+        if (drawn) scheduleWorkerLocked()
+        return drawn
     }
 
     /**
@@ -168,19 +165,40 @@ internal class PausedFrameRenderer(
         requirePixelMatch: Boolean,
     ): Long? {
         val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
-        if (closed) return fallback
+        if (closed || screenThumb == null) return fallback
         val orderedCandidates = candidatesUs.distinct().sorted()
-        if (screenThumb == null || orderedCandidates.size <= 1) {
-            return fallback
-        }
-        val thumbWidth = screenThumb.width
-        val thumbHeight = screenThumb.height
-        if (thumbWidth <= 0 || thumbHeight <= 0) return fallback
+        if (orderedCandidates.size <= 1) return fallback
+        val dimensions = PixelDimensions(screenThumb.width, screenThumb.height)
+        val screenPixels = copyCalibrationPixels(screenThumb, dimensions) ?: return fallback
+        return matchCachedAnchor(
+            orderedCandidates,
+            defaultAnchorUs,
+            windowPtsUs,
+            screenPixels,
+            dimensions,
+            requirePixelMatch,
+        )
+    }
+
+    private fun copyCalibrationPixels(screenThumb: Bitmap, dimensions: PixelDimensions): IntArray? {
+        val (thumbWidth, thumbHeight) = dimensions
+        if (thumbWidth <= 0 || thumbHeight <= 0) return null
         val screenPixels = IntArray(thumbWidth * thumbHeight)
         screenThumb.getPixels(screenPixels, 0, thumbWidth, 0, 0, thumbWidth, thumbHeight)
-        if (FrameAnchorCalibrator.isUniformPixels(screenPixels, thumbWidth, thumbHeight)) {
-            return fallback
-        }
+        if (FrameAnchorCalibrator.isUniformPixels(screenPixels, thumbWidth, thumbHeight)) return null
+        return screenPixels
+    }
+
+    private suspend fun matchCachedAnchor(
+        orderedCandidates: List<Long>,
+        defaultAnchorUs: Long,
+        windowPtsUs: List<Long>,
+        screenPixels: IntArray,
+        dimensions: PixelDimensions,
+        requirePixelMatch: Boolean,
+    ): Long? {
+        val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
+        val (thumbWidth, thumbHeight) = dimensions
         val lastCandidate = orderedCandidates.last()
         val waiter: CompletableDeferred<Boolean>?
         synchronized(cacheLock) {
@@ -202,10 +220,22 @@ internal class PausedFrameRenderer(
         if (waiter != null) {
             withTimeoutOrNull(INITIAL_CALIBRATION_TIMEOUT_MS.milliseconds) { waiter.await() }
         }
-        if (closed) return fallback
-        val candidatePixels =
-            synchronized(cacheLock) {
-                if (closed) return fallback
+        val candidatePixels = copyCachedAnchorPixels(orderedCandidates, thumbWidth, thumbHeight) ?: return fallback
+        if (requirePixelMatch && candidatePixels.size != orderedCandidates.size) return null
+        return FrameAnchorCalibrator.selectBestAnchorPtsUs(
+            screenPixels = screenPixels,
+            width = thumbWidth,
+            height = thumbHeight,
+            candidates = candidatePixels,
+            defaultAnchorUs = defaultAnchorUs,
+            requirePixelMatch = requirePixelMatch,
+        )
+    }
+
+    private fun copyCachedAnchorPixels(orderedCandidates: List<Long>, thumbWidth: Int, thumbHeight: Int): List<Pair<Long, IntArray>>? {
+        if (closed) return null
+        return synchronized(cacheLock) {
+                if (closed) return null
                 orderedCandidates.mapNotNull { pts ->
                     val candidate = frameCache[pts]?.takeUnless(Bitmap::isRecycled) ?: return@mapNotNull null
                     val scaled =
@@ -223,15 +253,6 @@ internal class PausedFrameRenderer(
                     }
                 }
             }
-        if (requirePixelMatch && candidatePixels.size != orderedCandidates.size) return null
-        return FrameAnchorCalibrator.selectBestAnchorPtsUs(
-            screenPixels = screenPixels,
-            width = thumbWidth,
-            height = thumbHeight,
-            candidates = candidatePixels,
-            defaultAnchorUs = defaultAnchorUs,
-            requirePixelMatch = requirePixelMatch,
-        )
     }
 
     /**
@@ -338,22 +359,27 @@ internal class PausedFrameRenderer(
         }
         val missing = required.filterNot(::isAlreadyCached).sorted()
         if (missing.isEmpty()) return true
+        return decodePriorityTarget(targetUs, missing, ptsSnapshot)
+    }
+
+    private fun decodePriorityTarget(targetUs: Long, missing: List<Long>, ptsSnapshot: List<Long>): Boolean {
         val startUs = missing.first()
         val endUs = missing.last()
+        val wanted = missing.toSet()
         val canContinue = canContinueSequentially(startUs, ptsSnapshot)
-        if (decodeRange(startUs, endUs, missing.toSet(), continueSequentially = canContinue, stopOnHighPriority = false)) {
+        if (decodeRange(startUs, endUs, wanted, continueSequentially = canContinue, stopOnHighPriority = false)) {
             if (isAlreadyCached(targetUs)) return true
         }
         // 首轮失败或被前一次流状态干扰时，重置解码资源后再尝试一次。
         releaseDecoderOnly()
-        if (decodeRange(startUs, endUs, missing.toSet(), continueSequentially = false, stopOnHighPriority = false)) {
+        if (decodeRange(startUs, endUs, wanted, continueSequentially = false, stopOnHighPriority = false)) {
             if (isAlreadyCached(targetUs)) return true
         }
         // 若硬件解码器异常，尝试切换至备选软件解码器。
         if (activeCodecIndex + 1 < codecCandidates.size) {
             activeCodecIndex++
             releaseDecoderOnly()
-            return decodeRange(startUs, endUs, missing.toSet(), continueSequentially = false, stopOnHighPriority = false) &&
+            return decodeRange(startUs, endUs, wanted, continueSequentially = false, stopOnHighPriority = false) &&
                 isAlreadyCached(targetUs)
         }
         return false
@@ -430,6 +456,7 @@ internal class PausedFrameRenderer(
         return lastIdx >= 0 && neededIdx >= 0 && neededIdx - lastIdx <= MAX_SEQUENTIAL_SKIP_FRAMES
     }
 
+    @Suppress("TooGenericExceptionCaught") // 专用线程需将数据源和解码器异常转换为失败结果，交还预载队列处理。
     private fun decodeRange(
         startUs: Long,
         endUs: Long,
@@ -438,23 +465,12 @@ internal class PausedFrameRenderer(
         stopOnHighPriority: Boolean,
     ): Boolean {
         if (closed || captureTargets.isEmpty()) return false
-        try {
+        return try {
             ensureInitialized()
             val source = checkNotNull(extractor)
             val frameCapturer = checkNotNull(capturer)
             val decoder = ensureDecoder(frameCapturer)
-
-            if (!continueSequentially) {
-                runCatching { decoder.flush() }.onFailure {
-                    releaseDecoderOnly()
-                    ensureDecoder(frameCapturer)
-                }
-                decoderInputEnded = false
-                decoderOutputEnded = false
-                decoderLastPtsUs = null
-                source.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            }
-
+            if (!continueSequentially) restartDecode(source, decoder, frameCapturer, startUs)
             val activeDecoder = checkNotNull(codec)
             val remaining = captureTargets.toMutableSet()
             val info = MediaCodec.BufferInfo()
@@ -463,73 +479,90 @@ internal class PausedFrameRenderer(
             var stopFeeding = false
 
             while (!closed && remaining.isNotEmpty() && SystemClock.elapsedRealtime() < deadline) {
-                if (stopOnHighPriority && hasHighPriorityRequest()) {
-                    return false
-                }
-
+                if (stopOnHighPriority && hasHighPriorityRequest()) return false
                 if (!decoderInputEnded && !stopFeeding) {
-                    val inputIndex = activeDecoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
-                    if (inputIndex >= 0) {
-                        val inputBuffer = checkNotNull(activeDecoder.getInputBuffer(inputIndex))
-                        val sampleSize = source.readSampleData(inputBuffer, 0)
-                        if (sampleSize < 0) {
-                            activeDecoder.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            decoderInputEnded = true
-                        } else {
-                            val sampleTime = source.sampleTime
-                            activeDecoder.queueInputBuffer(inputIndex, 0, sampleSize, sampleTime, 0)
-                            source.advance()
-                            if (sampleTime > endUs) {
-                                trailingInputPackets++
-                                // 保持流连续游标：超出尾目标后多喂入足以排空 B-pyramid 重排深度的包即可暂停喂包。
-                                if (trailingInputPackets >= B_FRAME_REORDER_MARGIN) {
-                                    stopFeeding = true
-                                }
-                            }
-                        }
+                    val sampleTime = feedPacket(source, activeDecoder)
+                    if (sampleTime != null && sampleTime > endUs) {
+                        // 超出尾目标后继续喂入足以排空 B-pyramid 重排深度的包。
+                        stopFeeding = ++trailingInputPackets >= B_FRAME_REORDER_MARGIN
                     }
                 }
-
                 val outputIndex = activeDecoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
                 if (outputIndex >= 0) {
-                    val pts = info.presentationTimeUs
-                    val isEos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    val shouldCapture = info.size > 0 && pts in remaining && !closed
-                    if (shouldCapture) {
-                        frameCapturer.resetPendingFrame()
-                        activeDecoder.releaseOutputBuffer(outputIndex, true)
-                        val bitmap = frameCapturer.captureRenderedFrame()
-                        if (bitmap != null) {
-                            putFrame(pts, bitmap)
-                            remaining.remove(pts)
-                        }
-                    } else {
-                        activeDecoder.releaseOutputBuffer(outputIndex, false)
-                    }
-                    if (info.size > 0) {
-                        decoderLastPtsUs = max(decoderLastPtsUs ?: Long.MIN_VALUE, pts)
-                    }
-                    if (isEos) {
-                        decoderOutputEnded = true
-                        break
-                    }
-                    if (pts > endUs && remaining.none { it >= pts }) {
-                        // 若已超过最晚目标帧，仅在确认没有乱序滞留的目标帧时提前结束。
-                        if (remaining.isEmpty()) break
-                    }
+                    if (readDecodedFrame(activeDecoder, frameCapturer, outputIndex, info, remaining)) break
                 } else if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER && stopFeeding && !decoderInputEnded) {
-                    // 解码器重排池尚未吐出全部目标帧时，继续多喂一个包驱动输出。
+                    // 若重排池还留有目标帧，再送入一个包驱动输出。
                     stopFeeding = false
                     trailingInputPackets = B_FRAME_REORDER_MARGIN - 2
                 }
             }
-            return remaining.isEmpty()
+            remaining.isEmpty()
         } catch (failure: Exception) {
             RedactingLogger.w("FrameStep", "暂停预载解码失败：" + failure.javaClass.simpleName)
             releaseDecoderOnly()
-            return false
+            false
         }
     }
+
+    private fun restartDecode(
+        source: MediaExtractor,
+        decoder: MediaCodec,
+        capturer: OffscreenFrameCapturer,
+        startUs: Long,
+    ) {
+        runCatching { decoder.flush() }.onFailure {
+            releaseDecoderOnly()
+            ensureDecoder(capturer)
+        }
+        decoderInputEnded = false
+        decoderOutputEnded = false
+        decoderLastPtsUs = null
+        source.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+    }
+
+    private fun feedPacket(
+        source: MediaExtractor,
+        decoder: MediaCodec,
+    ): Long? {
+        val index = decoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+        if (index < 0) return null
+        val buffer = checkNotNull(decoder.getInputBuffer(index))
+        val size = source.readSampleData(buffer, 0)
+        if (size < 0) {
+            decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            decoderInputEnded = true
+            return null
+        }
+        val pts = source.sampleTime
+        decoder.queueInputBuffer(index, 0, size, pts, 0)
+        source.advance()
+        return pts
+    }
+
+    private fun readDecodedFrame(
+        decoder: MediaCodec,
+        capturer: OffscreenFrameCapturer,
+        index: Int,
+        info: MediaCodec.BufferInfo,
+        remaining: MutableSet<Long>,
+    ): Boolean {
+        val pts = info.presentationTimeUs
+        val capture = info.size > 0 && pts in remaining && !closed
+        if (capture) capturer.resetPendingFrame()
+        decoder.releaseOutputBuffer(index, capture)
+        if (capture) {
+            capturer.captureRenderedFrame()?.let { bitmap ->
+                putFrame(pts, bitmap)
+                remaining.remove(pts)
+            }
+        }
+        if (info.size > 0) decoderLastPtsUs = max(decoderLastPtsUs ?: Long.MIN_VALUE, pts)
+        val ended = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+        if (ended) decoderOutputEnded = true
+        return ended
+    }
+
+    private fun MediaFormat.intOrZero(key: String): Int = if (containsKey(key)) getInteger(key) else 0
 
     private fun ensureInitialized() {
         if (extractor != null && capturer != null) return
@@ -539,9 +572,9 @@ internal class PausedFrameRenderer(
         source.selectTrack(videoTrack)
         val trackFormat = source.getTrackFormat(videoTrack)
         format = trackFormat
-        val rawWidth = if (trackFormat.containsKey(MediaFormat.KEY_WIDTH)) trackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
-        val rawHeight = if (trackFormat.containsKey(MediaFormat.KEY_HEIGHT)) trackFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
-        val rotation = if (trackFormat.containsKey(MediaFormat.KEY_ROTATION)) trackFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
+        val rawWidth = trackFormat.intOrZero(MediaFormat.KEY_WIDTH)
+        val rawHeight = trackFormat.intOrZero(MediaFormat.KEY_HEIGHT)
+        val rotation = trackFormat.intOrZero(MediaFormat.KEY_ROTATION)
         val rotated = rotation == 90 || rotation == 270
         val displayW = if (rotated) rawHeight else rawWidth
         val displayH = if (rotated) rawWidth else rawHeight
@@ -553,8 +586,8 @@ internal class PausedFrameRenderer(
             cacheWidth = ((displayW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
             cacheHeight = ((displayH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
         } else {
-            cacheWidth = 640
-            cacheHeight = 360
+            cacheWidth = FALLBACK_CAPTURE_WIDTH
+            cacheHeight = FALLBACK_CAPTURE_HEIGHT
         }
 
         val mime = checkNotNull(trackFormat.getString(MediaFormat.KEY_MIME))

@@ -81,10 +81,7 @@ fun SettingsScreen(
     val detailScroll = key(detail) { rememberScrollState() }
     SettingsPage(
         state = state,
-        detail = detail,
-        wide = wide,
-        categoriesScroll = categoriesScroll,
-        detailScroll = detailScroll,
+        pane = SettingsPane(detail, wide, categoriesScroll, detailScroll),
         onIntent = onIntent,
         onOpen = onOpen,
         onBack = onBack,
@@ -92,18 +89,32 @@ fun SettingsScreen(
     )
 }
 
+/**
+ * 布局模式、当前分类及两个独立的滚动位置。
+ *
+ * @property detail 当前选中的分类。
+ * @property wide 是否同时显示分类和详情。
+ * @property categoriesScroll 分类列表的滚动位置。
+ * @property detailScroll 详情内容的滚动位置。
+ */
+private data class SettingsPane(
+    val detail: SettingsCategory?,
+    val wide: Boolean,
+    val categoriesScroll: ScrollState,
+    val detailScroll: ScrollState,
+)
+
 @Composable
 private fun SettingsPage(
     state: SettingsState,
-    detail: SettingsCategory?,
-    wide: Boolean,
-    categoriesScroll: ScrollState,
-    detailScroll: ScrollState,
+    pane: SettingsPane,
     onIntent: (SettingsIntent) -> Unit,
     onOpen: (AppDestination) -> Unit,
     onBack: () -> Unit,
     onSelect: (SettingsCategory) -> Unit,
 ) {
+    val detail = pane.detail
+    val wide = pane.wide
     AppPage(
         title = stringResource(if (wide) R.string.settings else detail?.title ?: R.string.settings),
         onBack = onBack,
@@ -123,7 +134,7 @@ private fun SettingsPage(
                     (if (wide) Modifier.widthIn(max = 256.dp) else Modifier)
                         .fillMaxWidth()
                         .fillMaxHeight()
-                        .verticalScroll(categoriesScroll)
+                        .verticalScroll(pane.categoriesScroll)
                         .selectableGroup(),
                 ) {
                     SettingsCategory.entries.forEach { category ->
@@ -142,7 +153,7 @@ private fun SettingsPage(
             }
             if (wide) VerticalDivider(Modifier.fillMaxHeight())
             if (detail != null) {
-                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(detailScroll)) {
+                Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(pane.detailScroll)) {
                     if (wide) {
                         Text(
                             stringResource(detail.title),

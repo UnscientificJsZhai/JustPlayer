@@ -15,6 +15,16 @@ import java.nio.ByteOrder
 internal object SmbShareDirectory {
     private const val HEADER_SIZE = 16
     private const val RESPONSE_HEADER_SIZE = 8
+    private const val RPC_MAJOR_VERSION: Byte = 5
+    private const val LITTLE_ENDIAN_ASCII = 0x10
+    private const val BIND_BODY_SIZE = 56
+    private const val BIND_ACK_ADDRESS_OFFSET = 2 * Short.SIZE_BYTES + Int.SIZE_BYTES
+    private const val NDR_POINTER_ALIGNMENT = Int.SIZE_BYTES
+    private const val NETR_SHARE_ENUM_OPERATION: Short = 15
+    private const val ENUM_REQUEST_STUB_BYTES = 9 * Int.SIZE_BYTES
+    private const val PREFERRED_PAGE_BYTES = 65_536
+    private const val ENUM_MIN_RESPONSE_BYTES = 6 * Int.SIZE_BYTES
+    private const val SHARE_INFO_BYTES = 3 * Int.SIZE_BYTES
     private const val FRAGMENT_SIZE = 4280
     private const val MAX_FRAGMENTS = 512
     private const val MAX_REPLY_SIZE = 1024 * 1024
@@ -109,8 +119,7 @@ internal object SmbShareDirectory {
             repeat(MAX_PAGES) { page ->
                 val callId = page + 2
                 val reply = readReply(transact(enumRequest(callId, resume)), read, RESPONSE, callId)
-                val next = readPage(reply, shares)
-                if (next == null) return shares.values.toList()
+                val next = readPage(reply, shares) ?: return shares.values.toList()
                 checked(resumeHandles.add(next))
                 resume = next
             }
@@ -121,7 +130,7 @@ internal object SmbShareDirectory {
     }
 
     private fun bindRequest(): ByteArray =
-        pdu(BIND, 1, 56)
+        pdu(BIND, 1, BIND_BODY_SIZE)
             .putShort(FRAGMENT_SIZE.toShort())
             .putShort(FRAGMENT_SIZE.toShort())
             .putInt(0) // Association group
@@ -137,18 +146,17 @@ internal object SmbShareDirectory {
         callId: Int,
         resume: Int,
     ): ByteArray {
-        val stubSize = 9 * Int.SIZE_BYTES
-        return pdu(REQUEST, callId, RESPONSE_HEADER_SIZE + stubSize)
-            .putInt(stubSize)
+        return pdu(REQUEST, callId, RESPONSE_HEADER_SIZE + ENUM_REQUEST_STUB_BYTES)
+            .putInt(ENUM_REQUEST_STUB_BYTES)
             .putShort(0)
-            .putShort(15) // NetrShareEnum
+            .putShort(NETR_SHARE_ENUM_OPERATION)
             .putInt(0) // NULL ServerName，访问已连接的服务器
             .putInt(INFO_LEVEL)
             .putInt(INFO_LEVEL) // ShareInfo 联合判别值
             .putInt(1) // 存在 SHARE_INFO_1_CONTAINER
             .putInt(0) // EntriesRead
             .putInt(0) // 空条目表
-            .putInt(65_536) // 偏好页大小
+            .putInt(PREFERRED_PAGE_BYTES)
             .putInt(2) // 存在 ResumeHandle
             .putInt(resume)
             .array()
@@ -160,11 +168,11 @@ internal object SmbShareDirectory {
         bodySize: Int,
     ): ByteBuffer =
         littleEndian(ByteArray(HEADER_SIZE + bodySize))
-            .put(5)
+            .put(RPC_MAJOR_VERSION)
             .put(0)
             .put(type.toByte())
             .put((FIRST or LAST).toByte())
-            .putInt(0x10) // 小端整数、ASCII 字节表示
+            .putInt(LITTLE_ENDIAN_ASCII)
             .putShort((HEADER_SIZE + bodySize).toShort())
             .putShort(0) // 身份认证已由 SMB 会话提供
             .putInt(callId)
@@ -180,12 +188,12 @@ internal object SmbShareDirectory {
         repeat(MAX_FRAGMENTS) { fragment ->
             while (pending.size < HEADER_SIZE) pending = readMore(pending, read)
             val header = littleEndian(pending)
-            checked(header.get().toInt() == 5 && header.get().toInt() == 0)
+            checked(header.get() == RPC_MAJOR_VERSION && header.get().toInt() == 0)
             val type = header.get().toInt()
             val flags = header.get().toInt()
             checked((flags and FIRST != 0) == (fragment == 0))
-            checked(header.int == 0x10)
-            val length = header.short.toInt() and 0xFFFF
+            checked(header.int == LITTLE_ENDIAN_ASCII)
+            val length = header.short.toUShort().toInt()
             checked(length >= HEADER_SIZE && header.short.toInt() == 0 && header.int == callId)
             while (pending.size < length) pending = readMore(pending, read)
             val body = littleEndian(pending).apply { position(HEADER_SIZE) }
@@ -220,13 +228,13 @@ internal object SmbShareDirectory {
     }
 
     private fun readBindAck(reply: ByteBuffer) {
-        checked(reply.remaining() >= 10)
-        reply.position(8) // 片段大小与 Association Group
-        val addressLength = reply.short.toInt() and 0xFFFF
+        checked(reply.remaining() >= BIND_ACK_ADDRESS_OFFSET + Short.SIZE_BYTES)
+        reply.position(BIND_ACK_ADDRESS_OFFSET)
+        val addressLength = reply.short.toUShort().toInt()
         skip(reply, addressLength)
         align(reply)
         checked(reply.get().toInt() == 1)
-        skip(reply, 3)
+        skip(reply, NDR_POINTER_ALIGNMENT - Byte.SIZE_BYTES)
         checked(reply.short.toInt() == 0)
         skip(reply, 2)
         val syntax = ByteArray(ndrSyntax.size).also(reply::get)
@@ -237,7 +245,7 @@ internal object SmbShareDirectory {
         reply: ByteBuffer,
         shares: MutableMap<String, String>,
     ): Int? {
-        checked(reply.remaining() >= 6 * Int.SIZE_BYTES)
+        checked(reply.remaining() >= ENUM_MIN_RESPONSE_BYTES)
         val status = reply.getInt(reply.limit() - Int.SIZE_BYTES)
         if (status == ACCESS_DENIED) throw AccessDenied()
         checked(status == 0 || status == MORE_DATA)
@@ -262,7 +270,7 @@ internal object SmbShareDirectory {
             return
         }
         val arraySize = reply.int
-        checked(entries == arraySize && arraySize in 0..MAX_SHARES && arraySize <= reply.remaining() / 12)
+        checked(entries == arraySize && arraySize in 0..MAX_SHARES && arraySize <= reply.remaining() / SHARE_INFO_BYTES)
         val fields = List(arraySize) { ShareFields(reply.int != 0, reply.int, reply.int != 0) }
         fields.forEach { share ->
             val name = if (share.hasName) readString(reply) else null
@@ -293,7 +301,7 @@ internal object SmbShareDirectory {
         return String(chars, 0, chars.size - 2, Charsets.UTF_16LE)
     }
 
-    private fun align(reply: ByteBuffer) = skip(reply, (-reply.position()) and 3)
+    private fun align(reply: ByteBuffer) = skip(reply, (-reply.position()) and (NDR_POINTER_ALIGNMENT - 1))
 
     private fun skip(
         reply: ByteBuffer,

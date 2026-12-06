@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.data.lan.ShareUnavailable
 import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
@@ -24,7 +25,6 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -261,138 +261,143 @@ class LanServersViewModel
                     sendEffect(ServersEffect.Permission)
                 }
 
-                is ServersIntent.PermissionResult -> {
-                    val currentPermission = permissions.currentState()
-                    val granted = intent.granted || currentPermission == LanPermissionState.GRANTED
-                    updateState { it.copy(permission = currentPermission) }
-                    monitor.refresh()
-                    val shouldOpenAdd = pendingAddAfterPermission
-                    pendingAddAfterPermission = false
-                    if (granted) {
-                        if (shouldOpenAdd) dispatch(ServersIntent.Add)
-                    } else {
-                        updateState { it.copy(showPermissionPrompt = true) }
-                    }
-                }
+                is ServersIntent.PermissionResult -> onPermissionResult(intent)
 
                 ServersIntent.DismissPermissionPrompt -> {
                     pendingAddAfterPermission = false
                     updateState { it.copy(showPermissionPrompt = false) }
                 }
 
-                ServersIntent.OpenSettings -> {
-                    sendEffect(ServersEffect.SystemSettings)
+                ServersIntent.OpenSettings -> sendEffect(ServersEffect.SystemSettings)
+
+                ServersIntent.Manage -> sendEffect(ServersEffect.Navigate(LanServersManageRoute))
+
+                ServersIntent.RequestAdd -> requestAdd()
+
+                ServersIntent.Add -> beginAdd()
+
+                ServersIntent.Dismiss -> dismissEditor()
+
+                is ServersIntent.Authenticate -> updateState { it.copy(login = intent.config, loginTarget = intent.target, error = null) }
+
+                is ServersIntent.Edit -> updateState { it.copy(editing = intent.config, error = null) }
+
+                is ServersIntent.Browse -> browseServer(intent)
+
+                is ServersIntent.Save -> saveServer(intent)
+
+                is ServersIntent.DisableSaving -> mutate {
+                    repository.save(
+                    intent.config.copy(savePasswordEnabled = false),
+                    requireExisting = true,
+                )
                 }
 
-                ServersIntent.Manage -> {
-                    sendEffect(ServersEffect.Navigate(LanServersManageRoute))
-                }
+                is ServersIntent.Forget -> mutate { repository.clearPassword(intent.id) }
 
-                ServersIntent.RequestAdd -> {
-                    val currentPermission = permissions.currentState()
-                    updateState { it.copy(permission = currentPermission) }
-                    if (currentPermission == LanPermissionState.GRANTED) {
-                        dispatch(ServersIntent.Add)
-                    } else {
-                        pendingAddAfterPermission = true
-                        dispatch(ServersIntent.Authorize)
-                    }
-                }
+                is ServersIntent.Remove -> updateState { it.copy(remove = intent.config, error = null) }
 
-                ServersIntent.Add -> {
-                    updateState {
-                        it.copy(
-                            editing =
-                                LanServerConfig(
-                                    displayName = "",
-                                    protocol = LanProtocol.SMB,
-                                    host = "",
-                                    shareOrBasePath = "",
-                                    savePasswordEnabled = true,
-                                ),
-                            error = null,
-                        )
-                    }
-                }
+                ServersIntent.ConfirmRemove -> confirmRemoval()
+            }
+        }
 
-                ServersIntent.Dismiss -> {
-                    val pending = submission
-                    if (uiState.value.canCancel) {
-                        submission = null
-                        pending?.cancel()
+        private fun onPermissionResult(intent: ServersIntent.PermissionResult) {
+            val currentPermission = permissions.currentState()
+            val granted = intent.granted || currentPermission == LanPermissionState.GRANTED
+            updateState { it.copy(permission = currentPermission) }
+            monitor.refresh()
+            val shouldOpenAdd = pendingAddAfterPermission
+            pendingAddAfterPermission = false
+            if (granted) {
+                if (shouldOpenAdd) dispatch(ServersIntent.Add)
+            } else {
+                updateState { it.copy(showPermissionPrompt = true) }
+            }
+        }
+
+        private fun requestAdd() {
+            val currentPermission = permissions.currentState()
+            updateState { it.copy(permission = currentPermission) }
+            if (currentPermission == LanPermissionState.GRANTED) {
+                dispatch(ServersIntent.Add)
+            } else {
+                pendingAddAfterPermission = true
+                dispatch(ServersIntent.Authorize)
+            }
+        }
+
+        private fun beginAdd() {
+            updateState {
+                it.copy(
+                    editing =
+                        LanServerConfig(
+                            displayName = "",
+                            protocol = LanProtocol.SMB,
+                            host = "",
+                            shareOrBasePath = "",
+                            savePasswordEnabled = true,
+                        ),
+                    error = null,
+                )
+            }
+        }
+
+        private fun dismissEditor() {
+            val pending = submission
+            if (uiState.value.canCancel) {
+                submission = null
+                pending?.cancel()
+                updateState {
+                    it.copy(editing = null, login = null, loginTarget = LanLoginTarget(), remove = null, busy = false, error = null)
+                }
+            }
+        }
+
+        private fun browseServer(intent: ServersIntent.Browse) {
+            val server = intent.server
+            if (uiState.value.permission != LanPermissionState.GRANTED) {
+                dispatch(ServersIntent.Authorize)
+            } else if (server.status is ProbeResult.Online) {
+                when (server.status.authStatus) {
+                    AuthStatus.REQUIRED, AuthStatus.REJECTED -> {
                         updateState {
-                            it.copy(editing = null, login = null, loginTarget = LanLoginTarget(), remove = null, busy = false, error = null)
+                            it.copy(
+                                login = server.config,
+                                loginTarget = LanLoginTarget(),
+                                error = null,
+                            )
                         }
                     }
-                }
 
-                is ServersIntent.Authenticate -> {
-                    updateState { it.copy(login = intent.config, loginTarget = intent.target, error = null) }
-                }
-
-                is ServersIntent.Edit -> {
-                    updateState { it.copy(editing = intent.config, error = null) }
-                }
-
-                is ServersIntent.Browse -> {
-                    val server = intent.server
-                    if (uiState.value.permission != LanPermissionState.GRANTED) {
-                        dispatch(ServersIntent.Authorize)
-                    } else if (server.status is ProbeResult.Online) {
-                        when (server.status.authStatus) {
-                            AuthStatus.REQUIRED, AuthStatus.REJECTED -> {
-                                updateState {
-                                    it.copy(
-                                        login = server.config,
-                                        loginTarget = LanLoginTarget(),
-                                        error = null,
-                                    )
-                                }
-                            }
-
-                            AuthStatus.AUTHENTICATED, AuthStatus.SHARE_UNAVAILABLE -> {
-                                browse(server.config)
-                            }
-                        }
+                    AuthStatus.AUTHENTICATED, AuthStatus.SHARE_UNAVAILABLE -> {
+                        browse(server.config)
                     }
                 }
+            }
+        }
 
-                is ServersIntent.Save -> {
-                    val target = if (uiState.value.login != null) uiState.value.loginTarget else LanLoginTarget()
-                    mutate(cancellable = true, attemptingGuest = intent.config.anonymousAccess) {
-                        val beginCommit: suspend () -> Unit = {
-                            withContext(Dispatchers.Main.immediate) { updateState { it.copy(canCancel = false) } }
-                        }
-                        val saved =
-                            if (intent.existing) {
-                                repository.save(intent.config, intent.password, target, requireExisting = true, onCommit = beginCommit)
-                            } else {
-                                repository.add(intent.config, intent.password, onCommit = beginCommit)
-                            }
-                        updateState { it.copy(editing = null, login = null, loginTarget = LanLoginTarget()) }
-                        if (intent.openAfter) browse(saved, target.directoryPath)
+        private fun saveServer(intent: ServersIntent.Save) {
+            val target = if (uiState.value.login != null) uiState.value.loginTarget else LanLoginTarget()
+            mutate(cancellable = true, attemptingGuest = intent.config.anonymousAccess) {
+                val beginCommit: suspend () -> Unit = {
+                    withContext(Dispatchers.Main.immediate) { updateState { it.copy(canCancel = false) } }
+                }
+                val saved =
+                    if (intent.existing) {
+                        repository.save(intent.config, intent.password, target, requireExisting = true, onCommit = beginCommit)
+                    } else {
+                        repository.add(intent.config, intent.password, onCommit = beginCommit)
                     }
-                }
+                updateState { it.copy(editing = null, login = null, loginTarget = LanLoginTarget()) }
+                if (intent.openAfter) browse(saved, target.directoryPath)
+            }
+        }
 
-                is ServersIntent.DisableSaving -> {
-                    mutate { repository.save(intent.config.copy(savePasswordEnabled = false), requireExisting = true) }
-                }
-
-                is ServersIntent.Forget -> {
-                    mutate { repository.clearPassword(intent.id) }
-                }
-
-                is ServersIntent.Remove -> {
-                    updateState { it.copy(remove = intent.config, error = null) }
-                }
-
-                ServersIntent.ConfirmRemove -> {
-                    uiState.value.remove?.let { config ->
-                        mutate {
-                            repository.remove(config.serverId)
-                            updateState { it.copy(editing = null, remove = null) }
-                        }
-                    }
+        private fun confirmRemoval() {
+            uiState.value.remove?.let { config ->
+                mutate {
+                    repository.remove(config.serverId)
+                    updateState { it.copy(editing = null, remove = null) }
                 }
             }
         }
@@ -416,19 +421,21 @@ class LanServersViewModel
             val job =
                 viewModelScope.launch(start = CoroutineStart.LAZY) {
                     try {
-                        action()
-                        monitor.refresh()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        if (!cancellable || submission == coroutineContext.job) {
-                            val error =
-                                if (attemptingGuest && failure is AuthenticationRequired) {
-                                    R.string.lan_authentication_required
-                                } else {
-                                    connectionError(failure)
+                        withOperationFailure(
+                            recover = { failure ->
+                                if (!cancellable || submission == coroutineContext.job) {
+                                    val error =
+                                        if (attemptingGuest && failure is AuthenticationRequired) {
+                                            R.string.lan_authentication_required
+                                        } else {
+                                            connectionError(failure)
+                                        }
+                                    updateState { it.copy(error = error) }
                                 }
-                            updateState { it.copy(error = error) }
+                            },
+                        ) {
+                            action()
+                            monitor.refresh()
                         }
                     } finally {
                         if (!cancellable || submission == coroutineContext.job) {

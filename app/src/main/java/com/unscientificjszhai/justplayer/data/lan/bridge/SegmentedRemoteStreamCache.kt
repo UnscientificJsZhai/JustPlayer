@@ -16,6 +16,9 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.min
 
+private const val STOP_JOIN_TIMEOUT_MS = 250L
+private const val TAIL_PROBE_HEADROOM_BLOCKS = 4
+
 /**
  * 为支持精确随机定位的远端媒体流提供双层分块缓存与异步超前预读，显著降低网络快进快退与逐帧查看的等待延迟。
  *
@@ -135,7 +138,7 @@ class SegmentedRemoteStreamCache(
             private var position = byteOffset
             private val single = ByteArray(1)
 
-            override fun read(): Int = if (read(single, 0, 1) == 1) single[0].toInt() and 0xff else -1
+            override fun read(): Int = if (read(single, 0, 1) == 1) single[0].toUByte().toInt() else -1
 
             override fun read(
                 buffer: ByteArray,
@@ -182,12 +185,12 @@ class SegmentedRemoteStreamCache(
             "无效的区间读取范围：$byteOffset + $count / $totalLengthBytes"
         }
         if (count == 0) return ByteArray(0)
-        if (stopped) throw IOException("流缓存已关闭")
+        checkRunning()
         val result = ByteArray(count)
         var written = 0
         var cursor = byteOffset
         while (written < count) {
-            if (stopped) throw IOException("流缓存已关闭")
+            checkRunning()
             val blockIndex = (cursor / BLOCK_BYTES).toInt()
             val inBlockOffset = (cursor % BLOCK_BYTES).toInt()
             val data = readBlock(blockIndex, updateAnchor = false)
@@ -221,7 +224,7 @@ class SegmentedRemoteStreamCache(
         cancelActiveReads()
         prefetchThread?.let { worker ->
             if (Thread.currentThread() !== worker) {
-                runCatching { worker.join(250L) }
+                runCatching { worker.join(STOP_JOIN_TIMEOUT_MS) }
             }
         }
         val fileToClose: RandomAccessFile?
@@ -249,7 +252,7 @@ class SegmentedRemoteStreamCache(
     private fun isTailMetadataProbe(blockIndex: Int): Boolean =
         totalBlocks > PINNED_HEAD_BLOCKS + PINNED_TAIL_BLOCKS &&
             isPinnedTail(blockIndex) &&
-            anchorBlock < totalBlocks - PINNED_TAIL_BLOCKS - 4
+            anchorBlock < totalBlocks - PINNED_TAIL_BLOCKS - TAIL_PROBE_HEADROOM_BLOCKS
 
     private fun expectedBlockLength(blockIndex: Int): Int {
         val blockStart = blockIndex.toLong() * BLOCK_BYTES
@@ -290,7 +293,7 @@ class SegmentedRemoteStreamCache(
             var batchFutures: Map<Int, CompletableFuture<ByteArray>>? = null
 
             stateLock.withLock {
-                if (stopped) throw IOException("流缓存已关闭")
+                checkRunning()
                 lookupMemoryLocked(blockIndex)?.let { return it }
 
                 inFlight[blockIndex]?.let { inProgress ->
@@ -327,7 +330,7 @@ class SegmentedRemoteStreamCache(
             }
 
             diskReadEntry?.let { entry ->
-                val loaded = readFromDiskSlot(blockIndex, entry)
+                val loaded = readFromDiskSlot(entry)
                 if (loaded != null) {
                     storeBlock(blockIndex, loaded)
                     return loaded
@@ -362,6 +365,10 @@ class SegmentedRemoteStreamCache(
         }
     }
 
+    private fun checkRunning() {
+        if (stopped) throw IOException("流缓存已关闭")
+    }
+
     private fun lookupMemoryLocked(blockIndex: Int): ByteArray? {
         pinnedBlocks[blockIndex]?.let { return it }
         ramBlocks[blockIndex]?.let { return it }
@@ -381,18 +388,18 @@ class SegmentedRemoteStreamCache(
             future.get()
         } catch (execution: ExecutionException) {
             val cause = execution.cause
-            when (cause) {
-                is AuthenticationRequired -> throw cause
-                is SecurityException -> throw cause
-                is IOException -> throw cause
-                is RuntimeException -> throw cause
-                else -> throw IOException("远端缓存块读取失败", cause)
+            throw when (cause) {
+                is IOException -> cause
+                is RuntimeException -> cause
+                else -> IOException("远端缓存块读取失败", cause ?: execution)
             }
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             throw IOException("等待缓存块被中断", interrupted)
         }
 
+    // 自定义远端流可能抛出未受检异常。无论底层如何失败，都必须完成批次的所有等待者。
+    @Suppress("TooGenericExceptionCaught")
     private fun fetchAndStoreBatch(
         startBlock: Int,
         batchFutures: Map<Int, CompletableFuture<ByteArray>>,
@@ -427,18 +434,14 @@ class SegmentedRemoteStreamCache(
                 stateLock.withLock { inFlight.remove(blockIdx, future) }
                 future.complete(slice)
             }
+        } catch (failure: AuthenticationRequired) {
+            failBatch(batchFutures, failure)
+        } catch (failure: SecurityException) {
+            failBatch(batchFutures, failure)
         } catch (failure: Exception) {
-            val nonRetryable =
-                stopped ||
-                    failure is AuthenticationRequired ||
-                    failure is SecurityException
-            if (retrySingleOnFailure && !nonRetryable && blockCount > 1) {
+            if (retrySingleOnFailure && !stopped && blockCount > 1) {
                 // 多块合并拉取偶发短读时，先释放附加块，再对当前目标单块做一次精准重试。
-                val extraFutures = LinkedHashMap<Int, CompletableFuture<ByteArray>>()
-                for ((idx, future) in batchFutures) {
-                    if (idx != startBlock) extraFutures[idx] = future
-                }
-                failBatch(extraFutures, failure)
+                failBatch(batchFutures - startBlock, failure)
                 val singleFuture = mapOf(startBlock to batchFutures.getValue(startBlock))
                 fetchAndStoreBatch(startBlock, singleFuture, retrySingleOnFailure = false)
                 return
@@ -546,35 +549,35 @@ class SegmentedRemoteStreamCache(
     }
 
     private fun ensureDiskChannel(): FileChannel? {
-        stateLock.withLock {
+        val existing = stateLock.withLock {
             if (diskDisabled || closed) return null
-            diskChannel?.let { return it }
+            diskChannel
         }
+        if (existing != null) return existing
+        val created = createDiskFile() ?: return null
+        return stateLock.withLock {
+            if (closed || diskDisabled || diskChannel != null) {
+                runCatching { created.close() }
+                if (closed || diskDisabled) null else diskChannel
+            } else {
+                diskFile = created
+                created.channel.also { diskChannel = it }
+            }
+        }
+    }
+
+    private fun createDiskFile(): RandomAccessFile? {
         val dir = cacheDirectory ?: return null
-        val created =
+        return try {
+            val temp = File.createTempFile("lan-stream-cache-", ".bin", dir)
             try {
-                val temp = File.createTempFile("lan-stream-cache-", ".bin", dir)
-                try {
-                    RandomAccessFile(temp, "rw")
-                } finally {
-                    temp.delete()
-                }
-            } catch (_: IOException) {
-                disableDiskTier()
-                return null
+                RandomAccessFile(temp, "rw")
+            } finally {
+                temp.delete()
             }
-        stateLock.withLock {
-            if (closed || diskDisabled) {
-                runCatching { created.close() }
-                return null
-            }
-            if (diskChannel != null) {
-                runCatching { created.close() }
-                return diskChannel
-            }
-            diskFile = created
-            diskChannel = created.channel
-            return diskChannel
+        } catch (_: IOException) {
+            disableDiskTier()
+            null
         }
     }
 
@@ -613,10 +616,7 @@ class SegmentedRemoteStreamCache(
         }
     }
 
-    private fun readFromDiskSlot(
-        blockIndex: Int,
-        entry: DiskEntry,
-    ): ByteArray? =
+    private fun readFromDiskSlot(entry: DiskEntry): ByteArray? =
         try {
             val channel = stateLock.withLock { diskChannel } ?: return null
             val result = ByteArray(entry.length)
@@ -651,74 +651,65 @@ class SegmentedRemoteStreamCache(
         runCatching { toClose?.close() }
     }
 
+    /**
+     * 在状态锁内登记、锁外拉取的一组连续预读块。
+     *
+     * @property start 第一个块的索引。
+     * @property futures 各块对应的读取结果。
+     */
+    private data class PrefetchBatch(
+        val start: Int,
+        val futures: Map<Int, CompletableFuture<ByteArray>>,
+    )
+
     private fun prefetchLoop() {
         while (!stopped && !closed) {
-            var nextStartBlock = -1
-            var batchFutures: LinkedHashMap<Int, CompletableFuture<ByteArray>>? = null
-
-            stateLock.withLock {
-                while (!stopped && !closed) {
-                    if (!prefetchEnabled || activeForegroundMisses > 0) {
-                        try {
-                            stateCondition.await()
-                        } catch (_: InterruptedException) {
-                            return
-                        }
-                        continue
-                    }
-                    val now = System.nanoTime()
-                    if (prefetchBackoffUntilNs > now) {
-                        try {
-                            stateCondition.await(prefetchBackoffUntilNs - now, TimeUnit.NANOSECONDS)
-                        } catch (_: InterruptedException) {
-                            return
-                        }
-                        continue
-                    }
-                    val windowEnd = min(totalBlocks - 1, anchorBlock + effectivePrefetchBlocks - 1)
-                    var missingStart = -1
-                    for (b in anchorBlock..windowEnd) {
-                        if (!isCachedOrInFlightLocked(b)) {
-                            missingStart = b
-                            break
-                        }
-                    }
-                    if (missingStart < 0) {
-                        try {
-                            stateCondition.await()
-                        } catch (_: InterruptedException) {
-                            return
-                        }
-                        continue
-                    }
-                    val batch = LinkedHashMap<Int, CompletableFuture<ByteArray>>(PREFETCH_BATCH_BLOCKS)
-                    var b = missingStart
-                    while (b <= windowEnd && batch.size < PREFETCH_BATCH_BLOCKS && !isCachedOrInFlightLocked(b)) {
-                        val future = CompletableFuture<ByteArray>()
-                        inFlight[b] = future
-                        batch[b] = future
-                        b++
-                    }
-                    nextStartBlock = missingStart
-                    batchFutures = batch
-                    break
-                }
-            }
-
-            if (stopped || closed || nextStartBlock < 0) return
-            val batch = checkNotNull(batchFutures)
+            val batch = stateLock.withLock { awaitPrefetchBatchLocked() } ?: return
+            if (stopped || closed) return
             fetchAndStoreBatch(
-                startBlock = nextStartBlock,
-                batchFutures = batch,
+                startBlock = batch.start,
+                batchFutures = batch.futures,
                 retrySingleOnFailure = false,
             )
-            // 后台投机预读遇错时不主动触发致命错误，短暂退避等待前台状态或网络恢复。
-            if (batch.values.any { it.isCompletedExceptionally }) {
+            // 后台投机预读遇错时退避，等待前台状态变化或网络恢复。
+            if (batch.futures.values.any { it.isCompletedExceptionally }) {
                 stateLock.withLock {
                     prefetchBackoffUntilNs = System.nanoTime() + PREFETCH_ERROR_BACKOFF_NS
                 }
             }
         }
+    }
+
+    private fun awaitPrefetchBatchLocked(): PrefetchBatch? {
+        try {
+            while (!stopped && !closed) {
+                val now = System.nanoTime()
+                val canPrefetch = prefetchEnabled && activeForegroundMisses == 0
+                if (canPrefetch && prefetchBackoffUntilNs <= now) nextPrefetchBatchLocked()?.let { return it }
+                if (canPrefetch && prefetchBackoffUntilNs > now) {
+                    stateCondition.await(prefetchBackoffUntilNs - now, TimeUnit.NANOSECONDS)
+                } else {
+                    stateCondition.await()
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return null
+    }
+
+    private fun nextPrefetchBatchLocked(): PrefetchBatch? {
+        val windowEnd = min(totalBlocks - 1, anchorBlock + effectivePrefetchBlocks - 1)
+        val missingStart = (anchorBlock..windowEnd).firstOrNull { !isCachedOrInFlightLocked(it) } ?: return null
+        val batch = LinkedHashMap<Int, CompletableFuture<ByteArray>>(PREFETCH_BATCH_BLOCKS)
+        var block = missingStart
+        while (block <= windowEnd && batch.size < PREFETCH_BATCH_BLOCKS && !isCachedOrInFlightLocked(block)) {
+            val future = CompletableFuture<ByteArray>()
+            inFlight[block] = future
+            batch[block] = future
+            block++
+        }
+        return PrefetchBatch(missingStart, batch)
     }
 
     /** 定义块粒度、默认内存/磁盘预算、常驻首尾区与并发调度参数。 */

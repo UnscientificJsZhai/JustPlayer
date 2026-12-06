@@ -87,19 +87,7 @@ internal class FileSystemScanner(
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (dir, relativePath) = queue.removeFirst()
-            val canonical =
-                try {
-                    dir.canonicalPath
-                } catch (_: IOException) {
-                    dir.absolutePath
-                }
-            if (!visitedDirs.add(canonical)) continue
-            val children =
-                try {
-                    dir.listFiles()
-                } catch (_: SecurityException) {
-                    null
-                } ?: continue
+            val children = listUnvisitedDirectory(dir, visitedDirs) ?: continue
 
             val folderId = LocalFolderId(volumeId, relativePath)
             if (children.any { !it.isDirectory && it.name.equals(NOMEDIA_FILE_NAME, ignoreCase = true) }) {
@@ -112,11 +100,7 @@ internal class FileSystemScanner(
                 currentCoroutineContext().ensureActive()
                 val childName = child.name
                 if (child.isDirectory) {
-                    if (relativePath == "Android" &&
-                        (childName.equals("data", ignoreCase = true) || childName.equals("obb", ignoreCase = true))
-                    ) {
-                        continue
-                    }
+                    if (isRestrictedDirectory(relativePath, childName)) continue
                     val childPath = if (relativePath.isEmpty()) childName else "$relativePath/$childName"
                     queue.add(child to childPath)
                 } else if (collectVideos && child.isFile && isVideoFileName(childName)) {
@@ -137,6 +121,29 @@ internal class FileSystemScanner(
         }
         return Result(videos, discovered, nomedia)
     }
+
+    private fun listUnvisitedDirectory(
+        dir: File,
+        visited: MutableSet<String>,
+    ): Array<File>? {
+        val canonical =
+            try {
+                dir.canonicalPath
+            } catch (_: IOException) {
+                dir.absolutePath
+            }
+        if (!visited.add(canonical)) return null
+        return try {
+            dir.listFiles()
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    private fun isRestrictedDirectory(
+        parent: String,
+        name: String,
+    ): Boolean = parent == "Android" && (name.equals("data", ignoreCase = true) || name.equals("obb", ignoreCase = true))
 
     /**
      * 检查给定目录及其祖先目录中是否存在 `.nomedia`，用于过滤 MediaStore 残留缓存。

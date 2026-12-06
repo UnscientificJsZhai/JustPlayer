@@ -18,6 +18,8 @@ import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 
+internal const val QUICK_SEEK_STEP_MS = 10_000L
+
 /** 将上一项、快退、大号播放/暂停、快进和下一项置于底栏中央，空间不足时将两侧操作移到上一行。 */
 @Composable
 internal fun PlaybackButtonBar(
@@ -50,7 +52,7 @@ internal fun PlaybackButtonBar(
                 }
                 if (showSeek) {
                     AccessibleIconButton(R.drawable.ic_replay_10, R.string.rewind_video) {
-                        onIntent(PlayerIntent.Seek(playback.positionMs - 10000))
+                        onIntent(PlayerIntent.Seek(playback.positionMs - QUICK_SEEK_STEP_MS))
                     }
                 }
                 AccessibleIconButton(
@@ -69,7 +71,7 @@ internal fun PlaybackButtonBar(
                 ) { onIntent(PlayerIntent.TogglePlay) }
                 if (showSeek) {
                     AccessibleIconButton(R.drawable.ic_forward_10, R.string.forward_video) {
-                        onIntent(PlayerIntent.Seek(playback.positionMs + 10000))
+                        onIntent(PlayerIntent.Seek(playback.positionMs + QUICK_SEEK_STEP_MS))
                     }
                 }
                 AccessibleIconButton(

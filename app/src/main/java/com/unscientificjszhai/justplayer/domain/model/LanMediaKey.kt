@@ -29,18 +29,16 @@ data class LanMediaKey(
          */
         fun parse(key: String): LanMediaKey? {
             val uri = runCatching { URI(key) }.getOrNull() ?: return null
-            if (uri.scheme != "lan" || uri.host == null || uri.userInfo != null || uri.port != -1 || uri.query != null ||
-                uri.fragment != null
-            ) {
-                return null
-            }
+            val hasExtraComponents = uri.userInfo != null || uri.port != -1 || uri.query != null || uri.fragment != null
+            if (uri.scheme != "lan" || uri.host == null || hasExtraComponents) return null
             val path = uri.path?.removePrefix("/") ?: return null
-            if (path.isEmpty() ||
-                path.split('/').any { it.isEmpty() || it == "." || it == ".." || '\\' in it || it.any(Char::isISOControl) }
-            ) {
-                return null
-            }
+            if (path.split('/').any { !isMediaPathSegment(it) }) return null
             return LanMediaKey(uri.host, path)
+        }
+
+        private fun isMediaPathSegment(segment: String): Boolean {
+            val dotEntry = segment == "." || segment == ".."
+            return segment.isNotEmpty() && !dotEntry && segment.none { it == '\\' || it.isISOControl() }
         }
     }
 }

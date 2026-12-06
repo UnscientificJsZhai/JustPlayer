@@ -26,6 +26,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.player.engine.copyFixtureSample
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -216,42 +217,24 @@ class PlayerActivityExternalIntentTest {
             var inputDone = false
             var outputDone = false
             while (!outputDone) {
-                if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(10_000)
-                    if (inIndex >= 0) {
-                        if (frame >= totalFrames) {
-                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            val size = writeSolidYuvFrame(codec, inIndex, width, height)
-                            codec.queueInputBuffer(inIndex, 0, size, frame * 1_000_000L / fps, 0)
-                            frame++
-                        }
+                val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+                if (inIndex >= 0) {
+                    if (frame >= totalFrames) {
+                        codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        val size = writeSolidYuvFrame(codec, inIndex, width, height)
+                        codec.queueInputBuffer(inIndex, 0, size, frame * 1_000_000L / fps, 0)
+                        frame++
                     }
                 }
-                when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        outputFormat = codec.outputFormat
-                    }
-
-                    else -> {
-                        if (outIndex >= 0) {
-                            val buf = checkNotNull(codec.getOutputBuffer(outIndex))
-                            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                val bytes = ByteArray(info.size)
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                buf.get(bytes)
-                                val copyInfo =
-                                    MediaCodec.BufferInfo().apply {
-                                        set(0, bytes.size, info.presentationTimeUs, info.flags)
-                                    }
-                                samples += bytes to copyInfo
-                            }
-                            codec.releaseOutputBuffer(outIndex, false)
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                        }
-                    }
+                val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    outputFormat = codec.outputFormat
+                } else if (outIndex >= 0) {
+                    codec.copyFixtureSample(outIndex, info)?.let { samples += it }
+                    codec.releaseOutputBuffer(outIndex, false)
+                    outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 }
             }
         } finally {

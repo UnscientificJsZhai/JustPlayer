@@ -12,6 +12,8 @@ import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.common.SMBRuntimeException
+import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.PipeShare
@@ -25,6 +27,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+
+private const val PREFETCH_GROWTH_FACTOR = 4
+
+private const val REQUEST_TIMEOUT_SECONDS = 10L
+private const val SOCKET_TIMEOUT_SECONDS = 8L
+private const val RPC_PIPE_BUFFER_BYTES = 65_536
+private const val STATUS_WRONG_PASSWORD_CODE = 0xC000006AL
 
 /** 使用 SMBJ 访问 SMB 共享目录并按文件偏移读取数据。 */
 class SmbProtocolClient
@@ -40,8 +49,8 @@ class SmbProtocolClient
                     SMB2Dialect.SMB_3_0_2,
                     SMB2Dialect.SMB_3_1_1,
                 ).withReadBufferSize(SMB_READ_BUFFER_BYTES)
-                .withTimeout(10, TimeUnit.SECONDS)
-                .withSoTimeout(8, TimeUnit.SECONDS)
+                .withTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .withSoTimeout(SOCKET_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .build()
 
         /**
@@ -120,32 +129,49 @@ class SmbProtocolClient
             open: (SMBClient, Session) -> T,
         ): T {
             val client = SMBClient(config)
+            var transferred = false
             try {
                 val connection = client.connect(server.host, server.port)
-                if (!server.anonymousAccess && auth == null) throw AuthenticationRequired()
-                // Samba 的 SMB 2 来宾会话与 SMB 3 使用不同的身份协商，前者优先使用空身份。
-                val smb2 = connection.negotiatedProtocol.dialect in setOf(SMB2Dialect.SMB_2_0_2, SMB2Dialect.SMB_2_1)
-                val identity = auth ?: if (smb2 != alternateGuestLogin) AuthenticationContext.anonymous() else AuthenticationContext.guest()
-                val session =
-                    try {
-                        connection.authenticate(identity)
-                    } catch (failure: SMBApiException) {
-                        // SESSION_SETUP 的拒绝代表该认证方式不可用；共享路径尚未参与请求。
-                        throw AuthenticationRequired(cause = failure)
-                    }
-                if (!server.anonymousAccess && (session.isGuest || session.isAnonymous)) throw AuthenticationRequired()
-                return open(client, session)
-            } catch (e: Exception) {
-                runCatching { client.close() }
-                if (e is SMBApiException &&
-                    (e.status in setOf(NtStatus.STATUS_LOGON_FAILURE, NtStatus.STATUS_ACCESS_DENIED) || e.statusCode == 0xC000006AL)
-                ) {
-                    throw AuthenticationRequired()
+                val session = authenticate(connection, auth, alternateGuestLogin, server.anonymousAccess)
+                val result = open(client, session)
+                transferred = true
+                return result
+            } catch (failure: SMBApiException) {
+                throw if (failure.isLoginDenied()) {
+                    AuthenticationRequired(cause = failure)
+                } else {
+                    ShareUnavailable("SMB 服务器无法打开此共享")
                 }
-                if (e is SMBApiException) throw ShareUnavailable("SMB 服务器无法打开此共享")
-                throw e
+            } finally {
+                if (!transferred) runCatching { client.close() }
             }
         }
+
+        private fun authenticate(
+            connection: Connection,
+            auth: AuthenticationContext?,
+            alternateGuestLogin: Boolean,
+            anonymousAllowed: Boolean,
+        ): Session {
+            if (!anonymousAllowed && auth == null) throw AuthenticationRequired()
+            // Samba 的 SMB 2 来宾会话与 SMB 3 使用不同的身份协商，前者优先使用空身份。
+            val smb2 = connection.negotiatedProtocol.dialect in setOf(SMB2Dialect.SMB_2_0_2, SMB2Dialect.SMB_2_1)
+            val identity = auth ?: if (smb2 != alternateGuestLogin) AuthenticationContext.anonymous() else AuthenticationContext.guest()
+            val session = establishSession(connection, identity)
+            if (!anonymousAllowed && (session.isGuest || session.isAnonymous)) throw AuthenticationRequired()
+            return session
+        }
+
+        private fun establishSession(connection: Connection, identity: AuthenticationContext): Session =
+            try {
+                connection.authenticate(identity)
+            } catch (failure: SMBApiException) {
+                // SESSION_SETUP 的拒绝代表该认证方式不可用；共享路径尚未参与请求。
+                throw AuthenticationRequired(cause = failure)
+            }
+
+        private fun SMBApiException.isLoginDenied() =
+            status in setOf(NtStatus.STATUS_LOGON_FAILURE, NtStatus.STATUS_ACCESS_DENIED) || statusCode == STATUS_WRONG_PASSWORD_CODE
 
         override fun probeEndpoint(
             server: LanServerConfig,
@@ -228,7 +254,7 @@ class SmbProtocolClient
                                 SMB2CreateDisposition.FILE_OPEN,
                                 null,
                             ).use { pipe ->
-                                val buffer = ByteArray(65_536)
+                                val buffer = ByteArray(RPC_PIPE_BUFFER_BYTES)
 
                                 fun readPipe(): ByteArray = buffer.copyOf(pipe.read(buffer).coerceAtLeast(0))
                                 SmbShareDirectory.listShares(
@@ -243,15 +269,29 @@ class SmbProtocolClient
                         throw cancelled
                     } catch (failure: SmbShareEnumerationUnavailable) {
                         throw failure
-                    } catch (failure: Exception) {
-                        val denied =
-                            failure is SmbShareDirectory.AccessDenied ||
-                                (failure is SMBApiException && failure.status == NtStatus.STATUS_ACCESS_DENIED)
-                        if (denied && server.anonymousAccess) throw AuthenticationRequired(cause = failure)
+                    } catch (denied: SmbShareDirectory.AccessDenied) {
+                        throw shareListDenied(server, denied)
+                    } catch (failure: SMBApiException) {
+                        throw if (failure.status == NtStatus.STATUS_ACCESS_DENIED) {
+                            shareListDenied(server, failure)
+                        } else {
+                            SmbShareEnumerationUnavailable(failure)
+                        }
+                    } catch (failure: SMBRuntimeException) {
+                        throw SmbShareEnumerationUnavailable(failure)
+                    } catch (failure: IOException) {
+                        throw SmbShareEnumerationUnavailable(failure)
+                    } catch (failure: IllegalArgumentException) {
                         throw SmbShareEnumerationUnavailable(failure)
                     }
                 }
             }
+
+        private fun shareListDenied(
+            server: LanServerConfig,
+            failure: Exception,
+        ): IOException =
+            if (server.anonymousAccess) AuthenticationRequired(cause = failure) else SmbShareEnumerationUnavailable(failure)
 
         /**
          * 为 SMB 文件建立支持按偏移读取的远端访问入口。
@@ -287,27 +327,31 @@ class SmbProtocolClient
                 @SuppressLint("SyntheticAccessor") // 连接由客户端创建，池化句柄只对远程流可见。
                 private fun acquireHandle(): PooledHandle {
                     synchronized(lock) {
-                        if (closed) throw IOException("SMB 远程流已关闭")
+                        ensureStreamOpen(closed)
                         if (idle.isNotEmpty()) return idle.removeLast()
                     }
                     val connection = connectShare(server, credentials, file.relativePath)
+                    var acquired = false
                     val opened =
                         try {
-                            PooledHandle(connection, fileHandle(connection))
-                        } catch (error: Exception) {
-                            runCatching { connection.close() }
-                            if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
-                                throw AuthenticationRequired(cause = error)
-                            }
-                            throw error
+                            PooledHandle(connection, fileHandle(connection)).also { acquired = true }
+                        } catch (failure: SMBApiException) {
+                            throw failure.asReadFailure()
+                        } finally {
+                            if (!acquired) runCatching { connection.close() }
                         }
                     val stale = synchronized(lock) { closed }
-                    if (stale) {
-                        opened.close()
-                        throw IOException("SMB 远程流已关闭")
-                    }
+                    if (stale) opened.close()
+                    ensureStreamOpen(stale)
                     return opened
                 }
+
+                private fun ensureStreamOpen(closed: Boolean) {
+                    if (closed) throw IOException("SMB 远程流已关闭")
+                }
+
+                private fun SMBApiException.asReadFailure(): Exception =
+                    if (status == NtStatus.STATUS_ACCESS_DENIED) AuthenticationRequired(cause = this) else this
 
                 private fun releaseHandle(
                     entry: PooledHandle,
@@ -337,21 +381,33 @@ class SmbProtocolClient
                     length: Int,
                 ): Int {
                     if (length == 0) return 0
+                    var lastFailure: Exception? = null
                     for (attempt in 0..1) {
                         val current = holder[0] ?: acquireHandle().also { holder[0] = it }
                         val attemptLength = if (attempt == 0) length else minOf(length, INITIAL_STREAM_CHUNK_BYTES)
-                        try {
-                            return current.file.read(bytes, position, offset, attemptLength)
-                        } catch (error: Exception) {
-                            holder[0] = null
-                            releaseHandle(current, broken = true)
-                            if (error is SMBApiException && error.status == NtStatus.STATUS_ACCESS_DENIED) {
-                                throw AuthenticationRequired(cause = error)
+                        var complete = false
+                        lastFailure =
+                            try {
+                                val count = current.file.read(bytes, position, offset, attemptLength)
+                                complete = true
+                                return count
+                            } catch (failure: SMBApiException) {
+                                failure.asReadFailure()
+                            } catch (failure: SMBRuntimeException) {
+                                failure
+                            } catch (failure: AuthenticationRequired) {
+                                failure
+                            } catch (failure: IOException) {
+                                failure
+                            } finally {
+                                if (!complete) {
+                                    holder[0] = null
+                                    releaseHandle(current, broken = true)
+                                }
                             }
-                            if (attempt == 1 || closed || error is AuthenticationRequired) throw error
-                        }
+                        if (closed || lastFailure is AuthenticationRequired) break
                     }
-                    throw IOException("SMB 读取失败")
+                    throw checkNotNull(lastFailure)
                 }
 
                 override fun readRange(
@@ -398,7 +454,7 @@ class SmbProtocolClient
                                 val n = readWithRetry(holder, position, window, 0, target)
                                 if (n <= 0) throw IOException("SMB 索引提前结束")
                                 if (nextPrefetchBytes < RANGE_PREFETCH_BYTES) {
-                                    nextPrefetchBytes = minOf(RANGE_PREFETCH_BYTES, nextPrefetchBytes * 4)
+                                    nextPrefetchBytes = minOf(RANGE_PREFETCH_BYTES, nextPrefetchBytes * PREFETCH_GROWTH_FACTOR)
                                 }
                                 if (n >= count) {
                                     windowStart = position
@@ -443,7 +499,7 @@ class SmbProtocolClient
                         private var chunkLimit = 0
                         private var nextChunkBytes = INITIAL_STREAM_CHUNK_BYTES
 
-                        override fun read(): Int = if (read(one, 0, 1) == 1) one[0].toInt() and 255 else -1
+                        override fun read(): Int = if (read(one, 0, 1) == 1) one[0].toUByte().toInt() else -1
 
                         override fun read(
                             bytes: ByteArray,
@@ -467,7 +523,7 @@ class SmbProtocolClient
                                     chunkOffset = 0
                                     chunkLimit = fetched
                                     if (nextChunkBytes < RANGE_PREFETCH_BYTES) {
-                                        nextChunkBytes = minOf(RANGE_PREFETCH_BYTES, nextChunkBytes * 4)
+                                        nextChunkBytes = minOf(RANGE_PREFETCH_BYTES, nextChunkBytes * PREFETCH_GROWTH_FACTOR)
                                     }
                                 }
                                 val count = minOf(length, chunkLimit - chunkOffset)

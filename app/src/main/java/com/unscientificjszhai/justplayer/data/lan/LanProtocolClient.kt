@@ -155,6 +155,8 @@ internal fun childPath(
     parent: String,
     name: String,
 ): String? {
-    if (name.isBlank() || name == "." || name == ".." || '/' in name || '\\' in name || name.any(Char::isISOControl)) return null
+    val dotEntry = name == "." || name == ".."
+    val hasInvalidCharacter = name.any { it == '/' || it == '\\' || it.isISOControl() }
+    if (name.isBlank() || dotEntry || hasInvalidCharacter) return null
     return (cleanPath(parent) + name).joinToString("/")
 }

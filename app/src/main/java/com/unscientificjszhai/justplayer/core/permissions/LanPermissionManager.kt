@@ -29,7 +29,7 @@ class LanPermissionManager
          */
         fun currentState(): LanPermissionState =
             when {
-                Build.VERSION.SDK_INT < 37 || context.checkSelfPermission(
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN || context.checkSelfPermission(
                     PERMISSION,
                 ) == PackageManager.PERMISSION_GRANTED -> LanPermissionState.GRANTED
 

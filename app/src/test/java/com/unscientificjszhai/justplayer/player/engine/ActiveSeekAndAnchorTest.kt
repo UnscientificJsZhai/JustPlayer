@@ -225,34 +225,25 @@ class ActiveSeekAndAnchorTest {
         assertEquals(
             PixelBounds(left = 240, top = 0, right = 2160, bottom = 1080),
             FrameAnchorCalibrator.computeVideoCaptureBounds(
-                viewWidth = 2400,
-                viewHeight = 1080,
-                surfaceWidth = 2400,
-                surfaceHeight = 1080,
-                videoWidth = 1280,
-                videoHeight = 720,
+                view = PixelDimensions(2400, 1080),
+                surface = PixelDimensions(2400, 1080),
+                video = PixelDimensions(1280, 720),
                 mode = VideoScaleMode.BEST_FIT,
             ),
         )
         assertNull(
             FrameAnchorCalibrator.computeVideoCaptureBounds(
-                viewWidth = 1920,
-                viewHeight = 1080,
-                surfaceWidth = 1920,
-                surfaceHeight = 1080,
-                videoWidth = 1280,
-                videoHeight = 720,
+                view = PixelDimensions(1920, 1080),
+                surface = PixelDimensions(1920, 1080),
+                video = PixelDimensions(1280, 720),
                 mode = VideoScaleMode.BEST_FIT,
             ),
         )
         assertNull(
             FrameAnchorCalibrator.computeVideoCaptureBounds(
-                viewWidth = 2400,
-                viewHeight = 1080,
-                surfaceWidth = 2400,
-                surfaceHeight = 1080,
-                videoWidth = 1280,
-                videoHeight = 720,
+                view = PixelDimensions(2400, 1080),
+                surface = PixelDimensions(2400, 1080),
+                video = PixelDimensions(1280, 720),
                 mode = VideoScaleMode.FILL_CROP,
             ),
         )

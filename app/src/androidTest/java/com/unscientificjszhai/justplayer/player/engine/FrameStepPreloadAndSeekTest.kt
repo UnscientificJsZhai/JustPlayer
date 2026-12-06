@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -36,11 +37,8 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.PI
-import kotlin.math.sin
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 使用动态编码的本地视频端到端验证播放中滑动定位不回跳、逐帧查看双向预载 ≥ 5 fps 及恢复播放无进度抖动。 */
@@ -424,7 +422,8 @@ class FrameStepPreloadAndSeekTest {
                         withTimeoutOrNull(15_000.milliseconds) {
                             engine.state.first {
                                 observedStartup +=
-                                    "${it.status}(seek=${it.seekable},pos=${it.positionMs},conf=${it.confirmedPositionMs},buf=${it.buffering})"
+                                    "${it.status}(seek=${it.seekable},pos=${it.positionMs}," +
+                                        "conf=${it.confirmedPositionMs},buf=${it.buffering})"
                                 it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0L) in 350L..2_500L
                             }
                         }
@@ -544,308 +543,261 @@ class FrameStepPreloadAndSeekTest {
             }
         }
     }
+}
 
-    private fun createDistinctFrameMp4(
-        cacheDir: File,
-        fileName: String,
-        totalFrames: Int,
-        width: Int = 320,
-        height: Int = 192,
-        bitRate: Int = 600_000,
-        includeAudio: Boolean = false,
-        textured: Boolean = false,
-    ): File {
-        val fps = 30
-        val output = File(cacheDir, fileName).apply { delete() }
-        val format =
-            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val samples = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
-        var outputFormat: MediaFormat? = null
-        try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec.start()
-            val info = MediaCodec.BufferInfo()
-            var frame = 0
-            var inputDone = false
-            var outputDone = false
-            while (!outputDone) {
-                if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(10_000)
-                    if (inIndex >= 0) {
-                        if (frame >= totalFrames) {
-                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            val size = writePatternYuvFrame(codec, inIndex, width, height, frame, textured)
-                            codec.queueInputBuffer(inIndex, 0, size, frame * 1_000_000L / fps, 0)
-                            frame++
-                        }
-                    }
-                }
-                when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        outputFormat = codec.outputFormat
-                    }
-
-                    else -> {
-                        if (outIndex >= 0) {
-                            val buf = checkNotNull(codec.getOutputBuffer(outIndex))
-                            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                val bytes = ByteArray(info.size)
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                buf.get(bytes)
-                                val copyInfo =
-                                    MediaCodec.BufferInfo().apply {
-                                        set(0, bytes.size, info.presentationTimeUs, info.flags)
-                                    }
-                                samples += bytes to copyInfo
-                            }
-                            codec.releaseOutputBuffer(outIndex, false)
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                        }
-                    }
-                }
-            }
-        } finally {
-            codec.stop()
-            codec.release()
+private fun createDistinctFrameMp4(
+    cacheDir: File,
+    fileName: String,
+    totalFrames: Int,
+    width: Int = 320,
+    height: Int = 192,
+    bitRate: Int = 600_000,
+    includeAudio: Boolean = false,
+    textured: Boolean = false,
+): File {
+    val fps = 30
+    val output = File(cacheDir, fileName).apply { delete() }
+    val format =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
-        val audioTrackData = if (includeAudio) encodeAacAudioTrack((totalFrames + fps - 1) / fps) else null
-        val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        try {
-            val videoTrack = muxer.addTrack(checkNotNull(outputFormat))
-            val audioTrack = audioTrackData?.let { muxer.addTrack(it.first) }
-            muxer.start()
-            if (audioTrack != null) {
-                val audioSamples = checkNotNull(audioTrackData).second
-                var vIdx = 0
-                var aIdx = 0
-                while (vIdx < samples.size || aIdx < audioSamples.size) {
-                    val writeVideo =
-                        when {
-                            aIdx >= audioSamples.size -> true
-                            vIdx >= samples.size -> false
-                            else -> samples[vIdx].second.presentationTimeUs <= audioSamples[aIdx].second.presentationTimeUs
-                        }
-                    if (writeVideo) {
-                        val (bytes, sampleInfo) = samples[vIdx++]
-                        muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
-                    } else {
-                        val (bytes, sampleInfo) = audioSamples[aIdx++]
-                        muxer.writeSampleData(audioTrack, ByteBuffer.wrap(bytes), sampleInfo)
-                    }
-                }
-            } else {
-                for ((bytes, sampleInfo) in samples) {
-                    muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
+    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    val samples = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
+    var outputFormat: MediaFormat? = null
+    try {
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+        val info = MediaCodec.BufferInfo()
+        var frame = 0
+        var inputDone = false
+        var outputDone = false
+        while (!outputDone) {
+            val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+            if (inIndex >= 0) {
+                if (frame >= totalFrames) {
+                    codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputDone = true
+                } else {
+                    val size = writePatternYuvFrame(codec, inIndex, width, height, frame, textured)
+                    codec.queueInputBuffer(inIndex, 0, size, frame * 1_000_000L / fps, 0)
+                    frame++
                 }
             }
-            muxer.stop()
-        } finally {
-            muxer.release()
+            val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                outputFormat = codec.outputFormat
+            } else if (outIndex >= 0) {
+                codec.copyFixtureSample(outIndex, info)?.let { samples += it }
+                codec.releaseOutputBuffer(outIndex, false)
+                outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+            }
         }
-        return output
+    } finally {
+        codec.stop()
+        codec.release()
     }
-
-    private fun encodeAacAudioTrack(durationSeconds: Int): Pair<MediaFormat, List<Pair<ByteArray, MediaCodec.BufferInfo>>> {
-        val sampleRate = 44_100
-        val format =
-            MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            }
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        val samples = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
-        var outputFormat: MediaFormat? = null
-        try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec.start()
-            val info = MediaCodec.BufferInfo()
-            val totalSamples = sampleRate * durationSeconds
-            var sampleCursor = 0
-            var inputDone = false
-            var outputDone = false
-            while (!outputDone) {
-                if (!inputDone) {
-                    val inIndex = codec.dequeueInputBuffer(10_000)
-                    if (inIndex >= 0) {
-                        if (sampleCursor >= totalSamples) {
-                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            val count = minOf(1024, totalSamples - sampleCursor)
-                            val buf = checkNotNull(codec.getInputBuffer(inIndex))
-                            buf.clear()
-                            buf.order(ByteOrder.LITTLE_ENDIAN)
-                            for (i in 0 until count) {
-                                val t = (sampleCursor + i).toDouble() / sampleRate
-                                val amp = (sin(2.0 * PI * 440.0 * t) * 12_000.0).toInt().toShort()
-                                buf.putShort(amp)
-                            }
-                            val ptsUs = sampleCursor * 1_000_000L / sampleRate
-                            codec.queueInputBuffer(inIndex, 0, count * 2, ptsUs, 0)
-                            sampleCursor += count
-                        }
-                    }
-                }
-                when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        outputFormat = codec.outputFormat
-                    }
-
-                    else -> {
-                        if (outIndex >= 0) {
-                            val buf = checkNotNull(codec.getOutputBuffer(outIndex))
-                            if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                val bytes = ByteArray(info.size)
-                                buf.position(info.offset)
-                                buf.limit(info.offset + info.size)
-                                buf.get(bytes)
-                                val copyInfo =
-                                    MediaCodec.BufferInfo().apply {
-                                        set(0, bytes.size, info.presentationTimeUs, info.flags)
-                                    }
-                                samples += bytes to copyInfo
-                            }
-                            codec.releaseOutputBuffer(outIndex, false)
-                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                        }
-                    }
-                }
-            }
-        } finally {
-            codec.stop()
-            codec.release()
-        }
-        return checkNotNull(outputFormat) to samples
-    }
-
-    private fun writePatternYuvFrame(
-        codec: MediaCodec,
-        index: Int,
-        width: Int,
-        height: Int,
-        frameIndex: Int,
-        textured: Boolean,
-    ): Int {
-        val baseYInt = 40 + (frameIndex * 7) % 160
-        val baseY = baseYInt.toByte()
-        val barX = (frameIndex * 11) % (width - 24)
-        val uVal = (80 + (frameIndex * 5) % 120).toByte()
-        val vVal = (190 - (frameIndex * 3) % 120).toByte()
-        val image = codec.getInputImage(index)
-        if (image != null) {
-            image.use {
-                val planes = it.planes
-                fillLumaWithMovingBar(
-                    buffer = planes[0].buffer,
-                    width = width,
-                    height = height,
-                    rowStride = planes[0].rowStride,
-                    pixelStride = planes[0].pixelStride,
-                    baseValue = baseY,
-                    barX = barX,
-                    frameIndex = frameIndex,
-                    textured = textured,
-                )
-                fillConstantPlane(planes[1].buffer, width / 2, height / 2, planes[1].rowStride, planes[1].pixelStride, uVal)
-                fillConstantPlane(planes[2].buffer, width / 2, height / 2, planes[2].rowStride, planes[2].pixelStride, vVal)
-            }
-            return width * height * 3 / 2
-        }
-        val buffer = checkNotNull(codec.getInputBuffer(index))
-        buffer.clear()
-        val ySize = width * height
-        val uvSize = ySize / 4
-        val yBytes = ByteArray(ySize) { baseY }
-        val barEnd = (barX + 24).coerceAtMost(width)
-        for (row in 0 until height) {
-            val rowOffset = row * width
-            val rowMix = row * 73 + frameIndex * 97
-            if (textured) {
-                for (col in 0 until width) {
-                    yBytes[rowOffset + col] =
-                        if (col in barX until barEnd) {
-                            235.toByte()
-                        } else {
-                            val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
-                            (baseYInt + delta).coerceIn(16, 230).toByte()
-                        }
-                }
-            } else {
-                for (col in barX until barEnd) {
-                    yBytes[rowOffset + col] = 235.toByte()
-                }
-            }
-        }
-        buffer.put(yBytes)
-        buffer.put(ByteArray(uvSize) { uVal })
-        buffer.put(ByteArray(uvSize) { vVal })
-        return ySize + uvSize * 2
-    }
-
-    private fun fillLumaWithMovingBar(
-        buffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        rowStride: Int,
-        pixelStride: Int,
-        baseValue: Byte,
-        barX: Int,
-        frameIndex: Int,
-        textured: Boolean,
-    ) {
-        val barEnd = (barX + 24).coerceAtMost(width)
-        val baseInt = baseValue.toInt() and 0xff
-        for (row in 0 until height) {
-            val base = row * rowStride
-            val rowMix = row * 73 + frameIndex * 97
-            for (col in 0 until width) {
-                val value =
+    val audioTrackData = if (includeAudio) encodeAacAudioTrack((totalFrames + fps - 1) / fps) else null
+    val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    try {
+        val videoTrack = muxer.addTrack(checkNotNull(outputFormat))
+        val audioTrack = audioTrackData?.let { muxer.addTrack(it.first) }
+        muxer.start()
+        if (audioTrack != null) {
+            val audioSamples = checkNotNull(audioTrackData).second
+            var vIdx = 0
+            var aIdx = 0
+            while (vIdx < samples.size || aIdx < audioSamples.size) {
+                val writeVideo =
                     when {
-                        col in barX until barEnd -> {
-                            235.toByte()
-                        }
-
-                        textured -> {
-                            val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
-                            (baseInt + delta).coerceIn(16, 230).toByte()
-                        }
-
-                        else -> {
-                            baseValue
-                        }
+                        aIdx >= audioSamples.size -> true
+                        vIdx >= samples.size -> false
+                        else -> samples[vIdx].second.presentationTimeUs <= audioSamples[aIdx].second.presentationTimeUs
                     }
-                buffer.put(base + col * pixelStride, value)
+                if (writeVideo) {
+                    val (bytes, sampleInfo) = samples[vIdx++]
+                    muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
+                } else {
+                    val (bytes, sampleInfo) = audioSamples[aIdx++]
+                    muxer.writeSampleData(audioTrack, ByteBuffer.wrap(bytes), sampleInfo)
+                }
+            }
+        } else {
+            for ((bytes, sampleInfo) in samples) {
+                muxer.writeSampleData(videoTrack, ByteBuffer.wrap(bytes), sampleInfo)
+            }
+        }
+        muxer.stop()
+    } finally {
+        muxer.release()
+    }
+    return output
+}
+
+private fun encodeAacAudioTrack(durationSeconds: Int): Pair<MediaFormat, List<Pair<ByteArray, MediaCodec.BufferInfo>>> {
+    val sampleRate = 44_100
+    val format =
+        MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+            setInteger(MediaFormat.KEY_BIT_RATE, 64_000)
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        }
+    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    val samples = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
+    var outputFormat: MediaFormat? = null
+    try {
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+        val info = MediaCodec.BufferInfo()
+        val totalSamples = sampleRate * durationSeconds
+        var sampleCursor = 0
+        var inputDone = false
+        var outputDone = false
+        while (!outputDone) {
+            val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+            if (inIndex >= 0) {
+                if (sampleCursor >= totalSamples) {
+                    codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    inputDone = true
+                } else {
+                    val count = minOf(1024, totalSamples - sampleCursor)
+                    codec.queueFixtureTone(inIndex, sampleRate, sampleCursor, count)
+                    sampleCursor += count
+                }
+            }
+            val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                outputFormat = codec.outputFormat
+            } else if (outIndex >= 0) {
+                codec.copyFixtureSample(outIndex, info)?.let { samples += it }
+                codec.releaseOutputBuffer(outIndex, false)
+                outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+            }
+        }
+    } finally {
+        codec.stop()
+        codec.release()
+    }
+    return checkNotNull(outputFormat) to samples
+}
+
+private fun writePatternYuvFrame(
+    codec: MediaCodec,
+    index: Int,
+    width: Int,
+    height: Int,
+    frameIndex: Int,
+    textured: Boolean,
+): Int {
+    val baseYInt = 40 + (frameIndex * 7) % 160
+    val baseY = baseYInt.toByte()
+    val barX = (frameIndex * 11) % (width - 24)
+    val uVal = (80 + (frameIndex * 5) % 120).toByte()
+    val vVal = (190 - (frameIndex * 3) % 120).toByte()
+    val image = codec.getInputImage(index)
+    if (image != null) {
+        image.use {
+            val planes = it.planes
+            fillLumaWithMovingBar(
+                plane = planes[0],
+                dimensions = PixelDimensions(width, height),
+                baseValue = baseY,
+                barX = barX,
+                frameIndex = frameIndex,
+                textured = textured,
+            )
+            fillConstantPlane(planes[1].buffer, width / 2, height / 2, planes[1].rowStride, planes[1].pixelStride, uVal)
+            fillConstantPlane(planes[2].buffer, width / 2, height / 2, planes[2].rowStride, planes[2].pixelStride, vVal)
+        }
+        return width * height * 3 / 2
+    }
+    val buffer = checkNotNull(codec.getInputBuffer(index))
+    buffer.clear()
+    val ySize = width * height
+    val uvSize = ySize / 4
+    val yBytes = ByteArray(ySize) { baseY }
+    val barEnd = (barX + 24).coerceAtMost(width)
+    for (row in 0 until height) {
+        val rowOffset = row * width
+        val rowMix = row * 73 + frameIndex * 97
+        if (textured) {
+            for (col in 0 until width) {
+                yBytes[rowOffset + col] =
+                    if (col in barX until barEnd) {
+                        235.toByte()
+                    } else {
+                        val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
+                        (baseYInt + delta).coerceIn(16, 230).toByte()
+                    }
+            }
+        } else {
+            for (col in barX until barEnd) {
+                yBytes[rowOffset + col] = 235.toByte()
             }
         }
     }
+    buffer.put(yBytes)
+    buffer.put(ByteArray(uvSize) { uVal })
+    buffer.put(ByteArray(uvSize) { vVal })
+    return ySize + uvSize * 2
+}
 
-    private fun fillConstantPlane(
-        buffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        rowStride: Int,
-        pixelStride: Int,
-        value: Byte,
-    ) {
-        if (pixelStride == 1 && rowStride == width) {
-            buffer.position(0)
-            buffer.put(ByteArray(width * height) { value })
-            return
+private fun fillLumaWithMovingBar(
+    plane: Image.Plane,
+    dimensions: PixelDimensions,
+    baseValue: Byte,
+    barX: Int,
+    frameIndex: Int,
+    textured: Boolean,
+) {
+    val (width, height) = dimensions
+    val buffer = plane.buffer
+    val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
+    val barEnd = (barX + 24).coerceAtMost(width)
+    val baseInt = baseValue.toInt() and 0xff
+    for (row in 0 until height) {
+        val base = row * rowStride
+        val rowMix = row * 73 + frameIndex * 97
+        for (col in 0 until width) {
+            val value =
+                when {
+                    col in barX until barEnd -> {
+                        235.toByte()
+                    }
+
+                    textured -> {
+                        val delta = ((rowMix xor (col * 131 + frameIndex * 53)) and 31) - 16
+                        (baseInt + delta).coerceIn(16, 230).toByte()
+                    }
+
+                    else -> {
+                        baseValue
+                    }
+                }
+            buffer.put(base + col * pixelStride, value)
         }
-        for (row in 0 until height) {
-            val base = row * rowStride
-            for (col in 0 until width) {
-                buffer.put(base + col * pixelStride, value)
-            }
+    }
+}
+
+private fun fillConstantPlane(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+    value: Byte,
+) {
+    if (pixelStride == 1 && rowStride == width) {
+        buffer.position(0)
+        buffer.put(ByteArray(width * height) { value })
+        return
+    }
+    for (row in 0 until height) {
+        val base = row * rowStride
+        for (col in 0 until width) {
+            buffer.put(base + col * pixelStride, value)
         }
     }
 }

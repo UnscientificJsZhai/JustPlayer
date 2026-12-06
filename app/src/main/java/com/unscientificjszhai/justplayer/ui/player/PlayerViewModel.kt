@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
@@ -47,10 +48,10 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControlCallbacks
 import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControls
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -252,8 +253,10 @@ sealed interface PlayerEffect : UiEffect {
  * @param appScope 允许最后一次进度写入在页面销毁后继续完成的应用级作用域。
  */
 @HiltViewModel
+@Suppress("LargeClass") // 同一会话负责媒体替换、播放进度与页面生命周期，保持这些状态的写入顺序。
 class PlayerViewModel
     @Inject
+    @Suppress("LongParameterList") // 显式声明 Hilt 注入依赖，便于区分各仓库的职责和生命周期。
     constructor(
         private val savedState: SavedStateHandle,
         @ApplicationContext context: Context,
@@ -305,36 +308,38 @@ class PlayerViewModel
                 playlists,
                 equalizers,
                 viewModelScope,
-                mediaChanged = { media, announce ->
-                    save()
-                    record = null
-                    announceSwitch = announce
-                    mediaKey = media.mediaKey
-                    savedState["activeMedia"] = mediaKey
-                    updateState {
-                        PlayerUiState(
-                            source = media,
-                            settings = it.settings,
-                            playback = PlaybackSessionState(PlaybackStatus.OPENING),
-                        )
-                    }
-                    engine.stop()
-                    backgroundAudio.changed(this)
-                    open()
-                },
-                reopenForLoop = { open(startPosition = 0L) },
-                pauseAndSave = ::pauseAudio,
-                rememberAudio = { delay ->
-                    record?.let { current -> enqueueWrite { history.remember(current) { it.copy(audioDelayUs = delay) } } }
-                },
-                rememberSpeed = { speed ->
-                    record?.let { current -> enqueueWrite { history.remember(current) { it.copy(playbackSpeed = speed) } } }
-                },
-                rememberBrightness = { brightness ->
-                    enqueueWrite {
-                        repository.update { it.copy(playback = it.playback.copy(rememberedScreenBrightness = brightness)) }
-                    }
-                },
+                callbacks = PlaybackControlCallbacks(
+                    mediaChanged = { media, announce ->
+                        save()
+                        record = null
+                        announceSwitch = announce
+                        mediaKey = media.mediaKey
+                        savedState["activeMedia"] = mediaKey
+                        updateState {
+                            PlayerUiState(
+                                source = media,
+                                settings = it.settings,
+                                playback = PlaybackSessionState(PlaybackStatus.OPENING),
+                            )
+                        }
+                        engine.stop()
+                        backgroundAudio.changed(this)
+                        open()
+                    },
+                    reopenForLoop = { open(startPosition = 0L) },
+                    pauseAndSave = ::pauseAudio,
+                    rememberAudio = { delay ->
+                        record?.let { current -> enqueueWrite { history.remember(current) { it.copy(audioDelayUs = delay) } } }
+                    },
+                    rememberSpeed = { speed ->
+                        record?.let { current -> enqueueWrite { history.remember(current) { it.copy(playbackSpeed = speed) } } }
+                    },
+                    rememberBrightness = { brightness ->
+                        enqueueWrite {
+                            repository.update { it.copy(playback = it.playback.copy(rememberedScreenBrightness = brightness)) }
+                        }
+                    },
+                ),
             )
         val controlState = commands.state
         override val mediaTitle: String get() =
@@ -507,7 +512,20 @@ class PlayerViewModel
             subtitleJob?.cancel()
             openJob =
                 viewModelScope.launch {
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            RedactingLogger.w("Player", "无法打开视频", error)
+                            backgroundAudio.stop(this@PlayerViewModel)
+                            val issue =
+                                LanMediaKey.parse(mediaKey)?.let { key ->
+                                    LanAccessIssue.from(error, LanLoginTarget(key.relativePath, isFile = true))
+                                }
+                            reportPlaybackError(
+                                PlaybackSessionState(PlaybackStatus.ERROR, lanAccessIssue = issue),
+                                R.string.player_open_failed,
+                            )
+                        },
+                    ) {
                         val previous = record
                         val resolved = resolver.resolveWithSiblings(mediaKey)
                         val source = resolved.source
@@ -545,16 +563,6 @@ class PlayerViewModel
                         commands.opened(next, settings, resolved.siblings)
                         if (pauseForBackground()) engine.pause()
                         startSubtitles()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        RedactingLogger.w("Player", "无法打开视频", error)
-                        backgroundAudio.stop(this@PlayerViewModel)
-                        val issue =
-                            LanMediaKey.parse(mediaKey)?.let { key ->
-                                LanAccessIssue.from(error, LanLoginTarget(key.relativePath, isFile = true))
-                            }
-                        reportPlaybackError(PlaybackSessionState(PlaybackStatus.ERROR, lanAccessIssue = issue), R.string.player_open_failed)
                     }
                 }
         }
@@ -581,28 +589,45 @@ class PlayerViewModel
             } else {
                 updateState { it.copy(playback = playback) }
             }
-            if (playback.status == PlaybackStatus.COMPLETED && !completed) {
-                if (controlState.value.loop && !controlState.value.stopAfterCurrent && commands.nextAtEnd()) {
-                    lastPosition = 0L
-                    hasPosition = false
-                    completed = false
-                    record?.let { active -> enqueueWrite { history.save(active, 0L, playback.durationMs, completed = false) } }
-                    return
-                }
-                completed = true
-                save()
-                if (commands.nextAtEnd()) return
-            } else if ((playback.status == PlaybackStatus.ERROR && previous != PlaybackStatus.ERROR) ||
-                (
-                    playback.status == PlaybackStatus.PAUSED &&
-                        (previous != PlaybackStatus.PAUSED || confirmed != previousPlayback.confirmedPositionMs)
-                )
-            ) {
+            val newlyCompleted = playback.status == PlaybackStatus.COMPLETED && !completed
+            if (newlyCompleted) {
+                if (finishPlayback(playback)) return
+            } else if (shouldSavePlayback(playback, previousPlayback)) {
                 save()
             }
-            if (ready && playback.subtitleTracks.isNotEmpty()) preferredInternalLanguage?.let(::preferInternal)
+            if (ready) restoreSubtitleSelection(playback)
+        }
+
+        private fun finishPlayback(playback: PlaybackSessionState): Boolean {
+            val controls = controlState.value
+            if (controls.loop && !controls.stopAfterCurrent && commands.nextAtEnd()) {
+                lastPosition = 0L
+                hasPosition = false
+                completed = false
+                record?.let { active -> enqueueWrite { history.save(active, 0L, playback.durationMs, completed = false) } }
+                return true
+            }
+            completed = true
+            save()
+            return commands.nextAtEnd()
+        }
+
+        private fun shouldSavePlayback(
+            playback: PlaybackSessionState,
+            previous: PlaybackSessionState,
+        ): Boolean =
+            when (playback.status) {
+                PlaybackStatus.ERROR -> previous.status != PlaybackStatus.ERROR
+                PlaybackStatus.PAUSED ->
+                    previous.status != PlaybackStatus.PAUSED ||
+                    playback.confirmedPositionMs != previous.confirmedPositionMs
+                else -> false
+            }
+
+        private fun restoreSubtitleSelection(playback: PlaybackSessionState) {
+            if (playback.subtitleTracks.isNotEmpty()) preferredInternalLanguage?.let(::preferInternal)
             val pending = pendingTrack
-            if (pending != null && ready && playback.subtitleTracks.any { pending == "OFF" || it.id == pending }) {
+            if (pending != null && playback.subtitleTracks.any { pending == "OFF" || it.id == pending }) {
                 pendingTrack = null
                 engine.selectSubtitle(pending.takeUnless { it == "OFF" })
             }
@@ -629,112 +654,102 @@ class PlayerViewModel
          */
         override fun dispatch(intent: PlayerIntent) {
             when (intent) {
-                is PlayerIntent.Control -> {
-                    commands.dispatch(intent.action)
-                }
+                is PlayerIntent.Control -> commands.dispatch(intent.action)
 
-                PlayerIntent.TogglePlay -> {
-                    when (engine.state.value.status) {
-                        PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING -> {
-                            engine.pause()
-                            val snapshot = engine.state.value
-                            commands.onPlayback(snapshot)
-                            updateState { it.copy(playback = snapshot) }
-                            save()
-                        }
+                PlayerIntent.TogglePlay -> togglePlayback()
 
-                        PlaybackStatus.COMPLETED -> {
-                            resumeAt(0)
-                        }
+                is PlayerIntent.Seek -> seek(intent.position)
 
-                        PlaybackStatus.PAUSED -> {
-                            engine.play()
-                            val snapshot = engine.state.value
-                            commands.onPlayback(snapshot)
-                            updateState { it.copy(playback = snapshot) }
-                        }
+                is PlayerIntent.Resume -> resumeAt(intent.position)
 
-                        else -> {}
-                    }
-                }
-
-                is PlayerIntent.Seek -> {
-                    seek(intent.position)
-                }
-
-                is PlayerIntent.Resume -> {
-                    resumeAt(intent.position)
-                }
-
-                PlayerIntent.Retry -> {
-                    open(retry = true)
-                }
+                PlayerIntent.Retry -> open(retry = true)
 
                 PlayerIntent.Background -> {
                     inBackground = true
                     save()
                 }
 
-                PlayerIntent.Foreground -> {
-                    inBackground = false
-                    finishPickerIfForeground()
-                    backgroundAudio.stop(this)
-                    engine.setVideoOutputSuspended(false)
-                    if (audioOnly) {
-                        audioOnly = false
-                        engine.setAudioOnly(false)
-                        videoSurface?.get()?.let { video -> subtitleSurface?.get()?.let { captions -> engine.attach(video, captions) } }
-                    }
-                }
+                PlayerIntent.Foreground -> onForeground()
 
-                PlayerIntent.Leave -> {
-                    if (controlState.value.locked) commands.dispatch(ControlAction.ShowLocked) else leave()
-                }
+                PlayerIntent.Leave -> if (controlState.value.locked) commands.dispatch(ControlAction.ShowLocked) else leave()
 
-                is PlayerIntent.Video -> {
-                    engine.selectVideo(intent.id)
-                }
+                is PlayerIntent.Video -> engine.selectVideo(intent.id)
 
-                is PlayerIntent.Audio -> {
-                    engine.selectAudio(intent.id)
-                }
+                is PlayerIntent.Audio -> engine.selectAudio(intent.id)
 
-                is PlayerIntent.Subtitle -> {
-                    selectSubtitle(intent.key, intent.name, persist = true)
-                }
+                is PlayerIntent.Subtitle -> selectSubtitle(intent.key, intent.name, persist = true)
 
                 PlayerIntent.PickerReturned -> {
                     pickerReturned = true
                     finishPickerIfForeground()
                 }
 
-                PlayerIntent.PickSubtitleFile -> {
-                    beginPicker(PlayerEffect.PickFile)
+                PlayerIntent.PickSubtitleFile -> beginPicker(PlayerEffect.PickFile)
+
+                PlayerIntent.PickDirectory -> pickSubtitleDirectory()
+
+                is PlayerIntent.GrantDirectory -> grantSubtitleDirectory(intent)
+            }
+        }
+
+        private fun togglePlayback() {
+            when (engine.state.value.status) {
+                PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING -> {
+                    engine.pause()
+                    val snapshot = engine.state.value
+                    commands.onPlayback(snapshot)
+                    updateState { it.copy(playback = snapshot) }
+                    save()
                 }
 
-                PlayerIntent.PickDirectory -> {
-                    val identity = (uiState.value.source as? MediaSource.LocalVideo)?.canonicalIdentity
-                    val initial =
-                        identity?.let {
-                            DocumentsContract.buildDocumentUri(
-                                "com.android.externalstorage.documents",
-                                it.normalizedVolumeId + ":" + it.normalizedRelativeDir,
-                            )
-                        }
-                    beginPicker(PlayerEffect.PickTree(initial))
+                PlaybackStatus.COMPLETED -> {
+                    resumeAt(0)
                 }
 
-                is PlayerIntent.GrantDirectory -> {
-                    viewModelScope.launch {
-                        try {
-                            directories.add(intent.tree)
-                            scanSubtitles()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            updateState { it.copy(notice = R.string.subtitle_grant_failed) }
-                        }
-                    }
+                PlaybackStatus.PAUSED -> {
+                    engine.play()
+                    val snapshot = engine.state.value
+                    commands.onPlayback(snapshot)
+                    updateState { it.copy(playback = snapshot) }
+                }
+
+                else -> {}
+            }
+        }
+
+        private fun onForeground() {
+            inBackground = false
+            finishPickerIfForeground()
+            backgroundAudio.stop(this)
+            engine.setVideoOutputSuspended(false)
+            if (audioOnly) {
+                audioOnly = false
+                engine.setAudioOnly(false)
+                videoSurface?.get()?.let { video -> subtitleSurface?.get()?.let { captions -> engine.attach(video, captions) } }
+            }
+        }
+
+        private fun pickSubtitleDirectory() {
+            val identity = (uiState.value.source as? MediaSource.LocalVideo)?.canonicalIdentity
+            val initial =
+                identity?.let {
+                    DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        it.normalizedVolumeId + ":" + it.normalizedRelativeDir,
+                    )
+                }
+            beginPicker(PlayerEffect.PickTree(initial))
+        }
+
+        private fun grantSubtitleDirectory(intent: PlayerIntent.GrantDirectory) {
+            viewModelScope.launch {
+                withOperationFailure(
+                    recover = { _ ->
+                        updateState { it.copy(notice = R.string.subtitle_grant_failed) }
+                    },
+                ) {
+                    directories.add(intent.tree)
+                    scanSubtitles()
                 }
             }
         }
@@ -772,13 +787,13 @@ class PlayerViewModel
                 subtitleJob?.cancel()
                 openJob =
                     viewModelScope.launch {
-                        try {
+                        withOperationFailure(
+                            recover = { _ ->
+                                updateState { it.copy(error = R.string.player_open_failed) }
+                            },
+                        ) {
                             engine.open(current.source, uiState.value.settings, position, startPaused = pauseForBackground())
                             startSubtitles()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            updateState { it.copy(error = R.string.player_open_failed) }
                         }
                     }
             }
@@ -818,12 +833,12 @@ class PlayerViewModel
             return appScope
                 .launch {
                     previous?.join()
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            RedactingLogger.w("Player", "观看记录保存失败", error)
+                        },
+                    ) {
                         block()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        RedactingLogger.w("Player", "观看记录保存失败", error)
                     }
                 }.also { writeJob = it }
         }
@@ -858,7 +873,12 @@ class PlayerViewModel
             scanJob?.cancel()
             scanJob =
                 viewModelScope.launch {
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            if (manualSubtitle == null && !userRequestedSubtitle) preferInternal(preferences.preferredLanguageTag)
+                            subtitleNotice(subtitleFailure(error, remote = current.source is MediaSource.LanVideo, scanning = true))
+                        },
+                    ) {
                         val scan = subtitles.scan(current.source, preferences.preferredLanguageTag)
                         lastScan = scan
                         updateState {
@@ -870,11 +890,6 @@ class PlayerViewModel
                         }
                         if (manualSubtitle != null || userRequestedSubtitle) return@launch
                         applyAutoSubtitleFallback()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        if (manualSubtitle == null && !userRequestedSubtitle) preferInternal(preferences.preferredLanguageTag)
-                        subtitleNotice(subtitleFailure(error, remote = current.source is MediaSource.LanVideo, scanning = true))
                     }
                 }
         }
@@ -930,7 +945,17 @@ class PlayerViewModel
             subtitleJob?.cancel()
             subtitleJob =
                 viewModelScope.launch {
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            handleSubtitleLoadFailure(
+                                current,
+                                key,
+                                persist,
+                                subtitleFailure(error, remote = LanMediaKey.parse(key) != null),
+                                missing = error is MissingExternalSubtitle,
+                            )
+                        },
+                    ) {
                         pendingTrack = null
                         preferredInternalLanguage = null
                         var externalId: String? = null
@@ -973,16 +998,6 @@ class PlayerViewModel
                             )
                         }
                         if (persist) enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = key) } }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        handleSubtitleLoadFailure(
-                            current,
-                            key,
-                            persist,
-                            subtitleFailure(error, remote = LanMediaKey.parse(key) != null),
-                            missing = error is MissingExternalSubtitle,
-                        )
                     }
                 }
         }

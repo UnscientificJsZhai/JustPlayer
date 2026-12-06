@@ -60,8 +60,8 @@ object SubtitleLanguageMatcher {
         val parts = suffix.lowercase(Locale.ROOT).replace('_', '-').split('.')
         if (parts.drop(1).any { it !in flags }) return null
         val raw = parts.first()
-        aliases[raw]?.let { return it }
-        if ('-' in raw) languages[raw]?.let { return it }
+        val known = aliases[raw] ?: languages[raw]?.takeIf { '-' in raw }
+        if (known != null) return known
         val first = raw.substringBefore('-')
         val language = aliases[first] ?: languages[first] ?: return null
         val remapped = language + raw.removePrefix(first)

@@ -21,6 +21,23 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
+private const val CLIENT_READ_TIMEOUT_MS = 15_000
+private const val MAX_REQUEST_HEADER_BYTES = 32 * 1024
+private const val MAX_REQUEST_LINE_BYTES = 8 * 1024
+
+/**
+ * 回环播放器请求中与媒体转发相关的字段。
+ *
+ * @property method HTTP 方法。
+ * @property path 去除查询字符串后的请求路径。
+ * @property range 媒体字节范围请求头，省略时访问整个媒体。
+ */
+private data class MediaRequest(
+    val method: String,
+    val path: String,
+    val range: String?,
+)
+
 /**
  * 监听 IPv4 回环地址，将局域网文件的字节流以支持 HTTP Range 的会话地址提供给播放器。
  *
@@ -129,38 +146,20 @@ class LoopbackRangeMediaServer(
     private fun handleClientConnection(socket: Socket) {
         var matchedSession: RegisteredSession? = null
         try {
-            socket.soTimeout = 15_000
+            socket.soTimeout = CLIENT_READ_TIMEOUT_MS
             socket.tcpNoDelay = true
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream(), STREAM_BUFFER_SIZE)
 
-            val requestLine = readHttpLine(input) ?: return
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0].uppercase(Locale.ROOT)
-            val rawPath = parts[1].substringBefore('?')
-
-            val headers = mutableMapOf<String, String>()
-            var headerBytes = 0
-            while (true) {
-                val line = readHttpLine(input) ?: break
-                if (line.isEmpty()) break
-                headerBytes += line.length + 2
-                if (headerBytes > 32768) return
-                val idx = line.indexOf(':')
-                if (idx > 0) {
-                    headers[line.substring(0, idx).trim().lowercase(Locale.ROOT)] = line.substring(idx + 1).trim()
-                }
-            }
-
-            if (method != "GET" && method != "HEAD") {
+            val request = readRequest(input) ?: return
+            if (request.method != "GET" && request.method != "HEAD") {
                 writeSimpleResponse(output, "405 Method Not Allowed", "Method Not Allowed")
                 return
             }
 
             val token =
-                rawPath.removePrefix("/stream/").takeIf {
-                    rawPath.startsWith("/stream/") && it.isNotBlank() && !it.contains('/')
+                request.path.removePrefix("/stream/").takeIf {
+                    request.path.startsWith("/stream/") && it.isNotBlank() && !it.contains('/')
                 }
             val session = token?.let { sessions[it] }
             if (session == null || session.revoked.get()) {
@@ -171,20 +170,43 @@ class LoopbackRangeMediaServer(
             matchedSession = session
             session.activeSockets.add(socket)
             if (session.revoked.get()) return
-            readRemote { session.streamProvider() }.use { remoteStream ->
-                serveStream(method, headers["range"], session.mimeType, remoteStream, session, output)
+            val stream = readRemote(recover = { throw remoteFailure(it) }) { session.streamProvider() }
+            readRemote(
+                recover = { failure ->
+                    if (failure !is RuntimeException) throw failure
+                    // 协议实现关闭已取消的远端流时也可能抛出未受检异常。
+                    if (!isClosed.get() && !session.revoked.get()) onReadFailure(failure)
+                },
+            ) {
+                stream.use { remoteStream ->
+                    serveStream(request.method, request.range, session.mimeType, remoteStream, session, output)
+                }
             }
         } catch (_: SocketException) {
             // Seek 切换取消旧连接时的正常流控关闭
         } catch (_: IOException) {
             // 远端网络中断交由上层播放器转换至可恢复错误态
-        } catch (failure: RuntimeException) {
-            // SMBJ 的关闭操作也可能抛出未受检异常，例如播放器已取消该请求时。
-            if (!isClosed.get() && matchedSession?.revoked?.get() == false) onReadFailure(failure)
         } finally {
             matchedSession?.activeSockets?.remove(socket)
             runCatching { socket.close() }
         }
+    }
+
+    private fun readRequest(input: InputStream): MediaRequest? {
+        val parts = readHttpLine(input)?.split(' ') ?: return null
+        if (parts.size < 2) return null
+        var headerBytes = 0
+        var range: String? = null
+        while (true) {
+            val line = readHttpLine(input)?.takeUnless(String::isEmpty) ?: break
+            headerBytes += line.length + 2
+            if (headerBytes > MAX_REQUEST_HEADER_BYTES) return null
+            val colon = line.indexOf(':')
+            if (colon > 0 && line.substring(0, colon).trim().equals("range", ignoreCase = true)) {
+                range = line.substring(colon + 1).trim()
+            }
+        }
+        return MediaRequest(parts[0].uppercase(Locale.ROOT), parts[1].substringBefore('?'), range)
     }
 
     private fun serveStream(
@@ -250,20 +272,35 @@ class LoopbackRangeMediaServer(
         if (dash < 0) return null
         val startPart = spec.substring(0, dash).trim()
         val endPart = spec.substring(dash + 1).trim()
+        return if (startPart.isEmpty()) {
+            parseSuffixRange(endPart, totalLength)
+        } else {
+            parseAbsoluteRange(startPart, endPart, totalLength)
+        }
+    }
 
-        if (startPart.isEmpty()) {
-            val suffix = endPart.toLongOrNull() ?: return null
-            if (suffix <= 0L || totalLength <= 0L) return null
-            return (totalLength - suffix).coerceAtLeast(0L) to (totalLength - 1L)
-        }
+    private fun parseSuffixRange(
+        endPart: String,
+        totalLength: Long,
+    ): Pair<Long, Long>? {
+        val suffix = endPart.toLongOrNull() ?: return null
+        if (suffix <= 0L || totalLength <= 0L) return null
+        return (totalLength - suffix).coerceAtLeast(0L) to (totalLength - 1L)
+    }
+
+    private fun parseAbsoluteRange(
+        startPart: String,
+        endPart: String,
+        totalLength: Long,
+    ): Pair<Long, Long?>? {
         val start = startPart.toLongOrNull() ?: return null
-        if (start < 0L || (totalLength in 1..start)) return null
-        if (endPart.isEmpty()) {
-            return start to (if (totalLength > 0L) totalLength - 1L else null)
+        if (start < 0L || totalLength in 1..start) return null
+        val last = if (totalLength > 0L) totalLength - 1 else null
+        return if (endPart.isEmpty()) {
+            start to last
+        } else {
+            endPart.toLongOrNull()?.takeIf { it >= start }?.let { end -> start to (last?.let { min(it, end) } ?: end) }
         }
-        val end = endPart.toLongOrNull() ?: return null
-        if (end < start) return null
-        return start to (if (totalLength > 0L) min(end, totalLength - 1L) else end)
     }
 
     private fun copyBytes(
@@ -280,22 +317,23 @@ class LoopbackRangeMediaServer(
         try {
             while ((length !in 0..delivered) && !session.revoked.get() && !isClosed.get()) {
                 val count =
-                    try {
+                    readRemote(
+                        recover = { failure ->
+                            runCatching { source?.close() }
+                            source = null
+                            if (session.revoked.get() || isClosed.get()) return
+                            if (remote.isExactSeekSupported && retries < 2) {
+                                retries++
+                                continue
+                            }
+                            throw remoteFailure(failure)
+                        },
+                    ) {
                         val upstream = source ?: remote.openAt(start + delivered).also { source = it }
                         val wanted = if (length < 0) buffer.size else minOf(buffer.size.toLong(), length - delivered).toInt()
                         val read = upstream.read(buffer, 0, wanted)
                         if (read < 0 && length >= 0) throw java.io.EOFException()
                         read
-                    } catch (failure: Exception) {
-                        runCatching { source?.close() }
-                        source = null
-                        if (session.revoked.get() || isClosed.get()) return
-                        if (remote.isExactSeekSupported && retries < 2) {
-                            retries++
-                            continue
-                        }
-                        onReadFailure(failure)
-                        throw IOException("共享服务器读取失败", failure)
                     }
                 if (count < 0) break
                 // 写入已取消的 VLC 连接会失败，这不代表远端共享中断。
@@ -308,13 +346,22 @@ class LoopbackRangeMediaServer(
         }
     }
 
-    private inline fun <T> readRemote(block: () -> T): T =
+    // 远端流由多个协议实现提供。集中处理读取失败，再由调用点决定重试或停止。
+    @Suppress("TooGenericExceptionCaught")
+    private inline fun <T> readRemote(
+        recover: (Exception) -> T,
+        block: () -> T,
+    ): T =
         try {
             block()
         } catch (failure: Exception) {
-            if (!isClosed.get()) onReadFailure(failure)
-            throw IOException("共享服务器读取失败", failure)
+            recover(failure)
         }
+
+    private fun remoteFailure(failure: Exception): IOException {
+        if (!isClosed.get()) onReadFailure(failure)
+        return IOException("共享服务器读取失败", failure)
+    }
 
     private fun readHttpLine(input: InputStream): String? {
         val bos = java.io.ByteArrayOutputStream(128)
@@ -326,7 +373,7 @@ class LoopbackRangeMediaServer(
             if (b == '\n'.code) break
             if (b != '\r'.code) {
                 bos.write(b)
-                if (bos.size() > 8192) throw IOException("HTTP 请求头超长")
+                if (bos.size() > MAX_REQUEST_LINE_BYTES) throw IOException("HTTP 请求头超长")
             }
         }
         return bos.toString(StandardCharsets.US_ASCII.name())

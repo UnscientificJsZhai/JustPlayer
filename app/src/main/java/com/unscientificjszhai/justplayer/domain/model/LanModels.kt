@@ -11,10 +11,10 @@ import java.util.UUID
 enum class LanProtocol(
     val defaultPort: Int,
 ) {
-    SMB(445),
-    FTP(21),
-    WEBDAV_HTTP(80),
-    WEBDAV_HTTPS(443),
+    SMB(defaultPort = 445),
+    FTP(defaultPort = 21),
+    WEBDAV_HTTP(defaultPort = 80),
+    WEBDAV_HTTPS(defaultPort = 443),
 }
 
 /**

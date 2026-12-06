@@ -134,6 +134,25 @@ class IndexedMatroskaCaptionsTest {
             bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
         }
 
+    private fun fixtureSubtitleTrack(codec: String, transformed: Boolean, offset: Boolean, customColumns: Boolean): ByteArray {
+        val header =
+            if (codec == "S_TEXT/SSA") {
+                "[Script Info]\n[V4 Styles]\nStyle: Default,Serif\n[Events]\n" +
+                    "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            } else {
+                "[Script Info]\n[V4+ Styles]\nStyle: Default,Serif\n[Events]\n" +
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            }
+        val codecPrivate = if (customColumns) header.replace("Style, Name", "Name, Style") else header
+        return element(
+                0xae,
+                element(0xd7, uint(4)) + element(0x83, uint(17)) + element(0x86, codec.toByteArray()) +
+                    (if (codec in setOf("S_TEXT/ASS", "S_TEXT/SSA")) element(0x63a2, codecPrivate.toByteArray()) else byteArrayOf()) +
+                    (if (transformed) element(0x6d80, byteArrayOf()) else byteArrayOf()) +
+                    (if (offset) element(0x537f, uint(100)) else byteArrayOf()),
+            )
+    }
+
     private fun fixture(
         codec: String = "S_TEXT/UTF8",
         cueDuration: Int? = 4000,
@@ -149,23 +168,7 @@ class IndexedMatroskaCaptionsTest {
         spacedMediaBytes: Int = 0,
     ): ByteArray {
         val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
-        val header =
-            if (codec == "S_TEXT/SSA") {
-                "[Script Info]\n[V4 Styles]\nStyle: Default,Serif\n[Events]\n" +
-                    "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-            } else {
-                "[Script Info]\n[V4+ Styles]\nStyle: Default,Serif\n[Events]\n" +
-                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-            }
-        val codecPrivate = if (customColumns) header.replace("Style, Name", "Name, Style") else header
-        val track =
-            element(
-                0xae,
-                element(0xd7, uint(4)) + element(0x83, uint(17)) + element(0x86, codec.toByteArray()) +
-                    (if (codec in setOf("S_TEXT/ASS", "S_TEXT/SSA")) element(0x63a2, codecPrivate.toByteArray()) else byteArrayOf()) +
-                    (if (transformed) element(0x6d80, byteArrayOf()) else byteArrayOf()) +
-                    (if (offset) element(0x537f, uint(100)) else byteArrayOf()),
-            )
+        val track = fixtureSubtitleTrack(codec, transformed, offset, customColumns)
         val tracks = element(0x1654ae6b, track)
 
         fun packet(

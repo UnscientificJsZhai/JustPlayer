@@ -22,6 +22,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+private const val VERTEX_STRIDE_BYTES = 4 * Float.SIZE_BYTES
+private const val QUAD_VERTEX_COUNT = 4
+
 /**
  * 在解码工作线程上维护离屏 EGL/GLES2 上下文，通过 `SurfaceTexture` 与 FBO 将解码帧直接转换为正立的 `ARGB_8888` 位图。
  *
@@ -71,6 +74,7 @@ internal class OffscreenFrameCapturer(
     val surface: Surface
 
     init {
+        var initialized = false
         try {
             initEgl()
             initGl()
@@ -88,9 +92,9 @@ internal class OffscreenFrameCapturer(
                     )
                 }
             surface = Surface(surfaceTexture)
-        } catch (failure: Exception) {
-            close()
-            throw failure
+            initialized = true
+        } finally {
+            if (!initialized) close()
         }
     }
 
@@ -132,13 +136,13 @@ internal class OffscreenFrameCapturer(
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(positionHandle)
-        GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+        GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, VERTEX_STRIDE_BYTES, vertexBuffer)
 
         vertexBuffer.position(2)
         GLES20.glEnableVertexAttribArray(texCoordHandle)
-        GLES20.glVertexAttribPointer(texCoordHandle, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+        GLES20.glVertexAttribPointer(texCoordHandle, 2, GLES20.GL_FLOAT, false, VERTEX_STRIDE_BYTES, vertexBuffer)
 
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, QUAD_VERTEX_COUNT)
 
         GLES20.glDisableVertexAttribArray(positionHandle)
         GLES20.glDisableVertexAttribArray(texCoordHandle)
@@ -265,7 +269,7 @@ internal class OffscreenFrameCapturer(
         if (compiled[0] == 0) {
             val log = GLES20.glGetShaderInfoLog(shader)
             GLES20.glDeleteShader(shader)
-            throw IllegalStateException("着色器编译失败：$log")
+            error("着色器编译失败：$log")
         }
         return shader
     }

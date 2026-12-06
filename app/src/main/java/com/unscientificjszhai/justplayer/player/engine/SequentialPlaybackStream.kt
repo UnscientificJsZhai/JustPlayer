@@ -26,6 +26,7 @@ internal class SequentialPlaybackStream(
         if (closed) throw IOException("播放会话已结束")
         if (completeFile != null) return completeFile.inputStream(byteOffset.toInt(), completeFile.size - byteOffset.toInt())
         val input = source.openAt(0)
+        var ready = false
         try {
             if (byteOffset > 0) {
                 val buffer = ByteArray(64 * 1024)
@@ -37,10 +38,10 @@ internal class SequentialPlaybackStream(
                     remaining -= count
                 }
             }
+            ready = true
             return input
-        } catch (failure: Exception) {
-            input.close()
-            throw failure
+        } finally {
+            if (!ready) input.close()
         }
     }
 

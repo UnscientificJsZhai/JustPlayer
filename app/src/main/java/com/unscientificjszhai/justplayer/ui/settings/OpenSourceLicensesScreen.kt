@@ -32,6 +32,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+private const val LICENSE_TEXT_CHUNK_LINES = 18
+
 /**
  * 进程级缓存离线解析后的开源许可目录，避免 Activity 重建或旋转时首帧退回加载态而丢失展开状态与滚动位置。
  */
@@ -110,13 +112,15 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = LocalBottomSystemInset.current + 24.dp),
             ) {
-                for ((name, licenses, notices, usageNotice) in catalog.components) {
+                for (component in catalog.components) {
+                    val name = component.name
                     val expanded = name == expandedName
                     item(key = name) {
                         val description = stringResource(if (expanded) R.string.license_expanded else R.string.license_collapsed)
                         ListItem(
                             headlineContent = { Text(name) },
-                            supportingContent = if (usageNotice) ({ Text(stringResource(R.string.libvlc_usage_notice)) }) else null,
+                            supportingContent =
+                                if (component.usageNotice) ({ Text(stringResource(R.string.libvlc_usage_notice)) }) else null,
                             modifier =
                                 Modifier.fillMaxWidth().semantics { stateDescription = description }.clickable {
                                     expandedName = if (expanded) null else name
@@ -125,12 +129,12 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                         HorizontalDivider()
                     }
                     if (expanded) {
-                        val documents = licenses.map(catalog.licenses::getValue) + notices
+                        val documents = component.licenses.map(catalog.licenses::getValue) + component.notices
                         documents.forEachIndexed { documentIndex, document ->
                             val chunks =
                                 document
                                     .lineSequence()
-                                    .chunked(18)
+                                    .chunked(LICENSE_TEXT_CHUNK_LINES)
                                     .map { it.joinToString("\n") }
                                     .toList()
                             itemsIndexed(

@@ -18,6 +18,9 @@ import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import java.util.Locale
 
+private const val MILLIS_PER_SECOND = 1_000L
+private const val MICROS_PER_MILLISECOND = 1_000L
+
 /**
  * 在暂停时显示当前帧时间、前后帧操作及不可用原因。
  *
@@ -33,7 +36,7 @@ fun FrameControls(
 ) {
     val success = control.frame as? FrameStepResult.Success
     val unavailable = control.frame as? FrameStepResult.Unavailable
-    val at = success?.presentedPtsUs?.div(1000) ?: session.positionMs
+    val at = success?.presentedPtsUs?.div(MICROS_PER_MILLISECOND) ?: session.positionMs
     val atFirst = success?.atFirstFrame ?: (at == 0L)
     val reason =
         when {
@@ -43,8 +46,30 @@ fun FrameControls(
             success?.atLastFrame == true -> FrameStepUnavailableReason.AT_LAST_FRAME
             else -> null
         }
-    val status =
-        when (reason) {
+    val pending = control.stepping || session.preparingPausedFrame
+    val status = describeFramePosition(reason, success != null, pending, at)
+    val canStep = session.seekable && !pending
+    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+        listOf(FrameStepDirection.BACKWARD, FrameStepDirection.FORWARD).forEach { direction ->
+            val forward = direction == FrameStepDirection.FORWARD
+            if (forward) Text(status)
+            val disabled =
+                !canStep || unavailable?.direction == direction ||
+                    if (forward) success?.atLastFrame == true else atFirst && unavailable == null
+            val label = if (pending) stringResource(R.string.frame_seeking) else status
+            AccessibleIconButton(
+                if (forward) R.drawable.ic_frame_next else R.drawable.ic_frame_prev,
+                if (forward) R.string.next_frame else R.string.previous_frame,
+                stateLabel = if (disabled) label else null,
+                enabled = !disabled,
+            ) { send(PlayerIntent.Control(ControlAction.Step(direction))) }
+        }
+    }
+}
+
+@Composable
+private fun describeFramePosition(reason: FrameStepUnavailableReason?, confirmed: Boolean, pending: Boolean, at: Long): String =
+    when (reason) {
             FrameStepUnavailableReason.AT_FIRST_FRAME -> {
                 stringResource(R.string.first_frame)
             }
@@ -62,28 +87,10 @@ fun FrameControls(
             }
 
             null -> {
-                if (success == null && (control.stepping || session.preparingPausedFrame)) {
+                if (!confirmed && pending) {
                     playbackTime(at)
                 } else {
-                    playbackTime(at) + String.format(Locale.ROOT, ".%03d", at % 1000)
+                    playbackTime(at) + String.format(Locale.ROOT, ".%03d", at % MILLIS_PER_SECOND)
                 }
             }
         }
-    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-        listOf(FrameStepDirection.BACKWARD, FrameStepDirection.FORWARD).forEach { direction ->
-            val forward = direction == FrameStepDirection.FORWARD
-            if (forward) Text(status)
-            val disabled =
-                !session.seekable || session.preparingPausedFrame || control.stepping || unavailable?.direction == direction ||
-                    (forward && success?.atLastFrame == true) ||
-                    (!forward && (atFirst && unavailable == null))
-            val label = if (session.preparingPausedFrame || control.stepping) stringResource(R.string.frame_seeking) else status
-            AccessibleIconButton(
-                if (forward) R.drawable.ic_frame_next else R.drawable.ic_frame_prev,
-                if (forward) R.string.next_frame else R.string.previous_frame,
-                stateLabel = if (disabled) label else null,
-                enabled = !disabled,
-            ) { send(PlayerIntent.Control(ControlAction.Step(direction))) }
-        }
-    }
-}

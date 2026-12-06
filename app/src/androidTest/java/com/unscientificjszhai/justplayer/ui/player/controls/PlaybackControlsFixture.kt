@@ -54,12 +54,14 @@ internal class PlaybackControlsFixture(
             library,
             equalizers,
             child,
-            { source, _ -> switchedMedia.add(source) },
-            { loopReopens++ },
-            {},
-            {},
-            { recordedSpeeds.add(it) },
-            {},
+            PlaybackControlCallbacks(
+                mediaChanged = { source, _ -> switchedMedia.add(source) },
+                reopenForLoop = { loopReopens++ },
+                pauseAndSave = {},
+                rememberAudio = {},
+                rememberSpeed = { recordedSpeeds.add(it) },
+                rememberBrightness = {},
+            ),
         )
 
     /**

@@ -1,5 +1,20 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.CLUSTER
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.COLOUR
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.CRC
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.EBML
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.PRIMARIES
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.SEEK
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.SEEK_HEAD
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.SEEK_POSITION
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.SEGMENT
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.TRACKS
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.TRACK_ENTRY
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.TRACK_TYPE
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.TRANSFER
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.VIDEO
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.VOID
 import java.io.ByteArrayOutputStream
 import java.util.zip.CRC32
 
@@ -38,21 +53,17 @@ class MatroskaHeaderPatch internal constructor(
 /** 根据实际视频轨的 ISO/IEC 23001-8 色彩参数补全 Matroska 头部缺失的字段。 */
 object MatroskaHdrMetadata {
     const val MAX_HEADER_BYTES = 1024 * 1024
-    private const val EBML = 0x1a45dfa3
-    private const val SEGMENT = 0x18538067
-    private const val TRACKS = 0x1654ae6b
-    private const val TRACK_ENTRY = 0xae
-    private const val TRACK_TYPE = 0x83
-    private const val VIDEO = 0xe0
-    private const val COLOUR = 0x55b0
-    private const val PRIMARIES = 0x55bb
-    private const val TRANSFER = 0x55ba
-    private const val VOID = 0xec
-    private const val CRC = 0xbf
-    private const val SEEK_HEAD = 0x114d9b74
-    private const val SEEK = 0x4dbb
-    private const val SEEK_POSITION = 0x53ac
-    private const val CLUSTER = 0x1f43b675
+
+    /**
+     * ISO/IEC 23001-8 色彩信息。
+     *
+     * @property primaries 色度原色编号。
+     * @property transfer 传递特性编号。
+     */
+    private data class ColorParameters(
+        val primaries: Int,
+        val transfer: Int,
+    )
 
     /**
      * 检查已读入的 EBML 头，为指定视频轨生成等长的色彩元数据补丁。
@@ -69,26 +80,18 @@ object MatroskaHdrMetadata {
         primaries: Int,
         transfer: Int,
     ): MatroskaHeaderPatch? {
-        if (videoTrackOrdinal < 0 || primaries !in 1..255 || transfer !in 1..255 || header.size > MAX_HEADER_BYTES) return null
+        if (videoTrackOrdinal < 0 || header.size > MAX_HEADER_BYTES) return null
+        val validCodes = 1..UByte.MAX_VALUE.toInt()
+        if (primaries !in validCodes || transfer !in validCodes) return null
         return try {
             val reader = Reader(header)
             val ebml = reader.read(0)
-            if (ebml.id != EBML) return null
+            require(ebml.id == EBML)
             val segment = reader.read(ebml.end)
-            if (segment.id != SEGMENT) return null
-            val roots = mutableListOf<Element>()
-            var position = segment.data
-            val segmentEnd = minOf(segment.end, header.size)
-            while (position < segmentEnd) {
-                // 前缀可在下一个元素头部中间终止。先保留已完整读入的元素。
-                val element = runCatching { reader.read(position) }.getOrNull() ?: break
-                if (element.id == CRC) return null
-                if (element.id == CLUSTER || element.end > segmentEnd) break
-                roots += element
-                position = element.end
-            }
+            require(segment.id == SEGMENT)
+            val roots = reader.headerElements(segment)
             val tracks = roots.firstOrNull { it.id == TRACKS } ?: return null
-            reader.patchTracks(segment.data, roots, tracks, videoTrackOrdinal, primaries, transfer)
+            reader.patchTracks(segment.data, roots, tracks, videoTrackOrdinal, ColorParameters(primaries, transfer))
         } catch (_: IllegalArgumentException) {
             null
         }
@@ -125,28 +128,48 @@ object MatroskaHdrMetadata {
          */
         fun read(at: Int): Element {
             require(at in bytes.indices)
-            val idWidth = width(at, 4)
+            val idWidth = width(at, MatroskaFormat.MAX_ID_WIDTH)
             val sizeAt = at + idWidth
-            val sizeWidth = width(sizeAt, 8)
+            val sizeWidth = width(sizeAt, MatroskaFormat.MAX_SIZE_WIDTH)
             val data = sizeAt + sizeWidth
             require(data <= bytes.size)
             var id = 0
-            for (i in at until sizeAt) id = (id shl 8) or (bytes[i].toInt() and 255)
-            var size = (bytes[sizeAt].toInt() and (0xff ushr sizeWidth)).toLong()
-            for (i in sizeAt + 1 until data) size = (size shl 8) or (bytes[i].toLong() and 255)
-            val unknown = size == (1L shl (7 * sizeWidth)) - 1
+            for (i in at until sizeAt) id = (id shl Byte.SIZE_BITS) or bytes[i].toUByte().toInt()
+            val markerMask = UByte.MAX_VALUE.toInt() ushr sizeWidth
+            var size = (bytes[sizeAt].toUByte().toInt() and markerMask).toLong()
+            for (i in sizeAt + 1 until data) size = (size shl Byte.SIZE_BITS) or bytes[i].toUByte().toLong()
+            val unknown = size == MatroskaFormat.unknownSize(sizeWidth)
             require(!unknown || id == SEGMENT || id == CLUSTER)
             val end = if (unknown) Int.MAX_VALUE else (data + size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             return Element(id, at, data, end)
         }
+
+        /**
+         * 取出 Segment 中首个 Cluster 前完整可读的元素。
+         *
+         * @param segment Header 中读取到的原始 Segment。
+         * @return 按文件顺序排列的完整元素。
+         */
+        fun headerElements(segment: Element): List<Element> =
+            buildList {
+                var position = segment.data
+                val segmentEnd = minOf(segment.end, bytes.size)
+                while (position < segmentEnd) {
+                    // 前缀可在下一个元素头部中间终止。先保留已完整读入的元素。
+                    val element = runCatching { read(position) }.getOrNull()
+                    require(element?.id != CRC)
+                    if (element == null || element.id == CLUSTER || element.end > segmentEnd) break
+                    add(element)
+                    position = element.end
+                }
+            }
 
         private fun width(
             at: Int,
             max: Int,
         ): Int {
             require(at in bytes.indices)
-            val value = bytes[at].toInt() and 255
-            return (1..max).firstOrNull { value and (0x100 ushr it) != 0 } ?: throw IllegalArgumentException()
+            return MatroskaFormat.vintWidth(bytes[at].toUByte().toInt(), max)
         }
 
         private fun children(parent: Element): List<Element> {
@@ -169,8 +192,7 @@ object MatroskaHdrMetadata {
          * @param roots 已完整读入的 Segment 直接子元素，按文件顺序排列。
          * @param tracks 待修改的 Tracks 元素。
          * @param ordinal 目标在所有视频轨中的零基序号。
-         * @param primaries 视频轨报告的色度原色编号。
-         * @param transfer 视频轨报告的传递特性编号。
+         * @param metadata 视频轨报告的色彩参数。
          * @return 保留簇偏移的字节补丁；无需修改或无法放入新字段时为空。
          */
         fun patchTracks(
@@ -178,20 +200,57 @@ object MatroskaHdrMetadata {
             roots: List<Element>,
             tracks: Element,
             ordinal: Int,
-            primaries: Int,
-            transfer: Int,
+            metadata: ColorParameters,
         ): MatroskaHeaderPatch? {
             val entries = children(tracks).filter { it.id == TRACK_ENTRY }
             val entry =
                 entries.filter { track -> children(track).any { it.id == TRACK_TYPE && unsigned(it) == 1L } }.getOrNull(ordinal)
                     ?: return null
             val video = children(entry).singleOrNull { it.id == VIDEO } ?: return null
+            val videoBytes = patchVideo(video, metadata) ?: return null
+            val entryBytes = rebuild(entry, replace = video to videoBytes)
+            val parts = parts(tracks, entry to entryBytes)
+            val occupied = parts.sumOf { it.second.size }
+            val remaining = tracks.end - tracks.data - occupied
+            return if (remaining < 0) {
+                borrowSegmentPadding(segmentStart, roots, tracks, payload(parts))
+            } else {
+                patchWithTrackPadding(tracks, parts, entry, entryBytes, remaining)
+            }
+        }
+
+        private fun patchWithTrackPadding(
+            tracks: Element,
+            parts: MutableList<Pair<Element?, ByteArray>>,
+            entry: Element,
+            entryBytes: ByteArray,
+            remaining: Int,
+        ): MatroskaHeaderPatch {
+            if (remaining == 1) {
+                // Void 最少需要两个字节。用等价的长一字节长度字段保存 TrackEntry。
+                val index = parts.indexOfFirst { it.first == entry }
+                val idWidth = width(entry.start, MatroskaFormat.MAX_ID_WIDTH)
+                val encodedWidth = MatroskaFormat.vintWidth(entryBytes[idWidth].toUByte().toInt(), MatroskaFormat.MAX_SIZE_WIDTH)
+                val content = entryBytes.copyOfRange(idWidth + encodedWidth, entryBytes.size)
+                parts[index] = entry to element(entry.id, content, encodedWidth + 1)
+            } else if (remaining >= 2) {
+                parts += null to void(remaining)
+            }
+            val payload = payload(parts)
+            require(payload.size == tracks.end - tracks.data)
+            return MatroskaHeaderPatch(tracks.data, payload)
+        }
+
+        private fun patchVideo(
+            video: Element,
+            metadata: ColorParameters,
+        ): ByteArray? {
             val colors = children(video).filter { it.id == COLOUR }
             require(colors.size <= 1)
             val colour = colors.singleOrNull()
             val fields = colour?.let(::children).orEmpty()
             val additions = ByteArrayOutputStream()
-            for ((id, value) in listOf(PRIMARIES to primaries, TRANSFER to transfer)) {
+            for ((id, value) in listOf(PRIMARIES to metadata.primaries, TRANSFER to metadata.transfer)) {
                 val field = fields.firstOrNull { it.id == id }
                 if (field == null) {
                     additions.write(element(id, byteArrayOf(value.toByte())))
@@ -208,27 +267,7 @@ object MatroskaHdrMetadata {
                 } else {
                     rebuild(colour, append = additions.toByteArray())
                 }
-            val videoBytes = if (colour == null) rebuild(video, append = colorBytes) else rebuild(video, replace = colour to colorBytes)
-            val entryBytes = rebuild(entry, replace = video to videoBytes)
-            val parts = parts(tracks, entry to entryBytes)
-            val occupied = parts.sumOf { it.second.size }
-            val remaining = tracks.end - tracks.data - occupied
-            if (remaining < 0) {
-                return borrowSegmentPadding(segmentStart, roots, tracks, payload(parts))
-            }
-            if (remaining == 1) {
-                // Void 最少需要两个字节。用等价的长一字节长度字段保存 TrackEntry。
-                val index = parts.indexOfFirst { it.first == entry }
-                val idWidth = width(entry.start, 4)
-                val encodedWidth = vintWidth(entryBytes[idWidth])
-                val content = entryBytes.copyOfRange(idWidth + encodedWidth, entryBytes.size)
-                parts[index] = entry to element(entry.id, content, encodedWidth + 1)
-            } else if (remaining >= 2) {
-                parts += null to void(remaining)
-            }
-            val payload = payload(parts)
-            require(payload.size == tracks.end - tracks.data)
-            return MatroskaHeaderPatch(tracks.data, payload)
+            return if (colour == null) rebuild(video, append = colorBytes) else rebuild(video, replace = colour to colorBytes)
         }
 
         /**
@@ -288,13 +327,16 @@ object MatroskaHdrMetadata {
             for (seek in children(head).filter { it.id == SEEK }) {
                 val field = requireNotNull(children(seek).singleOrNull { it.id == SEEK_POSITION })
                 val target = unsigned(field)
-                if (target < 0 || target > Int.MAX_VALUE - segmentStart) continue
-                val adjusted = shifts[segmentStart + target.toInt()]?.minus(segmentStart) ?: continue
-                if (adjusted.toLong() == target) continue
-                val width = field.end - field.data
-                require(width >= 4 || adjusted < (1 shl (width * 8)))
-                for (i in 0 until width) output[field.end - head.start - i - 1] = (adjusted.toLong() ushr (8 * i)).toByte()
-                refreshCrc(output, head.start, seek)
+                val adjusted = if (target in 0..(Int.MAX_VALUE - segmentStart).toLong()) shifts[segmentStart + target.toInt()] else null
+                if (adjusted != null && adjusted.toLong() - segmentStart != target) {
+                    val position = adjusted - segmentStart
+                    val width = field.end - field.data
+                    require(width >= Int.SIZE_BYTES || position < (1 shl (width * Byte.SIZE_BITS)))
+                    for (i in 0 until width) {
+                        output[field.end - head.start - i - 1] = (position.toLong() ushr (Byte.SIZE_BITS * i)).toByte()
+                    }
+                    refreshCrc(output, head.start, seek)
+                }
             }
             refreshCrc(output, head.start, head)
             return output
@@ -306,17 +348,17 @@ object MatroskaHdrMetadata {
             master: Element,
         ) {
             val crc = children(master).firstOrNull { it.id == CRC } ?: return
-            require(crc.end - crc.data == 4)
+            require(crc.end - crc.data == Int.SIZE_BYTES)
             val sum = CRC32()
             sum.update(output, master.data - start, crc.start - master.data)
             sum.update(output, crc.end - start, master.end - crc.end)
-            for (i in 0..3) output[crc.data - start + i] = (sum.value ushr (8 * i)).toByte()
+            for (i in 0 until Int.SIZE_BYTES) output[crc.data - start + i] = (sum.value ushr (Byte.SIZE_BITS * i)).toByte()
         }
 
         private fun unsigned(e: Element): Long {
-            require(e.end - e.data in 1..8)
+            require(e.end - e.data in 1..Long.SIZE_BYTES)
             var value = 0L
-            for (i in e.data until e.end) value = (value shl 8) or (bytes[i].toLong() and 255)
+            for (i in e.data until e.end) value = (value shl Byte.SIZE_BITS) or bytes[i].toUByte().toLong()
             return value
         }
 
@@ -343,31 +385,30 @@ object MatroskaHdrMetadata {
             require(crc.size <= 1)
             if (crc.isNotEmpty()) {
                 val (info, bytes) = crc.single()
-                require(info != null && info.end - info.data == 4)
+                require(info != null && info.end - info.data == Int.SIZE_BYTES)
                 val sum = CRC32()
                 parts.filter { it.first?.id != CRC }.forEach { sum.update(it.second) }
-                for (i in 0..3) bytes[info.data - info.start + i] = (sum.value ushr (8 * i)).toByte()
+                for (i in 0 until Int.SIZE_BYTES) bytes[info.data - info.start + i] = (sum.value ushr (Byte.SIZE_BITS * i)).toByte()
             }
             return ByteArrayOutputStream().apply { parts.forEach { write(it.second) } }.toByteArray()
         }
 
-        private fun vintWidth(first: Byte): Int = Integer.numberOfLeadingZeros(first.toInt() and 255) - 23
-
         private fun void(total: Int): ByteArray {
-            val width = (1..8).first { total - 1 - it >= 0 && total - 1 - it < (1L shl (7 * it)) - 1 }
+            val width = (1..MatroskaFormat.MAX_SIZE_WIDTH).first { total - 1 - it in 0 until MatroskaFormat.unknownSize(it) }
             return element(VOID, ByteArray(total - 1 - width), width)
         }
 
         private fun element(
             id: Int,
             content: ByteArray,
-            width: Int = (1..8).first { content.size < (1L shl (7 * it)) - 1 },
+            width: Int = (1..MatroskaFormat.MAX_SIZE_WIDTH).first { content.size < MatroskaFormat.unknownSize(it) },
         ): ByteArray {
-            val idWidth = (32 - Integer.numberOfLeadingZeros(id) + 7) / 8
-            val size = content.size.toLong() or (1L shl (7 * width))
+            val idBits = Int.SIZE_BITS - Integer.numberOfLeadingZeros(id)
+            val idWidth = (idBits + Byte.SIZE_BITS - 1) / Byte.SIZE_BITS
+            val size = content.size.toLong() or (1L shl (MatroskaFormat.VINT_DATA_BITS_PER_BYTE * width))
             return ByteArray(idWidth + width + content.size).also { out ->
-                for (i in 0 until idWidth) out[i] = (id ushr (8 * (idWidth - i - 1))).toByte()
-                for (i in 0 until width) out[idWidth + i] = (size ushr (8 * (width - i - 1))).toByte()
+                for (i in 0 until idWidth) out[i] = (id ushr (Byte.SIZE_BITS * (idWidth - i - 1))).toByte()
+                for (i in 0 until width) out[idWidth + i] = (size ushr (Byte.SIZE_BITS * (width - i - 1))).toByte()
                 content.copyInto(out, idWidth + width)
             }
         }

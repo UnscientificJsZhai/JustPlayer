@@ -54,20 +54,28 @@ internal fun rememberActivityRouteTransitions(): ActivityRouteTransitions {
                 }
             val motion = tween<IntOffset>(450, easing = easing)
             ActivityRouteTransitions(
-                openEnter = slideInHorizontally(motion, endOffset) + fadeIn(tween(83, delayMillis = 50, easing = LinearEasing)),
+                openEnter =
+                    slideInHorizontally(motion, endOffset) +
+                        fadeIn(tween(durationMillis = 83, delayMillis = 50, easing = LinearEasing)),
                 openExit = slideOutHorizontally(motion) { width -> -endOffset(width) },
                 closeEnter = slideInHorizontally(motion) { width -> -endOffset(width) },
-                closeExit = slideOutHorizontally(motion, endOffset) + fadeOut(tween(83, delayMillis = 35, easing = LinearEasing)),
+                closeExit =
+                    slideOutHorizontally(motion, endOffset) +
+                        fadeOut(tween(durationMillis = 83, delayMillis = 35, easing = LinearEasing)),
             )
         } else {
             val motion = tween<Float>(400, easing = easing)
             ActivityRouteTransitions(
-                openEnter = scaleIn(motion, initialScale = 0.85f) + fadeIn(tween(50, delayMillis = 50, easing = LinearEasing)),
+                openEnter =
+                    scaleIn(motion, initialScale = 0.85f) +
+                        fadeIn(tween(durationMillis = 50, delayMillis = 50, easing = LinearEasing)),
                 openExit =
                     scaleOut(motion, targetScale = 1.05f) +
-                        fadeOut(tween(167, delayMillis = 83, easing = LinearEasing), targetAlpha = 0.4f),
+                        fadeOut(tween(durationMillis = 167, delayMillis = 83, easing = LinearEasing), targetAlpha = 0.4f),
                 closeEnter = scaleIn(motion, initialScale = 1.1f),
-                closeExit = scaleOut(motion, targetScale = 0.9f) + fadeOut(tween(50, delayMillis = 33, easing = LinearEasing)),
+                closeExit =
+                    scaleOut(motion, targetScale = 0.9f) +
+                        fadeOut(tween(durationMillis = 50, delayMillis = 33, easing = LinearEasing)),
             )
         }
     }

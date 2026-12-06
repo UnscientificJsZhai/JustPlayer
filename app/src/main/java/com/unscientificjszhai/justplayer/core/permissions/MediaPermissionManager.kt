@@ -154,8 +154,8 @@ class MediaPermissionManager
             @SuppressLint("InlinedApi") // sdk 由调用方传入，分支与权限常量的引入版本一致。
             internal fun permissionsFor(sdk: Int): Array<String> =
                 when {
-                    sdk >= 34 -> arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)
-                    sdk >= 33 -> arrayOf(READ_MEDIA_VIDEO)
+                    sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)
+                    sdk >= Build.VERSION_CODES.TIRAMISU -> arrayOf(READ_MEDIA_VIDEO)
                     else -> arrayOf(READ_EXTERNAL_STORAGE)
                 }
 

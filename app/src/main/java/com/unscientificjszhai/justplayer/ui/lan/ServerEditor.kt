@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +49,9 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -98,89 +102,369 @@ internal fun ServerEditor(
     cancelEnabled: Boolean = true,
     onIntent: (ServersIntent) -> Unit,
 ) {
-    val id = initial.serverId
-    var address by rememberSaveable(id, login) { mutableStateOf(initial.host) }
-    var name by rememberSaveable(id, login) { mutableStateOf(initial.displayName) }
-    var protocol by rememberSaveable(id, login) { mutableStateOf(initial.protocol) }
-    var port by rememberSaveable(id, login) {
-        mutableStateOf(
-            initial.port
-                .takeUnless { it == initial.protocol.defaultPort }
-                ?.toString()
-                .orEmpty(),
-        )
-    }
-    var path by rememberSaveable(id, login) { mutableStateOf(initial.shareOrBasePath) }
-    var anonymous by rememberSaveable(id, login) { mutableStateOf(initial.anonymousAccess && !login) }
-    var username by rememberSaveable(id, login) { mutableStateOf(initial.username) }
-    // 密码只存活于当前表单，可跨布局变化保留。
-    var password by remember(id, login) { mutableStateOf("") }
-    var rememberPassword by rememberSaveable(id, login) {
-        mutableStateOf((login && initial.anonymousAccess) || initial.savePasswordEnabled)
-    }
-    var moreOptions by rememberSaveable(id, login) { mutableStateOf(false) }
-    var revealAdvancedFields by remember(id, login) { mutableStateOf(false) }
-    var attempted by rememberSaveable(id, login) { mutableStateOf(false) }
+    val details = rememberServerEndpoint(initial, login)
+    val credentials = rememberServerCredentials(initial, login)
+    val advanced = rememberServerAdvancedFields(initial.serverId, login)
+    var attempted by rememberSaveable(initial.serverId, login) { mutableStateOf(false) }
 
     LaunchedEffect(error) {
         when (error) {
             R.string.lan_authentication_required -> {
-                anonymous = false
+                credentials.anonymous = false
                 attempted = false
             }
 
             R.string.lan_login_failed -> {
-                anonymous = false
+                credentials.anonymous = false
             }
 
             R.string.lan_browse_root_failed, R.string.lan_smb_shares_unavailable -> {
-                moreOptions = true
+                advanced.expanded = true
             }
         }
     }
 
-    val parsed = parseLanServerAddress(address, protocol)
-    val currentProtocol = parsed?.protocol ?: protocol
-    val resolved = resolveLanServerAddress(address, protocol, port, path)
-    val invalidAddress = attempted && !login && parsed == null
-    val invalidPort = attempted && !login && port.isNotBlank() && parseLanServerPort(port.trim()) == null
-    val invalidPath = attempted && !login && parsed != null && !invalidPort && resolved == null
-    val invalidUsername = attempted && !anonymous && username.isBlank()
-    val invalidPassword = attempted && !anonymous && (login || !existing) && password.isEmpty()
+    val endpoint = validateServerEndpoint(details, attempted, login)
+    val credentialsRequired = login || !existing
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
 
     val submit: () -> Unit = submit@{
         if (busy) return@submit
         attempted = true
-        if (!anonymous && (username.isBlank() || ((login || !existing) && password.isEmpty()))) return@submit
-        if (!login && parsed != null && resolved == null) {
-            moreOptions = true
+        if (!credentials.valid(credentialsRequired)) return@submit
+        if (!login && endpoint.parsed != null && endpoint.resolved == null) {
+            advanced.expanded = true
         }
-        val endpoint = if (login) null else resolved ?: return@submit
-        val config =
-            initial.copy(
-                displayName = endpoint?.let { name.trim().ifEmpty { it.host } } ?: initial.displayName,
-                protocol = endpoint?.protocol ?: initial.protocol,
-                host = endpoint?.host ?: initial.host,
-                port = endpoint?.port ?: initial.port,
-                shareOrBasePath = endpoint?.path ?: initial.shareOrBasePath,
-                anonymousAccess = anonymous,
-                username = if (anonymous) "" else username.trim(),
-                savePasswordEnabled = !anonymous && rememberPassword,
-            )
+        val submittedEndpoint = if (login) null else endpoint.resolved ?: return@submit
+        val config = serverConfig(initial, submittedEndpoint, details.name, credentials)
         keyboard?.hide()
         focus.clearFocus()
         onIntent(
             ServersIntent.Save(
                 config,
-                password.takeIf { !anonymous && it.isNotEmpty() },
-                openAfter = login || !existing,
+                credentials.password.takeIf { !credentials.anonymous && it.isNotEmpty() },
+                openAfter = credentialsRequired,
                 existing = existing,
             ),
         )
     }
 
+    ServerFormDialog(
+        presentation = serverDialogPresentation(login, existing, busy, iconActions, cancelEnabled),
+        modifier = modifier,
+        onDismiss = { onIntent(ServersIntent.Dismiss) },
+        onConfirm = submit,
+    ) {
+        if (login) {
+            Text(initial.displayName, style = MaterialTheme.typography.titleMedium)
+        } else {
+            ServerBasicFields(details, endpoint, busy, submit)
+        }
+        error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+        if (!login) AnonymousAccessSwitch(credentials.anonymous, enabled = !busy) { credentials.anonymous = it }
+        if (!credentials.anonymous) {
+            ServerCredentialFields(credentials, busy, attempted, credentialsRequired, submit) {
+                if (existing && initial.savePasswordEnabled) onIntent(ServersIntent.DisableSaving(initial))
+            }
+        }
+        if (!login) {
+            ServerAdvancedFields(details, advanced, endpoint, busy, submit) {
+                if (existing) {
+                    TextButton({
+                        credentials.password = ""
+                        onIntent(ServersIntent.Forget(initial.serverId))
+                    }, enabled = !busy) { Text(stringResource(R.string.forget_password)) }
+                    TextButton({ onIntent(ServersIntent.Remove(initial)) }, enabled = !busy) {
+                        Text(stringResource(R.string.remove_server))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 地址与覆盖字段共享的表单状态，输入由各自的可保存状态持有。 */
+private class ServerEndpointFields(
+    address: MutableState<String>,
+    name: MutableState<String>,
+    protocol: MutableState<LanProtocol>,
+    port: MutableState<String>,
+    path: MutableState<String>,
+) {
+    var address by address
+    var name by name
+    var protocol by protocol
+    var port by port
+    var path by path
+}
+
+/** 认证字段状态，密码只在当前表单实例中保留。 */
+private class ServerCredentialsFields(
+    anonymous: MutableState<Boolean>,
+    username: MutableState<String>,
+    password: MutableState<String>,
+    rememberPassword: MutableState<Boolean>,
+) {
+    var anonymous by anonymous
+    var username by username
+    var password by password
+    var rememberPassword by rememberPassword
+
+    fun valid(passwordRequired: Boolean): Boolean =
+        anonymous || (username.isNotBlank() && (!passwordRequired || password.isNotEmpty()))
+}
+
+/** 高级选项的展开状态和首次显示时的定位请求。 */
+private class ServerAdvancedState(
+    expanded: MutableState<Boolean>,
+    reveal: MutableState<Boolean>,
+) {
+    var expanded by expanded
+    var reveal by reveal
+}
+
+/**
+ * 对连接字段的一次解析及对应的表单反馈。
+ *
+ * @property parsed 服务器地址直接提供的连接信息。
+ * @property resolved 合并端口和路径覆盖后的连接信息。
+ * @property protocol 当前输入使用的连接协议。
+ * @property addressError 地址输入框显示的错误资源。
+ * @property portError 端口输入框显示的错误资源。
+ * @property pathError 路径输入框显示的错误资源。
+ */
+private data class ServerEndpointValidation(
+    val parsed: LanServerAddress?,
+    val resolved: LanServerAddress?,
+    val protocol: LanProtocol,
+    val addressError: Int?,
+    val portError: Int?,
+    val pathError: Int?,
+)
+
+/**
+ * 控制服务器表单对话框的标题、忙碌提示和操作方式。
+ *
+ * @property title 对话框及窗口标题。
+ * @property confirm 确认操作的文案。
+ * @property busy 是否显示连接进度。
+ * @property iconActions 是否使用图标按钮。
+ * @property cancelEnabled 当前是否允许关闭表单。
+ */
+private data class ServerDialogPresentation(
+    val title: String,
+    val confirm: String,
+    val busy: Boolean,
+    val iconActions: Boolean,
+    val cancelEnabled: Boolean,
+)
+
+@Composable
+private fun rememberServerEndpoint(initial: LanServerConfig, login: Boolean): ServerEndpointFields {
+    val id = initial.serverId
+    return ServerEndpointFields(
+        address = rememberSaveable(id, login) { mutableStateOf(initial.host) },
+        name = rememberSaveable(id, login) { mutableStateOf(initial.displayName) },
+        protocol = rememberSaveable(id, login) { mutableStateOf(initial.protocol) },
+        port = rememberSaveable(id, login) {
+            mutableStateOf(initial.port.takeUnless { it == initial.protocol.defaultPort }?.toString().orEmpty())
+        },
+        path = rememberSaveable(id, login) { mutableStateOf(initial.shareOrBasePath) },
+    )
+}
+
+@Composable
+private fun rememberServerCredentials(initial: LanServerConfig, login: Boolean): ServerCredentialsFields {
+    val id = initial.serverId
+    return ServerCredentialsFields(
+        anonymous = rememberSaveable(id, login) { mutableStateOf(initial.anonymousAccess && !login) },
+        username = rememberSaveable(id, login) { mutableStateOf(initial.username) },
+        // 密码只存活于当前表单，可跨布局变化保留。
+        password = remember(id, login) { mutableStateOf("") },
+        rememberPassword = rememberSaveable(id, login) {
+            mutableStateOf((login && initial.anonymousAccess) || initial.savePasswordEnabled)
+        },
+    )
+}
+
+@Composable
+private fun rememberServerAdvancedFields(id: String, login: Boolean): ServerAdvancedState =
+    ServerAdvancedState(
+        expanded = rememberSaveable(id, login) { mutableStateOf(false) },
+        reveal = remember(id, login) { mutableStateOf(false) },
+    )
+
+private fun serverConfig(
+    initial: LanServerConfig,
+    submittedEndpoint: LanServerAddress?,
+    name: String,
+    credentials: ServerCredentialsFields,
+): LanServerConfig =
+    initial.copy(
+        displayName = submittedEndpoint?.let { name.trim().ifEmpty { it.host } } ?: initial.displayName,
+        protocol = submittedEndpoint?.protocol ?: initial.protocol,
+        host = submittedEndpoint?.host ?: initial.host,
+        port = submittedEndpoint?.port ?: initial.port,
+        shareOrBasePath = submittedEndpoint?.path ?: initial.shareOrBasePath,
+        anonymousAccess = credentials.anonymous,
+        username = if (credentials.anonymous) "" else credentials.username.trim(),
+        savePasswordEnabled = !credentials.anonymous && credentials.rememberPassword,
+    )
+
+private fun validateServerEndpoint(fields: ServerEndpointFields, attempted: Boolean, login: Boolean): ServerEndpointValidation {
+    val showErrors = attempted && !login
+    val parsed = parseLanServerAddress(fields.address, fields.protocol)
+    val resolved = resolveLanServerAddress(fields.address, fields.protocol, fields.port, fields.path)
+    val invalidAddress = showErrors && parsed == null
+    val invalidPort = showErrors && fields.port.isNotBlank() && parseLanServerPort(fields.port.trim()) == null
+    val invalidPath = showErrors && parsed != null && !invalidPort && resolved == null
+    return ServerEndpointValidation(
+        parsed,
+        resolved,
+        parsed?.protocol ?: fields.protocol,
+        R.string.server_address_invalid.takeIf { invalidAddress },
+        R.string.server_port_invalid.takeIf { invalidPort },
+        R.string.lan_invalid_config.takeIf { invalidPath },
+    )
+}
+
+@Composable
+private fun ServerBasicFields(
+    fields: ServerEndpointFields,
+    validation: ServerEndpointValidation,
+    busy: Boolean,
+    submit: () -> Unit,
+) {
+    ServerTextField(
+        value = fields.address,
+        change = { next ->
+            val endpoint = parseLanServerAddress(next, fields.protocol)
+            if (endpoint != null) {
+                if ("://" in next || endpoint.explicitPort) fields.port = ""
+                if ("://" in next || endpoint.path.isNotEmpty()) fields.path = ""
+            }
+            fields.address = next
+        },
+        label = R.string.server_address,
+        enabled = !busy,
+        keyboardType = KeyboardType.Uri,
+        error = validation.addressError,
+        onDone = submit,
+    )
+    ProtocolPicker(validation.protocol, enabled = !busy) { next ->
+        val prefix =
+            when (next) {
+                LanProtocol.SMB -> "smb"
+                LanProtocol.FTP -> "ftp"
+                LanProtocol.WEBDAV_HTTP -> "http"
+                LanProtocol.WEBDAV_HTTPS -> "https"
+            }
+        if (fields.address.contains("://")) fields.address = prefix + "://" + fields.address.substringAfter("://")
+        fields.protocol = next
+    }
+}
+
+@Composable
+private fun ServerCredentialFields(
+    credentials: ServerCredentialsFields,
+    busy: Boolean,
+    attempted: Boolean,
+    passwordRequired: Boolean,
+    submit: () -> Unit,
+    onDisableSaving: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ServerTextField(
+            value = credentials.username,
+            change = { credentials.username = it },
+            label = R.string.server_user,
+            enabled = !busy,
+            keyboardType = KeyboardType.Ascii,
+            error = R.string.server_field_required.takeIf { attempted && credentials.username.isBlank() },
+        )
+        ServerTextField(
+            value = credentials.password,
+            change = { credentials.password = it },
+            label = R.string.server_password,
+            enabled = !busy,
+            keyboardType = KeyboardType.Password,
+            error = R.string.server_field_required.takeIf { attempted && passwordRequired && credentials.password.isEmpty() },
+            onDone = submit,
+        )
+        CheckRow(R.string.remember_password, credentials.rememberPassword, enabled = !busy) {
+            credentials.rememberPassword = it
+            if (!it) onDisableSaving()
+        }
+    }
+}
+
+@Composable
+private fun ServerAdvancedFields(
+    fields: ServerEndpointFields,
+    advanced: ServerAdvancedState,
+    validation: ServerEndpointValidation,
+    busy: Boolean,
+    submit: () -> Unit,
+    existingActions: @Composable () -> Unit,
+) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    MoreOptionsButton(advanced.expanded, enabled = !busy) {
+        if (keyboardVisible) {
+            focus.clearFocus()
+            keyboard?.hide()
+        }
+        advanced.reveal = !advanced.expanded
+        advanced.expanded = !advanced.expanded
+    }
+    if (advanced.expanded) {
+        val parsed = validation.parsed
+        ServerTextField(
+            fields.name,
+            { fields.name = it },
+            R.string.server_name,
+            enabled = !busy,
+            placeholder = parsed?.host,
+            revealOnShow = advanced.reveal,
+        )
+        ServerTextField(
+            fields.port,
+            { fields.port = it },
+            R.string.server_port,
+            enabled = !busy,
+            keyboardType = KeyboardType.Number,
+            placeholder =
+                if (parsed?.explicitPort == true) {
+                    parsed.port.toString()
+                } else {
+                    stringResource(R.string.server_default_port, validation.protocol.defaultPort)
+                },
+            error = validation.portError,
+        )
+        ServerTextField(
+            fields.path,
+            { fields.path = it },
+            if (validation.protocol == LanProtocol.SMB) R.string.smb_share else R.string.server_path,
+            enabled = !busy,
+            keyboardType = KeyboardType.Uri,
+            placeholder = parsed?.path?.takeIf { it.isNotEmpty() },
+            error = validation.pathError,
+            onDone = submit,
+        )
+        existingActions()
+    }
+}
+
+@Composable
+private fun serverDialogPresentation(
+    login: Boolean,
+    existing: Boolean,
+    busy: Boolean,
+    iconActions: Boolean,
+    cancelEnabled: Boolean,
+): ServerDialogPresentation {
     val title =
         stringResource(
             when {
@@ -198,148 +482,13 @@ internal fun ServerEditor(
                 else -> R.string.server_connect_add
             },
         )
-    ServerFormDialog(
-        title = title,
-        confirm = confirm,
-        busy = busy,
-        modifier = modifier,
-        iconActions = iconActions,
-        cancelEnabled = cancelEnabled,
-        onDismiss = { onIntent(ServersIntent.Dismiss) },
-        onConfirm = submit,
-    ) {
-        if (login) {
-            Text(initial.displayName, style = MaterialTheme.typography.titleMedium)
-        } else {
-            ServerTextField(
-                value = address,
-                change = { next ->
-                    val nextEndpoint = parseLanServerAddress(next, protocol)
-                    if (nextEndpoint != null) {
-                        if ("://" in next || nextEndpoint.explicitPort) port = ""
-                        if ("://" in next || nextEndpoint.path.isNotEmpty()) path = ""
-                    }
-                    address = next
-                },
-                label = R.string.server_address,
-                enabled = !busy,
-                keyboardType = KeyboardType.Uri,
-                error = R.string.server_address_invalid.takeIf { invalidAddress },
-                onDone = submit,
-            )
-            ProtocolPicker(currentProtocol, enabled = !busy) { next ->
-                val prefix =
-                    when (next) {
-                        LanProtocol.SMB -> "smb"
-                        LanProtocol.FTP -> "ftp"
-                        LanProtocol.WEBDAV_HTTP -> "http"
-                        LanProtocol.WEBDAV_HTTPS -> "https"
-                    }
-                if (address.contains("://")) {
-                    address = prefix + "://" + address.substringAfter("://")
-                }
-                protocol = next
-            }
-        }
-        error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-        if (!login) {
-            AnonymousAccessSwitch(anonymous, enabled = !busy) { enabled ->
-                anonymous = enabled
-            }
-        }
-        if (!anonymous) {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                ServerTextField(
-                    value = username,
-                    change = { username = it },
-                    label = R.string.server_user,
-                    enabled = !busy,
-                    keyboardType = KeyboardType.Ascii,
-                    error = R.string.server_field_required.takeIf { invalidUsername },
-                )
-                ServerTextField(
-                    value = password,
-                    change = { password = it },
-                    label = R.string.server_password,
-                    enabled = !busy,
-                    keyboardType = KeyboardType.Password,
-                    error = R.string.server_field_required.takeIf { invalidPassword },
-                    onDone = submit,
-                )
-                CheckRow(R.string.remember_password, rememberPassword, enabled = !busy) {
-                    rememberPassword = it
-                    if (!it && existing && initial.savePasswordEnabled) onIntent(ServersIntent.DisableSaving(initial))
-                }
-            }
-        }
-
-        if (!login) {
-            val dialogKeyboard = LocalSoftwareKeyboardController.current
-            val dialogFocus = LocalFocusManager.current
-            val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-            MoreOptionsButton(moreOptions, enabled = !busy) {
-                if (keyboardVisible) {
-                    dialogFocus.clearFocus()
-                    dialogKeyboard?.hide()
-                }
-                revealAdvancedFields = !moreOptions
-                moreOptions = !moreOptions
-            }
-            if (moreOptions) {
-                ServerTextField(
-                    name,
-                    { name = it },
-                    R.string.server_name,
-                    enabled = !busy,
-                    placeholder = parsed?.host,
-                    revealOnShow = revealAdvancedFields,
-                )
-                ServerTextField(
-                    port,
-                    { port = it },
-                    R.string.server_port,
-                    enabled = !busy,
-                    keyboardType = KeyboardType.Number,
-                    placeholder =
-                        if (parsed?.explicitPort == true) {
-                            parsed.port.toString()
-                        } else {
-                            stringResource(R.string.server_default_port, currentProtocol.defaultPort)
-                        },
-                    error = R.string.server_port_invalid.takeIf { invalidPort },
-                )
-                ServerTextField(
-                    path,
-                    { path = it },
-                    if (currentProtocol == LanProtocol.SMB) R.string.smb_share else R.string.server_path,
-                    enabled = !busy,
-                    keyboardType = KeyboardType.Uri,
-                    placeholder = parsed?.path?.takeIf { it.isNotEmpty() },
-                    error = R.string.lan_invalid_config.takeIf { invalidPath },
-                    onDone = submit,
-                )
-                if (existing) {
-                    TextButton({
-                        password = ""
-                        onIntent(ServersIntent.Forget(id))
-                    }, enabled = !busy) { Text(stringResource(R.string.forget_password)) }
-                    TextButton({ onIntent(ServersIntent.Remove(initial)) }, enabled = !busy) {
-                        Text(stringResource(R.string.remove_server))
-                    }
-                }
-            }
-        }
-    }
+    return ServerDialogPresentation(title, confirm, busy, iconActions, cancelEnabled)
 }
 
 @Composable
 private fun ServerFormDialog(
-    title: String,
-    confirm: String,
-    busy: Boolean,
+    presentation: ServerDialogPresentation,
     modifier: Modifier,
-    iconActions: Boolean,
-    cancelEnabled: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
     content: @Composable () -> Unit,
@@ -348,13 +497,13 @@ private fun ServerFormDialog(
     val fullScreen = LocalWindowInfo.current.containerDpSize.height < 600.dp * fontScale
     val scroll = rememberScrollState()
     Dialog(
-        onDismissRequest = { if (cancelEnabled) onDismiss() },
+        onDismissRequest = { if (presentation.cancelEnabled) onDismiss() },
         properties =
             DialogProperties(
                 dismissOnClickOutside = false,
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
-                windowTitle = title,
+                windowTitle = presentation.title,
             ),
     ) {
         Box(
@@ -383,7 +532,7 @@ private fun ServerFormDialog(
                     content = {
                         Column {
                             Text(
-                                title,
+                                presentation.title,
                                 modifier = Modifier.padding(top = if (fullScreen) 16.dp else 24.dp, bottom = 12.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -399,55 +548,71 @@ private fun ServerFormDialog(
                         ) {
                             content()
                         }
-                        ServerFormActions(confirm, busy, cancelEnabled, iconActions, onDismiss, onConfirm)
-                        ServerFormActions(confirm, busy, cancelEnabled, true, onDismiss, onConfirm)
+                        ServerFormActions(
+                            presentation.confirm,
+                            presentation.busy,
+                            presentation.cancelEnabled,
+                            presentation.iconActions,
+                            onDismiss,
+                            onConfirm,
+                        )
+                        ServerFormActions(presentation.confirm, presentation.busy, presentation.cancelEnabled, true, onDismiss, onConfirm)
                         Box {
-                            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            if (presentation.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                     },
                 ) { children, constraints ->
-                    val width = constraints.maxWidth
-                    // 软键盘占用大部分窗口时，只保留水平方向的常规内边距。
-                    val bottomPadding = if (constraints.maxHeight >= 264.dp.roundToPx()) 16.dp.roundToPx() else 0
-                    val height = constraints.maxHeight - bottomPadding
-                    val showTitle = height >= 224.dp.roundToPx()
-                    val sideBySide = width >= 220.dp.roundToPx() && height < 156.dp.roundToPx()
-                    val compactActions = sideBySide && width < (380 * fontScale.coerceAtLeast(1f)).dp.roundToPx()
-                    val gap = if (sideBySide) 12.dp.roundToPx() else 0
-                    val header = children[0].measure(Constraints(maxWidth = width, maxHeight = if (showTitle) height else 0))
-                    val progress = children[4].measure(Constraints(maxWidth = width, maxHeight = height - header.height))
-                    val bodyTop = header.height + progress.height
-                    val actions =
-                        children[if (compactActions) 3 else 2].measure(
-                            Constraints(
-                                minWidth = if (sideBySide) 0 else width,
-                                maxWidth = if (sideBySide) width / 2 else width,
-                                maxHeight = height - bodyTop,
-                            ),
-                        )
-                    val bodyWidth = if (sideBySide) width - actions.width - gap else width
-                    val bodyHeight = if (sideBySide) height - bodyTop else height - bodyTop - actions.height
-                    val fields =
-                        children[1].measure(
-                            Constraints(
-                                minWidth = bodyWidth,
-                                maxWidth = bodyWidth,
-                                minHeight = if (fullScreen) bodyHeight else 0,
-                                maxHeight = bodyHeight,
-                            ),
-                        )
-                    val contentHeight = if (sideBySide) maxOf(fields.height, actions.height) else fields.height + actions.height
-                    layout(width, bodyTop + contentHeight + bottomPadding) {
-                        if (showTitle) header.placeRelative(0, 0)
-                        progress.placeRelative(0, header.height)
-                        fields.placeRelative(0, bodyTop)
-                        // 极矮横屏把操作放到输入区右侧，两者共用键盘上方的高度。
-                        val buttonTop = if (sideBySide) bodyTop + (contentHeight - actions.height) / 2 else bodyTop + fields.height
-                        actions.placeRelative(width - actions.width, buttonTop)
-                    }
+                    measureServerForm(children, constraints, fullScreen, fontScale)
                 }
             }
         }
+    }
+}
+
+private fun MeasureScope.measureServerForm(
+    children: List<Measurable>,
+    constraints: Constraints,
+    fullScreen: Boolean,
+    fontScale: Float,
+): MeasureResult {
+    val width = constraints.maxWidth
+    // 软键盘占用大部分窗口时，只保留水平方向的常规内边距。
+    val bottomPadding = if (constraints.maxHeight >= 264.dp.roundToPx()) 16.dp.roundToPx() else 0
+    val height = constraints.maxHeight - bottomPadding
+    val showTitle = height >= 224.dp.roundToPx()
+    val sideBySide = width >= 220.dp.roundToPx() && height < 156.dp.roundToPx()
+    val compactActions = sideBySide && width < (380 * fontScale.coerceAtLeast(1f)).dp.roundToPx()
+    val gap = if (sideBySide) 12.dp.roundToPx() else 0
+    val header = children[0].measure(Constraints(maxWidth = width, maxHeight = if (showTitle) height else 0))
+    val progress = children[4].measure(Constraints(maxWidth = width, maxHeight = height - header.height))
+    val bodyTop = header.height + progress.height
+    val actions =
+        children[if (compactActions) 3 else 2].measure(
+            Constraints(
+                minWidth = if (sideBySide) 0 else width,
+                maxWidth = if (sideBySide) width / 2 else width,
+                maxHeight = height - bodyTop,
+            ),
+        )
+    val bodyWidth = if (sideBySide) width - actions.width - gap else width
+    val bodyHeight = if (sideBySide) height - bodyTop else height - bodyTop - actions.height
+    val fields =
+        children[1].measure(
+            Constraints(
+                minWidth = bodyWidth,
+                maxWidth = bodyWidth,
+                minHeight = if (fullScreen) bodyHeight else 0,
+                maxHeight = bodyHeight,
+            ),
+        )
+    val contentHeight = if (sideBySide) maxOf(fields.height, actions.height) else fields.height + actions.height
+    return layout(width, bodyTop + contentHeight + bottomPadding) {
+        if (showTitle) header.placeRelative(0, 0)
+        progress.placeRelative(0, header.height)
+        fields.placeRelative(0, bodyTop)
+        // 极矮横屏把操作放到输入区右侧，两者共用键盘上方的高度。
+        val buttonTop = if (sideBySide) bodyTop + (contentHeight - actions.height) / 2 else bodyTop + fields.height
+        actions.placeRelative(width - actions.width, buttonTop)
     }
 }
 
@@ -601,7 +766,7 @@ private fun ExpandIndicator(expanded: Boolean) {
     Icon(
         painter = painterResource(R.drawable.ic_expand_more),
         contentDescription = null,
-        modifier = Modifier.rotate(if (expanded) 180f else 0f),
+        modifier = Modifier.rotate(degrees = if (expanded) 180f else 0f),
     )
 }
 

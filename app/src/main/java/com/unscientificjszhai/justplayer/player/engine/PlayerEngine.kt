@@ -65,12 +65,9 @@ data class PlaybackSessionState(
     val preparingPausedFrame: Boolean = false,
 )
 
-/** 提供媒体打开、画面绑定、播放控制和轨道选择，并公开会话状态。 */
-interface PlayerEngine : Closeable {
+/** 管理媒体会话、播放时钟、定位与逐帧操作。 */
+interface PlaybackTransport {
     val state: StateFlow<PlaybackSessionState>
-
-    /** 当前媒体的软件音量百分比，100 表示使用系统音量而不增加增益。 */
-    val softwareVolumePercent: Int
 
     /**
      * 在主线程准备新的播放会话；视频输出可在准备前后绑定。
@@ -87,6 +84,55 @@ interface PlayerEngine : Closeable {
         startPaused: Boolean = false,
     )
 
+    /** 开始或恢复当前媒体的播放。 */
+    fun play()
+
+    /**
+     * 从头原位重播当前已打开的媒体，复用现有输入会话而不重新解析来源。
+     *
+     * @return 成功触发原位重播时为真，当前输入不支持或未就绪时为假。
+     */
+    fun restart(): Boolean
+
+    /** 请求暂停当前媒体。 */
+    fun pause()
+
+    /**
+     * 在输入可定位时请求跳至目标时刻；暂停时界面位置可能先于已确认的输出更新。
+     *
+     * @param positionMs 目标播放位置，单位为毫秒。
+     * @param precise 是否强制精确定位，例如 A–B 循环回到用户标记的起点。
+     */
+    fun seek(
+        positionMs: Long,
+        precise: Boolean = false,
+    )
+
+    /**
+     * 暂停播放并呈现相邻帧；播放、定位或解绑视图可取消进行中的逐帧请求。
+     *
+     * @param direction 按呈现顺序前进或后退一帧。
+     * @return 已呈现帧的信息或无法移动的原因；请求取消时传播协程取消异常。
+     */
+    suspend fun step(direction: FrameStepDirection): FrameStepResult
+
+    /**
+     * 显式进入逐帧查看模式：精准锚定当前暂停画面并启动前后帧双向预载。
+     *
+     * @return 成功时返回当前锚点帧的时间戳与首尾帧标记，不支持或受限时返回不可用原因。
+     */
+    suspend fun enterFrameStepMode(): FrameStepResult =
+        FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+
+    /** 保持当前暂停位置退出逐帧查看模式，并释放逐帧缓存与覆盖层资源。 */
+    fun exitFrameStepMode() = Unit
+
+    /** 停止当前输入并清空播放状态，保留页面表面供下一项媒体使用。 */
+    fun stop()
+}
+
+/** 将媒体输出绑定到视图，并配置原生音视频轨和字幕来源。 */
+interface PlaybackPresentation {
     /**
      * 为当前会话绑定视频画面和字幕输出。
      *
@@ -115,30 +161,6 @@ interface PlayerEngine : Closeable {
      */
     fun setVideoOutputSuspended(suspended: Boolean) = Unit
 
-    /** 开始或恢复当前媒体的播放。 */
-    fun play()
-
-    /**
-     * 从头原位重播当前已打开的媒体，复用现有输入会话而不重新解析来源。
-     *
-     * @return 成功触发原位重播时为真，当前输入不支持或未就绪时为假。
-     */
-    fun restart(): Boolean
-
-    /** 请求暂停当前媒体。 */
-    fun pause()
-
-    /**
-     * 在输入可定位时请求跳至目标时刻；暂停时界面位置可能先于已确认的输出更新。
-     *
-     * @param positionMs 目标播放位置，单位为毫秒。
-     * @param precise 是否强制精确定位，例如 A–B 循环回到用户标记的起点。
-     */
-    fun seek(
-        positionMs: Long,
-        precise: Boolean = false,
-    )
-
     /**
      * 切换当前音轨。
      *
@@ -161,23 +183,25 @@ interface PlayerEngine : Closeable {
     fun selectVideo(id: String)
 
     /**
-     * 暂停播放并呈现相邻帧；播放、定位或解绑视图可取消进行中的逐帧请求。
+     * 调整视频画面的缩放方式。
      *
-     * @param direction 按呈现顺序前进或后退一帧。
-     * @return 已呈现帧的信息或无法移动的原因；请求取消时传播协程取消异常。
+     * @param mode 用于布局视频画面的缩放模式。
      */
-    suspend fun step(direction: FrameStepDirection): FrameStepResult
+    fun setScale(mode: VideoScaleMode)
 
     /**
-     * 显式进入逐帧查看模式：精准锚定当前暂停画面并启动前后帧双向预载。
+     * 加载外挂字幕并选择对应的轨道。
      *
-     * @return 成功时返回当前锚点帧的时间戳与首尾帧标记，不支持或受限时返回不可用原因。
+     * @param uri 字幕文件可供引擎读取的 URI。
+     * @return 已选字幕轨的标识；加载或选择失败时为空。
      */
-    suspend fun enterFrameStepMode(): FrameStepResult =
-        FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+    suspend fun addSubtitle(uri: Uri): String?
+}
 
-    /** 保持当前暂停位置退出逐帧查看模式，并释放逐帧缓存与覆盖层资源。 */
-    fun exitFrameStepMode() = Unit
+/** 聚合播放会话、输出和媒体选项，由播放器统一拥有原生资源的生命周期。 */
+interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation {
+    /** 当前媒体的软件音量百分比，100 表示使用系统音量而不增加增益。 */
+    val softwareVolumePercent: Int
 
     /**
      * 调整播放速率。
@@ -217,13 +241,6 @@ interface PlayerEngine : Closeable {
     fun setSubtitleDelay(delayUs: Long)
 
     /**
-     * 调整视频画面的缩放方式。
-     *
-     * @param mode 用于布局视频画面的缩放模式。
-     */
-    fun setScale(mode: VideoScaleMode)
-
-    /**
      * 将均衡器曲线应用于音频输出。
      *
      * @param curve 包含前置增益和各频段增益的曲线，空值关闭均衡器。
@@ -236,15 +253,4 @@ interface PlayerEngine : Closeable {
      * @return 适合在媒体信息面板展示的文本。
      */
     fun mediaInfo(): String
-
-    /**
-     * 加载外挂字幕并选择对应的轨道。
-     *
-     * @param uri 字幕文件可供引擎读取的 URI。
-     * @return 已选字幕轨的标识；加载或选择失败时为空。
-     */
-    suspend fun addSubtitle(uri: Uri): String?
-
-    /** 停止当前输入并清空播放状态，保留页面表面供下一项媒体使用。 */
-    fun stop()
 }

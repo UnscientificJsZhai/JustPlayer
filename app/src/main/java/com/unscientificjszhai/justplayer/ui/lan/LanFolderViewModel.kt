@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
@@ -21,7 +22,6 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -96,7 +96,13 @@ class LanFolderViewModel
                             error = null,
                         )
                     }
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            ensureActive()
+                            loaded = false
+                            updateState { LanDirectoryState(FolderState(route.title), error = connectionError(error)) }
+                        },
+                    ) {
                         val nodes = browser.list(route.serverId, route.remotePath)
                         ensureActive()
                         val files = mutableMapOf<String, LanRemoteNode>()
@@ -118,12 +124,6 @@ class LanFolderViewModel
                                 }
                         loaded = true
                         updateState { LanDirectoryState(FolderState(route.title, entries), files) }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        ensureActive()
-                        loaded = false
-                        updateState { LanDirectoryState(FolderState(route.title), error = connectionError(error)) }
                     }
                 }
         }

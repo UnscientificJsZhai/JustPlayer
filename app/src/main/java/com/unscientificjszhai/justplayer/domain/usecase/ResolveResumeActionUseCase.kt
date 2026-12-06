@@ -4,6 +4,8 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SavedPosition
 
+private const val MILLIS_PER_SECOND = 1_000L
+
 /** 表示打开媒体后应从头播放、直接续播或先询问用户。 */
 sealed interface ResumeDecision {
     /** 指示从媒体开头播放。 */
@@ -44,8 +46,10 @@ object ResolveResumeActionUseCase {
         if (changed(saved.sizeBytes, current.sizeBytes)) return true
         val old = saved.lastModifiedEpochMs
         val new = current.lastModifiedEpochMs
-        return changed(old, new) && (old / 1000 != new / 1000 || (old % 1000 != 0L && new % 1000 != 0L))
         // MediaStore 只记录整秒。旧版记录未标注来源，按双方都有的精度比较。
+        val differByWholeSeconds = old / MILLIS_PER_SECOND != new / MILLIS_PER_SECOND
+        val bothHaveMilliseconds = old % MILLIS_PER_SECOND != 0L && new % MILLIS_PER_SECOND != 0L
+        return changed(old, new) && (differByWholeSeconds || bothHaveMilliseconds)
     }
 
     /**

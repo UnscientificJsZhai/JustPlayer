@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -36,7 +37,6 @@ import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.lan.connectionError
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -100,7 +100,11 @@ class SubtitleBrowserViewModel
             updateState { SubtitleBrowserState(route, loading = true) }
             listing =
                 viewModelScope.launch {
-                    try {
+                    withOperationFailure(
+                        recover = { error ->
+                            updateState { it.copy(loading = false, error = connectionError(error)) }
+                        },
+                    ) {
                         val nodes =
                             browser.list(route.serverId, route.remotePath).filter {
                                 it.directory ||
@@ -115,10 +119,6 @@ class SubtitleBrowserViewModel
                                 loading = false,
                             )
                         }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        updateState { it.copy(loading = false, error = connectionError(error)) }
                     }
                 }
         }
@@ -217,6 +217,6 @@ private fun SubtitleBrowserItem(
         headlineContent = { Text(name) },
         leadingContent = { Icon(painterResource(icon), contentDescription = null) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick).alpha(if (enabled) 1f else 0.38f),
+        modifier = Modifier.clickable(enabled = enabled, onClick = onClick).alpha(alpha = if (enabled) 1f else 0.38f),
     )
 }

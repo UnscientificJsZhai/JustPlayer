@@ -29,6 +29,22 @@ import java.nio.ByteBuffer
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
+private const val BYTES_PER_MIB = 1024L * 1024L
+private const val SEQUENTIAL_PROBE_CHUNK_BYTES = 32 * 1024
+private const val SEQUENTIAL_PROBE_BYTES = 1024 * 1024
+private const val DEFAULT_MEMORY_CLASS_MIB = 256
+private const val CACHE_MEMORY_SHARE = 8L
+private const val PREFETCH_BYTES_PER_MS = 4L * 1024L
+private const val MP4_BOX_HEADER_BYTES = 2 * Int.SIZE_BYTES
+private const val MP4_FILE_TYPE = 0x66747970
+private const val MP4_MOVIE_INDEX = 0x6d6f6f76
+private const val MP4_MEDIA_DATA = 0x6d646174
+private const val ROTATION_RIGHT = 90
+private const val ROTATION_LEFT = 270
+private const val MATROSKA_PROBE_CHUNK_BYTES = 8192
+private const val CICP_BT2020 = 9
+private const val CICP_PQ = 16
+
 /** 持有当前媒体输入的文件描述符或回环地址，并管理关联的远程流。 */
 internal class PlaybackInput : Closeable {
     var fd: ParcelFileDescriptor? = null
@@ -78,53 +94,14 @@ internal class PlaybackInput : Closeable {
         onFailure: (Exception) -> Unit,
     ) {
         val local = (source as? MediaSource.LocalVideo)?.playbackUri?.toUri()
-        var prefix: ByteArray? = null
-        when (source) {
-            is MediaSource.LocalVideo -> {
-                fd = context.contentResolver.openFileDescriptor(checkNotNull(local), "r") ?: throw IOException()
-            }
-
-            is MediaSource.LanVideo -> {
-                val file =
-                    LanRemoteNode(
-                        source.relativePath,
-                        source.displayName,
-                        false,
-                        source.signature.sizeBytes,
-                        source.signature.lastModifiedEpochMs,
-                    )
-                val remote = browser.open(source.serverId, file)
-                stream = remote
-                exact = remote.isExactSeekSupported
-                if (exact) {
-                    val playbackStream =
-                        if (remote.totalLengthBytes > 0L) {
-                            val diskBudget = computeDiskCacheBudgetBytes(context.cacheDir, remote.totalLengthBytes)
-                            SegmentedRemoteStreamCache(
-                                upstream = remote,
-                                cacheDirectory = context.cacheDir,
-                                maxMemoryBytes = resolveMemoryCacheBudgetBytes(context),
-                                maxDiskBytes = diskBudget,
-                                prefetchAheadBytes = resolvePrefetchBytes(networkCachingMs),
-                                deferInitialZeroPrefetch = resume,
-                            )
-                        } else {
-                            remote
-                        }
-                    stream = playbackStream
-                    bind(playbackStream, onFailure)
-                } else {
-                    val (header, size) = inspectSequential(context, remote, resume, currentCoroutineContext())
-                    prefix = header
-                    if (fd == null) {
-                        val playback =
-                            if (size >= 0) SequentialPlaybackStream(remote, size, header.takeIf { it.size.toLong() == size }) else remote
-                        bind(playback, onFailure)
-                        if (size > header.size && hasTrailingMovieIndex(header)) prefix = null
-                    }
+        val prefix =
+            when (source) {
+                is MediaSource.LocalVideo -> {
+                    fd = context.contentResolver.openFileDescriptor(checkNotNull(local), "r") ?: throw IOException()
+                    null
                 }
+                is MediaSource.LanVideo -> prepareLan(context, source, browser, resume, networkCachingMs, onFailure)
             }
-        }
         val format = videoFormat(context, local, prefix) ?: return
         videoMime = format.getString(MediaFormat.KEY_MIME)
         hdrSource = format.containsKey(MediaFormat.KEY_COLOR_TRANSFER) &&
@@ -142,6 +119,51 @@ internal class PlaybackInput : Closeable {
             fd?.close()
             fd = null
         }
+    }
+
+    private suspend fun prepareLan(
+        context: Context,
+        source: MediaSource.LanVideo,
+        browser: LanFileBrowserRepository,
+        resume: Boolean,
+        networkCachingMs: Int,
+        onFailure: (Exception) -> Unit,
+    ): ByteArray? {
+        val file =
+            LanRemoteNode(
+                source.relativePath,
+                source.displayName,
+                false,
+                source.signature.sizeBytes,
+                source.signature.lastModifiedEpochMs,
+            )
+        val remote = browser.open(source.serverId, file)
+        stream = remote
+        exact = remote.isExactSeekSupported
+        if (exact) {
+            val playbackStream =
+                if (remote.totalLengthBytes > 0L) {
+                    SegmentedRemoteStreamCache(
+                        upstream = remote,
+                        cacheDirectory = context.cacheDir,
+                        maxMemoryBytes = resolveMemoryCacheBudgetBytes(context),
+                        maxDiskBytes = computeDiskCacheBudgetBytes(context.cacheDir, remote.totalLengthBytes),
+                        prefetchAheadBytes = resolvePrefetchBytes(networkCachingMs),
+                        deferInitialZeroPrefetch = resume,
+                    )
+                } else {
+                    remote
+                }
+            stream = playbackStream
+            bind(playbackStream, onFailure)
+            return null
+        }
+        val (header, size) = inspectSequential(context, remote, resume, currentCoroutineContext())
+        if (fd != null) return header
+        val playback =
+            if (size >= 0) SequentialPlaybackStream(remote, size, header.takeIf { it.size.toLong() == size }) else remote
+        bind(playback, onFailure)
+        return header.takeUnless { size > it.size && hasTrailingMovieIndex(it) }
     }
 
     private var captionIndex: IndexedMatroskaCaptions? = null
@@ -171,24 +193,21 @@ internal class PlaybackInput : Closeable {
             return
         }
         val descriptor = fd ?: throw IOException("媒体提取数据源不可用")
-        extractor.setDataSource(
-            object : MediaDataSource() {
-                override fun getSize(): Long = descriptor.statSize
-
-                override fun readAt(
-                    position: Long,
-                    buffer: ByteArray,
-                    offset: Int,
-                    size: Int,
-                ): Int {
-                    if (size == 0) return 0
-                    return Os.pread(descriptor.fileDescriptor, buffer, offset, size, position).takeIf { it > 0 } ?: -1
-                }
-
-                override fun close() = Unit
-            },
-        )
+        extractor.setDataSource(descriptorDataSource(descriptor))
     }
+
+    // dup 共享文件偏移。pread 探测不改变 VLC 读取时使用的位置。
+    private fun descriptorDataSource(descriptor: ParcelFileDescriptor): MediaDataSource =
+        object : MediaDataSource() {
+            override fun getSize(): Long = descriptor.statSize
+
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (size == 0) return 0
+                return Os.pread(descriptor.fileDescriptor, buffer, offset, size, position).takeIf { it > 0 } ?: -1
+            }
+
+            override fun close() = Unit
+        }
 
     /** 将 VLC 选中的视频轨映射到 Android 提取器，无法确认对应关系时不解码其他轨。 */
     fun videoTrackIndex(
@@ -200,12 +219,12 @@ internal class PlaybackInput : Closeable {
         val videos = formats.filterValues { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
         if (videos.size <= 1 && vlcVideoCount <= 1) return videos.keys.singleOrNull()
         val number = videoId?.substringAfter("video/", "")?.toIntOrNull() ?: return null
-        if (containerMime in setOf("video/x-matroska", "video/webm")) {
-            val numbers = synchronized(this) { withMatroskaIndex(IndexedMatroskaCaptions::videoTrackNumbers) } ?: return null
-            if (numbers.size != videos.size) return null
-            return videos.keys.elementAtOrNull(numbers.indexOf(number))
+        return if (containerMime in setOf("video/x-matroska", "video/webm")) {
+            val numbers = synchronized(this) { withMatroskaIndex(IndexedMatroskaCaptions::videoTrackNumbers) }
+            numbers?.takeIf { it.size == videos.size }?.let { videos.keys.elementAtOrNull(it.indexOf(number)) }
+        } else {
+            videos.entries.singleOrNull { it.value.getInteger(MediaFormat.KEY_TRACK_ID, -1) == number }?.key
         }
-        return videos.entries.singleOrNull { it.value.getInteger(MediaFormat.KEY_TRACK_ID, -1) == number }?.key
     }
 
     /**
@@ -225,7 +244,7 @@ internal class PlaybackInput : Closeable {
         val descriptor = fd
         val remote = stream
         if (descriptor == null && (!exact || remote?.isExactSeekSupported != true)) return null
-        val size = descriptor?.statSize ?: remote?.totalLengthBytes ?: return null
+        val size = descriptor?.statSize ?: remote?.totalLengthBytes ?: 0L
         if (size <= 0) return null
         val index =
             captionIndex ?: IndexedMatroskaCaptions(size) { offset, count ->
@@ -264,10 +283,10 @@ internal class PlaybackInput : Closeable {
         opening: CoroutineContext,
     ): Pair<ByteArray, Long> {
         val header = ByteArrayOutputStream()
-        val buffer = ByteArray(32 * 1024)
+        val buffer = ByteArray(SEQUENTIAL_PROBE_CHUNK_BYTES)
         val size = remote.totalLengthBytes
         remote.openAt(0).use { input ->
-            while (header.size() < 1024 * 1024) {
+            while (header.size() < SEQUENTIAL_PROBE_BYTES) {
                 opening.ensureActive()
                 val count = input.read(buffer)
                 if (count < 0) {
@@ -315,8 +334,8 @@ internal class PlaybackInput : Closeable {
         }
 
     private fun resolveMemoryCacheBudgetBytes(context: Context): Long {
-        val memoryClassMb = context.getSystemService(ActivityManager::class.java)?.memoryClass ?: 256
-        return (memoryClassMb.toLong() * 1024L * 1024L / 8L).coerceIn(MIN_MEMORY_CACHE_BYTES, MAX_MEMORY_CACHE_BYTES)
+        val memoryClassMb = context.getSystemService(ActivityManager::class.java)?.memoryClass ?: DEFAULT_MEMORY_CLASS_MIB
+        return (memoryClassMb.toLong() * BYTES_PER_MIB / CACHE_MEMORY_SHARE).coerceIn(MIN_MEMORY_CACHE_BYTES, MAX_MEMORY_CACHE_BYTES)
     }
 
     private fun computeDiskCacheBudgetBytes(
@@ -331,26 +350,25 @@ internal class PlaybackInput : Closeable {
     private fun resolvePrefetchBytes(networkCachingMs: Int): Long =
         maxOf(
             SegmentedRemoteStreamCache.DEFAULT_PREFETCH_AHEAD_BYTES,
-            networkCachingMs.coerceAtLeast(0).toLong() * 4L * 1024L,
+            networkCachingMs.coerceAtLeast(0).toLong() * PREFETCH_BYTES_PER_MS,
         )
 
     private fun hasTrailingMovieIndex(header: ByteArray): Boolean {
         val boxes = ByteBuffer.wrap(header)
-        if (boxes.remaining() < 8 || boxes.getInt(4) != 0x66747970) return false // ftyp
-        while (boxes.remaining() >= 8) {
+        if (boxes.remaining() < MP4_BOX_HEADER_BYTES || boxes.getInt(Int.SIZE_BYTES) != MP4_FILE_TYPE) return false
+        while (boxes.remaining() >= MP4_BOX_HEADER_BYTES) {
             val start = boxes.position()
-            val size32 = boxes.int.toLong() and 0xffffffffL
+            val size32 = boxes.int.toUInt().toLong()
             val type = boxes.int
             val size =
                 if (size32 == 1L) {
-                    if (boxes.remaining() < 8) return false
+                    if (boxes.remaining() < Long.SIZE_BYTES) return false
                     boxes.long
                 } else {
                     size32
                 }
-            if (type == 0x6d6f6f76) return false // moov
-            if (type == 0x6d646174) return true // mdat
-            if (size < boxes.position() - start || size > header.size - start) return false
+            if (type == MP4_MOVIE_INDEX || type == MP4_MEDIA_DATA) return type == MP4_MEDIA_DATA
+            if (size < boxes.position() - start || size > header.size - start) break
             boxes.position(start + size.toInt())
         }
         return false
@@ -389,77 +407,14 @@ internal class PlaybackInput : Closeable {
     ): MediaFormat? {
         val extractor = MediaExtractor()
         return try {
-            val descriptor = fd
-            if (local != null) {
-                context.contentResolver.openFileDescriptor(local, "r")?.use { extractor.setDataSource(it.fileDescriptor) } ?: return null
-            } else if (descriptor != null) {
-                // dup 共享文件偏移。元数据探测只用 pread，让 VLC 从 0 读取刚缓存的媒体。
-                extractor.setDataSource(
-                    object : MediaDataSource() {
-                        override fun getSize(): Long = descriptor.statSize
-
-                        override fun readAt(
-                            position: Long,
-                            buffer: ByteArray,
-                            offset: Int,
-                            size: Int,
-                        ): Int {
-                            if (size == 0) return 0
-                            return Os.pread(descriptor.fileDescriptor, buffer, offset, size, position).takeIf { it > 0 } ?: -1
-                        }
-
-                        override fun close() = Unit
-                    },
-                )
-            } else if (prefix != null) {
-                extractor.setDataSource(
-                    object : MediaDataSource() {
-                        override fun getSize(): Long = prefix.size.toLong()
-
-                        override fun readAt(
-                            position: Long,
-                            buffer: ByteArray,
-                            offset: Int,
-                            size: Int,
-                        ): Int {
-                            if (size == 0) return 0
-                            if (position !in 0L until prefix.size.toLong()) return -1
-                            val count = minOf(size, prefix.size - position.toInt())
-                            prefix.copyInto(buffer, offset, position.toInt(), position.toInt() + count)
-                            return count
-                        }
-
-                        override fun close() = Unit
-                    },
-                )
-            } else {
-                extractor.setDataSource(checkNotNull(location).toString())
-            }
+            if (!setMetadataSource(context, extractor, local, prefix)) return null
             containerMime = extractor.metrics.getString(MediaExtractor.MetricsConstants.MIME_TYPE)
             for (index in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(index)
-                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                    val rawW = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
-                    val rawH = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
-                    if (rawW > 0 && rawH > 0) {
-                        val rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
-                        val rotated = rotation == 90 || rotation == 270
-                        videoBufferWidth = if (rotated) rawH else rawW
-                        videoBufferHeight = if (rotated) rawW else rawH
-                        val sarW = if (format.containsKey("sar-width")) format.getInteger("sar-width") else 0
-                        val sarH = if (format.containsKey("sar-height")) format.getInteger("sar-height") else 0
-                        val scaledW =
-                            if (sarW > 0 && sarH > 0) {
-                                (rawW.toDouble() * sarW / sarH).roundToInt().coerceAtLeast(1)
-                            } else {
-                                rawW
-                            }
-                        videoDisplayWidth = if (rotated) rawH else scaledW
-                        videoDisplayHeight = if (rotated) scaledW else rawH
-                    }
-                    colorDescription = describeColor(format, extractor, index)
-                    return format
-                }
+                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") != true) continue
+                updateVideoDimensions(format)
+                colorDescription = describeColor(format, extractor, index)
+                return format
             }
             null
         } catch (_: Exception) {
@@ -467,6 +422,54 @@ internal class PlaybackInput : Closeable {
         } finally {
             extractor.release()
         }
+    }
+
+    private fun setMetadataSource(context: Context, extractor: MediaExtractor, local: Uri?, prefix: ByteArray?): Boolean {
+        val descriptor = fd
+        when {
+            local != null -> {
+                context.contentResolver.openFileDescriptor(local, "r")?.use { extractor.setDataSource(it.fileDescriptor) } ?: return false
+            }
+            descriptor != null -> extractor.setDataSource(descriptorDataSource(descriptor))
+            prefix != null -> extractor.setDataSource(prefixDataSource(prefix))
+            else -> extractor.setDataSource(checkNotNull(location).toString())
+        }
+        return true
+    }
+
+    private fun prefixDataSource(prefix: ByteArray): MediaDataSource =
+        object : MediaDataSource() {
+            override fun getSize(): Long = prefix.size.toLong()
+
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (size == 0) return 0
+                if (position !in 0L until prefix.size.toLong()) return -1
+                val count = minOf(size, prefix.size - position.toInt())
+                prefix.copyInto(buffer, offset, position.toInt(), position.toInt() + count)
+                return count
+            }
+
+            override fun close() = Unit
+        }
+
+    private fun updateVideoDimensions(format: MediaFormat) {
+        val rawW = format.getInteger(MediaFormat.KEY_WIDTH, 0)
+        val rawH = format.getInteger(MediaFormat.KEY_HEIGHT, 0)
+        if (rawW <= 0 || rawH <= 0) return
+        val rotation = format.getInteger(MediaFormat.KEY_ROTATION, 0)
+        val rotated = rotation == ROTATION_RIGHT || rotation == ROTATION_LEFT
+        videoBufferWidth = if (rotated) rawH else rawW
+        videoBufferHeight = if (rotated) rawW else rawH
+        val sarW = format.getInteger("sar-width", 0)
+        val sarH = format.getInteger("sar-height", 0)
+        val scaledW =
+            if (sarW > 0 && sarH > 0) {
+                (rawW.toDouble() * sarW / sarH).roundToInt().coerceAtLeast(1)
+            } else {
+                rawW
+            }
+        videoDisplayWidth = if (rotated) rawH else scaledW
+        videoDisplayHeight = if (rotated) scaledW else rawH
     }
 
     private fun describeColor(
@@ -501,20 +504,7 @@ internal class PlaybackInput : Closeable {
         info.readAndroid(format.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO))
         val pq2020 = colorStandard == MediaFormat.COLOR_STANDARD_BT2020 && transferFunction == MediaFormat.COLOR_TRANSFER_ST2084
         if (pq2020 && !info.complete && format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_HEVC) {
-            // 部分 MP4 解复用器只给出 BT.2020/PQ，静态亮度随码流的首个视频同步样本传输。
-            try {
-                format.getByteBuffer("csd-0")?.takeIf { it.remaining() <= MAX_HDR_SAMPLE_BYTES }?.let(info::readHevc)
-                if (!info.complete) {
-                    extractor.selectTrack(trackIndex)
-                    val size = extractor.sampleSize
-                    if (size in 1L..MAX_HDR_SAMPLE_BYTES.toLong() && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
-                        val sample = ByteBuffer.allocate(size.toInt())
-                        if (extractor.readSampleData(sample, 0) > 0) info.readHevc(sample)
-                    }
-                }
-            } catch (_: Exception) {
-                // 短前缀或不支持读取样本的来源仍保留解复用器返回的色域与传递函数。
-            }
+            readHevcHdr(info, format, extractor, trackIndex)
         }
         val fields = mutableListOf<String>()
         if (pq2020 && info.known) fields.add("HDR10")
@@ -523,21 +513,40 @@ internal class PlaybackInput : Closeable {
         return fields.joinToString(" · ").ifEmpty { null }
     }
 
+    private fun readHevcHdr(info: HdrStaticMetadata, format: MediaFormat, extractor: MediaExtractor, trackIndex: Int) {
+        // 部分 MP4 解复用器只给出 BT.2020/PQ，静态亮度随码流的首个视频同步样本传输。
+        try {
+            format.getByteBuffer("csd-0")?.takeIf { it.remaining() <= MAX_HDR_SAMPLE_BYTES }?.let(info::readHevc)
+            if (info.complete) return
+            extractor.selectTrack(trackIndex)
+            val size = extractor.sampleSize
+            if (size in 1L..MAX_HDR_SAMPLE_BYTES.toLong() && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                val sample = ByteBuffer.allocate(size.toInt())
+                if (extractor.readSampleData(sample, 0) > 0) info.readHevc(sample)
+            }
+        } catch (_: Exception) {
+            // 短前缀或不支持读取样本的来源仍保留解复用器返回的色域与传递函数。
+        }
+    }
+
     private fun readHeaderPatch(input: InputStream): MatroskaHeaderPatch? {
         val header = ByteArrayOutputStream()
-        val chunk = ByteArray(8192)
+        val chunk = ByteArray(MATROSKA_PROBE_CHUNK_BYTES)
         while (header.size() < MatroskaHdrMetadata.MAX_HEADER_BYTES) {
             val count = input.read(chunk)
             if (count <= 0) break
             header.write(chunk, 0, count)
             val size = header.size()
-            if (size == count && (count < 4 || chunk[0] != 0x1a.toByte() || chunk[1] != 0x45.toByte())) return null
-            if (size >= 8192 && size.countOneBits() == 1) {
-                MatroskaHdrMetadata.patch(header.toByteArray(), 0, 9, 16)?.let { return it }
+            if (size == count && !startsWithEbml(chunk, count)) return null
+            if (size >= MATROSKA_PROBE_CHUNK_BYTES && size.countOneBits() == 1) {
+                MatroskaHdrMetadata.patch(header.toByteArray(), 0, CICP_BT2020, CICP_PQ)?.let { return it }
             }
         }
-        return MatroskaHdrMetadata.patch(header.toByteArray(), 0, 9, 16)
+        return MatroskaHdrMetadata.patch(header.toByteArray(), 0, CICP_BT2020, CICP_PQ)
     }
+
+    private fun startsWithEbml(chunk: ByteArray, length: Int): Boolean =
+        length >= MatroskaFormat.MAX_ID_WIDTH && ByteBuffer.wrap(chunk).getInt(0) == MatroskaFormat.EBML
 
     private fun localFile(
         context: Context,
@@ -548,14 +557,15 @@ internal class PlaybackInput : Closeable {
         override val isExactSeekSupported = true
 
         override fun openAt(byteOffset: Long): InputStream {
-            val handle = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException()
+            val handle = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("无法打开本地视频")
             val source = ParcelFileDescriptor.AutoCloseInputStream(handle)
+            var ready = false
             try {
                 source.channel.position(byteOffset)
+                ready = true
                 return source
-            } catch (failure: Exception) {
-                source.close()
-                throw failure
+            } finally {
+                if (!ready) source.close()
             }
         }
     }
@@ -590,7 +600,7 @@ internal class PlaybackInput : Closeable {
 
                         override fun read(): Int {
                             val one = ByteArray(1)
-                            return if (read(one, 0, 1) == 1) one[0].toInt() and 255 else -1
+                            return if (read(one, 0, 1) == 1) one[0].toUByte().toInt() else -1
                         }
 
                         override fun skip(n: Long): Long = super.skip(n).also { cursor += it }

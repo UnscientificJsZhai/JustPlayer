@@ -19,6 +19,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.inject.Inject
 import javax.inject.Singleton
 
+private const val GCM_TAG_BYTES = 16
+
 /**
  * 将服务器身份、端点、共享目录和账号绑定为加密认证数据。
  *
@@ -88,13 +90,14 @@ class CredentialStore
                 }
             val file = file(config.serverId)
             val stream = file.startWrite()
+            var finished = false
             try {
                 stream.write(encrypted.iv)
                 stream.write(ciphertext)
                 file.finishWrite(stream)
-            } catch (failure: Exception) {
-                file.failWrite(stream)
-                throw failure
+                finished = true
+            } finally {
+                if (!finished) file.failWrite(stream)
             }
         }
 
@@ -113,10 +116,10 @@ class CredentialStore
                 } catch (_: FileNotFoundException) {
                     return null
                 }
-            if (data.size < IV_SIZE + 16) return null
+            if (data.size < IV_SIZE + GCM_TAG_BYTES) return null
             return try {
                 val decrypted = Cipher.getInstance(TRANSFORM)
-                decrypted.init(Cipher.DECRYPT_MODE, masterKey(), GCMParameterSpec(128, data, 0, IV_SIZE))
+                decrypted.init(Cipher.DECRYPT_MODE, masterKey(), GCMParameterSpec(GCM_TAG_BYTES * Byte.SIZE_BITS, data, 0, IV_SIZE))
                 decrypted.updateAAD(config.credentialBinding().toByteArray())
                 val bytes = decrypted.doFinal(data, IV_SIZE, data.size - IV_SIZE)
                 try {

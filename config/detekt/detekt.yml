@@ -1,0 +1,76 @@
+formatting:
+  active: true
+  # 旧版包装器按 IntelliJ IDEA 或 Android Studio 风格检查缩进，会误报现有的续行缩进。
+  Indentation:
+    active: false
+  # 沿用 ktlint_official 的 140 字符行宽。
+  ArgumentListWrapping:
+    maxLineLength: &max-line-length 140
+  FunctionReturnTypeSpacing:
+    maxLineLength: *max-line-length
+  MaximumLineLength:
+    maxLineLength: *max-line-length
+  ParameterListWrapping:
+    maxLineLength: *max-line-length
+  ParameterWrapping:
+    maxLineLength: *max-line-length
+  PropertyWrapping:
+    maxLineLength: *max-line-length
+  TrailingCommaOnCallSite:
+    active: true
+  TrailingCommaOnDeclarationSite:
+    active: true
+  Wrapping:
+    maxLineLength: *max-line-length
+
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']
+  # 文件命名由 formatting.Filename 检查。
+  MatchingDeclarationName:
+    active: false
+
+complexity:
+  ComplexCondition:
+    # 允许把一组完整的输入边界校验写在一起。
+    threshold: 5
+  CyclomaticComplexMethod:
+    # 复杂度聚焦业务分支，简单值映射保留声明式的 when 写法。
+    ignoreSimpleWhenEntries: true
+    nestingFunctions: ['forEach']
+    # Detekt 在达到阈值时报告，允许复杂度不超过 20。
+    threshold: 21
+  LongMethod:
+    # 测试保留完整场景和顺序断言，复杂度与嵌套规则仍覆盖测试代码。
+    excludes: ['**/test/**', '**/androidTest/**']
+    threshold: 100
+  LongParameterList:
+    # 默认参数允许 Compose 等调用端仅传入当前场景需要的参数。
+    functionThreshold: 7
+    constructorThreshold: 8
+    ignoreDefaultParameters: true
+  NestedBlockDepth:
+    threshold: 5
+  TooManyFunctions:
+    # 限制类自身暴露的接口规模，私有方法仍分别检查复杂度。
+    ignoreOverridden: true
+    ignorePrivate: true
+    thresholdInInterfaces: 13
+
+style:
+  MagicNumber:
+    # 已命名的值可以在使用位置表达设计尺寸和配置默认值。
+    ignorePropertyDeclaration: true
+    ignoreLocalVariableDeclaration: true
+  # 统一采用 formatting.MaximumLineLength 的行宽。
+  MaxLineLength:
+    active: false
+  LoopWithTooManyJumpStatements:
+    # 解析循环通常会跳过无关记录，并在到达边界时退出。
+    maxJumpCount: 2
+  ReturnCount:
+    excludeGuardClauses: true
+    excludeLabeled: true
+    max: 4
+  ThrowsCount:
+    excludeGuardClauses: true

@@ -27,7 +27,7 @@ internal object SubtitleEncodingConverter {
         fallbackEncoding: String,
     ): String {
         fun prefix(vararg values: Int): Boolean =
-            bytes.size >= values.size && values.indices.all { bytes[it].toInt() and 0xff == values[it] }
+            bytes.size >= values.size && values.indices.all { bytes[it].toUByte().toInt() == values[it] }
 
         val text =
             when {

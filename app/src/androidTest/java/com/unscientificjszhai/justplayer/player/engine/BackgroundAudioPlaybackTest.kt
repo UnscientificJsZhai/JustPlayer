@@ -40,9 +40,6 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import kotlin.math.PI
-import kotlin.math.sin
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证前台起播等待视频输出，而纯音频模式能继续播放下一项并在重绑表面和局域网逐帧场景保持正常呈现。 */
@@ -227,7 +224,7 @@ class BackgroundAudioPlaybackTest {
                         var initialLitRatio = 0f
                         withTimeout(8_000.milliseconds) {
                             while (!withContext(Dispatchers.Main) { video.holder.surface.isValid } || initialLitRatio < 0.5f) {
-                                if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                                if (isVideoReadyForSampling(video)) {
                                     initialLitRatio = sampleVideoArea(video).litRatio
                                 }
                                 if (initialLitRatio < 0.5f) delay(50.milliseconds)
@@ -262,7 +259,7 @@ class BackgroundAudioPlaybackTest {
                         var restored = VideoAreaSample(0f, 0, 0, 0)
                         val deadline = SystemClock.elapsedRealtime() + 8_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
-                            if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                            if (isVideoReadyForSampling(video)) {
                                 restored = sampleVideoArea(video)
                                 if (restored.litRatio > 0.5f && (engine.state.value.confirmedPositionMs ?: 0L) > audioTime) {
                                     break
@@ -394,7 +391,7 @@ class BackgroundAudioPlaybackTest {
                         var sample = VideoAreaSample(0f, 0, 0, 0)
                         val deadline = SystemClock.elapsedRealtime() + 4_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
-                            if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                            if (isVideoReadyForSampling(video)) {
                                 sample = sampleVideoArea(video)
                                 if (sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
                             }
@@ -428,6 +425,9 @@ class BackgroundAudioPlaybackTest {
         val avgGreen: Int,
         val avgBlue: Int,
     )
+
+    private suspend fun isVideoReadyForSampling(video: SurfaceView): Boolean =
+        withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }
 
     private suspend fun sampleVideoArea(video: SurfaceView): VideoAreaSample {
         val point = IntArray(2)
@@ -570,47 +570,26 @@ class BackgroundAudioPlaybackTest {
                 var inputDone = false
                 var outputDone = false
                 while (!outputDone) {
-                    if (!inputDone) {
-                        val inIndex = codec.dequeueInputBuffer(10_000)
-                        if (inIndex >= 0) {
-                            if (frameIndex >= TOTAL_FRAMES) {
-                                codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                val (yVal, uVal, vVal) = frameYuvColor(frameIndex)
-                                if (frameIndex == 30) {
-                                    codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
-                                }
-                                val size = fillVideoInput(codec, inIndex, yVal, uVal, vVal)
-                                val ptsUs = frameIndex * 1_000_000L / FPS
-                                codec.queueInputBuffer(inIndex, 0, size, ptsUs, 0)
-                                frameIndex++
-                            }
+                    val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        if (frameIndex >= TOTAL_FRAMES) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            queueColoredVideoFrame(codec, inIndex, frameIndex)
+                            frameIndex++
                         }
                     }
-                    when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
-                        MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            outputFormat = codec.outputFormat
-                        }
-
-                        else -> {
-                            if (outIndex >= 0) {
-                                val buf = checkNotNull(codec.getOutputBuffer(outIndex))
-                                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                    val copy = ByteArray(info.size)
-                                    buf.position(info.offset)
-                                    buf.limit(info.offset + info.size)
-                                    buf.get(copy)
-                                    val copyInfo =
-                                        MediaCodec.BufferInfo().apply {
-                                            set(0, copy.size, info.presentationTimeUs, info.flags)
-                                        }
-                                    samples += EncodedSample(copy, copyInfo)
-                                }
-                                codec.releaseOutputBuffer(outIndex, false)
-                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                            }
-                        }
+                    val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                    if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        outputFormat = codec.outputFormat
+                    } else if (outIndex >= 0) {
+                        codec.copyFixtureSample(
+                            outIndex,
+                            info,
+                        )?.let { (bytes, sampleInfo) -> samples += EncodedSample(bytes, sampleInfo) }
+                        codec.releaseOutputBuffer(outIndex, false)
+                        outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     }
                 }
             } finally {
@@ -618,6 +597,16 @@ class BackgroundAudioPlaybackTest {
                 codec.release()
             }
             return EncodedTrack(checkNotNull(outputFormat), samples)
+        }
+
+        private fun queueColoredVideoFrame(codec: MediaCodec, index: Int, frameIndex: Int) {
+            val (yVal, uVal, vVal) = frameYuvColor(frameIndex)
+            if (frameIndex == 30) {
+                codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            }
+            val size = fillVideoInput(codec, index, yVal, uVal, vVal)
+            val ptsUs = frameIndex * 1_000_000L / FPS
+            codec.queueInputBuffer(index, 0, size, ptsUs, 0)
         }
 
         private fun frameYuvColor(frameIndex: Int): Triple<Int, Int, Int> =
@@ -699,51 +688,27 @@ class BackgroundAudioPlaybackTest {
                 var inputDone = false
                 var outputDone = false
                 while (!outputDone) {
-                    if (!inputDone) {
-                        val inIndex = codec.dequeueInputBuffer(10_000)
-                        if (inIndex >= 0) {
-                            if (sampleCursor >= totalSamples) {
-                                codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                val count = minOf(1024, totalSamples - sampleCursor)
-                                val buf = checkNotNull(codec.getInputBuffer(inIndex))
-                                buf.clear()
-                                buf.order(ByteOrder.LITTLE_ENDIAN)
-                                for (i in 0 until count) {
-                                    val t = (sampleCursor + i).toDouble() / SAMPLE_RATE
-                                    val amp = (sin(2.0 * PI * 440.0 * t) * 12_000.0).toInt().toShort()
-                                    buf.putShort(amp)
-                                }
-                                val ptsUs = sampleCursor * 1_000_000L / SAMPLE_RATE
-                                codec.queueInputBuffer(inIndex, 0, count * 2, ptsUs, 0)
-                                sampleCursor += count
-                            }
+                    val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        if (sampleCursor >= totalSamples) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val count = minOf(1024, totalSamples - sampleCursor)
+                            codec.queueFixtureTone(inIndex, SAMPLE_RATE, sampleCursor, count)
+                            sampleCursor += count
                         }
                     }
-                    when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
-                        MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            outputFormat = codec.outputFormat
-                        }
-
-                        else -> {
-                            if (outIndex >= 0) {
-                                val buf = checkNotNull(codec.getOutputBuffer(outIndex))
-                                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                    val copy = ByteArray(info.size)
-                                    buf.position(info.offset)
-                                    buf.limit(info.offset + info.size)
-                                    buf.get(copy)
-                                    val copyInfo =
-                                        MediaCodec.BufferInfo().apply {
-                                            set(0, copy.size, info.presentationTimeUs, info.flags)
-                                        }
-                                    samples += EncodedSample(copy, copyInfo)
-                                }
-                                codec.releaseOutputBuffer(outIndex, false)
-                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                            }
-                        }
+                    val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                    if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        outputFormat = codec.outputFormat
+                    } else if (outIndex >= 0) {
+                        codec.copyFixtureSample(
+                            outIndex,
+                            info,
+                        )?.let { (bytes, sampleInfo) -> samples += EncodedSample(bytes, sampleInfo) }
+                        codec.releaseOutputBuffer(outIndex, false)
+                        outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     }
                 }
             } finally {

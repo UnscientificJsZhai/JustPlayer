@@ -96,8 +96,8 @@ class SavedLanServersLifecycleTest {
                 assertEquals(listOf(saved), servers.servers.first())
                 val shares = files.list(saved.serverId, "")
                 assertEquals(listOf("媒体库", "BTDownload"), shares.map { it.relativePath })
-                for (share in shares) {
-                    assertEquals("${share.relativePath}/movie.mp4", files.list(saved.serverId, share.relativePath).single().relativePath)
+                for ((relativePath) in shares) {
+                    assertEquals("$relativePath/movie.mp4", files.list(saved.serverId, relativePath).single().relativePath)
                 }
                 assertNull(vault.get(saved))
             } finally {

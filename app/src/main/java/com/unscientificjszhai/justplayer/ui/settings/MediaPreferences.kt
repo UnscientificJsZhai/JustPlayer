@@ -40,6 +40,8 @@ import com.unscientificjszhai.justplayer.domain.usecase.SubtitleLanguageMatcher
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 
+private val SubtitleFontSizesSp = listOf(12, 16, 20, 24, 28, 32, 40, 48)
+
 /**
  * 显示全局播放偏好，并将用户更改发送给设置视图模型。
  *
@@ -196,7 +198,7 @@ internal fun SubtitlePreferences(
             dismissButton = { TextButton({ customLanguage = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
-    ChoiceSetting(stringResource(R.string.subtitle_font_size), subtitles.fontSizeSp, listOf(12, 16, 20, 24, 28, 32, 40, 48), label = {
+    ChoiceSetting(stringResource(R.string.subtitle_font_size), subtitles.fontSizeSp, SubtitleFontSizesSp, label = {
         "$it sp"
     }) { value ->
         dispatch(SettingsIntent.Subtitles { it.copy(fontSizeSp = value) })

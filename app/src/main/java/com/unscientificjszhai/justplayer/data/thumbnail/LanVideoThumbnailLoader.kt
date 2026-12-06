@@ -7,13 +7,13 @@ import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.util.LruCache
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,6 +25,9 @@ import java.io.InputStream
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
+
+private const val LAN_FRAME_WIDTH = 384
+private const val LAN_FRAME_HEIGHT = 216
 
 /**
  * 通过可定位的共享文件流读取视频缩略图，并优先处理可见列表项。
@@ -85,21 +88,26 @@ class LanVideoThumbnailLoader
             serverId: String,
             file: LanRemoteNode,
         ): Bitmap? =
-            try {
+            withOperationFailure(
+                recover = { error ->
+                    RedactingLogger.w("LanThumbnail", "无法提取共享视频缩略图", error)
+                    null
+                },
+            ) {
                 val job = currentCoroutineContext()
                 browser.open(serverId, file).use { remote ->
                     RemoteDataSource(remote, io) { job.ensureActive() }.use { source ->
                         MediaMetadataRetriever().use { retriever ->
                             retriever.setDataSource(source)
-                            retriever.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 384, 216)
+                            retriever.getScaledFrameAtTime(
+                                -1,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                LAN_FRAME_WIDTH,
+                                LAN_FRAME_HEIGHT,
+                            )
                         }
                     }
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Exception) {
-                RedactingLogger.w("LanThumbnail", "无法提取共享视频缩略图", error)
-                null
             }
 
         @Suppress("DEPRECATION")
@@ -111,7 +119,16 @@ class LanVideoThumbnailLoader
                 if (!directory.isDirectory && !directory.mkdirs()) return
                 val temp = File.createTempFile("thumb-", ".part", directory)
                 try {
-                    if (temp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.WEBP, 80, it) }) temp.renameTo(target)
+                    if (temp.outputStream().use {
+                        bitmap.compress(
+                            Bitmap.CompressFormat.WEBP,
+                            WEBP_THUMBNAIL_QUALITY,
+                            it,
+                        )
+                    }
+                    ) {
+                        temp.renameTo(target)
+                    }
                 } finally {
                     temp.delete()
                 }

@@ -132,7 +132,7 @@ class SavedLanServers
         private fun validate(config: LanServerConfig) {
             require(runCatching { UUID.fromString(config.serverId).toString() }.getOrNull() == config.serverId) { "无效的服务器标识" }
             require(config.displayName.isNotBlank()) { "请输入服务器名称" }
-            require(config.port in 1..65535) { "端口须在 1 至 65535 之间" }
+            require(config.port in 1..UShort.MAX_VALUE.toInt()) { "端口须在 1 至 65535 之间" }
             require(
                 config.host.isNotBlank() && config.host.none { it.isWhitespace() || it.isISOControl() || it in "/@?#\\" },
             ) { "请输入主机名或 IP 地址" }
@@ -183,20 +183,28 @@ class SavedLanServers
                     vault.delete(id)
                 }
                 if (old != null && old.serverId != id) {
-                    try {
-                        vault.delete(old.serverId)
-                        dao.replace(old.serverId, row)
-                    } catch (failure: Exception) {
-                        vault.delete(id)
-                        throw failure
-                    }
-                    session.remove(old.serverId)
+                    replaceStoredServer(old.serverId, row)
                 } else {
                     dao.upsert(row)
                 }
                 if (verified != null && !config.anonymousAccess) session[id] = verified
                 changes.update { it + 1 }
             }
+        }
+
+        private suspend fun replaceStoredServer(
+            previousId: String,
+            replacement: LanServerEntity,
+        ) {
+            var saved = false
+            try {
+                vault.delete(previousId)
+                dao.replace(previousId, replacement)
+                saved = true
+            } finally {
+                if (!saved) vault.delete(replacement.serverId)
+            }
+            session.remove(previousId)
         }
 
         /**

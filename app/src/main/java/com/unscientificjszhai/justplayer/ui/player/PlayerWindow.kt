@@ -41,6 +41,10 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
+
+private const val COMPACT_SCREEN_WIDTH_DP = 600
+private const val ROTATION_RECHECK_DELAY_MS = 300L
 
 /**
  * 根据多窗口状态、系统版本和显示屏最小宽度判断方向控制能力。
@@ -57,10 +61,10 @@ internal fun canRequestPlayerOrientation(lockCurrent: Boolean = false): Boolean 
             (it as? android.content.ContextWrapper)?.baseContext
         }.filterIsInstance<android.app.Activity>().firstOrNull()
     if (activity?.isInMultiWindowMode == true) return false
-    if (lockCurrent || Build.VERSION.SDK_INT < 36 || activity == null) return true
+    if (lockCurrent || Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA || activity == null) return true
     val bounds = activity.windowManager.maximumWindowMetrics.bounds
     val smallestDp = minOf(bounds.width(), bounds.height()) / LocalDensity.current.density
-    return configuration.smallestScreenWidthDp < 600 && smallestDp < 600
+    return configuration.smallestScreenWidthDp < COMPACT_SCREEN_WIDTH_DP && smallestDp < COMPACT_SCREEN_WIDTH_DP
 }
 
 /** 判断系统是否保持相反的显示方向，并将固定方向的播放器压缩到了兼容窗口。 */
@@ -342,34 +346,7 @@ fun rememberPlayerWindow(
                     else -> Unit
                 }
             }
-        val pipReceiver =
-            object : BroadcastReceiver() {
-                override fun onReceive(
-                    context: Context,
-                    intent: Intent,
-                ) {
-                    if (intent.action == Intent.ACTION_SCREEN_OFF) {
-                        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.onScreenOff()
-                        return
-                    }
-                    if (intent.action == Intent.ACTION_USER_PRESENT) {
-                        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.restoreInteractiveOutput()
-                        return
-                    }
-                    model.uiState.value.askResumeMs?.let { saved ->
-                        when (intent.action) {
-                            PlayerWindow.ACTION_PIP_RESUME -> model.dispatch(PlayerIntent.Resume(saved))
-                            PlayerWindow.ACTION_PIP_RESTART -> model.dispatch(PlayerIntent.Resume(0L))
-                        }
-                        return
-                    }
-                    when (intent.action) {
-                        PlayerWindow.ACTION_PIP_TOGGLE -> model.dispatch(PlayerIntent.TogglePlay)
-                        PlayerWindow.ACTION_PIP_PREVIOUS -> model.dispatch(PlayerIntent.Control(ControlAction.Move(-1)))
-                        PlayerWindow.ACTION_PIP_NEXT -> model.dispatch(PlayerIntent.Control(ControlAction.Move(1)))
-                    }
-                }
-            }
+        val pipReceiver = playerBroadcastReceiver(activity, model, window)
         ContextCompat.registerReceiver(
             activity,
             pipReceiver,
@@ -414,11 +391,43 @@ fun rememberPlayerWindow(
     LaunchedEffect(controls.brightness) {
         controls.brightness?.let { level -> activity.window.attributes = activity.window.attributes.apply { screenBrightness = level } }
     }
+    val desiredOrientation = resolvePlayerOrientation(state, controls)
+    val windowSize = LocalWindowInfo.current.containerDpSize
+    var yieldsToDisplay by remember(activity, desiredOrientation, controls.currentMediaKey) { mutableStateOf(false) }
+    LaunchedEffect(
+        activity,
+        desiredOrientation,
+        controls.inPip,
+        windowSize,
+        yieldsToDisplay,
+    ) {
+        if (activity.isInPictureInPictureMode) return@LaunchedEffect
+        val requestedOrientation = if (yieldsToDisplay) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else desiredOrientation
+        if (activity.requestedOrientation != requestedOrientation) activity.requestedOrientation = requestedOrientation
+        if (activity.isWindowLetterboxedFor(requestedOrientation)) {
+            // 正常旋转会短暂改变窗口边界，等尺寸稳定后再向系统方向让步。
+            delay(ROTATION_RECHECK_DELAY_MS.milliseconds)
+            if (activity.isWindowLetterboxedFor(requestedOrientation)) {
+                yieldsToDisplay = true
+            }
+        }
+    }
+    LaunchedEffect(state.playback.status) {
+        if (model.isPlaying) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+    return window
+}
+
+@Composable
+private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlState): Int {
     val allowOrientation = canRequestPlayerOrientation()
     val allowLock = canRequestPlayerOrientation(lockCurrent = true)
     val orientation = state.settings.playback.defaultOrientation
-    val desiredOrientation =
-        when {
+    return when {
             controls.orientationLocked && allowLock -> {
                 ActivityInfo.SCREEN_ORIENTATION_LOCKED
             }
@@ -451,32 +460,33 @@ fun rememberPlayerWindow(
                 }
             }
         }
-    val windowSize = LocalWindowInfo.current.containerDpSize
-    var yieldsToDisplay by remember(activity, desiredOrientation, controls.currentMediaKey) { mutableStateOf(false) }
-    LaunchedEffect(
-        activity,
-        desiredOrientation,
-        controls.inPip,
-        windowSize,
-        yieldsToDisplay,
-    ) {
-        if (activity.isInPictureInPictureMode) return@LaunchedEffect
-        val requestedOrientation = if (yieldsToDisplay) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else desiredOrientation
-        if (activity.requestedOrientation != requestedOrientation) activity.requestedOrientation = requestedOrientation
-        if (activity.isWindowLetterboxedFor(requestedOrientation)) {
-            // 正常旋转会短暂改变窗口边界，等尺寸稳定后再向系统方向让步。
-            delay(300)
-            if (activity.isWindowLetterboxedFor(requestedOrientation)) {
-                yieldsToDisplay = true
+}
+
+private fun playerBroadcastReceiver(activity: PlayerActivity, model: PlayerViewModel, window: PlayerWindow): BroadcastReceiver =
+    object : BroadcastReceiver() {
+        override fun onReceive(
+            context: Context,
+            intent: Intent,
+        ) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.onScreenOff()
+                return
+            }
+            if (intent.action == Intent.ACTION_USER_PRESENT) {
+                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.restoreInteractiveOutput()
+                return
+            }
+            model.uiState.value.askResumeMs?.let { saved ->
+                when (intent.action) {
+                    PlayerWindow.ACTION_PIP_RESUME -> model.dispatch(PlayerIntent.Resume(saved))
+                    PlayerWindow.ACTION_PIP_RESTART -> model.dispatch(PlayerIntent.Resume(0L))
+                }
+                return
+            }
+            when (intent.action) {
+                PlayerWindow.ACTION_PIP_TOGGLE -> model.dispatch(PlayerIntent.TogglePlay)
+                PlayerWindow.ACTION_PIP_PREVIOUS -> model.dispatch(PlayerIntent.Control(ControlAction.Move(-1)))
+                PlayerWindow.ACTION_PIP_NEXT -> model.dispatch(PlayerIntent.Control(ControlAction.Move(1)))
             }
         }
     }
-    LaunchedEffect(state.playback.status) {
-        if (model.isPlaying) {
-            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-    }
-    return window
-}

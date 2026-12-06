@@ -4,6 +4,10 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+internal const val BUFFERING_COMPLETE_PERCENT = 100f
+private const val FRAME_CLOCK_TOLERANCE_US = 1_500L
+private const val MICROS_PER_MILLISECOND = 1_000L
+
 /**
  * 保护播放中发起的时间定位，在引擎完成缓冲重置并真正输出新位置画面前屏蔽在途旧时钟与旧缓冲残帧，避免进度条跳回起点后再跳回目标点。
  */
@@ -82,7 +86,7 @@ internal class ActiveSeekGuard {
     fun onBuffering(percent: Float) {
         if (!isActive) return
         sawBuffering = true
-        if (percent >= 100f) sawBufferingComplete = true
+        if (percent >= BUFFERING_COMPLETE_PERCENT) sawBufferingComplete = true
     }
 
     /**
@@ -112,29 +116,22 @@ internal class ActiveSeekGuard {
             clear()
             return reportedMs
         }
-        val ready = isReadyForOutputConfirmation(nowElapsedMs)
-        if (precise) {
-            if (ready && hasPostBufferOutput &&
-                reportedMs in (targetMs - PRECISE_BACK_TOLERANCE_MS)..(targetMs + PRECISE_FORWARD_TOLERANCE_MS)
-            ) {
-                if (monotonicFromTarget && reportedMs < targetMs) {
-                    return targetMs
-                }
-                clear()
-                return reportedMs
-            }
-            return targetMs
-        }
+        if (!isReadyForOutputConfirmation(nowElapsedMs) || !hasPostBufferOutput) return targetMs
+        val landed = if (precise) preciseLanding(reportedMs) else leftOldPosition(reportedMs)
+        if (!landed) return targetMs
+        clear()
+        return reportedMs
+    }
+
+    private fun preciseLanding(reportedMs: Long): Boolean {
+        val tolerance = (targetMs - PRECISE_BACK_TOLERANCE_MS)..(targetMs + PRECISE_FORWARD_TOLERANCE_MS)
+        return reportedMs in tolerance && (!monotonicFromTarget || reportedMs >= targetMs)
+    }
+
+    private fun leftOldPosition(reportedMs: Long): Boolean {
         val farFromOrigin = abs(targetMs - originMs) > ORIGIN_SEPARATION_MS
         val nearOrigin = reportedMs in (originMs - ORIGIN_BACK_TOLERANCE_MS)..(originMs + ORIGIN_FORWARD_TOLERANCE_MS)
-        if (farFromOrigin && nearOrigin) {
-            return targetMs
-        }
-        if (ready && hasPostBufferOutput && (sawBufferingComplete || !farFromOrigin || !nearOrigin)) {
-            clear()
-            return reportedMs
-        }
-        return targetMs
+        return !farFromOrigin || !nearOrigin
     }
 
     /** 定位保护使用的默认超时、缓冲回退阈值与精确落地容差常量。 */
@@ -162,12 +159,12 @@ internal fun calibratedFrameSeekMs(
 ): Long {
     if (targetPtsUs <= 0L) return 0L
     val ceilMs = (targetPtsUs + 999L) / 1_000L
-    if (nextFramePtsUs != null && nextFramePtsUs > targetPtsUs + 1_500L) {
+    if (nextFramePtsUs != null && nextFramePtsUs > targetPtsUs + FRAME_CLOCK_TOLERANCE_US) {
         val midUs = targetPtsUs + min(4_000L, (nextFramePtsUs - targetPtsUs) / 2L)
         val midMs = midUs / 1_000L
         val candidateMs = max(ceilMs, midMs)
-        if (candidateMs * 1_000L < nextFramePtsUs) return candidateMs
-        if (ceilMs * 1_000L < nextFramePtsUs) return ceilMs
+        if (candidateMs * MICROS_PER_MILLISECOND < nextFramePtsUs) return candidateMs
+        if (ceilMs * MICROS_PER_MILLISECOND < nextFramePtsUs) return ceilMs
     }
     return ceilMs
 }

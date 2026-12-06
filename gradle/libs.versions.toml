@@ -5,8 +5,7 @@ agp = "9.5.3"
 kotlin = "2.4.21"
 ksp = "2.3.15"
 hilt = "2.61"
-ktlintGradle = "14.2.0"
-ktlint = "1.8.0"
+detekt = "1.23.8"
 
 # Android 基础、界面与导航
 coreKtx = "1.19.1"
@@ -38,6 +37,9 @@ androidxJunit = "1.4.0-alpha04"
 espressoCore = "3.8.0-alpha04"
 
 [libraries]
+# 静态检查
+detekt-formatting = { module = "io.gitlab.arturbosch.detekt:detekt-formatting", version.ref = "detekt" }
+
 # Android 基础、界面与导航
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
@@ -92,4 +94,4 @@ kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", versi
 # 代码生成与格式检查
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 hilt = { id = "com.google.dagger.hilt.android", version.ref = "hilt" }
-ktlint = { id = "org.jlleitschuh.gradle.ktlint", version.ref = "ktlintGradle" }
+detekt = { id = "io.gitlab.arturbosch.detekt", version.ref = "detekt" }

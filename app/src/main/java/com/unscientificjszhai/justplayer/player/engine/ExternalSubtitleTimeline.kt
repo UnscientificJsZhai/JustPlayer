@@ -5,6 +5,12 @@ import android.net.Uri
 import java.io.File
 import java.util.Locale
 
+private const val SECONDS_PER_MINUTE = 60L
+private const val SECONDS_PER_HOUR = 3_600L
+private const val MILLIS_PER_SECOND = 1_000L
+private const val MILLIS_PER_CENTISECOND = 10L
+private const val MICROS_PER_MILLISECOND = 1_000L
+
 /**
  * 轻量解析外挂文本字幕的时间轴区间，用于在暂停逐帧的空白对白区间跳过昂贵的离屏合成。
  *
@@ -111,24 +117,25 @@ internal class ExternalSubtitleTimeline(
                 if (line.isEmpty() || line.startsWith(';')) continue
                 if (line.startsWith('[')) {
                     inEvents = line.equals("[Events]", ignoreCase = true)
-                    continue
-                }
-                if (!inEvents) continue
-                if (line.startsWith("Format:", ignoreCase = true)) {
+                } else if (inEvents && line.startsWith("Format:", ignoreCase = true)) {
                     val cols = line.substringAfter(':').split(',').map { it.trim().lowercase(Locale.ROOT) }
                     columnCount = cols.size
                     startIndex = cols.indexOf("start")
                     endIndex = cols.indexOf("end")
-                } else if (line.startsWith("Dialogue:", ignoreCase = true)) {
+                } else if (inEvents && line.startsWith("Dialogue:", ignoreCase = true)) {
                     if (startIndex < 0 || endIndex < 0 || columnCount <= maxOf(startIndex, endIndex)) return null
-                    val fields = line.substringAfter(':').split(',', limit = columnCount)
-                    if (fields.size <= maxOf(startIndex, endIndex)) continue
-                    val startUs = parseAssTimeUs(fields[startIndex].trim()) ?: continue
-                    val endUs = parseAssTimeUs(fields[endIndex].trim()) ?: continue
-                    if (endUs > startUs) result.add(startUs until endUs)
+                    parseAssDialogue(line, columnCount, startIndex, endIndex)?.let(result::add)
                 }
             }
             return if (startIndex >= 0 && endIndex >= 0) result else null
+        }
+
+        private fun parseAssDialogue(line: String, columnCount: Int, startIndex: Int, endIndex: Int): LongRange? {
+            val fields = line.substringAfter(':').split(',', limit = columnCount)
+            if (fields.size <= maxOf(startIndex, endIndex)) return null
+            val startUs = parseAssTimeUs(fields[startIndex].trim()) ?: return null
+            val endUs = parseAssTimeUs(fields[endIndex].trim()) ?: return null
+            return (startUs until endUs).takeUnless { it.isEmpty() }
         }
 
         private fun parseAssTimeUs(value: String): Long? {
@@ -137,7 +144,7 @@ internal class ExternalSubtitleTimeline(
             val minutes = match.groupValues[2].toLong()
             val seconds = match.groupValues[3].toLong()
             val centis = match.groupValues[4].toLong()
-            return ((hours * 3600L + minutes * 60L + seconds) * 1000L + centis * 10L) * 1000L
+            return hmsMillisToUs(hours, minutes, seconds, centis * MILLIS_PER_CENTISECOND)
         }
 
         private fun hmsMillisToUs(
@@ -145,6 +152,9 @@ internal class ExternalSubtitleTimeline(
             minutes: Long,
             seconds: Long,
             millis: Long,
-        ): Long = ((hours * 3600L + minutes * 60L + seconds) * 1000L + millis) * 1000L
+        ): Long {
+            val totalSeconds = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds
+            return (totalSeconds * MILLIS_PER_SECOND + millis) * MICROS_PER_MILLISECOND
+        }
     }
 }

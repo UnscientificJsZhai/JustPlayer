@@ -39,6 +39,8 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import kotlinx.coroutines.launch
 
+internal val PlayerSheetEasing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
+
 /**
  * 列出可切换的视频轨、音轨、内置和外挂字幕，并提供授权与手动选择入口。
  *
@@ -72,7 +74,7 @@ fun SubtitleSelectionSheet(
                         animationSpec =
                             tween(
                                 durationMillis = 180,
-                                easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f),
+                                easing = PlayerSheetEasing,
                             ),
                     ) togetherWith
                         fadeOut(animationSpec = tween(durationMillis = 120, easing = LinearEasing))
@@ -88,80 +90,90 @@ fun SubtitleSelectionSheet(
                         onClose = { showRemote = false },
                     )
                 } else {
-                    Column(Modifier.fillMaxWidth()) {
-                        if (state.hasVideoTrackChoice) {
-                            Column(Modifier.selectableGroup()) {
-                                Text(stringResource(R.string.video_tracks), style = MaterialTheme.typography.titleMedium)
-                                state.playback.videoTracks.forEach { track ->
-                                    TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Video(track.id)) }
-                                }
-                            }
-                            HorizontalDivider()
-                        }
-                        Text(stringResource(R.string.audio_tracks), style = MaterialTheme.typography.titleMedium)
-                        val audio = state.playback.audioTracks
-                        if (audio.isEmpty()) {
-                            Text(stringResource(R.string.no_audio))
-                        } else {
-                            TrackChoice(
-                                stringResource(R.string.audio_off),
-                                audio.none { it.selected && it.id != "-1" },
-                            ) { onIntent(PlayerIntent.Audio("-1")) }
-                            audio.filter { it.id != "-1" }.forEach { track ->
-                                TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Audio(track.id)) }
-                            }
-                        }
-                        HorizontalDivider()
-                        Text(stringResource(R.string.subtitles), style = MaterialTheme.typography.titleMedium)
-                        val selected = state.playback.subtitleTracks.filter { it.selected }
-                        val off = selected.isEmpty()
-                        TrackChoice(stringResource(R.string.subtitle_off), off) { onIntent(PlayerIntent.Subtitle("OFF")) }
-                        state.playback.subtitleTracks.filter { it.id != "-1" && !it.external }.forEach { track ->
-                            TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Subtitle("track:" + track.id)) }
-                        }
-                        val externalActive = selected.any { it.external && it.id == state.chosenExternalTrackId }
-                        state.matches.forEach { item ->
-                            TrackChoice(
-                                item.displayName,
-                                externalActive && state.chosenSubtitle == item.key,
-                            ) { onIntent(PlayerIntent.Subtitle(item.key, item.displayName)) }
-                        }
-                        val chosen = state.chosenSubtitle
-                        if (externalActive && chosen != null && state.directorySubtitles.none { it.key == chosen }) {
-                            TrackChoice(state.chosenExternalName ?: stringResource(R.string.manual_subtitle), true) {
-                                onIntent(PlayerIntent.Subtitle(chosen, state.chosenExternalName))
-                            }
-                        }
-                        if (state.needsDirectory) {
-                            Text(stringResource(R.string.no_subtitle_directory))
-                        }
-                        Row {
-                            if (state.needsDirectory) {
-                                AccessibleIconButton(R.drawable.ic_folder, R.string.grant_subtitle_directory) {
-                                    onIntent(PlayerIntent.PickDirectory)
-                                }
-                            }
-                            AccessibleIconButton(R.drawable.ic_subtitles, R.string.pick_local_subtitle) {
-                                onIntent(PlayerIntent.PickSubtitleFile)
-                            }
-                            AccessibleIconButton(R.drawable.ic_server, R.string.pick_lan_subtitle) { showRemote = true }
-                        }
-                        val other = state.directorySubtitles.filter { sub -> state.matches.none { it.key == sub.key } }
-                        if (other.isNotEmpty()) {
-                            Text(stringResource(R.string.other_subtitles), style = MaterialTheme.typography.titleSmall)
-                            other.forEach {
-                                TrackChoice(
-                                    it.displayName,
-                                    externalActive && state.chosenSubtitle == it.key,
-                                ) { onIntent(PlayerIntent.Subtitle(it.key, it.displayName)) }
-                            }
-                        }
-                        state.notice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-                    }
+                    TrackChoices(state, onIntent) { showRemote = true }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun TrackChoices(state: PlayerUiState, onIntent: (PlayerIntent) -> Unit, onOpenRemote: () -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        if (state.hasVideoTrackChoice) {
+            Column(Modifier.selectableGroup()) {
+                Text(stringResource(R.string.video_tracks), style = MaterialTheme.typography.titleMedium)
+                state.playback.videoTracks.forEach { track ->
+                    TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Video(track.id)) }
+                }
+            }
+            HorizontalDivider()
+        }
+        Text(stringResource(R.string.audio_tracks), style = MaterialTheme.typography.titleMedium)
+        val audio = state.playback.audioTracks
+        if (audio.isEmpty()) {
+            Text(stringResource(R.string.no_audio))
+        } else {
+            TrackChoice(
+                stringResource(R.string.audio_off),
+                audio.none { it.selected && it.id != "-1" },
+            ) { onIntent(PlayerIntent.Audio("-1")) }
+            audio.filter { it.id != "-1" }.forEach { track ->
+                TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Audio(track.id)) }
+            }
+        }
+        SubtitleChoices(state, onIntent, onOpenRemote)
+    }
+}
+
+@Composable
+private fun SubtitleChoices(state: PlayerUiState, onIntent: (PlayerIntent) -> Unit, onOpenRemote: () -> Unit) {
+    HorizontalDivider()
+    Text(stringResource(R.string.subtitles), style = MaterialTheme.typography.titleMedium)
+    val selected = state.playback.subtitleTracks.filter { it.selected }
+    val off = selected.isEmpty()
+    TrackChoice(stringResource(R.string.subtitle_off), off) { onIntent(PlayerIntent.Subtitle("OFF")) }
+    state.playback.subtitleTracks.filter { it.id != "-1" && !it.external }.forEach { track ->
+        TrackChoice(track.label, track.selected) { onIntent(PlayerIntent.Subtitle("track:" + track.id)) }
+    }
+    val externalActive = selected.any { it.external && it.id == state.chosenExternalTrackId }
+    state.matches.forEach { item ->
+        TrackChoice(
+            item.displayName,
+            externalActive && state.chosenSubtitle == item.key,
+        ) { onIntent(PlayerIntent.Subtitle(item.key, item.displayName)) }
+    }
+    val chosen = state.chosenSubtitle
+    if (externalActive && chosen != null && state.directorySubtitles.none { it.key == chosen }) {
+        TrackChoice(state.chosenExternalName ?: stringResource(R.string.manual_subtitle), true) {
+            onIntent(PlayerIntent.Subtitle(chosen, state.chosenExternalName))
+        }
+    }
+    if (state.needsDirectory) {
+        Text(stringResource(R.string.no_subtitle_directory))
+    }
+    Row {
+        if (state.needsDirectory) {
+            AccessibleIconButton(R.drawable.ic_folder, R.string.grant_subtitle_directory) {
+                onIntent(PlayerIntent.PickDirectory)
+            }
+        }
+        AccessibleIconButton(R.drawable.ic_subtitles, R.string.pick_local_subtitle) {
+            onIntent(PlayerIntent.PickSubtitleFile)
+        }
+        AccessibleIconButton(R.drawable.ic_server, R.string.pick_lan_subtitle, onClick = onOpenRemote)
+    }
+    val other = state.directorySubtitles.filter { sub -> state.matches.none { it.key == sub.key } }
+    if (other.isNotEmpty()) {
+        Text(stringResource(R.string.other_subtitles), style = MaterialTheme.typography.titleSmall)
+        other.forEach {
+            TrackChoice(
+                it.displayName,
+                externalActive && state.chosenSubtitle == it.key,
+            ) { onIntent(PlayerIntent.Subtitle(it.key, it.displayName)) }
+        }
+    }
+    state.notice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
 }
 
 @Composable

@@ -59,6 +59,7 @@ class PersistedDirectoryRepository
                 withContext(dispatcher + NonCancellable) {
                     val previouslyHeld = resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
                     resolver.takePersistableUriPermission(tree, flags)
+                    var saved = false
                     try {
                         val id = DocumentsContract.getTreeDocumentId(tree)
                         val root = DocumentsContract.buildDocumentUriUsingTree(tree, id)
@@ -68,9 +69,9 @@ class PersistedDirectoryRepository
                             } ?: throw IllegalArgumentException("无法读取所选目录")
                         val path = MediaDeduplicator.externalFolder(tree.authority, id)?.relativePath ?: label
                         dao.insert(AuthorizedDirectoryEntity(treeUri, label, path.ifEmpty { label }, System.currentTimeMillis()))
-                    } catch (failure: Exception) {
-                        if (!previouslyHeld) resolver.releasePersistableUriPermission(tree, flags)
-                        throw failure
+                        saved = true
+                    } finally {
+                        if (!saved && !previouslyHeld) resolver.releasePersistableUriPermission(tree, flags)
                     }
                 }
             }

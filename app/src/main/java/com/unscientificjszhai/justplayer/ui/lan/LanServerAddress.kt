@@ -33,25 +33,35 @@ internal fun parseLanServerAddress(
 ): LanServerAddress? {
     val input = address.trim()
     val schemeEnd = input.indexOf("://")
-    val authorityAndPath = if (schemeEnd < 0) input else input.substring(schemeEnd + 3)
-    val effectiveProtocol =
-        if (schemeEnd < 0) {
-            protocol
-        } else {
-            when (input.substring(0, schemeEnd).lowercase()) {
-                "smb" -> LanProtocol.SMB
-                "ftp" -> LanProtocol.FTP
-                "http" -> LanProtocol.WEBDAV_HTTP
-                "https" -> LanProtocol.WEBDAV_HTTPS
-                else -> return null
-            }
-        }
-    if (authorityAndPath.any { it == '?' || it == '#' || it.isISOControl() }) return null
+    val scheme = parseScheme(input, schemeEnd, protocol) ?: return null
+    val authorityAndPath = input.substring(if (schemeEnd < 0) 0 else schemeEnd + SCHEME_SEPARATOR_LENGTH)
     val authority = authorityAndPath.substringBefore('/')
     val path = decodeAddressPath(authorityAndPath.substringAfter('/', "")) ?: return null
     val (host, rawPort) = splitHostAndPort(authority, allowBareIpv6 = schemeEnd < 0) ?: return null
-    val port = if (rawPort == null) effectiveProtocol.defaultPort else parseLanServerPort(rawPort) ?: return null
-    return LanServerAddress(effectiveProtocol, host, port, path, explicitPort = rawPort != null)
+    val port = if (rawPort == null) scheme.defaultPort else parseLanServerPort(rawPort)
+    return port?.let { LanServerAddress(scheme, host, it, path, explicitPort = rawPort != null) }
+}
+
+private const val SCHEME_SEPARATOR_LENGTH = 3
+
+private fun parseScheme(
+    input: String,
+    split: Int,
+    fallback: LanProtocol,
+): LanProtocol? {
+    val addressStart = if (split < 0) 0 else split + SCHEME_SEPARATOR_LENGTH
+    if (input.substring(addressStart).any { it == '?' || it == '#' || it.isISOControl() }) return null
+    return if (split < 0) {
+        fallback
+    } else {
+        when (input.substring(0, split).lowercase()) {
+            "smb" -> LanProtocol.SMB
+            "ftp" -> LanProtocol.FTP
+            "http" -> LanProtocol.WEBDAV_HTTP
+            "https" -> LanProtocol.WEBDAV_HTTPS
+            else -> null
+        }
+    }
 }
 
 /**
@@ -82,7 +92,7 @@ internal fun resolveLanServerAddress(
  * @return 端口号，超出 1 至 65535 或输入无效时为空。
  */
 internal fun parseLanServerPort(port: String): Int? =
-    port.takeIf { it.isNotEmpty() && it.all { digit -> digit in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..65535 }
+    port.takeIf { it.isNotEmpty() && it.all { digit -> digit in '0'..'9' } }?.toIntOrNull()?.takeIf { it in 1..UShort.MAX_VALUE.toInt() }
 
 private fun splitHostAndPort(
     authority: String,
@@ -90,20 +100,27 @@ private fun splitHostAndPort(
 ): Pair<String, String?>? {
     if (authority.isEmpty() || authority.any { it.isWhitespace() || it in "@\\" }) return null
     if (authority.startsWith('[') || authority.count { it == ':' } > 1) {
-        val close = authority.indexOf(']')
-        val bracketed = authority.startsWith('[') && close > 0
-        if (!bracketed && !allowBareIpv6) return null
-        val host = if (bracketed) authority.substring(1, close) else authority
-        val suffix = if (bracketed) authority.substring(close + 1) else ""
-        if (suffix.isNotEmpty() && !suffix.startsWith(':')) return null
-        val ipv6 = runCatching { URI("http://[$host]").host }.getOrNull() ?: return null
-        if (':' !in host || ipv6 != "[$host]") return null
-        return host to suffix.takeIf(String::isNotEmpty)?.substring(1)
+        return splitIpv6(authority, allowBareIpv6)
     }
     val host = authority.substringBefore(':')
     if (host.isEmpty() || host.any { !(it.isLetterOrDigit() || it in "-_.") }) return null
     val port = authority.substringAfter(':', "").takeIf { ':' in authority }
     return host to port
+}
+
+private fun splitIpv6(
+    authority: String,
+    allowBare: Boolean,
+): Pair<String, String?>? {
+    val close = authority.indexOf(']')
+    val bracketed = authority.startsWith('[') && close > 0
+    if (!bracketed && !allowBare) return null
+    val host = if (bracketed) authority.substring(1, close) else authority
+    val suffix = if (bracketed) authority.substring(close + 1) else ""
+    if (suffix.isNotEmpty() && !suffix.startsWith(':')) return null
+    val ipv6 = runCatching { URI("http://[$host]").host }.getOrNull()
+    if (':' !in host || ipv6 != "[$host]") return null
+    return host to suffix.takeIf(String::isNotEmpty)?.substring(1)
 }
 
 private fun decodeAddressPath(path: String): String? =

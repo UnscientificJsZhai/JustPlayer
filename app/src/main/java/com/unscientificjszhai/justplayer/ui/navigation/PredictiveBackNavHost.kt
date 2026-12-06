@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -179,100 +180,11 @@ internal fun PredictiveBackNavHost(
     val enteringOffset = with(density) { 96.dp.toPx() }
     val margin = with(density) { 8.dp.toPx() }
     val zIndices = remember { mutableMapOf<String, Float>() }
-    var gesture by remember { mutableStateOf<BackGesture?>(null) }
+    val gesture = remember { mutableStateOf<BackGesture?>(null) }
 
-    PredictiveBackHandler(enabled = entries.size > 1) { events ->
-        val stack = navigator.backStack.value
-        val previous = stack.getOrNull(stack.lastIndex - 1)
-        if (previous == null || gesture?.end == BackGestureEnd.COMMIT) {
-            events.collect { }
-            return@PredictiveBackHandler
-        }
-        val closing = stack.last()
-        var started: BackGesture? = null
-        try {
-            events.collect { event ->
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || navigator.backStack.value.lastOrNull() != closing) {
-                    return@collect
-                }
-                val preview =
-                    started ?: BackGesture(closing, previous, event).also {
-                        navigator.prepareForTransition(closing)
-                        navigator.prepareForTransition(previous)
-                        started = it
-                        gesture = it
-                    }
-                preview.update(event)
-            }
-            if (navigator.backStack.value.lastOrNull() == closing) {
-                started?.let { it.end = BackGestureEnd.COMMIT } ?: navController.popBackStack()
-            }
-        } catch (cancelled: CancellationException) {
-            started?.end = BackGestureEnd.CANCEL
-            throw cancelled
-        }
-    }
-
-    val preview = gesture
-    val needsSettling = preview?.closing == current && transitionState.currentState != current
-    LaunchedEffect(current, preview, preview?.end, needsSettling) {
-        when {
-            preview == null -> {
-                transitionState.animateTo(current)
-            }
-
-            preview.closing != current -> {
-                transitionState.snapTo(current)
-                navigator.onTransitionComplete(preview.closing)
-                navigator.onTransitionComplete(preview.entering)
-                gesture = null
-            }
-
-            needsSettling -> {
-                // 等前进转场的内容完成一次重组，再以当前页作为新手势的起点。
-                transitionState.snapTo(current)
-            }
-
-            else -> {
-                // AnimatedContent 保持页面实例和状态，预览的绘制矩阵由手势直接驱动。
-                transitionState.seekTo(0f, preview.entering)
-                when (preview.end) {
-                    null -> {}
-
-                    BackGestureEnd.CANCEL -> {
-                        animate(preview.progress, 0f, animationSpec = spring(stiffness = Spring.StiffnessMedium)) { value, _ ->
-                            preview.progress = value
-                        }
-                        transitionState.snapTo(current)
-                        navigator.onTransitionComplete(preview.closing)
-                        navigator.onTransitionComplete(preview.entering)
-                        gesture = null
-                    }
-
-                    BackGestureEnd.COMMIT -> {
-                        coroutineScope {
-                            val velocity = if (preview.progress < 0.1f) 1.2f else preview.velocity().coerceIn(0f, 10f)
-                            val fling =
-                                launch {
-                                    preview.flingScale.animateTo(
-                                        1f,
-                                        animationSpec = spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow),
-                                        initialVelocity = -velocity,
-                                    )
-                                }
-                            animate(0f, 1f, animationSpec = tween(PREDICTIVE_BACK_COMMIT_MILLIS, easing = CommitTiming)) { value, _ ->
-                                preview.commitFraction = value
-                            }
-                            fling.cancel()
-                        }
-                        transitionState.snapTo(preview.entering)
-                        if (navigator.backStack.value.lastOrNull() == preview.closing) navController.popBackStack()
-                        gesture = null
-                    }
-                }
-            }
-        }
-    }
+    TrackBackGesture(entries.size > 1, navigator, navController, gesture)
+    val preview = gesture.value
+    AnimateBackGesture(current, preview, transitionState, navigator, navController) { gesture.value = null }
 
     LaunchedEffect(current, transition.currentState, transition.targetState, preview) {
         if (preview == null && transition.currentState == current && transition.targetState == current) {
@@ -287,15 +199,9 @@ internal fun PredictiveBackNavHost(
                 .fillMaxSize()
                 .clipToBounds()
                 .background(background)
-                .pointerInput(preview != null) {
-                    if (preview != null) {
-                        awaitPointerEventScope {
-                            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
-                        }
-                    }
-                },
+                .blockInputDuringBackPreview(preview != null),
         transitionSpec = {
-            val predictive = initialState == gesture?.closing && targetState == gesture?.entering
+            val predictive = initialState == gesture.value?.closing && targetState == gesture.value?.entering
             val pop = predictive || initialState !in entries
             val z = (zIndices[initialState.id] ?: 0f) + if (pop) -1f else 1f
             zIndices[targetState.id] = z
@@ -338,6 +244,125 @@ internal fun PredictiveBackNavHost(
                     }
                 Box(card.fillMaxSize()) {
                     entry.LocalOwnersProvider(saveableStateHolder) { pages.Content(entry) }
+                }
+            }
+        }
+    }
+}
+
+private fun Modifier.blockInputDuringBackPreview(active: Boolean): Modifier =
+    pointerInput(active) {
+        if (active) {
+            awaitPointerEventScope {
+                while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+            }
+        }
+    }
+
+@Composable
+private fun TrackBackGesture(
+    enabled: Boolean,
+    navigator: ComposeNavigator,
+    navController: NavHostController,
+    gesture: MutableState<BackGesture?>,
+) {
+    PredictiveBackHandler(enabled = enabled) { events ->
+        val stack = navigator.backStack.value
+        val previous = stack.getOrNull(stack.lastIndex - 1)
+        if (previous == null || gesture.value?.end == BackGestureEnd.COMMIT) {
+            events.collect { }
+            return@PredictiveBackHandler
+        }
+        val closing = stack.last()
+        var started: BackGesture? = null
+        try {
+            events.collect { event ->
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || navigator.backStack.value.lastOrNull() != closing) {
+                    return@collect
+                }
+                val preview =
+                    started ?: BackGesture(closing, previous, event).also {
+                        navigator.prepareForTransition(closing)
+                        navigator.prepareForTransition(previous)
+                        started = it
+                        gesture.value = it
+                    }
+                preview.update(event)
+            }
+            if (navigator.backStack.value.lastOrNull() == closing) {
+                started?.let { it.end = BackGestureEnd.COMMIT } ?: navController.popBackStack()
+            }
+        } catch (cancelled: CancellationException) {
+            started?.end = BackGestureEnd.CANCEL
+            throw cancelled
+        }
+    }
+}
+
+@Composable
+private fun AnimateBackGesture(
+    current: NavBackStackEntry,
+    preview: BackGesture?,
+    transitionState: SeekableTransitionState<NavBackStackEntry>,
+    navigator: ComposeNavigator,
+    navController: NavHostController,
+    onComplete: () -> Unit,
+) {
+    val needsSettling = preview?.closing == current && transitionState.currentState != current
+    LaunchedEffect(current, preview, preview?.end, needsSettling) {
+        when {
+            preview == null -> {
+                transitionState.animateTo(current)
+            }
+
+            preview.closing != current -> {
+                transitionState.snapTo(current)
+                navigator.onTransitionComplete(preview.closing)
+                navigator.onTransitionComplete(preview.entering)
+                onComplete()
+            }
+
+            needsSettling -> {
+                // 等前进转场的内容完成一次重组，再以当前页作为新手势的起点。
+                transitionState.snapTo(current)
+            }
+
+            else -> {
+                // AnimatedContent 保持页面实例和状态，预览的绘制矩阵由手势直接驱动。
+                transitionState.seekTo(0f, preview.entering)
+                when (preview.end) {
+                    null -> {}
+
+                    BackGestureEnd.CANCEL -> {
+                        animate(preview.progress, 0f, animationSpec = spring(stiffness = Spring.StiffnessMedium)) { value, _ ->
+                            preview.progress = value
+                        }
+                        transitionState.snapTo(current)
+                        navigator.onTransitionComplete(preview.closing)
+                        navigator.onTransitionComplete(preview.entering)
+                        onComplete()
+                    }
+
+                    BackGestureEnd.COMMIT -> {
+                        coroutineScope {
+                            val velocity = if (preview.progress < 0.1f) 1.2f else preview.velocity().coerceIn(0f, 10f)
+                            val fling =
+                                launch {
+                                    preview.flingScale.animateTo(
+                                        1f,
+                                        animationSpec = spring(Spring.DampingRatioLowBouncy, Spring.StiffnessLow),
+                                        initialVelocity = -velocity,
+                                    )
+                                }
+                            animate(0f, 1f, animationSpec = tween(PREDICTIVE_BACK_COMMIT_MILLIS, easing = CommitTiming)) { value, _ ->
+                                preview.commitFraction = value
+                            }
+                            fling.cancel()
+                        }
+                        transitionState.snapTo(preview.entering)
+                        if (navigator.backStack.value.lastOrNull() == preview.closing) navController.popBackStack()
+                        onComplete()
+                    }
                 }
             }
         }

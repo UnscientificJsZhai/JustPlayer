@@ -25,6 +25,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArrayList
@@ -200,31 +201,32 @@ class LanProtocolBehaviorTest {
                 LoopbackRangeMediaServer().use { bridge ->
                     val url = bridge.registerSession { shared }.loopbackUrl
 
-                    fun fetch(
-                        start: Int,
-                        end: Int,
-                    ): ByteArray {
-                        val connection = URI(url).toURL().openConnection() as HttpURLConnection
-                        try {
-                            connection.setRequestProperty("Range", "bytes=$start-$end")
-                            assertEquals(206, connection.responseCode)
-                            return connection.inputStream.use { it.readBytes() }
-                        } finally {
-                            connection.disconnect()
-                        }
-                    }
-
-                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetch(0, 65_535))
-                    assertArrayEquals(sample.copyOfRange(524_288, 589_824), fetch(524_288, 589_823))
+                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetchRange(url, 0, 65_535))
+                    assertArrayEquals(sample.copyOfRange(524_288, 589_824), fetchRange(url, 524_288, 589_823))
                     val requestsBeforeRewind = requestCount.get()
 
                     // 回退重读前段区间应 100% 命中缓存，不向 WebDAV 发起新请求。
-                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetch(0, 65_535))
-                    assertArrayEquals(sample.copyOfRange(131_072, 196_608), fetch(131_072, 196_607))
+                    assertArrayEquals(sample.copyOfRange(0, 65_536), fetchRange(url, 0, 65_535))
+                    assertArrayEquals(sample.copyOfRange(131_072, 196_608), fetchRange(url, 131_072, 196_607))
                     assertEquals(requestsBeforeRewind, requestCount.get())
                     assertTrue("有界 Range 请求应复用已有 Keep-Alive 连接：$sequenceNumbers", sequenceNumbers.any { it > 0 })
                 }
             }
+        }
+    }
+
+    private fun fetchRange(
+        url: String,
+        start: Int,
+        end: Int,
+    ): ByteArray {
+        val connection = URI(url).toURL().openConnection() as HttpURLConnection
+        try {
+            connection.setRequestProperty("Range", "bytes=$start-$end")
+            assertEquals(206, connection.responseCode)
+            return connection.inputStream.use { it.readBytes() }
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -242,100 +244,7 @@ class LanProtocolBehaviorTest {
                             } catch (_: IOException) {
                                 break
                             }
-                        Thread {
-                            socket.use { clientSocket ->
-                                val reader = BufferedReader(InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))
-                                val writer = OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8)
-
-                                fun reply(line: String) {
-                                    writer.write("$line\r\n")
-                                    writer.flush()
-                                }
-
-                                var restartOffset = 0L
-                                var dataListener: ServerSocket? = null
-                                reply("220 Mock FTP Ready")
-                                try {
-                                    while (true) {
-                                        val line = reader.readLine() ?: break
-                                        val verb = line.substringBefore(' ').uppercase()
-                                        val arg = line.substringAfter(' ', "")
-                                        when (verb) {
-                                            "USER" -> {
-                                                userCommands.incrementAndGet()
-                                                reply("331 Password required")
-                                            }
-
-                                            "PASS" -> {
-                                                reply("230 Logged in")
-                                            }
-
-                                            "OPTS" -> {
-                                                reply("200 UTF8 enabled")
-                                            }
-
-                                            "TYPE" -> {
-                                                reply("200 Binary mode")
-                                            }
-
-                                            "FEAT" -> {
-                                                writer.write("211-Features:\r\n REST STREAM\r\n211 End\r\n")
-                                                writer.flush()
-                                            }
-
-                                            "NOOP" -> {
-                                                reply("200 OK")
-                                            }
-
-                                            "PASV" -> {
-                                                dataListener?.close()
-                                                val listener = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
-                                                dataListener = listener
-                                                val p = listener.localPort
-                                                reply("227 Entering Passive Mode (127,0,0,1,${p / 256},${p % 256}).")
-                                            }
-
-                                            "REST" -> {
-                                                restartOffset = arg.toLongOrNull() ?: 0L
-                                                reply("350 Restarting at $restartOffset")
-                                            }
-
-                                            "RETR" -> {
-                                                val listener = dataListener ?: continue
-                                                val offset = restartOffset.toInt().coerceIn(0, sample.size)
-                                                restartOffset = 0L
-                                                reply("150 Opening binary data connection")
-                                                val aborted =
-                                                    try {
-                                                        listener.accept().use { dataSocket ->
-                                                            dataSocket.getOutputStream().write(sample, offset, sample.size - offset)
-                                                            dataSocket.getOutputStream().flush()
-                                                        }
-                                                        false
-                                                    } catch (_: IOException) {
-                                                        true
-                                                    } finally {
-                                                        runCatching { listener.close() }
-                                                        dataListener = null
-                                                    }
-                                                reply(if (aborted) "426 Transfer aborted" else "226 Transfer complete")
-                                            }
-
-                                            "QUIT" -> {
-                                                reply("221 Bye")
-                                                break
-                                            }
-
-                                            else -> {
-                                                reply("200 OK")
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    runCatching { dataListener?.close() }
-                                }
-                            }
-                        }.apply { isDaemon = true }.start()
+                        Thread { serveFtpControlSession(socket, sample, userCommands) }.apply { isDaemon = true }.start()
                     }
                 }.apply { isDaemon = true }
             serverThread.start()
@@ -356,4 +265,101 @@ class LanProtocolBehaviorTest {
             assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
         }
     }
+
+    private fun serveFtpControlSession(socket: Socket, sample: ByteArray, userCommands: AtomicInteger) {
+        socket.use { clientSocket ->
+            val reader = BufferedReader(InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))
+            val writer = OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8)
+
+            fun reply(line: String) {
+                writer.write("$line\r\n")
+                writer.flush()
+            }
+
+            var restartOffset = 0L
+            var dataListener: ServerSocket? = null
+            reply("220 Mock FTP Ready")
+            try {
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val verb = line.substringBefore(' ').uppercase()
+                    val arg = line.substringAfter(' ', "")
+                    when (verb) {
+                        "USER" -> {
+                            userCommands.incrementAndGet()
+                            reply("331 Password required")
+                        }
+
+                        "PASS" -> {
+                            reply("230 Logged in")
+                        }
+
+                        "OPTS" -> {
+                            reply("200 UTF8 enabled")
+                        }
+
+                        "TYPE" -> {
+                            reply("200 Binary mode")
+                        }
+
+                        "FEAT" -> {
+                            writer.write("211-Features:\r\n REST STREAM\r\n211 End\r\n")
+                            writer.flush()
+                        }
+
+                        "NOOP" -> {
+                            reply("200 OK")
+                        }
+
+                        "PASV" -> {
+                            dataListener?.close()
+                            val listener = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+                            dataListener = listener
+                            val p = listener.localPort
+                            reply("227 Entering Passive Mode (127,0,0,1,${p / 256},${p % 256}).")
+                        }
+
+                        "REST" -> {
+                            restartOffset = arg.toLongOrNull() ?: 0L
+                            reply("350 Restarting at $restartOffset")
+                        }
+
+                        "RETR" -> {
+                            val listener = dataListener ?: continue
+                            val offset = restartOffset.toInt().coerceIn(0, sample.size)
+                            restartOffset = 0L
+                            reply("150 Opening binary data connection")
+                            dataListener = null
+                            val aborted = fixtureFtpTransferAborted(listener, sample, offset)
+                            reply(if (aborted) "426 Transfer aborted" else "226 Transfer complete")
+                        }
+
+                        "QUIT" -> {
+                            reply("221 Bye")
+                            return
+                        }
+
+                        else -> {
+                            reply("200 OK")
+                        }
+                    }
+                }
+            } finally {
+                runCatching { dataListener?.close() }
+            }
+        }
+    }
+
+    private fun fixtureFtpTransferAborted(listener: ServerSocket, sample: ByteArray, offset: Int): Boolean =
+        try {
+            listener.accept().use { socket ->
+                socket.getOutputStream().write(sample, offset, sample.size - offset)
+                socket.getOutputStream().flush()
+            }
+            false
+        } catch (_: IOException) {
+            true
+        } finally {
+            runCatching { listener.close() }
+        }
 }

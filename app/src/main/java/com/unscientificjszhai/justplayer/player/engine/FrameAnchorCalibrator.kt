@@ -47,6 +47,16 @@ private data class CandidateResidualScore(
 )
 
 /**
+ * 参与暂停画面定位的像素尺寸。
+ *
+ * @property width 宽度，单位像素。
+ * @property height 高度，单位像素。
+ */
+internal data class PixelDimensions(val width: Int, val height: Int) {
+    val valid: Boolean get() = width > 0 && height > 0
+}
+
+/**
  * 为暂停后首次进入逐帧查看提供与平台视图解耦的视频裁剪计算和像素级初始锚点校准逻辑。
  */
 internal object FrameAnchorCalibrator {
@@ -56,6 +66,16 @@ internal object FrameAnchorCalibrator {
     /** 像素锚点校准使用的缩略图高度，单位为像素。 */
     const val THUMB_HEIGHT = 108
 
+    private const val WIDE_ASPECT_RATIO = 16f / 9f
+    private const val CLASSIC_ASPECT_RATIO = 4f / 3f
+    private const val MIN_SAMPLE_SIDE = 16
+    private const val RED_LUMA_WEIGHT = 3
+    private const val GREEN_LUMA_WEIGHT = 6
+    private const val LUMA_WEIGHT_SUM = RED_LUMA_WEIGHT + GREEN_LUMA_WEIGHT + 1
+    private const val PERCENT_SCALE = 100
+    private const val RGB_CHANNEL_COUNT = 3
+    private const val PATCH_RESIDUAL_WEIGHT = 0.75
+    private const val MEAN_RESIDUAL_WEIGHT = 0.25
     private const val EDGE_MARGIN_PX = 4
     private const val UNIFORM_LUMA_RANGE_THRESHOLD = 12
     private const val PATCH_GRID_COLS = 12
@@ -74,31 +94,26 @@ internal object FrameAnchorCalibrator {
     /**
      * 按视频显示尺寸与缩放模式计算视频画面在 `Surface` 像素坐标系中的可见内容区域，用于截帧时剥离黑边。
      *
-     * @param viewWidth 视频视图的布局宽度，单位为像素。
-     * @param viewHeight 视频视图的布局高度，单位为像素。
-     * @param surfaceWidth 底层表面缓冲区宽度，单位为像素。
-     * @param surfaceHeight 底层表面缓冲区高度，单位为像素。
-     * @param videoWidth 计入旋转和像素宽高比后的视频显示宽度。
-     * @param videoHeight 计入旋转和像素宽高比后的视频显示高度。
+     * @param view 视频视图的布局尺寸。
+     * @param surface 底层表面缓冲区尺寸。
+     * @param video 计入旋转和像素宽高比后的视频显示尺寸。
      * @param mode 当前应用的画面比例或缩放模式。
      * @return 完全位于表面内部的视频内容区域；铺满表面、越界或尺寸无效时返回空。
      */
     fun computeVideoCaptureBounds(
-        viewWidth: Int,
-        viewHeight: Int,
-        surfaceWidth: Int,
-        surfaceHeight: Int,
-        videoWidth: Int,
-        videoHeight: Int,
+        view: PixelDimensions,
+        surface: PixelDimensions,
+        video: PixelDimensions,
         mode: VideoScaleMode,
     ): PixelBounds? {
-        if (viewWidth <= 0 || viewHeight <= 0 || surfaceWidth <= 0 || surfaceHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) {
-            return null
-        }
+        if (!view.valid || !surface.valid || !video.valid) return null
+        val (viewWidth, viewHeight) = view
+        val (surfaceWidth, surfaceHeight) = surface
+        val (videoWidth, videoHeight) = video
         val ratio =
             when (mode) {
-                VideoScaleMode.RATIO_16_9 -> 16f / 9f
-                VideoScaleMode.RATIO_4_3 -> 4f / 3f
+                VideoScaleMode.RATIO_16_9 -> WIDE_ASPECT_RATIO
+                VideoScaleMode.RATIO_4_3 -> CLASSIC_ASPECT_RATIO
                 else -> videoWidth.toFloat() / videoHeight.toFloat()
             }
         val fitHeight = minOf(viewHeight.toFloat(), viewWidth / ratio)
@@ -132,21 +147,21 @@ internal object FrameAnchorCalibrator {
         width: Int,
         height: Int,
     ): Boolean {
-        if (width < 16 || height < 16 || pixels.size < width * height) return true
+        if (width < MIN_SAMPLE_SIDE || height < MIN_SAMPLE_SIDE || pixels.size < width * height) return true
         val xStart = EDGE_MARGIN_PX
         val xEnd = width - EDGE_MARGIN_PX
         val yStart = EDGE_MARGIN_PX
         val yEnd = height - EDGE_MARGIN_PX
-        var minLuma = 255
+        var minLuma = UByte.MAX_VALUE.toInt()
         var maxLuma = 0
         for (y in yStart until yEnd step 2) {
             val rowOffset = y * width
             for (x in xStart until xEnd step 2) {
                 val p = pixels[rowOffset + x]
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
-                val luma = (r * 3 + g * 6 + b) / 10
+                val r = p.red()
+                val g = p.green()
+                val b = p.blue()
+                val luma = (r * RED_LUMA_WEIGHT + g * GREEN_LUMA_WEIGHT + b) / LUMA_WEIGHT_SUM
                 if (luma < minLuma) minLuma = luma
                 if (luma > maxLuma) maxLuma = luma
                 if (maxLuma - minLuma >= UNIFORM_LUMA_RANGE_THRESHOLD) return false
@@ -181,66 +196,13 @@ internal object FrameAnchorCalibrator {
         val yStart = EDGE_MARGIN_PX
         val yEnd = height - EDGE_MARGIN_PX
 
-        // 仅在垂直中间带估计每通道均值与标准差增益，避免顶底静态播放控制栏遮罩污染色彩对齐。
-        val bandYStart = (height * CENTER_BAND_TOP_PERCENT / 100).coerceIn(yStart, yEnd - 1)
-        val bandYEnd = (height * CENTER_BAND_BOTTOM_PERCENT / 100).coerceIn(bandYStart + 1, yEnd)
-        var sumAr = 0.0
-        var sumAg = 0.0
-        var sumAb = 0.0
-        var sumBr = 0.0
-        var sumBg = 0.0
-        var sumBb = 0.0
-        var bandCount = 0
-        for (y in bandYStart until bandYEnd) {
-            val rowOffset = y * width
-            for (x in xStart until xEnd) {
-                val a = screenPixels[rowOffset + x]
-                val b = candidatePixels[rowOffset + x]
-                sumAr += ((a ushr 16) and 0xFF)
-                sumAg += ((a ushr 8) and 0xFF)
-                sumAb += (a and 0xFF)
-                sumBr += ((b ushr 16) and 0xFF)
-                sumBg += ((b ushr 8) and 0xFF)
-                sumBb += (b and 0xFF)
-                bandCount++
-            }
-        }
-        if (bandCount <= 0) return DoubleArray(0)
-        val meanAr = sumAr / bandCount
-        val meanAg = sumAg / bandCount
-        val meanAb = sumAb / bandCount
-        val meanBr = sumBr / bandCount
-        val meanBg = sumBg / bandCount
-        val meanBb = sumBb / bandCount
-
-        var varAr = 0.0
-        var varAg = 0.0
-        var varAb = 0.0
-        var varBr = 0.0
-        var varBg = 0.0
-        var varBb = 0.0
-        for (y in bandYStart until bandYEnd) {
-            val rowOffset = y * width
-            for (x in xStart until xEnd) {
-                val a = screenPixels[rowOffset + x]
-                val b = candidatePixels[rowOffset + x]
-                val dar = ((a ushr 16) and 0xFF) - meanAr
-                val dag = ((a ushr 8) and 0xFF) - meanAg
-                val dab = (a and 0xFF) - meanAb
-                val dbr = ((b ushr 16) and 0xFF) - meanBr
-                val dbg = ((b ushr 8) and 0xFF) - meanBg
-                val dbb = (b and 0xFF) - meanBb
-                varAr += dar * dar
-                varAg += dag * dag
-                varAb += dab * dab
-                varBr += dbr * dbr
-                varBg += dbg * dbg
-                varBb += dbb * dbb
-            }
-        }
-        val gainR = computeChannelGain(varAr, varBr, bandCount)
-        val gainG = computeChannelGain(varAg, varBg, bandCount)
-        val gainB = computeChannelGain(varAb, varBb, bandCount)
+        val color = estimateColorCalibration(
+            screenPixels,
+            candidatePixels,
+            width,
+            height,
+            PixelBounds(xStart, yStart, xEnd, yEnd),
+        ) ?: return DoubleArray(0)
 
         val effectiveW = xEnd - xStart
         val effectiveH = yEnd - yStart
@@ -263,20 +225,117 @@ internal object FrameAnchorCalibrator {
                     for (x in pxStart until pxEnd) {
                         val a = screenPixels[rowOffset + x]
                         val b = candidatePixels[rowOffset + x]
-                        val predR = meanAr + (((b ushr 16) and 0xFF) - meanBr) * gainR
-                        val predG = meanAg + (((b ushr 8) and 0xFF) - meanBg) * gainG
-                        val predB = meanAb + ((b and 0xFF) - meanBb) * gainB
+                        val predR = color.red.predict(b.red())
+                        val predG = color.green.predict(b.green())
+                        val predB = color.blue.predict(b.blue())
                         patchDiff +=
-                            abs(((a ushr 16) and 0xFF) - predR) +
-                            abs(((a ushr 8) and 0xFF) - predG) +
-                            abs((a and 0xFF) - predB)
+                            abs(a.red() - predR) +
+                            abs(a.green() - predG) +
+                            abs(a.blue() - predB)
                         patchPixels++
                     }
                 }
-                patchScores[patchIndex++] = if (patchPixels > 0) patchDiff / (patchPixels * 3.0) else 0.0
+                patchScores[patchIndex++] = if (patchPixels > 0) patchDiff / (patchPixels * RGB_CHANNEL_COUNT.toDouble()) else 0.0
             }
         }
         return patchScores
+    }
+
+    /**
+     * 单个颜色通道中把解码帧映射到屏幕画面的亮度修正。
+     *
+     * @property screenMean 屏幕采样的通道均值。
+     * @property decodedMean 解码帧采样的通道均值。
+     * @property gain 将解码样本的通道标准差对齐到屏幕样本的倍率。
+     */
+    private data class ChannelCalibration(val screenMean: Double, val decodedMean: Double, val gain: Double) {
+        fun predict(decoded: Int): Double = screenMean + (decoded - decodedMean) * gain
+    }
+
+    /**
+     * 屏幕和解码画面之间的 RGB 色彩修正。
+     *
+     * @property red 红色通道修正。
+     * @property green 绿色通道修正。
+     * @property blue 蓝色通道修正。
+     */
+    private data class ColorCalibration(val red: ChannelCalibration, val green: ChannelCalibration, val blue: ChannelCalibration)
+
+    private fun estimateColorCalibration(
+        screenPixels: IntArray,
+        candidatePixels: IntArray,
+        width: Int,
+        height: Int,
+        bounds: PixelBounds,
+    ): ColorCalibration? {
+        val (xStart, yStart) = bounds
+        val xEnd = bounds.right
+        val yEnd = bounds.bottom
+        // 仅在垂直中间带估计每通道均值与标准差增益，避免顶底静态播放控制栏遮罩污染色彩对齐。
+        val bandYStart = (height * CENTER_BAND_TOP_PERCENT / PERCENT_SCALE).coerceIn(yStart, yEnd - 1)
+        val bandYEnd = (height * CENTER_BAND_BOTTOM_PERCENT / PERCENT_SCALE).coerceIn(bandYStart + 1, yEnd)
+        var sumAr = 0.0
+        var sumAg = 0.0
+        var sumAb = 0.0
+        var sumBr = 0.0
+        var sumBg = 0.0
+        var sumBb = 0.0
+        var bandCount = 0
+        for (y in bandYStart until bandYEnd) {
+            val rowOffset = y * width
+            for (x in xStart until xEnd) {
+                val a = screenPixels[rowOffset + x]
+                val b = candidatePixels[rowOffset + x]
+                sumAr += a.red()
+                sumAg += a.green()
+                sumAb += a.blue()
+                sumBr += b.red()
+                sumBg += b.green()
+                sumBb += b.blue()
+                bandCount++
+            }
+        }
+        if (bandCount <= 0) return null
+        val meanAr = sumAr / bandCount
+        val meanAg = sumAg / bandCount
+        val meanAb = sumAb / bandCount
+        val meanBr = sumBr / bandCount
+        val meanBg = sumBg / bandCount
+        val meanBb = sumBb / bandCount
+
+        var varAr = 0.0
+        var varAg = 0.0
+        var varAb = 0.0
+        var varBr = 0.0
+        var varBg = 0.0
+        var varBb = 0.0
+        for (y in bandYStart until bandYEnd) {
+            val rowOffset = y * width
+            for (x in xStart until xEnd) {
+                val a = screenPixels[rowOffset + x]
+                val b = candidatePixels[rowOffset + x]
+                val dar = a.red() - meanAr
+                val dag = a.green() - meanAg
+                val dab = a.blue() - meanAb
+                val dbr = b.red() - meanBr
+                val dbg = b.green() - meanBg
+                val dbb = b.blue() - meanBb
+                varAr += dar * dar
+                varAg += dag * dag
+                varAb += dab * dab
+                varBr += dbr * dbr
+                varBg += dbg * dbg
+                varBb += dbb * dbb
+            }
+        }
+        val gainR = computeChannelGain(varAr, varBr, bandCount)
+        val gainG = computeChannelGain(varAg, varBg, bandCount)
+        val gainB = computeChannelGain(varAb, varBb, bandCount)
+        return ColorCalibration(
+            ChannelCalibration(meanAr, meanBr, gainR),
+            ChannelCalibration(meanAg, meanBg, gainG),
+            ChannelCalibration(meanAb, meanBb, gainB),
+        )
     }
 
     /**
@@ -371,24 +430,34 @@ internal object FrameAnchorCalibrator {
                 )
             }
 
-        val ranked = scores.sortedBy { it.residualTopPatch * 0.75 + it.residualMean * 0.25 }
+        return chooseAnchor(scores, defaultAnchorUs, requirePixelMatch) ?: fallback
+    }
+
+    private fun chooseAnchor(scores: List<CandidateResidualScore>, defaultAnchorUs: Long, requirePixelMatch: Boolean): Long? {
+        val ranked = scores.sortedBy { it.residualTopPatch * PATCH_RESIDUAL_WEIGHT + it.residualMean * MEAN_RESIDUAL_WEIGHT }
         val best = ranked.first()
-        if (best.cleanHalfDiff >= MAX_CLEAN_HALF_DIFF) return fallback
-        if (!requirePixelMatch && best.ptsUs == defaultAnchorUs) return fallback
+        if (best.cleanHalfDiff >= MAX_CLEAN_HALF_DIFF) return null
+        if (!requirePixelMatch && best.ptsUs == defaultAnchorUs) return null
         val comparison =
-            if (requirePixelMatch) {
-                ranked[1]
-            } else {
-                scores.firstOrNull { it.ptsUs == defaultAnchorUs } ?: return best.ptsUs
-            }
+            if (requirePixelMatch) ranked[1] else scores.firstOrNull { it.ptsUs == defaultAnchorUs }
+        return best.ptsUs.takeIf { comparison == null || improvesAnchor(best, comparison) }
+    }
+
+    private fun improvesAnchor(best: CandidateResidualScore, comparison: CandidateResidualScore): Boolean {
         val topPatchImproved =
             comparison.residualTopPatch - best.residualTopPatch >= RESIDUAL_TOP_PATCH_MARGIN &&
                 best.residualTopPatch <= comparison.residualTopPatch * RESIDUAL_IMPROVEMENT_RATIO
         val meanImproved =
             comparison.residualMean - best.residualMean >= RESIDUAL_MEAN_MARGIN &&
                 best.residualMean <= comparison.residualMean * RESIDUAL_IMPROVEMENT_RATIO
-        return if (topPatchImproved || meanImproved) best.ptsUs else fallback
+        return topPatchImproved || meanImproved
     }
+
+    private fun Int.red() = (this ushr (2 * Byte.SIZE_BITS)).blue()
+
+    private fun Int.green() = (this ushr Byte.SIZE_BITS).blue()
+
+    private fun Int.blue() = this and UByte.MAX_VALUE.toInt()
 
     private fun computeChannelGain(
         varScreen: Double,

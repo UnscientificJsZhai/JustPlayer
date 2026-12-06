@@ -32,29 +32,25 @@ jobs:
             reports: |
               app/build/reports/androidTests/connected/
               app/build/outputs/androidTest-results/connected/
-          - check: kotlin-format
-            task: ktlintCheck
-            reports: |
-              build/reports/ktlint/
-              app/build/reports/ktlint/
-          - check: android-lint
-            task: :app:lintDebug
-            reports: app/build/reports/lint-results-debug.*
 
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-java@v6.3.0
+      - &setup-java
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '25'
 
-      - uses: gradle/actions/setup-gradle@v6.4.1
+      - &setup-gradle
+        uses: gradle/actions/setup-gradle@v6.4.1
 
-      - name: Install Android SDK packages
-        if: matrix.check != 'kotlin-format'
+      - &install-android-sdk
+        name: Install Android SDK packages
+        if: matrix.check != 'detekt'
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'platforms;android-37.0' 'build-tools;36.0.0'
@@ -85,9 +81,57 @@ jobs:
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
           script: ./gradlew --no-daemon --console=plain ${{ matrix.task }}
 
-      - name: Upload reports
+      - &upload-reports
+        name: Upload reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.check }}-reports
           path: ${{ matrix.reports }}
+
+  static-analysis:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: detekt
+            task: :detekt
+            reports: build/reports/detekt/
+            sarif: build/reports/detekt/detekt.sarif
+          - check: android-lint
+            task: :app:lintDebug
+            reports: app/build/reports/lint-results-debug.*
+            sarif: app/build/reports/lint-results-debug.sarif
+
+    steps:
+      - *checkout
+      - *setup-java
+      - *setup-gradle
+      - *install-android-sdk
+
+      - name: Run Gradle analysis
+        env:
+          GRADLE_TASK: ${{ matrix.task }}
+          SARIF_FILE: ${{ matrix.sarif }}
+        run: |
+          ./gradlew --no-daemon --console=plain "$GRADLE_TASK"
+          test -s "$SARIF_FILE"
+
+      - *upload-reports
+
+      # 私有或内部仓库启用 GitHub Code Security 后，将 ENABLE_CODE_SCANNING 设为 true。
+      - name: Upload SARIF to GitHub code scanning
+        if: >-
+          ${{ !cancelled() && hashFiles(matrix.sarif) != '' &&
+              (github.event.repository.visibility == 'public' || vars.ENABLE_CODE_SCANNING == 'true') }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ matrix.sarif }}
+          category: ${{ matrix.check }}

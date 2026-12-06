@@ -57,6 +57,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
 
+private const val MILLIS_PER_SECOND = 1_000L
+private const val NANOS_PER_MILLISECOND = 1_000_000L
+
 /**
  * 合并系统视频库、文件系统与已授权文档树的扫描结果，生成可观察的本地目录索引。
  *
@@ -195,7 +198,7 @@ class AndroidLocalMediaRepository
                             if (OsConstants.S_ISREG(stat.st_mode)) {
                                 ContentSignature(
                                     stat.st_size,
-                                    stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000,
+                                    stat.st_mtim.tv_sec * MILLIS_PER_SECOND + stat.st_mtim.tv_nsec / NANOS_PER_MILLISECOND,
                                 )
                             } else {
                                 queryOpenableSignature(resolver, uri)
@@ -281,24 +284,7 @@ class AndroidLocalMediaRepository
             resolver: ContentResolver,
             uri: Uri,
         ): CanonicalFileIdentity? {
-            if (uri.scheme == ContentResolver.SCHEME_FILE) {
-                val rawPath = uri.path ?: return null
-                val storageRoot =
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        context.getSystemService(StorageManager::class.java)?.primaryStorageVolume?.directory
-                    } else {
-                        @Suppress("DEPRECATION") // API 29 没有 StorageVolume.directory。
-                        Environment.getExternalStorageDirectory()
-                    } ?: return null
-                val prefix = runCatching { storageRoot.canonicalPath }.getOrDefault(storageRoot.path) + "/"
-                val path = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
-                if (!path.startsWith(prefix)) return null
-                val relative = path.removePrefix(prefix).trim('/')
-                val fileName = relative.substringAfterLast('/')
-                if (fileName.isEmpty()) return null
-                val dir = relative.substringBeforeLast('/', "")
-                return CanonicalFileIdentity("primary", dir, fileName)
-            }
+            if (uri.scheme == ContentResolver.SCHEME_FILE) return identityFromFileUri(uri)
             if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
             if (DocumentsContract.isDocumentUri(context, uri) && uri.authority == "com.android.externalstorage.documents") {
                 val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull() ?: return null
@@ -327,6 +313,25 @@ class AndroidLocalMediaRepository
                 }.getOrNull()
             }
             return null
+        }
+
+        private fun identityFromFileUri(uri: Uri): CanonicalFileIdentity? {
+            val rawPath = uri.path ?: return null
+            val storageRoot =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    context.getSystemService(StorageManager::class.java)?.primaryStorageVolume?.directory
+                } else {
+                    @Suppress("DEPRECATION") // API 29 没有 StorageVolume.directory。
+                    Environment.getExternalStorageDirectory()
+                } ?: return null
+            val prefix = runCatching { storageRoot.canonicalPath }.getOrDefault(storageRoot.path) + "/"
+            val path = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
+            if (!path.startsWith(prefix)) return null
+            val relative = path.removePrefix(prefix).trim('/')
+            val fileName = relative.substringAfterLast('/')
+            if (fileName.isEmpty()) return null
+            val dir = relative.substringBeforeLast('/', "")
+            return CanonicalFileIdentity("primary", dir, fileName)
         }
 
         private fun fileNode(uri: String): FileNode? =
@@ -358,7 +363,10 @@ internal fun ContentResolver.currentSignature(uri: Uri): ContentSignature? {
             openFileDescriptor(uri, "r")?.use {
                 val stat = Os.fstat(it.fileDescriptor)
                 if (OsConstants.S_ISREG(stat.st_mode)) {
-                    return ContentSignature(stat.st_size, stat.st_mtim.tv_sec * 1000 + stat.st_mtim.tv_nsec / 1_000_000)
+                    return ContentSignature(
+                        stat.st_size,
+                        stat.st_mtim.tv_sec * MILLIS_PER_SECOND + stat.st_mtim.tv_nsec / NANOS_PER_MILLISECOND,
+                    )
                 }
             }
         } catch (_: FileNotFoundException) {
@@ -374,7 +382,7 @@ internal fun ContentResolver.currentSignature(uri: Uri): ContentSignature? {
             arrayOf(MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
         }
     return query(uri, columns, null, null, null)?.use { rows ->
-        if (!rows.moveToFirst()) return null
+        if (!rows.moveToFirst()) return@use null
         val size = if (rows.isNull(0)) -1 else rows.getLong(0)
         val modified = rows.getLong(1) * (if (document) 1 else 1000)
         ContentSignature(size, modified)

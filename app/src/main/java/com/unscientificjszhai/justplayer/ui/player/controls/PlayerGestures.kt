@@ -42,6 +42,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -56,10 +57,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
+import com.unscientificjszhai.justplayer.player.engine.UNITY_VOLUME_PERCENT
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private const val SEEK_BACK_TAP_LIMIT = 0.3f
+private const val SEEK_FORWARD_TAP_LIMIT = 0.7f
+private const val DEFAULT_SCREEN_BRIGHTNESS = 0.5f
+private const val MIN_SCREEN_BRIGHTNESS = 0.01f
+private const val MAX_SCRUB_RANGE_MS = 120_000L
 
 /**
  * 记录一次双击快进或快退波纹动画的触发位置、方向和累计秒数。
@@ -107,32 +115,7 @@ fun PlayerGestures(
         }
     }
     val toggle = { dispatch(PlayerIntent.Control(ControlAction.ToggleVisible)) }
-    val reveal =
-        if (control.visible) {
-            Modifier
-        } else {
-            val label = stringResource(if (control.locked) R.string.show_unlock else R.string.show_controls)
-            Modifier
-                .semantics {
-                    contentDescription = label
-                    role = Role.Button
-                    onClick {
-                        toggle()
-                        true
-                    }
-                }.onKeyEvent { event ->
-                    when (event.key) {
-                        Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.Spacebar -> {
-                            if (event.type == KeyEventType.KeyUp) toggle()
-                            true
-                        }
-
-                        else -> {
-                            false
-                        }
-                    }
-                }.focusable()
-        }
+    val reveal = Modifier.revealPlayerControls(control.visible, control.locked, toggle)
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
@@ -158,15 +141,7 @@ fun PlayerGestures(
                             dispatch(PlayerIntent.Control(ControlAction.ToggleVisible))
                         }
 
-                        val secondDown =
-                            withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
-                                val minUptime = firstUp.uptimeMillis + viewConfiguration.doubleTapMinTimeMillis
-                                var candidate: PointerInputChange
-                                do {
-                                    candidate = awaitFirstDown()
-                                } while (candidate.uptimeMillis < minUptime)
-                                candidate
-                            }
+                        val secondDown = awaitSecondTapDown(firstUp.uptimeMillis)
 
                         if (secondDown == null) {
                             if (suppressImmediateToggle) {
@@ -189,91 +164,168 @@ fun PlayerGestures(
                             dispatch(PlayerIntent.Control(ControlAction.SetVisible(initialVisible)))
                         }
                         val fraction = secondUp.position.x / size.width.coerceAtLeast(1)
-                        when {
-                            fraction < 0.3f && seekable -> {
-                                dispatch(PlayerIntent.Seek(currentPosition - 10000))
-                                val accumulated = if (ripple?.isForward == false) ripple!!.seconds + 10 else 10
-                                ripple =
-                                    DoubleTapSeekRipple(
-                                        ++rippleSeq,
-                                        isForward = false,
-                                        origin = secondUp.position,
-                                        seconds = accumulated,
-                                    )
-                            }
-
-                            fraction > 0.7f && seekable -> {
-                                dispatch(PlayerIntent.Seek(currentPosition + 10000))
-                                val accumulated = if (ripple?.isForward == true) ripple!!.seconds + 10 else 10
-                                ripple =
-                                    DoubleTapSeekRipple(
-                                        ++rippleSeq,
-                                        isForward = true,
-                                        origin = secondUp.position,
-                                        seconds = accumulated,
-                                    )
-                            }
-
-                            fraction in 0.3f..0.7f -> {
-                                dispatch(PlayerIntent.TogglePlay)
-                            }
+                        val forward = seekDirection(fraction, seekable)
+                        if (forward != null) {
+                            val delta = if (forward) QUICK_SEEK_STEP_MS else -QUICK_SEEK_STEP_MS
+                            dispatch(PlayerIntent.Seek(currentPosition + delta))
+                            val previousSeconds = ripple?.takeIf { it.isForward == forward }?.seconds ?: 0
+                            val stepSeconds = (QUICK_SEEK_STEP_MS / MILLIS_PER_SECOND).toInt()
+                            ripple = DoubleTapSeekRipple(++rippleSeq, forward, secondUp.position, previousSeconds + stepSeconds)
+                        } else if (fraction in SEEK_BACK_TAP_LIMIT..SEEK_FORWARD_TAP_LIMIT) {
+                            dispatch(PlayerIntent.TogglePlay)
                         }
                     }
-                }.pointerInput(control.locked, preferences, seekable) {
-                    var start = Offset.Zero
-                    var distance = Offset.Zero
-                    var axis: Boolean? = null
-                    var initial = current
-                    var originMs = currentPosition
-                    var brightness = 0.5f
-                    detectDragGestures(
-                        onDragStart = { point ->
-                            start = point
-                            distance = Offset.Zero
-                            axis = null
-                            initial = current
-                            originMs = currentPosition
-                        },
-                        onDragEnd = {
-                            if (control.locked) return@detectDragGestures
-                            if (axis == true && seekable && preferences.seekDragGestureEnabled) {
-                                val target = scrubTargetMs(originMs, distance.x, size.width, duration)
-                                dispatch(PlayerIntent.Seek(target))
-                                dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
-                            } else if (axis == false && start.x < size.width / 2 && preferences.brightnessGestureEnabled) {
-                                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, true)))
-                            }
-                        },
-                        onDragCancel = {
-                            if (axis == true) dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
-                        },
-                    ) { change, delta ->
-                        change.consume()
-                        if (control.locked) return@detectDragGestures
-                        distance += delta
-                        if (axis == null &&
-                            (abs(distance.x) > viewConfiguration.touchSlop || abs(distance.y) > viewConfiguration.touchSlop)
-                        ) {
-                            axis = abs(distance.x) >= abs(distance.y)
-                        }
-                        if (axis == true && seekable && preferences.seekDragGestureEnabled) {
-                            val target = scrubTargetMs(originMs, distance.x, size.width, duration)
-                            dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(target, target - originMs)))
-                        } else if (axis == false) {
-                            val fraction = -distance.y / size.height.coerceAtLeast(1)
-                            if (start.x < size.width / 2 && preferences.brightnessGestureEnabled) {
-                                brightness = ((initial.brightness ?: 0.5f) + fraction).coerceIn(0.01f, 1f)
-                                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, false)))
-                            } else if (start.x >= size.width / 2 && preferences.volumeGestureEnabled) {
-                                dispatch(PlayerIntent.Control(ControlAction.Volume(initial.volume + (fraction * 100).roundToInt())))
-                            }
-                        }
-                    }
-                },
+                }.observePlaybackDrag(
+                    locked = control.locked,
+                    preferences = preferences,
+                    seekable = seekable,
+                    playback = { DragStart(current, currentPosition) },
+                    targetForDrag = { origin, dx, width -> scrubTargetMs(origin, dx, width, duration) },
+                    dispatch = { dispatch(it) },
+                ),
         )
         ripple?.let { active ->
             DoubleTapSeekRippleOverlay(active) {
                 if (ripple?.id == active.id) ripple = null
+            }
+        }
+    }
+}
+
+private suspend fun AwaitPointerEventScope.awaitSecondTapDown(firstUpTimeMs: Long): PointerInputChange? =
+    withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+        val minUptime = firstUpTimeMs + viewConfiguration.doubleTapMinTimeMillis
+        var candidate: PointerInputChange
+        do {
+            candidate = awaitFirstDown()
+        } while (candidate.uptimeMillis < minUptime)
+        candidate
+    }
+
+private fun resolveDragAxis(distance: Offset, touchSlop: Float): Boolean? {
+    val horizontal = abs(distance.x)
+    val vertical = abs(distance.y)
+    return (horizontal >= vertical).takeIf { horizontal > touchSlop || vertical > touchSlop }
+}
+
+private fun seekRipplePath(forward: Boolean, width: Float, height: Float): Path {
+    val arcDepth = width * 0.28f
+    val arcControlOffset = arcDepth * 0.5f
+    return Path().apply {
+            if (forward) {
+                moveTo(width, 0f)
+                lineTo(arcDepth, 0f)
+                quadraticTo(-arcControlOffset, height / 2f, arcDepth, height)
+                lineTo(width, height)
+                close()
+            } else {
+                moveTo(0f, 0f)
+                lineTo(width - arcDepth, 0f)
+                quadraticTo(width + arcControlOffset, height / 2f, width - arcDepth, height)
+                lineTo(0f, height)
+                close()
+            }
+        }
+}
+
+private const val MILLIS_PER_SECOND = 1_000L
+
+private fun seekDirection(fraction: Float, seekable: Boolean): Boolean? =
+    when {
+        !seekable -> null
+        fraction < SEEK_BACK_TAP_LIMIT -> false
+        fraction > SEEK_FORWARD_TAP_LIMIT -> true
+        else -> null
+    }
+
+@Composable
+private fun Modifier.revealPlayerControls(visible: Boolean, locked: Boolean, toggle: () -> Unit): Modifier {
+    if (visible) return this
+    val label = stringResource(if (locked) R.string.show_unlock else R.string.show_controls)
+    return semantics {
+        contentDescription = label
+        role = Role.Button
+        onClick {
+            toggle()
+            true
+        }
+    }.onKeyEvent { event ->
+        when (event.key) {
+            Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.Spacebar -> {
+                if (event.type == KeyEventType.KeyUp) toggle()
+                true
+            }
+
+            else -> {
+                false
+            }
+        }
+    }.focusable()
+}
+
+/**
+ * 保存一次拖动开始时的播放状态。
+ *
+ * @property controls 用于计算亮度和音量变化的初始控制状态。
+ * @property positionMs 拖动开始时的媒体位置，单位毫秒。
+ */
+private data class DragStart(val controls: ControlState, val positionMs: Long)
+
+private fun Modifier.observePlaybackDrag(
+    locked: Boolean,
+    preferences: ControlSettings,
+    seekable: Boolean,
+    playback: () -> DragStart,
+    targetForDrag: (Long, Float, Int) -> Long,
+    dispatch: (PlayerIntent) -> Unit,
+): Modifier = pointerInput(locked, preferences, seekable) {
+    var start = Offset.Zero
+    var distance = Offset.Zero
+    var axis: Boolean? = null
+    var initial = playback()
+    var brightness = 0.5f
+    val canScrub = seekable && preferences.seekDragGestureEnabled
+    fun adjustsBrightness(): Boolean = start.x < size.width / 2 && preferences.brightnessGestureEnabled
+    fun adjustsVolume(): Boolean = start.x >= size.width / 2 && preferences.volumeGestureEnabled
+    detectDragGestures(
+        onDragStart = { point ->
+            start = point
+            distance = Offset.Zero
+            axis = null
+            initial = playback()
+        },
+        onDragEnd = {
+            if (locked) return@detectDragGestures
+            if (axis == true && canScrub) {
+                val target = targetForDrag(initial.positionMs, distance.x, size.width)
+                dispatch(PlayerIntent.Seek(target))
+                dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
+            } else if (axis == false && adjustsBrightness()) {
+                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, true)))
+            }
+        },
+        onDragCancel = {
+            if (axis == true) dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
+        },
+    ) { change, delta ->
+        change.consume()
+        if (locked) return@detectDragGestures
+        distance += delta
+        if (axis == null) axis = resolveDragAxis(distance, viewConfiguration.touchSlop)
+        if (axis == true && canScrub) {
+            val target = targetForDrag(initial.positionMs, distance.x, size.width)
+            dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(target, target - initial.positionMs)))
+        } else if (axis == false) {
+            val fraction = -distance.y / size.height.coerceAtLeast(1)
+            if (adjustsBrightness()) {
+                brightness = ((initial.controls.brightness ?: DEFAULT_SCREEN_BRIGHTNESS) + fraction).coerceIn(MIN_SCREEN_BRIGHTNESS, 1f)
+                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, false)))
+            } else if (adjustsVolume()) {
+                dispatch(
+                    PlayerIntent.Control(
+                        ControlAction.Volume(initial.controls.volume + (fraction * UNITY_VOLUME_PERCENT).roundToInt()),
+                    ),
+                )
             }
         }
     }
@@ -315,23 +367,7 @@ private fun DoubleTapSeekRippleOverlay(
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.fillMaxSize()) {
-                val arcDepth = size.width * 0.28f
-                val clipPath =
-                    Path().apply {
-                        if (ripple.isForward) {
-                            moveTo(size.width, 0f)
-                            lineTo(arcDepth, 0f)
-                            quadraticTo(-arcDepth * 0.5f, size.height / 2f, arcDepth, size.height)
-                            lineTo(size.width, size.height)
-                            close()
-                        } else {
-                            moveTo(0f, 0f)
-                            lineTo(size.width - arcDepth, 0f)
-                            quadraticTo(size.width + arcDepth * 0.5f, size.height / 2f, size.width - arcDepth, size.height)
-                            lineTo(0f, size.height)
-                            close()
-                        }
-                    }
+                val clipPath = seekRipplePath(ripple.isForward, size.width, size.height)
                 clipPath(clipPath) {
                     drawRect(Color.White.copy(alpha = 0.14f * overlayAlpha))
                     val localOrigin =
@@ -400,4 +436,7 @@ internal fun scrubTargetMs(
     widthPx: Int,
     durationMs: Long,
 ): Long =
-    (originMs + distanceX / widthPx.coerceAtLeast(1) * durationMs.coerceAtMost(120_000)).toLong().coerceIn(0, durationMs.coerceAtLeast(0))
+    (originMs + distanceX / widthPx.coerceAtLeast(1) * durationMs.coerceAtMost(MAX_SCRUB_RANGE_MS)).toLong().coerceIn(
+        0,
+        durationMs.coerceAtLeast(0),
+    )

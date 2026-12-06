@@ -4,7 +4,6 @@ import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -46,10 +45,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
+import com.unscientificjszhai.justplayer.ui.player.PlayerSheetEasing
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
@@ -59,6 +60,15 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.time.Duration.Companion.seconds
+
+private val PlaybackSpeedPresets = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
+private const val MICROS_PER_MILLISECOND = 1_000L
+private const val MILLIS_PER_SECOND = 1_000L
+private const val SECONDS_PER_MINUTE = 60L
+private const val DELAY_LIMIT_US = 3_600_000_000L
+private const val DELAY_STEP_US = 50_000L
+private const val MAX_SPLIT_TIME_PARTS = 3
+private const val MAX_TIME_COMPONENT = 359_999L
 
 /**
  * 标识更多操作面板中可切换的子页面。
@@ -137,7 +147,7 @@ internal fun PlayerOptionsSheet(
                         animationSpec =
                             tween(
                                 durationMillis = 180,
-                                easing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f),
+                                easing = PlayerSheetEasing,
                             ),
                     ) togetherWith
                         fadeOut(animationSpec = tween(durationMillis = 120, easing = LinearEasing))
@@ -145,229 +155,29 @@ internal fun PlayerOptionsSheet(
                 label = "player-options-panel",
             ) { currentPanel ->
                 Column(Modifier.fillMaxWidth()) {
-                    val scopeLabel =
-                        when (currentPanel) {
-                            Panel.PICTURE -> {
-                                R.string.picture_scope
-                            }
-
-                            Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> {
-                                R.string.speed_delay_memory_scope
-                            }
-
-                            Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> {
-                                R.string.speed_memory_scope
-                            }
-
-                            Panel.TIMING if memory.rememberAudioDelayPerMedia -> {
-                                R.string.delay_memory_scope
-                            }
-
-                            Panel.EQUALIZER -> {
-                                R.string.equalizer_scope
-                            }
-
-                            Panel.LISTS -> {
-                                R.string.playlist_scope
-                            }
-
-                            Panel.MEDIA, Panel.OPTIONS -> {
-                                null
-                            }
-
-                            else -> {
-                                R.string.current_video_scope
-                            }
-                        }
+                    val scopeLabel = panelScopeLabel(currentPanel, memory)
                     if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (currentPanel != Panel.OPTIONS) AccessibleIconButton(R.drawable.ic_back, R.string.back) { panel = Panel.OPTIONS }
                         Text(stringResource(currentPanel.label), style = MaterialTheme.typography.titleLarge)
                     }
                     when (currentPanel) {
-                        Panel.OPTIONS -> {
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
-                                Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
-                                    AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
-                                        panel = target
-                                    }
-                                }
-                            }
-                            if (!hasAudio) Text(stringResource(R.string.no_audio))
-                            ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
-                            if (state.playback.seekable) {
-                                val a = control.a
-                                val b = control.b
-                                when {
-                                    b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
-                                    a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
-                                }
-                                Row {
-                                    if (b == null) {
-                                        AccessibleIconButton(
-                                            if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
-                                            if (a == null) R.string.set_a else R.string.set_b,
-                                        ) { send(ControlAction.LoopMarker) }
-                                    }
-                                    if (a != null) {
-                                        AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) {
-                                            send(ControlAction.ClearMarkers)
-                                        }
-                                    }
-                                }
-                            }
-                            var sleep by rememberSaveable { mutableStateOf("30") }
-                            NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
-                            Row {
-                                AccessibleIconButton(
-                                    R.drawable.ic_add_alarm,
-                                    R.string.set_timer,
-                                    enabled = sleep.toIntOrNull() in 1..1440,
-                                ) {
-                                    send(ControlAction.Sleep(sleep.toInt()))
-                                }
-                                if (control.sleepUntil != null || control.stopAfterCurrent) {
-                                    AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
-                                }
-                            }
-                            ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
-                                send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
-                            }
-                            control.sleepUntil?.let { until ->
-                                val now by produceState(System.currentTimeMillis(), until) {
-                                    while (true) {
-                                        value = System.currentTimeMillis()
-                                        kotlinx.coroutines.delay(1.seconds)
-                                    }
-                                }
-                                val remainingMs = (until - now).coerceAtLeast(0L)
-                                val targetTime =
-                                    java.text.DateFormat
-                                        .getTimeInstance(java.text.DateFormat.SHORT)
-                                        .format(java.util.Date(until))
-                                Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
-                            }
-                        }
+                        Panel.OPTIONS -> PlaybackOptions(
+                                state,
+                            control,
+                            hasAudio,
+                            tracks,
+                            { panel = it },
+                            send,
+                        )
 
-                        Panel.PICTURE -> {
-                            if (memory.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
-                            ChoiceSetting(
-                                stringResource(R.string.picture_scale),
-                                control.scale,
-                                VideoScaleMode.entries,
-                                label = { stringResource(scaleLabel(it)) },
-                                dismissIcon = R.drawable.ic_close,
-                            ) {
-                                send(ControlAction.Scale(it))
-                            }
-                            if (canRequestPlayerOrientation(lockCurrent = true)) {
-                                ToggleSetting(
-                                    stringResource(R.string.lock_orientation),
-                                    control.orientationLocked,
-                                ) { send(ControlAction.ToggleOrientation) }
-                            } else {
-                                Text(stringResource(R.string.orientation_lock_multi_window))
-                            }
-                            var draggedBrightness by remember { mutableStateOf<Float?>(null) }
-                            val brightness = draggedBrightness ?: control.brightness ?: .5f
-                            val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
-                            Text(brightnessLabel)
-                            Slider(
-                                brightness,
-                                {
-                                    draggedBrightness = it
-                                    send(ControlAction.Brightness(it, false))
-                                },
-                                modifier = Modifier.semantics { contentDescription = brightnessLabel },
-                                valueRange = .01f..1f,
-                                onValueChangeFinished = {
-                                    draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
-                                    draggedBrightness = null
-                                },
-                            )
-                            val volumeLabel =
-                                stringResource(
-                                    if (control.volume >
-                                        100
-                                    ) {
-                                        R.string.volume_boost_value
-                                    } else {
-                                        R.string.volume_value
-                                    },
-                                    control.volume,
-                                )
-                            Text(volumeLabel)
-                            Slider(
-                                control.volume.toFloat(),
-                                { send(ControlAction.Volume(it.roundToInt())) },
-                                modifier = Modifier.semantics { contentDescription = volumeLabel },
-                                valueRange =
-                                    0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
-                            )
-                        }
+                        Panel.PICTURE -> PictureOptions(state, control, send)
 
                         Panel.TIMING -> {
-                            ChoiceSetting(
-                                stringResource(
-                                    R.string.speed,
-                                ),
-                                control.speed,
-                                listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f),
-                                label = {
-                                    "$it×"
-                                },
-                                dismissIcon = R.drawable.ic_close,
-                            ) {
-                                send(ControlAction.Speed(it))
-                            }
-                            var draggedRate by remember { mutableStateOf<Float?>(null) }
-                            val rate = draggedRate ?: control.speed
-                            val rateLabel = stringResource(R.string.rate_value, rate)
-                            Text(rateLabel)
-                            Slider(
-                                value = rate,
-                                onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
-                                onValueChangeFinished = {
-                                    draggedRate?.let { send(ControlAction.Speed(it)) }
-                                    draggedRate = null
-                                },
-                                valueRange = .25f..4f,
-                                modifier = Modifier.semantics { contentDescription = rateLabel },
-                            )
-                            if (hasAudio) {
-                                ToggleSetting(
-                                    stringResource(R.string.preserve_audio_pitch),
-                                    control.timeStretching,
-                                ) { send(ControlAction.TimeStretch(it)) }
-                            }
-                            if (state.playback.seekable) {
-                                var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
-                                NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
-                                val parsed = parsePlaybackTime(time)
-                                AccessibleIconButton(
-                                    R.drawable.ic_arrow_forward,
-                                    R.string.jump,
-                                    enabled = parsed != null && parsed <= state.playback.durationMs,
-                                ) {
-                                    parsed?.let {
-                                        dispatch(PlayerIntent.Seek(it))
-                                        dismissWithAnimation(close)
-                                    }
-                                }
-                            }
-                            if (hasAudio) {
-                                DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
-                                AccessibleIconButton(R.drawable.ic_flag, DelayTrack.AUDIO.label) {
-                                    calibrate(DelayTrack.AUDIO)
-                                }
-                            } else {
-                                Text(stringResource(R.string.no_audio))
-                            }
-                            DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
-                            AccessibleIconButton(R.drawable.ic_flag, DelayTrack.SUBTITLE.label) {
-                                calibrate(DelayTrack.SUBTITLE)
-                            }
+                            TimingOptions(state, control, hasAudio, { position ->
+                                dispatch(PlayerIntent.Seek(position))
+                                dismissWithAnimation(close)
+                            }, calibrate, send)
                         }
 
                         Panel.EQUALIZER -> {
@@ -391,6 +201,219 @@ internal fun PlayerOptionsSheet(
     }
 }
 
+@Composable
+private fun PlaybackOptions(
+    state: PlayerUiState,
+    control: ControlState,
+    hasAudio: Boolean,
+    tracks: () -> Unit,
+    openPanel: (Panel) -> Unit,
+    send: (ControlAction) -> Unit,
+) {
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
+        Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
+            AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
+                openPanel(target)
+            }
+        }
+    }
+    if (!hasAudio) Text(stringResource(R.string.no_audio))
+    ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
+    if (state.playback.seekable) {
+        val a = control.a
+        val b = control.b
+        when {
+            b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
+            a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
+        }
+        Row {
+            if (b == null) {
+                AccessibleIconButton(
+                    if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
+                    if (a == null) R.string.set_a else R.string.set_b,
+                ) { send(ControlAction.LoopMarker) }
+            }
+            if (a != null) {
+                AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) {
+                    send(ControlAction.ClearMarkers)
+                }
+            }
+        }
+    }
+    var sleep by rememberSaveable { mutableStateOf("30") }
+    NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
+    Row {
+        AccessibleIconButton(
+            R.drawable.ic_add_alarm,
+            R.string.set_timer,
+            enabled = sleep.toIntOrNull() in 1..1440,
+        ) {
+            send(ControlAction.Sleep(sleep.toInt()))
+        }
+        if (control.sleepUntil != null || control.stopAfterCurrent) {
+            AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
+        }
+    }
+    ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
+        send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
+    }
+    control.sleepUntil?.let { until ->
+        val now by produceState(System.currentTimeMillis(), until) {
+            while (true) {
+                value = System.currentTimeMillis()
+                kotlinx.coroutines.delay(1.seconds)
+            }
+        }
+        val remainingMs = (until - now).coerceAtLeast(0L)
+        val targetTime =
+            java.text.DateFormat
+                .getTimeInstance(java.text.DateFormat.SHORT)
+                .format(java.util.Date(until))
+        Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
+    }
+}
+
+@Composable
+private fun PictureOptions(
+    state: PlayerUiState,
+    control: ControlState,
+    send: (ControlAction) -> Unit,
+) {
+    if (state.settings.playback.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
+    ChoiceSetting(
+        stringResource(R.string.picture_scale),
+        control.scale,
+        VideoScaleMode.entries,
+        label = { stringResource(scaleLabel(it)) },
+        dismissIcon = R.drawable.ic_close,
+    ) {
+        send(ControlAction.Scale(it))
+    }
+    if (canRequestPlayerOrientation(lockCurrent = true)) {
+        ToggleSetting(
+            stringResource(R.string.lock_orientation),
+            control.orientationLocked,
+        ) { send(ControlAction.ToggleOrientation) }
+    } else {
+        Text(stringResource(R.string.orientation_lock_multi_window))
+    }
+    var draggedBrightness by remember { mutableStateOf<Float?>(null) }
+    val brightness = draggedBrightness ?: control.brightness ?: .5f
+    val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
+    Text(brightnessLabel)
+    Slider(
+        brightness,
+        {
+            draggedBrightness = it
+            send(ControlAction.Brightness(it, false))
+        },
+        modifier = Modifier.semantics { contentDescription = brightnessLabel },
+        valueRange = .01f..1f,
+        onValueChangeFinished = {
+            draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
+            draggedBrightness = null
+        },
+    )
+    val volumeLabel =
+        stringResource(
+            if (control.volume > 100) {
+                R.string.volume_boost_value
+            } else {
+                R.string.volume_value
+            },
+            control.volume,
+        )
+    Text(volumeLabel)
+    Slider(
+        control.volume.toFloat(),
+        { send(ControlAction.Volume(it.roundToInt())) },
+        modifier = Modifier.semantics { contentDescription = volumeLabel },
+        valueRange =
+            0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
+    )
+}
+
+@Composable
+private fun TimingOptions(
+    state: PlayerUiState,
+    control: ControlState,
+    hasAudio: Boolean,
+    seek: (Long) -> Unit,
+    calibrate: (DelayTrack) -> Unit,
+    send: (ControlAction) -> Unit,
+) {
+    ChoiceSetting(
+        stringResource(
+            R.string.speed,
+        ),
+        control.speed,
+        PlaybackSpeedPresets,
+        label = {
+            "$it×"
+        },
+        dismissIcon = R.drawable.ic_close,
+    ) {
+        send(ControlAction.Speed(it))
+    }
+    var draggedRate by remember { mutableStateOf<Float?>(null) }
+    val rate = draggedRate ?: control.speed
+    val rateLabel = stringResource(R.string.rate_value, rate)
+    Text(rateLabel)
+    Slider(
+        value = rate,
+        onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
+        onValueChangeFinished = {
+            draggedRate?.let { send(ControlAction.Speed(it)) }
+            draggedRate = null
+        },
+        valueRange = .25f..4f,
+        modifier = Modifier.semantics { contentDescription = rateLabel },
+    )
+    if (hasAudio) {
+        ToggleSetting(
+            stringResource(R.string.preserve_audio_pitch),
+            control.timeStretching,
+        ) { send(ControlAction.TimeStretch(it)) }
+    }
+    if (state.playback.seekable) {
+        var time by rememberSaveable { mutableStateOf(playbackTime(state.playback.positionMs)) }
+        NumberInput(time, { time = it }, R.string.jump_to, KeyboardType.Text)
+        val parsed = parsePlaybackTime(time)
+        AccessibleIconButton(
+            R.drawable.ic_arrow_forward,
+            R.string.jump,
+            enabled = parsed != null && parsed <= state.playback.durationMs,
+        ) {
+            parsed?.let(seek)
+        }
+    }
+    if (hasAudio) {
+        DelayEditor(R.string.audio_delay, control.audioDelayUs) { send(ControlAction.AudioDelay(it)) }
+        AccessibleIconButton(R.drawable.ic_flag, DelayTrack.AUDIO.label) {
+            calibrate(DelayTrack.AUDIO)
+        }
+    } else {
+        Text(stringResource(R.string.no_audio))
+    }
+    DelayEditor(R.string.subtitle_delay, control.subtitleDelayUs) { send(ControlAction.SubtitleDelay(it)) }
+    AccessibleIconButton(R.drawable.ic_flag, DelayTrack.SUBTITLE.label) {
+        calibrate(DelayTrack.SUBTITLE)
+    }
+}
+
+private fun panelScopeLabel(panel: Panel, memory: PlaybackSettings): Int? =
+    when (panel) {
+        Panel.PICTURE -> R.string.picture_scope
+        Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> R.string.speed_delay_memory_scope
+        Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> R.string.speed_memory_scope
+        Panel.TIMING if memory.rememberAudioDelayPerMedia -> R.string.delay_memory_scope
+        Panel.EQUALIZER -> R.string.equalizer_scope
+        Panel.LISTS -> R.string.playlist_scope
+        Panel.MEDIA, Panel.OPTIONS -> null
+        else -> R.string.current_video_scope
+    }
+
 /** 在视频上沿打点，让画面和字幕在对时期间保持可见。 */
 @Composable
 internal fun DelayCalibration(
@@ -410,8 +433,8 @@ internal fun DelayCalibration(
         if (first == null || first.isTrack == isTrack) {
             firstMark = DelayMark(isTrack, now)
         } else {
-            val elapsedUs = ((now - first.elapsedMs) * 1000.0 * control.speed).roundToLong()
-            val offsetUs = (delay + if (isTrack) -elapsedUs else elapsedUs).coerceIn(-3_600_000_000L, 3_600_000_000L)
+            val elapsedUs = ((now - first.elapsedMs) * MICROS_PER_MILLISECOND.toDouble() * control.speed).roundToLong()
+            val offsetUs = (delay + if (isTrack) -elapsedUs else elapsedUs).coerceIn(-DELAY_LIMIT_US, DELAY_LIMIT_US)
             val action = if (track == DelayTrack.AUDIO) ControlAction.AudioDelay(offsetUs) else ControlAction.SubtitleDelay(offsetUs)
             firstMark = null
             dispatch(PlayerIntent.Control(action))
@@ -419,7 +442,7 @@ internal fun DelayCalibration(
     }
     Surface(modifier, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(stringResource(R.string.calibration_delay, stringResource(track.label), delay / 1000))
+            Text(stringResource(R.string.calibration_delay, stringResource(track.label), delay / MICROS_PER_MILLISECOND))
             Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                 if (status == PlaybackStatus.PAUSED || status == PlaybackStatus.COMPLETED) {
                     TextButton({ dispatch(PlayerIntent.TogglePlay) }) { Text(stringResource(R.string.play_video)) }
@@ -462,10 +485,14 @@ private fun DelayEditor(
     var value by rememberSaveable(valueUs) { mutableStateOf((valueUs / 1000).toString()) }
     NumberInput(value, { value = it }, title, KeyboardType.Text)
     Row {
-        AccessibleIconButton(R.drawable.ic_remove, R.string.decrease_delay) { set(valueUs - 50000) }
-        AccessibleIconButton(R.drawable.ic_add, R.string.increase_delay) { set(valueUs + 50000) }
+        AccessibleIconButton(R.drawable.ic_remove, R.string.decrease_delay) { set(valueUs - DELAY_STEP_US) }
+        AccessibleIconButton(R.drawable.ic_add, R.string.increase_delay) { set(valueUs + DELAY_STEP_US) }
         val parsed = value.toLongOrNull()?.takeIf { it in -3_600_000L..3_600_000L }
-        AccessibleIconButton(R.drawable.ic_check, R.string.apply_value, enabled = parsed != null) { parsed?.let { set(it * 1000) } }
+        AccessibleIconButton(
+            R.drawable.ic_check,
+            R.string.apply_value,
+            enabled = parsed != null,
+        ) { parsed?.let { set(it * MICROS_PER_MILLISECOND) } }
         AccessibleIconButton(R.drawable.ic_restart, R.string.reset_value) { set(0) }
     }
 }
@@ -576,44 +603,7 @@ private fun PlaylistPanel(
             )
         }
     }
-    if (control.queueId != null) {
-        val selected = control.playlists.find { it.playlistId == control.queueId }
-        selected?.let { Text(it.name, style = MaterialTheme.typography.titleMedium) }
-        val playingLabel = stringResource(R.string.current_playing)
-        control.queue.forEachIndexed { index, item ->
-            val isCurrent = item.itemId == control.itemId
-            val title = item.source.displayName
-            Text(
-                if (isCurrent) "$title · $playingLabel" else title,
-                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            )
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                AccessibleIconButton(
-                    R.drawable.ic_play,
-                    playlistActionLabel(R.string.play_video, title),
-                    { send(ControlAction.PlayItem(item)) },
-                    stateLabel = playingLabel.takeIf { isCurrent },
-                )
-                AccessibleIconButton(
-                    R.drawable.ic_arrow_upward,
-                    playlistActionLabel(R.string.move_up, title),
-                    { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index - 1)) },
-                    enabled = index > 0,
-                )
-                AccessibleIconButton(
-                    R.drawable.ic_arrow_downward,
-                    playlistActionLabel(R.string.move_down, title),
-                    { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index + 1)) },
-                    enabled = index < control.queue.lastIndex,
-                )
-                AccessibleIconButton(
-                    R.drawable.ic_remove,
-                    playlistActionLabel(R.string.remove_playlist_item, title),
-                    { send(ControlAction.RemovePlaylistItem(item.itemId)) },
-                )
-            }
-        }
-    }
+    if (control.queueId != null) PlaylistQueue(control, send)
     renamingId?.let { id ->
         val valid = renamingText.trim().isNotEmpty()
         AlertDialog(
@@ -658,6 +648,46 @@ private fun PlaylistPanel(
 }
 
 @Composable
+private fun PlaylistQueue(control: ControlState, send: (ControlAction) -> Unit) {
+    val selected = control.playlists.find { it.playlistId == control.queueId }
+    selected?.let { Text(it.name, style = MaterialTheme.typography.titleMedium) }
+    val playingLabel = stringResource(R.string.current_playing)
+    control.queue.forEachIndexed { index, item ->
+        val isCurrent = item.itemId == control.itemId
+        val title = item.source.displayName
+        Text(
+            if (isCurrent) "$title · $playingLabel" else title,
+            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        )
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            AccessibleIconButton(
+                R.drawable.ic_play,
+                playlistActionLabel(R.string.play_video, title),
+                { send(ControlAction.PlayItem(item)) },
+                stateLabel = playingLabel.takeIf { isCurrent },
+            )
+            AccessibleIconButton(
+                R.drawable.ic_arrow_upward,
+                playlistActionLabel(R.string.move_up, title),
+                { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index - 1)) },
+                enabled = index > 0,
+            )
+            AccessibleIconButton(
+                R.drawable.ic_arrow_downward,
+                playlistActionLabel(R.string.move_down, title),
+                { send(ControlAction.MovePlaylistItem(item.playlistId, item.itemId, index + 1)) },
+                enabled = index < control.queue.lastIndex,
+            )
+            AccessibleIconButton(
+                R.drawable.ic_remove,
+                playlistActionLabel(R.string.remove_playlist_item, title),
+                { send(ControlAction.RemovePlaylistItem(item.itemId)) },
+            )
+        }
+    }
+}
+
+@Composable
 private fun playlistActionLabel(
     @StringRes action: Int,
     target: String,
@@ -671,14 +701,14 @@ private fun playlistActionLabel(
  */
 internal fun parsePlaybackTime(raw: String): Long? {
     val parts = raw.trim().split(':')
-    if (parts.size !in 1..3 || parts.any { it.isEmpty() || !it.all(Char::isDigit) }) return null
+    if (parts.size !in 1..MAX_SPLIT_TIME_PARTS || parts.any { it.isEmpty() || !it.all(Char::isDigit) }) return null
     var seconds = 0L
     for ((index, part) in parts.withIndex()) {
         val n = part.toLongOrNull() ?: return null
-        if ((index > 0 && n >= 60) || n > 359999L) return null
-        seconds = seconds * 60 + n
+        if ((index > 0 && n >= SECONDS_PER_MINUTE) || n > MAX_TIME_COMPONENT) return null
+        seconds = seconds * SECONDS_PER_MINUTE + n
     }
-    return seconds * 1000
+    return seconds * MILLIS_PER_SECOND
 }
 
 private fun scaleLabel(mode: VideoScaleMode): Int =

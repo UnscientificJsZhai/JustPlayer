@@ -21,6 +21,7 @@ import android.view.View
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
@@ -62,6 +63,30 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.cancel as cancelScope
 
+private const val MICROS_PER_MILLISECOND = 1_000L
+private const val NATIVE_PAUSE_POLL_INTERVAL_MS = 4L
+private const val PAUSED_FRAME_TOLERANCE_US = 1_500L
+private const val FORWARD_SAMPLE_WINDOW_US = 1_000_000L
+private const val SAMPLE_PROBE_RADIUS_US = 500_000L
+private const val MIN_PLAYBACK_SPEED = 0.25f
+private const val MAX_PLAYBACK_SPEED = 4f
+
+internal const val UNITY_VOLUME_PERCENT = 100
+private const val MAX_SOFTWARE_VOLUME_PERCENT = 200
+private const val RESUME_SEEK_WAIT_MS = 1_000L
+private const val NATIVE_POSITION_TOLERANCE_MS = 250L
+private val FRAME_STEP_BLOCKED_EVENTS =
+    setOf(
+        MediaPlayer.Event.TimeChanged,
+        MediaPlayer.Event.PositionChanged,
+        MediaPlayer.Event.Buffering,
+        MediaPlayer.Event.Playing,
+        MediaPlayer.Event.Paused,
+        MediaPlayer.Event.EndReached,
+    )
+private val STARTUP_SEEK_EVENTS =
+    setOf(MediaPlayer.Event.SeekableChanged, MediaPlayer.Event.Playing, MediaPlayer.Event.Paused, MediaPlayer.Event.TimeChanged)
+
 /**
  * 将编码尺寸转换为竖横方向、画中画与暂停帧共用的显示尺寸。
  *
@@ -95,6 +120,7 @@ internal fun displaySize(
  * @param io 用于准备输入和读取媒体的调度器。
  * @param browser 提供共享视频数据的仓库。
  */
+@Suppress("LargeClass") // 原生事件、会话替换和暂停图层由同一引擎协调，保持资源释放顺序。
 class VlcPlayerEngine
     @Inject
     constructor(
@@ -152,7 +178,7 @@ class VlcPlayerEngine
         private var speedRequest = 0L
         private var timeStretchOverride: Boolean? = null
         private var appliedTimeStretch: Boolean? = null
-        override var softwareVolumePercent = 100
+        override var softwareVolumePercent = UNITY_VOLUME_PERCENT
             private set
         private var audioDelay = 0L
         private var subtitleDelay = 0L
@@ -245,7 +271,7 @@ class VlcPlayerEngine
                 )
             ) {
                 initialPausedPositionMs =
-                    frames.presented?.let { (it + 999) / 1000 }
+                    frames.presented?.let { (it + MICROS_PER_MILLISECOND - 1) / MICROS_PER_MILLISECOND }
                         ?: pausedSeekMs
                         ?: initialPausedPositionMs
                         ?: current.value.positionMs
@@ -294,7 +320,7 @@ class VlcPlayerEngine
                 selectedVideoId = null
                 selectedSubtitleId = null
                 explicitSubtitle = false
-                softwareVolumePercent = 100
+                softwareVolumePercent = UNITY_VOLUME_PERCENT
                 speed = 1f
                 requestedSpeed = null
                 timeStretchOverride = null
@@ -307,36 +333,38 @@ class VlcPlayerEngine
             current.value = PlaybackSessionState(PlaybackStatus.OPENING, positionMs = positionMs)
             val prepared = PlaybackInput()
             try {
-                withContext(io) {
-                    prepared.prepare(
-                        context = context,
-                        source = source,
-                        browser = browser,
-                        resume = positionMs > 0,
-                        networkCachingMs = settings.advanced.networkCachingMs,
-                    ) { failure ->
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            if (generation == opening && input === prepared) {
-                                pause()
-                                failed(failure)
+                withOperationFailure(
+                    recover = { failure ->
+                        if (generation == opening) failed(failure)
+                    },
+                ) {
+                    withContext(io) {
+                        prepared.prepare(
+                            context = context,
+                            source = source,
+                            browser = browser,
+                            resume = positionMs > 0,
+                            networkCachingMs = settings.advanced.networkCachingMs,
+                        ) { failure ->
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                if (generation == opening && input === prepared) {
+                                    pause()
+                                    failed(failure)
+                                }
                             }
                         }
                     }
+                    if (opening != generation) return
+                    input = prepared
+                    if (prepared.videoDisplayWidth > 0 && prepared.videoDisplayHeight > 0 && current.value.videoWidth == 0) {
+                        current.value =
+                            current.value.copy(
+                                videoWidth = prepared.videoDisplayWidth,
+                                videoHeight = prepared.videoDisplayHeight,
+                            )
+                    }
+                    startPlayer(positionMs, paused = !playRequested)
                 }
-                if (opening != generation) return
-                input = prepared
-                if (prepared.videoDisplayWidth > 0 && prepared.videoDisplayHeight > 0 && current.value.videoWidth == 0) {
-                    current.value =
-                        current.value.copy(
-                            videoWidth = prepared.videoDisplayWidth,
-                            videoHeight = prepared.videoDisplayHeight,
-                        )
-                }
-                startPlayer(positionMs, paused = !playRequested)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (failure: Exception) {
-                if (generation == opening) failed(failure)
             } finally {
                 if (input !== prepared) prepared.close()
             }
@@ -352,44 +380,12 @@ class VlcPlayerEngine
                 return
             }
             val reopening = player != null || showingSingleFrame || rewindSuspendedInput
-            suspendedPositionMs = null
-            rewindSuspendedInput = false
-            videoRecoveryJob?.cancel()
-            videoRecoveryJob = null
-            cancelPreviewTransitions()
-            activeSeekGuard.clear()
-            frameStepModeActive = false
-            steppedFromPauseAnchor = false
-            initialFrameAnchorUs = null
-            entryPausedPositionMs = null
-            seekBaselineResetAfterBuffer = false
-            videoDisabledForBackground = false
-            restorePausedFrameOnSurface = false
-            if (current.value.preparingPausedFrame) current.value = current.value.copy(preparingPausedFrame = false)
-            releasePreview()
-            showingSingleFrame = false
-            activeVideoId = null
-            resetFrameTrack()
-            playRequested = !paused
-            lastDisplayedPictures = 0L
-            lastPlayedAudioBuffers = 0L
-            lastTimeChangedElapsedMs = 0L
-            pendingStartMs = positionMs
-            initialPausedPositionMs = positionMs.takeIf { paused }
-            pausedVideoSwitchTimeUs = null
-            awaitingStartOutputMs = null
+            resetForNativeStart(positionMs, paused)
             if (positionMs > 0 && !input.canResume) {
                 resumeUnavailable()
                 return
             }
-            val automaticDecoder =
-                input.videoMime?.let { mime ->
-                    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                        !codec.isEncoder && codec.isHardwareAccelerated &&
-                            !codec.name.contains("goldfish", true) && !codec.name.contains("ranchu", true) &&
-                            codec.supportedTypes.any { it.equals(mime, true) }
-                    }
-                } ?: true
+            val automaticDecoder = input.videoMime?.let(::hasHardwareDecoder) ?: true
             val desiredStretch = timeStretchOverride ?: settings.advanced.timeStretchingAudio
             appliedTimeStretch = desiredStretch
             val options =
@@ -440,6 +436,42 @@ class VlcPlayerEngine
             startProgressWatchdog(session)
         }
 
+        private fun resetForNativeStart(positionMs: Long, paused: Boolean) {
+            suspendedPositionMs = null
+            rewindSuspendedInput = false
+            videoRecoveryJob?.cancel()
+            videoRecoveryJob = null
+            cancelPreviewTransitions()
+            activeSeekGuard.clear()
+            frameStepModeActive = false
+            steppedFromPauseAnchor = false
+            initialFrameAnchorUs = null
+            entryPausedPositionMs = null
+            seekBaselineResetAfterBuffer = false
+            videoDisabledForBackground = false
+            restorePausedFrameOnSurface = false
+            if (current.value.preparingPausedFrame) current.value = current.value.copy(preparingPausedFrame = false)
+            releasePreview()
+            showingSingleFrame = false
+            activeVideoId = null
+            resetFrameTrack()
+            playRequested = !paused
+            lastDisplayedPictures = 0L
+            lastPlayedAudioBuffers = 0L
+            lastTimeChangedElapsedMs = 0L
+            pendingStartMs = positionMs
+            initialPausedPositionMs = positionMs.takeIf { paused }
+            pausedVideoSwitchTimeUs = null
+            awaitingStartOutputMs = null
+        }
+
+        private fun hasHardwareDecoder(mime: String): Boolean =
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                !codec.isEncoder && codec.isHardwareAccelerated &&
+                    !codec.name.contains("goldfish", true) && !codec.name.contains("ranchu", true) &&
+                    codec.supportedTypes.any { it.equals(mime, true) }
+            }
+
         private fun hdrDisplay(): Boolean {
             val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return false
             if (!display.isHdr) return false
@@ -478,7 +510,9 @@ class VlcPlayerEngine
             if (showingSingleFrame) {
                 video.holder.addCallback(onVideoSurface)
                 subtitles.holder.addCallback(onSubtitleSurface)
-                val position = (pausedVideoSwitchTimeUs ?: frames.presented)?.let { (it + 999) / 1000 } ?: current.value.positionMs
+                val position = (pausedVideoSwitchTimeUs ?: frames.presented)?.let {
+                    (it + MICROS_PER_MILLISECOND - 1) / MICROS_PER_MILLISECOND
+                } ?: current.value.positionMs
                 frames.reset()
                 releasePreview()
                 showingSingleFrame = false
@@ -508,14 +542,8 @@ class VlcPlayerEngine
         }
 
         private fun ensureVoutAttached() {
-            if (!audioOnly &&
-                !showingSingleFrame &&
-                videoView != null &&
-                subtitleView != null &&
-                player?.vlcVout?.areViewsAttached() == false
-            ) {
-                attachViews()
-            }
+            val hasSurfaces = videoView != null && subtitleView != null
+            if (!audioOnly && !showingSingleFrame && hasSurfaces && player?.vlcVout?.areViewsAttached() == false) attachViews()
         }
 
         private fun restoreVideoTrack(session: MediaPlayer) {
@@ -534,57 +562,61 @@ class VlcPlayerEngine
             if (!video.holder.surface.isValid || !subtitles.holder.surface.isValid) return
             resize()
             if (!playRequested && current.value.status == PlaybackStatus.PAUSED && canStep) {
-                if (videoDisabledForBackground) restoreVideoTrack(session)
-                val restoringVideoOutput = suspendedFrameUs != null
-                val pendingTimeUs = pausedVideoSwitchTimeUs ?: suspendedFrameUs ?: initialPausedPositionMs?.times(1000)
-                if ((frameStepModeActive || restoringVideoOutput) &&
-                    restorePausedFrameOnSurface &&
-                    pendingTimeUs != null &&
-                    frames.presented == null &&
-                    frameRequest?.isActive != true
-                ) {
-                    showPausedFrame(pendingTimeUs, restoringVideoOutput)
-                }
+                restorePausedOutput(session)
                 return
             }
-            if (current.value.status !in setOf(PlaybackStatus.IDLE, PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) {
-                if (videoDisabledForBackground || session.getSelectedTrack(IMedia.Track.Type.Video) == null) {
-                    val wasBackgroundDisabled = videoDisabledForBackground
-                    restoreVideoTrack(session)
-                    resize()
-                    if (wasBackgroundDisabled && playRequested) {
-                        videoRecoveryJob?.cancel()
-                        val baseline = readMediaStats(session)?.displayedPictures ?: lastDisplayedPictures
-                        val job =
-                            previewScope.launch {
-                                delay(650.milliseconds)
-                                if (player !== session ||
-                                    !playRequested ||
-                                    audioOnly ||
-                                    showingSingleFrame ||
-                                    videoView !== video ||
-                                    !video.holder.surface.isValid ||
-                                    current.value.status != PlaybackStatus.PLAYING
-                                ) {
-                                    return@launch
-                                }
-                                val latest = readMediaStats(session)?.displayedPictures ?: baseline
-                                if (latest <= baseline && input?.canResume == true) {
-                                    val resumePos =
-                                        session.time.takeIf { it >= 0L }
-                                            ?: current.value.confirmedPositionMs
-                                            ?: current.value.positionMs
-                                    startPlayer(resumePos, paused = false)
-                                }
-                            }
-                        videoRecoveryJob = job
-                        job.invokeOnCompletion { if (videoRecoveryJob === job) videoRecoveryJob = null }
+            restorePlayingOutput(session, video)
+            if (current.value.status == PlaybackStatus.OPENING && playRequested) session.play()
+        }
+
+        private fun restorePausedOutput(session: MediaPlayer) {
+            if (videoDisabledForBackground) restoreVideoTrack(session)
+            val restoringVideoOutput = suspendedFrameUs != null
+            val pendingTimeUs = pausedVideoSwitchTimeUs ?: suspendedFrameUs ?: initialPausedPositionMs?.times(MICROS_PER_MILLISECOND)
+            val shouldRestore = (frameStepModeActive || restoringVideoOutput) && restorePausedFrameOnSurface
+            val noFrame = frames.presented == null && frameRequest?.isActive != true
+            if (shouldRestore && noFrame && pendingTimeUs != null) showPausedFrame(pendingTimeUs, restoringVideoOutput)
+        }
+
+        private fun restorePlayingOutput(
+            session: MediaPlayer,
+            video: SurfaceView,
+        ) {
+            if (current.value.status in setOf(PlaybackStatus.IDLE, PlaybackStatus.COMPLETED, PlaybackStatus.ERROR)) return
+            if (!videoDisabledForBackground && session.getSelectedTrack(IMedia.Track.Type.Video) != null) return
+            val wasBackgroundDisabled = videoDisabledForBackground
+            restoreVideoTrack(session)
+            resize()
+            if (wasBackgroundDisabled && playRequested) scheduleVideoRecovery(session, video)
+        }
+
+        private fun scheduleVideoRecovery(
+            session: MediaPlayer,
+            video: SurfaceView,
+        ) {
+            videoRecoveryJob?.cancel()
+            val baseline = readMediaStats(session)?.displayedPictures ?: lastDisplayedPictures
+            val job =
+                previewScope.launch {
+                    delay(650.milliseconds)
+                    if (!canRecoverOutput(session, video)) return@launch
+                    val latest = readMediaStats(session)?.displayedPictures ?: baseline
+                    if (latest <= baseline && input?.canResume == true) {
+                        val position =
+                            session.time.takeIf { it >= 0L } ?: current.value.confirmedPositionMs ?: current.value.positionMs
+                        startPlayer(position, paused = false)
                     }
                 }
-            }
-            if (current.value.status == PlaybackStatus.OPENING && playRequested) {
-                session.play()
-            }
+            videoRecoveryJob = job
+            job.invokeOnCompletion { if (videoRecoveryJob === job) videoRecoveryJob = null }
+        }
+
+        private fun canRecoverOutput(
+            session: MediaPlayer,
+            video: SurfaceView,
+        ): Boolean {
+            if (player !== session || !playRequested || audioOnly || showingSingleFrame) return false
+            return videoView === video && video.holder.surface.isValid && current.value.status == PlaybackStatus.PLAYING
         }
 
         private fun resize() {
@@ -610,43 +642,42 @@ class VlcPlayerEngine
                 ensureVoutAttached()
                 val video = videoView
                 val subtitles = subtitleView
-                if (video != null &&
-                    subtitles != null &&
-                    video.holder.surface.isValid &&
-                    subtitles.holder.surface.isValid &&
-                    player?.vlcVout?.areViewsAttached() == true
-                ) {
-                    onVoutSurfacesReady()
-                }
+                val validSurfaces = video?.holder?.surface?.isValid == true && subtitles?.holder?.surface?.isValid == true
+                if (validSurfaces && player?.vlcVout?.areViewsAttached() == true) onVoutSurfacesReady()
             }
         }
 
         override fun setVideoOutputSuspended(suspended: Boolean) {
             if (videoOutputSuspended == suspended) return
             videoOutputSuspended = suspended
-            if (!suspended) {
-                val position = suspendedPositionMs
-                if (position != null && input != null) {
-                    val exactFrame = suspendedFrameUs
-                    suspendedFrameUs = null
-                    try {
-                        startPlayer(position, paused = true)
-                        if (player != null && canStep) {
-                            frameStepModeActive = exactFrame != null
-                            // 新原生会话在暂停定位后可能迟迟没有画面。主动解码熄屏前的帧。
-                            suspendedFrameUs = exactFrame ?: position * 1_000L
-                            restorePausedFrameOnSurface = true
-                            onVoutSurfacesReady()
-                        }
-                    } catch (failure: Exception) {
-                        failed(failure)
-                    }
-                } else {
-                    ensureVoutAttached()
-                    onVoutSurfacesReady()
-                }
+            if (suspended) suspendVideoOutput() else resumeVideoOutput()
+        }
+
+        @Suppress("TooGenericExceptionCaught") // 窗口回调需将原生会话重建失败交给统一错误状态处理。
+        private fun resumeVideoOutput() {
+            val position = suspendedPositionMs
+            if (position == null || input == null) {
+                ensureVoutAttached()
+                onVoutSurfacesReady()
                 return
             }
+            val exactFrame = suspendedFrameUs
+            suspendedFrameUs = null
+            try {
+                startPlayer(position, paused = true)
+                if (player != null && canStep) {
+                    frameStepModeActive = exactFrame != null
+                    // 新原生会话在暂停定位后可能迟迟没有画面。主动解码熄屏前的帧。
+                    suspendedFrameUs = exactFrame ?: (position * MICROS_PER_MILLISECOND)
+                    restorePausedFrameOnSurface = true
+                    onVoutSurfacesReady()
+                }
+            } catch (failure: Exception) {
+                failed(failure)
+            }
+        }
+
+        private fun suspendVideoOutput() {
             val session = player ?: return
             val previous = current.value
             if (previous.status == PlaybackStatus.ERROR || previous.status == PlaybackStatus.COMPLETED) return
@@ -654,10 +685,7 @@ class VlcPlayerEngine
             val exactFrame =
                 (pausedVideoSwitchTimeUs ?: frames.presented ?: suspendedFrameUs)
                     .takeIf { frameStepModeActive && pausedSeekMs == null }
-            val position =
-                unconfirmedSeek ?: pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs ?: pausedSeekMs
-                    ?: (pausedVideoSwitchTimeUs ?: frames.presented)?.let { (it + 999L) / 1_000L }
-                    ?: previous.confirmedPositionMs?.takeIf { playRequested } ?: previous.positionMs
+            val position = suspendedPosition(previous, unconfirmedSeek)
             playRequested = false
             frameRequest?.cancel()
             videoRecoveryJob?.cancel()
@@ -666,21 +694,7 @@ class VlcPlayerEngine
             releasePreview()
             showingSingleFrame = false
             // 熄屏后 Surface 仍可能有效。需主动停止原生 vout，不能等待窗口销毁。
-            val playbackInput = input
-            val descriptor = playbackInput?.fd
-            val canReopen =
-                playbackInput?.canResume == true &&
-                    (
-                        descriptor == null ||
-                            runCatching {
-                                android.system.Os.lseek(
-                                    descriptor.fileDescriptor,
-                                    0L,
-                                    android.system.OsConstants.SEEK_CUR,
-                                )
-                            }.isSuccess
-                    )
-            if (canReopen) {
+            if (canReopenSuspendedInput()) {
                 suspendedPositionMs = position
                 suspendedFrameUs = exactFrame
                 rewindSuspendedInput = true
@@ -706,6 +720,21 @@ class VlcPlayerEngine
                         ),
                     preparingPausedFrame = false,
                 )
+        }
+
+        private fun suspendedPosition(previous: PlaybackSessionState, unconfirmedSeek: Long?): Long {
+            return unconfirmedSeek ?: pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs ?: pausedSeekMs
+                ?: (pausedVideoSwitchTimeUs ?: frames.presented)?.let { (it + MICROS_PER_MILLISECOND - 1) / MICROS_PER_MILLISECOND }
+                ?: previous.confirmedPositionMs?.takeIf { playRequested } ?: previous.positionMs
+        }
+
+        private fun canReopenSuspendedInput(): Boolean {
+            val playbackInput = input ?: return false
+            if (!playbackInput.canResume) return false
+            val descriptor = playbackInput.fd ?: return true
+            return runCatching {
+                android.system.Os.lseek(descriptor.fileDescriptor, 0L, android.system.OsConstants.SEEK_CUR)
+            }.isSuccess
         }
 
         override fun detach() {
@@ -755,9 +784,7 @@ class VlcPlayerEngine
                     (activeVideoId != null || videoTracks.size > 1)
             val paused = changed && !playRequested && previous.status == PlaybackStatus.PAUSED && !audioOnly
             // 同一暂停时刻反复切换不同帧率的轨道时，保留原始时刻，避免逐次向前一帧偏移。
-            val timeUs =
-                pausedSeekMs?.times(1000) ?: pausedVideoSwitchTimeUs ?: frames.presented
-                    ?: (previous.positionMs * 1000)
+            val timeUs = trackSwitchTimeUs(previous.positionMs)
             if (video != null) activeVideoId = video.id
             if (changed) {
                 resetFrameTrack()
@@ -765,11 +792,10 @@ class VlcPlayerEngine
                 showingSingleFrame = false
             }
             val restorePausedFrame = paused && canStep
-            val redraw =
-                restorePausedFrame && videoView?.holder?.surface?.isValid == true && subtitleView?.holder?.surface?.isValid == true
+            val redraw = restorePausedFrame && hasValidVideoSurfaces()
             if (restorePausedFrame) {
                 pausedVideoSwitchTimeUs = timeUs
-                initialPausedPositionMs = (timeUs + 999) / 1000
+                initialPausedPositionMs = (timeUs + MICROS_PER_MILLISECOND - 1) / MICROS_PER_MILLISECOND
                 restorePausedFrameOnSurface = true
             }
             current.value =
@@ -781,9 +807,20 @@ class VlcPlayerEngine
                     videoHeight = size?.second ?: previous.videoHeight,
                     preparingPausedFrame = if (changed) redraw else previous.preparingPausedFrame,
                 )
-            if (size != null && (size.first != previous.videoWidth || size.second != previous.videoHeight)) setScale(videoScale)
+            if (size != null && videoSizeChanged(size, previous)) setScale(videoScale)
             if (redraw && !playRequested) showPausedFrame(timeUs)
         }
+
+        private fun trackSwitchTimeUs(previousPositionMs: Long): Long =
+            pausedSeekMs?.times(MICROS_PER_MILLISECOND) ?: pausedVideoSwitchTimeUs
+            ?: frames.presented
+            ?: (previousPositionMs * MICROS_PER_MILLISECOND)
+
+        private fun hasValidVideoSurfaces(): Boolean =
+            videoView?.holder?.surface?.isValid == true && subtitleView?.holder?.surface?.isValid == true
+
+        private fun videoSizeChanged(size: Pair<Int, Int>, previous: PlaybackSessionState): Boolean =
+            size.first != previous.videoWidth || size.second != previous.videoHeight
 
         private fun resetFrameTrack() {
             frameRequest?.cancel()
@@ -797,236 +834,251 @@ class VlcPlayerEngine
             event: MediaPlayer.Event,
         ) {
             val previous = current.value
-            if (previous.status == PlaybackStatus.ERROR) return
-            // 逐帧查看激活或单帧覆盖层显示期间屏蔽 VLC 异步时钟与缓冲事件，防止进出逐帧时进度抖动。
-            val blockVlcEvents = (showingSingleFrame || frameStepModeActive) && pendingStartMs == 0L && awaitingStartOutputMs == null
-            if (blockVlcEvents && event.type in
-                setOf(
-                    MediaPlayer.Event.TimeChanged,
-                    MediaPlayer.Event.PositionChanged,
-                    MediaPlayer.Event.Buffering,
-                    MediaPlayer.Event.Playing,
-                    MediaPlayer.Event.Paused,
-                    MediaPlayer.Event.EndReached,
-                )
-            ) {
-                if (!playRequested && event.type == MediaPlayer.Event.Playing && session.isPlaying) {
-                    session.pause()
+            if (previous.status == PlaybackStatus.ERROR || ignoreNativeEvent(session, event.type)) return
+            if (!applyPendingStart(session, event.type)) return
+            val reportedTime =
+                if (event.type == MediaPlayer.Event.TimeChanged) {
+                    lastTimeChangedElapsedMs = SystemClock.elapsedRealtime()
+                    event.timeChanged.takeIf { it >= 0L } ?: session.time
+                } else {
+                    null
                 }
-                return
-            }
-            if (pendingStartMs > 0 && session.isSeekable &&
-                (
-                    event.type == MediaPlayer.Event.SeekableChanged || event.type == MediaPlayer.Event.Playing ||
-                        event.type == MediaPlayer.Event.Paused || event.type == MediaPlayer.Event.TimeChanged
-                )
-            ) {
-                val target = pendingStartMs
-                pendingStartMs = 0
+            val next = eventState(session, event, previous, reportedTime) ?: return
+            val preview = pausedSeekMs
+            current.value =
+                when {
+                    preview != null && !playRequested -> pausedSeekState(session, event, next, preview)
+                    activeSeekGuard.isActive && playRequested -> guardedSeekState(session, event, next, reportedTime)
+                    else -> confirmedOutputState(session, event, previous, next, reportedTime)
+                }
+        }
+
+        private fun ignoreNativeEvent(
+            session: MediaPlayer,
+            eventType: Int,
+        ): Boolean {
+            // 单帧覆盖层期间由应用层掌握时钟。恢复已保存位置需要重新接收原生事件。
+            val ownsFrame = showingSingleFrame || frameStepModeActive
+            val waitingForResume = pendingStartMs != 0L || awaitingStartOutputMs != null
+            if (!ownsFrame || waitingForResume || eventType !in FRAME_STEP_BLOCKED_EVENTS) return false
+            if (!playRequested && eventType == MediaPlayer.Event.Playing && session.isPlaying) session.pause()
+            return true
+        }
+
+        private fun applyPendingStart(
+            session: MediaPlayer,
+            eventType: Int,
+        ): Boolean {
+            val target = pendingStartMs
+            if (target <= 0L) return true
+            if (session.isSeekable && eventType in STARTUP_SEEK_EVENTS) {
+                pendingStartMs = 0L
                 recordOutput(session)
                 if (session.setTime(target, false) < 0) {
                     resumeUnavailable()
-                    return
+                    return false
                 }
                 awaitingStartOutputMs = target
-            } else if (pendingStartMs > 0 && !session.isSeekable && event.type == MediaPlayer.Event.TimeChanged && session.time > 1000) {
+            } else if (!session.isSeekable && eventType == MediaPlayer.Event.TimeChanged && session.time > RESUME_SEEK_WAIT_MS) {
                 resumeUnavailable()
-                return
+                return false
             }
-            var reportedTimeMs: Long? = null
-            val next =
-                when (event.type) {
-                    MediaPlayer.Event.Playing -> {
-                        if (!playRequested) {
-                            if (initialPausedPositionMs != null || pendingStartMs > 0L || awaitingStartOutputMs != null) {
-                                if (initialPausedPositionMs == null) {
-                                    initialPausedPositionMs = pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs
-                                }
-                                if (session.isPlaying) session.pause()
-                            } else if (session.isPlaying) {
-                                pauseSession(session)
-                            }
-                            return
-                        }
-                        if (audioOnly) {
-                            selectedVideoId = selectedVideoId ?: session.getSelectedTrack(IMedia.Track.Type.Video)?.id
-                            videoDisabledForBackground = true
-                            session.setVideoTrackEnabled(false)
-                        }
-                        restoreControls(session)
-                        previous.copy(status = PlaybackStatus.PLAYING, buffering = 100f)
-                    }
+            return true
+        }
 
-                    MediaPlayer.Event.Paused -> {
-                        previous.copy(status = PlaybackStatus.PAUSED)
-                    }
-
-                    MediaPlayer.Event.Buffering -> {
-                        if (activeSeekGuard.isActive) {
-                            activeSeekGuard.onBuffering(event.buffering)
-                            if (event.buffering >= 100f && !seekBaselineResetAfterBuffer) {
-                                seekBaselineResetAfterBuffer = true
-                                refreshOutputBaseline(session)
-                            }
-                        }
-                        previous.copy(
-                            status =
-                                when {
-                                    event.buffering < 100f && previous.status != PlaybackStatus.PAUSED -> {
-                                        PlaybackStatus.BUFFERING
-                                    }
-
-                                    event.buffering >= 100f &&
-                                        previous.status == PlaybackStatus.BUFFERING &&
-                                        playRequested &&
-                                        (videoView != null || audioOnly) &&
-                                        session.isPlaying -> {
-                                        PlaybackStatus.PLAYING
-                                    }
-
-                                    else -> {
-                                        previous.status
-                                    }
-                                },
-                            buffering = event.buffering,
-                            positionMs = if (activeSeekGuard.isActive) activeSeekGuard.targetMs else previous.positionMs,
-                        )
-                    }
-
-                    MediaPlayer.Event.LengthChanged -> {
-                        previous.copy(durationMs = event.lengthChanged.coerceAtLeast(0))
-                    }
-
-                    MediaPlayer.Event.TimeChanged -> {
-                        lastTimeChangedElapsedMs = SystemClock.elapsedRealtime()
-                        val reported = event.timeChanged.takeIf { it >= 0L } ?: session.time
-                        reportedTimeMs = reported
-                        val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
-                        val staticPaused = !playRequested && pausedSeekMs == null && pendingStartMs == 0L && awaitingStartOutputMs == null
-                        val status =
-                            if (playRequested && (previous.status == PlaybackStatus.PLAYING || session.isPlaying)) {
-                                PlaybackStatus.PLAYING
-                            } else {
-                                previous.status
-                            }
-                        previous.copy(
-                            positionMs = if (staticPaused) previous.positionMs else reported.takeIf { it >= 0L } ?: previous.positionMs,
-                            durationMs = duration,
-                            status = status,
-                        )
-                    }
-
-                    MediaPlayer.Event.PositionChanged -> {
-                        if (activeSeekGuard.isActive) {
-                            current.value = previous.copy(positionMs = activeSeekGuard.targetMs)
-                            return
-                        }
-                        if (!playRequested && pausedSeekMs == null && pendingStartMs == 0L && awaitingStartOutputMs == null) {
-                            return
-                        }
-                        // 正常播放期间已有 TimeChanged 驱动进度，忽略微小的位置抖动以避免高频主线程 JNI 阻塞。
-                        if (previous.status == PlaybackStatus.PLAYING &&
-                            pendingStartMs == 0L &&
-                            awaitingStartOutputMs == null &&
-                            previous.durationMs > 0L
-                        ) {
-                            val approxMs = (event.positionChanged * previous.durationMs).toLong()
-                            if (abs(approxMs - previous.positionMs) < 250L) return
-                        }
-                        previous.copy(
-                            positionMs = session.time.takeIf { it >= 0 } ?: previous.positionMs,
-                            durationMs = maxOf(previous.durationMs, session.length),
-                            status = if (playRequested && session.isPlaying) PlaybackStatus.PLAYING else previous.status,
-                        )
-                    }
-
-                    MediaPlayer.Event.SeekableChanged -> {
-                        previous.copy(seekable = event.seekable && input?.exact == true)
-                    }
-
-                    MediaPlayer.Event.Vout -> {
-                        if (event.voutCount > 0) setScale(videoScale)
-                        return
-                    }
-
-                    MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
-                        onTracksChanged(session)
-                        return
-                    }
-
-                    MediaPlayer.Event.EndReached -> {
-                        activeSeekGuard.clear()
-                        previous.copy(status = PlaybackStatus.COMPLETED)
-                    }
-
-                    MediaPlayer.Event.EncounteredError -> {
-                        activeSeekGuard.clear()
-                        failed()
-                        return
-                    }
-
-                    else -> {
-                        return
-                    }
+        private fun eventState(
+            session: MediaPlayer,
+            event: MediaPlayer.Event,
+            previous: PlaybackSessionState,
+            reportedTime: Long?,
+        ): PlaybackSessionState? =
+            when (event.type) {
+                MediaPlayer.Event.Playing -> playingState(session, previous)
+                MediaPlayer.Event.Paused -> previous.copy(status = PlaybackStatus.PAUSED)
+                MediaPlayer.Event.Buffering -> bufferingState(session, event.buffering, previous)
+                MediaPlayer.Event.LengthChanged -> previous.copy(durationMs = event.lengthChanged.coerceAtLeast(0))
+                MediaPlayer.Event.TimeChanged -> timeChangedState(session, previous, checkNotNull(reportedTime))
+                MediaPlayer.Event.PositionChanged -> positionChangedState(session, event.positionChanged, previous)
+                MediaPlayer.Event.SeekableChanged -> previous.copy(seekable = event.seekable && input?.exact == true)
+                MediaPlayer.Event.Vout -> {
+                    if (event.voutCount > 0) setScale(videoScale)
+                    null
                 }
-            // 暂停定位后，VLC 可能只上报旧时钟的 Buffering(100)，直到解码输出新帧。
-            val preview = pausedSeekMs
-            if (preview != null && !playRequested) {
-                if (!frameStepModeActive &&
-                    !showingSingleFrame &&
-                    (event.type == MediaPlayer.Event.Paused || (event.type == MediaPlayer.Event.Buffering && event.buffering >= 100f)) &&
-                    recordOutput(session)
-                ) {
-                    val landed = session.time.takeIf { it >= 0L && abs(it - preview) <= 250L } ?: preview
-                    pausedSeekMs = null
-                    current.value = next.copy(status = PlaybackStatus.PAUSED, positionMs = landed, confirmedPositionMs = landed)
-                    return
+
+                MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted, MediaPlayer.Event.ESSelected -> {
+                    onTracksChanged(session)
+                    null
                 }
-                current.value = next.copy(positionMs = preview)
-                return
+
+                MediaPlayer.Event.EndReached -> {
+                    activeSeekGuard.clear()
+                    previous.copy(status = PlaybackStatus.COMPLETED)
+                }
+
+                MediaPlayer.Event.EncounteredError -> {
+                    activeSeekGuard.clear()
+                    failed()
+                    null
+                }
+
+                else -> null
             }
-            if (activeSeekGuard.isActive && playRequested) {
-                val now = SystemClock.elapsedRealtime()
-                val time = reportedTimeMs ?: session.time
-                val readyForOutput = activeSeekGuard.isReadyForOutputConfirmation(now)
-                val hasPostBufferOutput =
-                    readyForOutput &&
-                        (
-                            event.type == MediaPlayer.Event.TimeChanged ||
-                                (event.type == MediaPlayer.Event.Buffering && event.buffering >= 100f)
-                        ) &&
-                        pendingStartMs == 0L &&
-                        recordOutput(session)
-                val resolved =
-                    if (time >= 0L && (event.type == MediaPlayer.Event.TimeChanged || hasPostBufferOutput)) {
-                        activeSeekGuard.resolveTimeChanged(time, hasPostBufferOutput, now)
-                    } else {
-                        activeSeekGuard.targetMs
+
+        private fun playingState(
+            session: MediaPlayer,
+            previous: PlaybackSessionState,
+        ): PlaybackSessionState? {
+            if (!playRequested) {
+                if (initialPausedPositionMs != null || pendingStartMs > 0L || awaitingStartOutputMs != null) {
+                    if (initialPausedPositionMs == null) {
+                        initialPausedPositionMs = pendingStartMs.takeIf { it > 0L } ?: awaitingStartOutputMs
                     }
-                current.value =
-                    if (!activeSeekGuard.isActive) {
-                        next.copy(positionMs = resolved, confirmedPositionMs = resolved)
-                    } else {
-                        next.copy(positionMs = resolved)
-                    }
-                return
+                    if (session.isPlaying) session.pause()
+                } else if (session.isPlaying) {
+                    pauseSession(session)
+                }
+                return null
             }
-            if (event.type == MediaPlayer.Event.TimeChanged || event.type == MediaPlayer.Event.Paused ||
-                (event.type == MediaPlayer.Event.Buffering && event.buffering >= 100f)
-            ) {
-                val time = reportedTimeMs ?: session.time
+            if (audioOnly) {
+                selectedVideoId = selectedVideoId ?: session.getSelectedTrack(IMedia.Track.Type.Video)?.id
+                videoDisabledForBackground = true
+                session.setVideoTrackEnabled(false)
+            }
+            restoreControls(session)
+            return previous.copy(status = PlaybackStatus.PLAYING, buffering = BUFFERING_COMPLETE_PERCENT)
+        }
+
+        private fun bufferingState(
+            session: MediaPlayer,
+            percent: Float,
+            previous: PlaybackSessionState,
+        ): PlaybackSessionState {
+            val complete = percent >= BUFFERING_COMPLETE_PERCENT
+            if (activeSeekGuard.isActive) {
+                activeSeekGuard.onBuffering(percent)
+                if (complete && !seekBaselineResetAfterBuffer) {
+                    seekBaselineResetAfterBuffer = true
+                    refreshOutputBaseline(session)
+                }
+            }
+            val resuming = complete && previous.status == PlaybackStatus.BUFFERING && playRequested
+            val status =
+                when {
+                    percent < BUFFERING_COMPLETE_PERCENT && previous.status != PlaybackStatus.PAUSED -> PlaybackStatus.BUFFERING
+                    resuming && (videoView != null || audioOnly) && session.isPlaying -> PlaybackStatus.PLAYING
+                    else -> previous.status
+                }
+            val position = if (activeSeekGuard.isActive) activeSeekGuard.targetMs else previous.positionMs
+            return previous.copy(status = status, buffering = percent, positionMs = position)
+        }
+
+        private fun timeChangedState(
+            session: MediaPlayer,
+            previous: PlaybackSessionState,
+            reported: Long,
+        ): PlaybackSessionState {
+            val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
+            val status =
+                if (playRequested && (previous.status == PlaybackStatus.PLAYING || session.isPlaying)) {
+                    PlaybackStatus.PLAYING
+                } else {
+                    previous.status
+                }
+            val position = if (staticNativePause() || reported < 0L) previous.positionMs else reported
+            return previous.copy(positionMs = position, durationMs = duration, status = status)
+        }
+
+        private fun positionChangedState(
+            session: MediaPlayer,
+            fraction: Float,
+            previous: PlaybackSessionState,
+        ): PlaybackSessionState? {
+            if (activeSeekGuard.isActive) {
+                current.value = previous.copy(positionMs = activeSeekGuard.targetMs)
+                return null
+            }
+            if (staticNativePause()) return null
+            // 正常播放由 TimeChanged 驱动。忽略微小位置抖动可避免高频 JNI 调用。
+            val trackingTime = previous.status == PlaybackStatus.PLAYING && previous.durationMs > 0L
+            if (trackingTime && pendingStartMs == 0L && awaitingStartOutputMs == null) {
+                val approxMs = (fraction * previous.durationMs).toLong()
+                if (abs(approxMs - previous.positionMs) < NATIVE_POSITION_TOLERANCE_MS) return null
+            }
+            return previous.copy(
+                positionMs = session.time.takeIf { it >= 0 } ?: previous.positionMs,
+                durationMs = maxOf(previous.durationMs, session.length),
+                status = if (playRequested && session.isPlaying) PlaybackStatus.PLAYING else previous.status,
+            )
+        }
+
+        private fun staticNativePause() =
+            !playRequested && pausedSeekMs == null && pendingStartMs == 0L && awaitingStartOutputMs == null
+
+        private fun pausedSeekState(
+            session: MediaPlayer,
+            event: MediaPlayer.Event,
+            next: PlaybackSessionState,
+            preview: Long,
+        ): PlaybackSessionState {
+            // 暂停定位后旧的 Buffering(100) 可能先于解码输出。确认新帧之后再保存进度。
+            val nativeOutputVisible = !frameStepModeActive && !showingSingleFrame
+            if (nativeOutputVisible && (event.type == MediaPlayer.Event.Paused || event.bufferingComplete()) && recordOutput(session)) {
+                val landed = session.time.takeIf { it >= 0L && abs(it - preview) <= NATIVE_POSITION_TOLERANCE_MS } ?: preview
+                pausedSeekMs = null
+                return next.copy(status = PlaybackStatus.PAUSED, positionMs = landed, confirmedPositionMs = landed)
+            }
+            return next.copy(positionMs = preview)
+        }
+
+        private fun guardedSeekState(
+            session: MediaPlayer,
+            event: MediaPlayer.Event,
+            next: PlaybackSessionState,
+            reportedTime: Long?,
+        ): PlaybackSessionState {
+            val now = SystemClock.elapsedRealtime()
+            val time = reportedTime ?: session.time
+            val clockChanged = event.type == MediaPlayer.Event.TimeChanged
+            val hasOutput =
+                activeSeekGuard.isReadyForOutputConfirmation(now) &&
+                    (clockChanged || event.bufferingComplete()) &&
+                    pendingStartMs == 0L && recordOutput(session)
+            val resolved =
+                if (time >= 0L && (clockChanged || hasOutput)) {
+                    activeSeekGuard.resolveTimeChanged(time, hasOutput, now)
+                } else {
+                    activeSeekGuard.targetMs
+                }
+            return if (activeSeekGuard.isActive) {
+                next.copy(positionMs = resolved)
+            } else {
+                next.copy(positionMs = resolved, confirmedPositionMs = resolved)
+            }
+        }
+
+        private fun confirmedOutputState(
+            session: MediaPlayer,
+            event: MediaPlayer.Event,
+            previous: PlaybackSessionState,
+            next: PlaybackSessionState,
+            reportedTime: Long?,
+        ): PlaybackSessionState {
+            if (event.type == MediaPlayer.Event.TimeChanged || event.type == MediaPlayer.Event.Paused || event.bufferingComplete()) {
+                val time = reportedTime ?: session.time
                 if (time >= 0 && pendingStartMs == 0L && recordOutput(session)) {
                     val target = awaitingStartOutputMs
-                    if (target == null || time + 250 >= target) {
+                    if (target == null || time + NATIVE_POSITION_TOLERANCE_MS >= target) {
                         awaitingStartOutputMs = null
-                        val confirmedTime = if (!playRequested && pausedSeekMs == null && target == null) previous.positionMs else time
-                        current.value = next.copy(positionMs = confirmedTime, confirmedPositionMs = confirmedTime)
-                        return
+                        val confirmed = if (!playRequested && pausedSeekMs == null && target == null) previous.positionMs else time
+                        return next.copy(positionMs = confirmed, confirmedPositionMs = confirmed)
                     }
                 }
             }
-            current.value = if (pendingStartMs > 0 || awaitingStartOutputMs != null) next.copy(positionMs = previous.positionMs) else next
+            val waitingForResume = pendingStartMs > 0 || awaitingStartOutputMs != null
+            return if (waitingForResume) next.copy(positionMs = previous.positionMs) else next
         }
+
+        private fun MediaPlayer.Event.bufferingComplete() = type == MediaPlayer.Event.Buffering && buffering >= BUFFERING_COMPLETE_PERCENT
 
         private fun readMediaStats(session: MediaPlayer): IMedia.Stats? {
             val media = session.media ?: return null
@@ -1131,60 +1183,65 @@ class VlcPlayerEngine
                 releasePreview()
             }
             val desiredStretch = timeStretchOverride ?: settings.advanced.timeStretchingAudio
-            if (wasSingleFrame && (!moved || !wasRevealed) && switchTimeUs == null) {
-                frames.reset()
-                showingSingleFrame = false
-                releasePreview()
-                val session = player
-                if (session != null && appliedTimeStretch == desiredStretch) {
+            when {
+                wasSingleFrame && (!moved || !wasRevealed) && switchTimeUs == null -> resumeNativePause(displayed, desiredStretch)
+                wasSingleFrame || switchTimeUs != null -> resumeFromPreview(switchTimeUs ?: displayed, desiredStretch)
+                else -> {
+                    releasePreview()
                     playRequested = true
-                    if (videoView != null || audioOnly) session.play()
-                    current.value = current.value.copy(status = PlaybackStatus.PLAYING)
-                    return
+                    if (videoView != null || audioOnly) player?.play()
                 }
-                val resume = displayed?.div(1_000L) ?: current.value.positionMs
+            }
+        }
+
+        private fun resumeNativePause(displayed: Long?, desiredStretch: Boolean) {
+            frames.reset()
+            showingSingleFrame = false
+            releasePreview()
+            val session = player
+            if (session != null && appliedTimeStretch == desiredStretch) {
+                playRequested = true
+                if (videoView != null || audioOnly) session.play()
+                current.value = current.value.copy(status = PlaybackStatus.PLAYING)
+            } else {
+                val resume = displayed?.div(MICROS_PER_MILLISECOND) ?: current.value.positionMs
                 current.value = current.value.copy(status = PlaybackStatus.OPENING)
                 startPlayer(resume, paused = false)
-                return
             }
-            if (wasSingleFrame || switchTimeUs != null) {
-                frames.reset()
-                val targetUs = switchTimeUs ?: displayed
-                val targetMs = targetUs?.div(1_000L) ?: current.value.positionMs
-                val nextPts = targetUs?.let { pts -> windowPts.firstOrNull { it > pts } }
-                val seekMs = targetUs?.let { calibratedFrameSeekMs(it, nextPts) } ?: targetMs
-                val session = player
-                if (session != null && appliedTimeStretch == desiredStretch) {
-                    // 先释放预载解码器，保留静态画面图层遮挡底层旧暂停帧，待 VLC 完成缓冲并输出新位置首帧后再揭开。
-                    releaseRendererOnly()
-                    showingSingleFrame = false
-                    playRequested = true
-                    seekBaselineResetAfterBuffer = false
-                    val origin = session.time.takeIf { it >= 0L } ?: current.value.positionMs
-                    refreshOutputBaseline(session)
-                    if (session.setTime(seekMs, false) >= 0) {
-                        activeSeekGuard.start(
-                            targetMs = targetMs,
-                            originMs = origin,
-                            precise = true,
-                            nowElapsedMs = SystemClock.elapsedRealtime(),
-                            monotonicFromTarget = true,
-                        )
-                        if (videoView != null || audioOnly) session.play()
-                        current.value = current.value.copy(positionMs = targetMs, status = PlaybackStatus.PLAYING)
-                        scheduleResumeReveal(session)
-                        return
-                    }
-                }
+        }
+
+        private fun resumeFromPreview(targetUs: Long?, desiredStretch: Boolean) {
+            frames.reset()
+            val targetMs = targetUs?.div(MICROS_PER_MILLISECOND) ?: current.value.positionMs
+            val nextPts = targetUs?.let { pts -> windowPts.firstOrNull { it > pts } }
+            val seekMs = targetUs?.let { calibratedFrameSeekMs(it, nextPts) } ?: targetMs
+            val session = player
+            if (session != null && appliedTimeStretch == desiredStretch) {
+                // 保留静态画面遮住底层，待 VLC 完成缓冲并输出新位置首帧后再揭开。
+                releaseRendererOnly()
                 showingSingleFrame = false
-                releasePreview()
-                current.value = current.value.copy(status = PlaybackStatus.OPENING)
-                startPlayer(targetMs, paused = false)
-            } else {
-                releasePreview()
                 playRequested = true
-                if (videoView != null || audioOnly) player?.play()
+                seekBaselineResetAfterBuffer = false
+                val origin = session.time.takeIf { it >= 0L } ?: current.value.positionMs
+                refreshOutputBaseline(session)
+                if (session.setTime(seekMs, false) >= 0) {
+                    activeSeekGuard.start(
+                        targetMs = targetMs,
+                        originMs = origin,
+                        precise = true,
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                        monotonicFromTarget = true,
+                    )
+                    if (videoView != null || audioOnly) session.play()
+                    current.value = current.value.copy(positionMs = targetMs, status = PlaybackStatus.PLAYING)
+                    scheduleResumeReveal(session)
+                    return
+                }
             }
+            showingSingleFrame = false
+            releasePreview()
+            current.value = current.value.copy(status = PlaybackStatus.OPENING)
+            startPlayer(targetMs, paused = false)
         }
 
         private fun scheduleResumeReveal(session: MediaPlayer) {
@@ -1303,7 +1360,7 @@ class VlcPlayerEngine
                 while (SystemClock.elapsedRealtime() < drainDeadline) {
                     val currentPictures = readMediaStats(session)?.displayedPictures ?: baselinePictures
                     if (currentPictures > baselinePictures) break
-                    Thread.sleep(4L)
+                    Thread.sleep(NATIVE_PAUSE_POLL_INTERVAL_MS)
                 }
                 Thread.sleep(PAUSE_VSYNC_SETTLE_MS)
             }
@@ -1329,12 +1386,7 @@ class VlcPlayerEngine
 
         private fun restoreCaptionAtPause(positionMs: Long) {
             val sourceInput = input ?: return
-            if (sourceInput.containerMime != "video/x-matroska" || sourceInput.hdrSource || audioOnly ||
-                frameStepModeActive || showingSingleFrame || !canStep ||
-                videoView?.holder?.surface?.isValid != true || subtitleView?.holder?.surface?.isValid != true
-            ) {
-                return
-            }
+            if (!canRestoreCaptionAtPause(sourceInput)) return
             val track = current.value.subtitleTracks.firstOrNull { it.selected && !it.external } ?: return
             // VLC 暂停时改用暂停时钟绘制字幕。在相接对白切换处，此时钟可能没有覆盖实际留在屏幕上的帧。
             // 为能从 Matroska 索引确认对白的画面复用逐帧渲染，主播放器继续停在原位置。
@@ -1345,22 +1397,26 @@ class VlcPlayerEngine
                     var mask: Bitmap? = null
                     var rendered = false
                     try {
-                        thumbnail = captureVisibleVideoThumbnail() ?: return@launch
-                        val anchorUs = resolveInitialFrameAnchor(positionMs, null, thumbnail, requirePixelMatch = true) ?: return@launch
-                        val delayUs = subtitleDelay
-                        val timeUs = anchorUs - delayUs
-                        if (timeUs < 0) return@launch
-                        val cue = withContext(io) { sourceInput.indexedCaption(track.id, timeUs) } ?: return@launch
-                        if (cue.text.isEmpty()) return@launch
-                        val preparedCaption = capturePausedCaption(track.id, anchorUs, cue) ?: return@launch
-                        mask = preparedCaption
-                        if (subtitleDelay != delayUs || currentPausedSubtitle() != track.id) return@launch
-                        rendered = frames.showAt(anchorUs) { target -> target == anchorUs && renderPausedFrame(target, preparedCaption) }
-                        if (rendered && (subtitleDelay != delayUs || currentPausedSubtitle() != track.id)) refreshPausedSubtitles()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // 原生暂停画面仍可用，额外的字幕恢复失败时继续显示它。
+                        withOperationFailure(
+                            recover = { _ ->
+                                // 原生暂停画面仍可用，额外的字幕恢复失败时继续显示它。
+                            },
+                        ) {
+                            thumbnail = captureVisibleVideoThumbnail() ?: return@launch
+                            val anchorUs = resolveInitialFrameAnchor(positionMs, null, thumbnail, requirePixelMatch = true) ?: return@launch
+                            val delayUs = subtitleDelay
+                            val timeUs = anchorUs - delayUs
+                            if (timeUs < 0) return@launch
+                            val cue = withContext(io) { sourceInput.indexedCaption(track.id, timeUs) } ?: return@launch
+                            if (cue.text.isEmpty()) return@launch
+                            val preparedCaption = capturePausedCaption(track.id, anchorUs, cue) ?: return@launch
+                            mask = preparedCaption
+                            if (!matchesPausedSubtitle(track.id, delayUs)) return@launch
+                            rendered = frames.showAt(anchorUs) { target ->
+                                target == anchorUs && renderPausedFrame(target, preparedCaption)
+                            }
+                            if (rendered && !matchesPausedSubtitle(track.id, delayUs)) refreshPausedSubtitles()
+                        }
                     } finally {
                         thumbnail?.recycle()
                         mask?.recycle()
@@ -1382,6 +1438,15 @@ class VlcPlayerEngine
             }
             job.start()
         }
+
+        private fun canRestoreCaptionAtPause(source: PlaybackInput): Boolean {
+            val supportedVideo = source.containerMime == "video/x-matroska" && !source.hdrSource && !audioOnly
+            val nativePause = !frameStepModeActive && !showingSingleFrame
+            return supportedVideo && nativePause && canStep && hasValidVideoSurfaces()
+        }
+
+        private fun matchesPausedSubtitle(trackId: String, delayUs: Long): Boolean =
+            subtitleDelay == delayUs && currentPausedSubtitle() == trackId
 
         /**
          * 取消在途逐帧请求后执行定位。播放中屏蔽旧时钟回跳，暂停时刷新已显示的覆盖层或逐帧查看画面。
@@ -1424,9 +1489,10 @@ class VlcPlayerEngine
             pausedVideoSwitchTimeUs = null
             pausedSeekMs = time
             current.value = current.value.copy(positionMs = time)
-            if ((!frameStepModeActive && pausedLayer?.isRevealed != true) || videoView == null || audioOnly || !canStep) return
+            val hasFramePreview = frameStepModeActive || pausedLayer?.isRevealed == true
+            if (!hasFramePreview || videoView == null || audioOnly || !canStep) return
             steppedFromPauseAnchor = true
-            showPausedFrame(time * 1_000L + 1_500L)
+            showPausedFrame(time * MICROS_PER_MILLISECOND + PAUSED_FRAME_TOLERANCE_US)
         }
 
         private fun showPausedFrame(
@@ -1439,12 +1505,12 @@ class VlcPlayerEngine
             val job =
                 previewScope.launch {
                     val rendered =
-                        try {
+                        withOperationFailure(
+                            recover = { _ ->
+                                false
+                            },
+                        ) {
                             frames.showAt(timeUs)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            false
                         }
                     if (rendered) {
                         pausedSeekMs = null
@@ -1532,12 +1598,12 @@ class VlcPlayerEngine
             return times.filter { it in start until end }
         }
 
-        private fun ensurePausedRenderer(): PausedFrameRenderer? {
-            pausedRenderer?.let { return it }
+        private fun ensurePausedRenderer(): PausedFrameRenderer? = pausedRenderer ?: createPausedRenderer()
+
+        private fun createPausedRenderer(): PausedFrameRenderer? {
             val source = openedSource ?: return null
             val sourceInput = input ?: return null
-            val view = videoView ?: return null
-            if (!view.holder.surface.isValid) return null
+            val view = videoView?.takeIf { it.holder.surface.isValid } ?: return null
             val track = player?.getSelectedTrack(IMedia.Track.Type.Video) as? IMedia.VideoTrack
             val raw = track?.let { displaySize(it.width, it.height, 1, 1, it.orientation) }
             val rawW = raw?.first ?: sourceInput.videoBufferWidth.takeIf { it > 0 } ?: current.value.videoWidth
@@ -1574,12 +1640,25 @@ class VlcPlayerEngine
             target: Long,
             preparedCaption: Bitmap? = null,
         ): Boolean {
-            val view = videoView ?: return false
-            if (!view.holder.surface.isValid) return false
+            if (videoView?.holder?.surface?.isValid != true) return false
             val renderer = ensurePausedRenderer() ?: return false
+            val dimensions =
+                if (preparePausedFrame(renderer, target)) revealPausedFrame(renderer, preparedCaption) else null
+            if (dimensions == null) return false
+            pausedTargetUs = target
+            if (preparedCaption == null) refreshPausedSubtitles()
+            val sameRenderer = renderer === pausedRenderer
+            if (sameRenderer) updatePresentedFrame(target, dimensions)
+            return sameRenderer
+        }
+
+        private suspend fun preparePausedFrame(renderer: PausedFrameRenderer, target: Long): Boolean {
             // 确保当前帧前后均有样本时间表，驱动预载器双向预读。
-            if (target !in sampleWindow || (target + 1_000_000L).coerceAtMost(durationUs) !in sampleWindow) {
-                samples((target - 500_000L).coerceAtLeast(0L), (target + 500_000L).coerceAtMost(durationUs + 1L))
+            if (target !in sampleWindow || (target + FORWARD_SAMPLE_WINDOW_US).coerceAtMost(durationUs) !in sampleWindow) {
+                samples(
+                    (target - SAMPLE_PROBE_RADIUS_US).coerceAtLeast(0L),
+                    (target + SAMPLE_PROBE_RADIUS_US).coerceAtMost(durationUs + 1L),
+                )
             }
             val success = renderer.show(target, windowPts)
             if (renderer !== pausedRenderer) return false
@@ -1590,30 +1669,33 @@ class VlcPlayerEngine
                 }
                 return false
             }
-            val layer = pausedLayer ?: return false
+            return true
+        }
+
+        private suspend fun revealPausedFrame(renderer: PausedFrameRenderer, caption: Bitmap?): PixelDimensions? {
+            val layer = pausedLayer ?: return null
             val stateWidth = current.value.videoWidth
             val stateHeight = current.value.videoHeight
-            val fallbackSize = if (stateWidth > 0 && stateHeight > 0) null else renderer.decodedVideoSize
-            val revealWidth = if (stateWidth > 0 && stateHeight > 0) stateWidth else fallbackSize?.first ?: 0
-            val revealHeight = if (stateWidth > 0 && stateHeight > 0) stateHeight else fallbackSize?.second ?: 0
-            if (!layer.isRevealed && !layer.reveal(revealWidth, revealHeight, videoScale, preparedCaption)) {
+            val (revealWidth, revealHeight) =
+                if (stateWidth > 0 && stateHeight > 0) stateWidth to stateHeight else renderer.decodedVideoSize ?: (0 to 0)
+            if (!layer.isRevealed && !layer.reveal(revealWidth, revealHeight, videoScale, caption)) {
                 releasePreview()
                 showingSingleFrame = false
-                return false
+                return null
             }
-            pausedTargetUs = target
-            if (preparedCaption == null) refreshPausedSubtitles()
-            if (renderer !== pausedRenderer) return false
+            return PixelDimensions(revealWidth, revealHeight)
+        }
+
+        private fun updatePresentedFrame(target: Long, dimensions: PixelDimensions) {
             current.value =
                 current.value.copy(
-                    positionMs = target / 1000,
-                    confirmedPositionMs = target / 1000,
+                    positionMs = target / MICROS_PER_MILLISECOND,
+                    confirmedPositionMs = target / MICROS_PER_MILLISECOND,
                     status = PlaybackStatus.PAUSED,
                     preparingPausedFrame = false,
-                    videoWidth = if (current.value.videoWidth > 0) current.value.videoWidth else revealWidth,
-                    videoHeight = if (current.value.videoHeight > 0) current.value.videoHeight else revealHeight,
+                    videoWidth = if (current.value.videoWidth > 0) current.value.videoWidth else dimensions.width,
+                    videoHeight = if (current.value.videoHeight > 0) current.value.videoHeight else dimensions.height,
                 )
-            return true
         }
 
         /** 等待当前暂停帧的异步字幕采样任务结束，仅供设备验收测试在截图前同步图层。 */
@@ -1635,13 +1717,7 @@ class VlcPlayerEngine
             coroutineScope {
                 cancelPreviewTransitions()
                 if (!showingSingleFrame && pausedLayer != null) releasePreviewLayerOnly()
-                if (playRequested || player?.isPlaying == true) {
-                    pause()
-                    val deadline = SystemClock.elapsedRealtime() + PAUSE_SETTLE_TIMEOUT_MS
-                    while (player?.isPlaying == true && SystemClock.elapsedRealtime() < deadline) {
-                        delay(10.milliseconds)
-                    }
-                }
+                pauseBeforeStepping()
                 if (!canStep) {
                     return@coroutineScope FrameStepResult.Unavailable(
                         FrameStepDirection.FORWARD,
@@ -1672,75 +1748,93 @@ class VlcPlayerEngine
                 val entryMs = pausedSeekMs ?: initialPausedPositionMs ?: current.value.positionMs
                 entryPausedPositionMs = entryMs
                 current.value = current.value.copy(status = PlaybackStatus.PAUSED, positionMs = entryMs, preparingPausedFrame = true)
-                var screenThumb: Bitmap? = null
-                try {
-                    pendingFrame?.join()
-                    val awaitingInitialStart = pendingStartMs > 0L || awaitingStartOutputMs != null
-                    val presented = frames.presented?.takeIf { pausedLayer?.isRevealed == true }
-                    // 直接对纯净的视频 SurfaceView 截帧，避免顶底黑色控制层遮罩干扰像素锚点匹配。
-                    if (presented == null && !awaitingInitialStart) {
-                        screenThumb = captureVisibleVideoThumbnail()
-                    }
-                    val exactSwitchUs = pausedVideoSwitchTimeUs ?: presented
-                    val baseMs =
-                        exactSwitchUs?.div(1_000L)
-                            ?: pausedSeekMs
-                            ?: initialPausedPositionMs.takeIf { awaitingInitialStart }
-                            ?: player?.time?.takeIf { it >= 0L }
-                            ?: initialPausedPositionMs
-                            ?: entryMs
-                    val anchorUs = resolveInitialFrameAnchor(baseMs, exactSwitchUs, screenThumb)
-                    if (anchorUs == null) {
-                        frameStepModeActive = false
-                        current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
-                        return@coroutineScope FrameStepResult.Unavailable(
-                            FrameStepDirection.FORWARD,
-                            FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED,
-                        )
-                    }
-                    val renderer = ensurePausedRenderer()
-                    if (renderer == null || !renderer.prepareInitialPreload(anchorUs, windowPts)) {
-                        frameStepModeActive = false
-                        releasePreview()
-                        showingSingleFrame = false
-                        current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
-                        return@coroutineScope FrameStepResult.Unavailable(
-                            FrameStepDirection.FORWARD,
-                            FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED,
-                        )
-                    }
-                    initialFrameAnchorUs = anchorUs
-                    frames.bindInitialAnchor(anchorUs).also { result ->
-                        if (result is FrameStepResult.Success) {
-                            pausedSeekMs = null
-                            // 未触发步进前保持原有暂停画面与主进度条位置不动，消除启用瞬间的进度和画面抖动。
-                            current.value =
-                                current.value.copy(status = PlaybackStatus.PAUSED, positionMs = entryMs, preparingPausedFrame = false)
-                        } else {
-                            frameStepModeActive = false
-                            releasePreview()
-                            showingSingleFrame = false
-                            current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
-                        }
-                    }
-                } catch (cancelled: CancellationException) {
-                    if (frameRequest === request) {
-                        frameStepModeActive = false
-                        if (!playRequested) {
-                            current.value = current.value.copy(preparingPausedFrame = false)
-                        }
-                    }
-                    throw cancelled
-                } catch (_: Exception) {
+                resolveFrameStepRequest(request, pendingFrame, entryMs)
+            }
+
+        private suspend fun resolveFrameStepRequest(request: Job, pendingFrame: Job?, entryMs: Long): FrameStepResult {
+            var screenThumb: Bitmap? = null
+            return try {
+                pendingFrame?.join()
+                val awaitingInitialStart = pendingStartMs > 0L || awaitingStartOutputMs != null
+                val presented = frames.presented?.takeIf { pausedLayer?.isRevealed == true }
+                // 直接对纯净的视频 SurfaceView 截帧，避免顶底黑色控制层遮罩干扰像素锚点匹配。
+                if (presented == null && !awaitingInitialStart) {
+                    screenThumb = captureVisibleVideoThumbnail()
+                }
+                val exactSwitchUs = pausedVideoSwitchTimeUs ?: presented
+                val baseMs =
+                    exactSwitchUs?.div(1_000L)
+                        ?: pausedSeekMs
+                        ?: initialPausedPositionMs.takeIf { awaitingInitialStart }
+                        ?: player?.time?.takeIf { it >= 0L }
+                        ?: initialPausedPositionMs
+                        ?: entryMs
+                val anchorUs = resolveInitialFrameAnchor(baseMs, exactSwitchUs, screenThumb)
+                if (anchorUs == null) {
                     frameStepModeActive = false
                     current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
-                    FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-                } finally {
-                    screenThumb?.recycle()
-                    pendingFrame?.cancel()
-                    if (frameRequest === request) frameRequest = null
+                    return FrameStepResult.Unavailable(
+                        FrameStepDirection.FORWARD,
+                        FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED,
+                    )
+                }
+                preloadFrameStepAnchor(anchorUs, entryMs)
+            } catch (cancelled: CancellationException) {
+                if (frameRequest === request) {
+                    frameStepModeActive = false
+                    if (!playRequested) {
+                        current.value = current.value.copy(preparingPausedFrame = false)
+                    }
+                }
+                throw cancelled
+            } catch (_: Exception) {
+                frameStepModeActive = false
+                current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
+                FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+            } finally {
+                screenThumb?.recycle()
+                pendingFrame?.cancel()
+                if (frameRequest === request) frameRequest = null
+            }
+        }
+
+        private suspend fun pauseBeforeStepping() {
+            if (playRequested || player?.isPlaying == true) {
+                pause()
+                val deadline = SystemClock.elapsedRealtime() + PAUSE_SETTLE_TIMEOUT_MS
+                while (player?.isPlaying == true && SystemClock.elapsedRealtime() < deadline) {
+                    delay(10.milliseconds)
                 }
             }
+        }
+
+        private suspend fun preloadFrameStepAnchor(anchorUs: Long, entryMs: Long): FrameStepResult {
+            val renderer = ensurePausedRenderer()
+            if (renderer == null || !renderer.prepareInitialPreload(anchorUs, windowPts)) {
+                frameStepModeActive = false
+                releasePreview()
+                showingSingleFrame = false
+                current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
+                return FrameStepResult.Unavailable(
+                    FrameStepDirection.FORWARD,
+                    FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED,
+                )
+            }
+            initialFrameAnchorUs = anchorUs
+            return frames.bindInitialAnchor(anchorUs).also { result ->
+                if (result is FrameStepResult.Success) {
+                    pausedSeekMs = null
+                    // 未触发步进前保持原有暂停画面与主进度条位置不动，消除启用瞬间的进度和画面抖动。
+                    current.value =
+                        current.value.copy(status = PlaybackStatus.PAUSED, positionMs = entryMs, preparingPausedFrame = false)
+                } else {
+                    frameStepModeActive = false
+                    releasePreview()
+                    showingSingleFrame = false
+                    current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = false)
+                }
+            }
+        }
 
         override fun exitFrameStepMode() {
             frameStepModeActive = false
@@ -1822,18 +1916,34 @@ class VlcPlayerEngine
                 if (localSamples.isNotEmpty() || (start == 0L && end > duration)) break
                 searchWindow = (searchWindow * 2L).coerceAtMost(duration + 1L)
             }
-            if (localSamples.isEmpty()) return null
             val defaultAnchor =
                 if (exactTimeUs != null) {
-                    localSamples.lastOrNull { it <= exactTimeUs } ?: localSamples.first()
+                    localSamples.lastOrNull { it <= exactTimeUs } ?: localSamples.firstOrNull()
                 } else {
-                    resolvePauseAnchorPtsUs(localSamples, baseMs, duration) ?: return null
-                }
+                    resolvePauseAnchorPtsUs(localSamples, baseMs, duration)
+                } ?: return null
             val fallback = defaultAnchor.takeUnless { requirePixelMatch }
             if (screenThumb == null || exactTimeUs != null) return fallback
             val fullList = windowPts.ifEmpty { localSamples }
+            return refineFrameAnchor(defaultAnchor, fullList, screenThumb, requirePixelMatch)
+        }
+
+        private suspend fun refineFrameAnchor(
+            defaultAnchor: Long,
+            fullList: List<Long>,
+            screenThumb: Bitmap,
+            requirePixelMatch: Boolean,
+        ): Long? {
+            val fallback = defaultAnchor.takeUnless { requirePixelMatch }
+            val candidates = frameAnchorCandidates(defaultAnchor, fullList)
+            if (candidates.size <= 1) return fallback
+            val renderer = ensurePausedRenderer() ?: return fallback
+            return renderer.resolveInitialAnchor(candidates, defaultAnchor, fullList, screenThumb, requirePixelMatch)
+        }
+
+        private fun frameAnchorCandidates(defaultAnchor: Long, fullList: List<Long>): List<Long> {
             val idx = fullList.indexOf(defaultAnchor)
-            if (idx < 0) return fallback
+            if (idx < 0) return emptyList()
             val lookbackByTimeIdx = fullList.indexOfFirst { it >= defaultAnchor - CALIBRATION_LOOKBACK_US }
             val minFromIdx = (idx - CALIBRATION_MAX_BACKWARD_FRAMES).coerceAtLeast(0)
             val fromIdx =
@@ -1848,10 +1958,7 @@ class VlcPlayerEngine
                     if (lookaheadByTimeIdx >= 0) lookaheadByTimeIdx else idx,
                     idx + CALIBRATION_MIN_FORWARD_FRAMES,
                 ).coerceIn(idx, maxToIdx)
-            val candidates = fullList.subList(fromIdx, toIdx + 1)
-            if (candidates.size <= 1) return fallback
-            val renderer = ensurePausedRenderer() ?: return fallback
-            return renderer.resolveInitialAnchor(candidates, defaultAnchor, fullList, screenThumb, requirePixelMatch)
+            return fullList.subList(fromIdx, toIdx + 1)
         }
 
         private suspend fun captureVisibleVideoThumbnail(): Bitmap? {
@@ -1862,12 +1969,9 @@ class VlcPlayerEngine
             val videoHeight = current.value.videoHeight.takeIf { it > 0 } ?: input?.videoDisplayHeight ?: 0
             val cropBounds =
                 FrameAnchorCalibrator.computeVideoCaptureBounds(
-                    viewWidth = view.width,
-                    viewHeight = view.height,
-                    surfaceWidth = surfaceFrame.width(),
-                    surfaceHeight = surfaceFrame.height(),
-                    videoWidth = videoWidth,
-                    videoHeight = videoHeight,
+                    view = PixelDimensions(view.width, view.height),
+                    surface = PixelDimensions(surfaceFrame.width(), surfaceFrame.height()),
+                    video = PixelDimensions(videoWidth, videoHeight),
                     mode = videoScale,
                 )
             val srcRect = cropBounds?.let { Rect(it.left, it.top, it.right, it.bottom) }
@@ -1941,17 +2045,19 @@ class VlcPlayerEngine
                 val request = coroutineContext.job
                 frameRequest = request
                 try {
-                    pendingFrame?.join()
-                    frames.step(direction).also {
-                        if (it is FrameStepResult.Success) {
-                            steppedFromPauseAnchor = it.presentedPtsUs != initialFrameAnchorUs
-                            pausedVideoSwitchTimeUs = null
+                    withOperationFailure(
+                        recover = { _ ->
+                            FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+                        },
+                    ) {
+                        pendingFrame?.join()
+                        frames.step(direction).also {
+                            if (it is FrameStepResult.Success) {
+                                steppedFromPauseAnchor = it.presentedPtsUs != initialFrameAnchorUs
+                                pausedVideoSwitchTimeUs = null
+                            }
                         }
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
                 } finally {
                     pendingFrame?.cancel()
                     if (frameRequest === request) frameRequest = null
@@ -1975,7 +2081,7 @@ class VlcPlayerEngine
         }
 
         override suspend fun setSpeed(speed: Float): Boolean {
-            if (speed !in 0.25f..4f) return false
+            if (speed !in MIN_PLAYBACK_SPEED..MAX_PLAYBACK_SPEED) return false
             val session = player ?: return false
             val request = ++speedRequest
             val ready =
@@ -2018,7 +2124,13 @@ class VlcPlayerEngine
             val position = current.value.confirmedPositionMs ?: current.value.positionMs
             if (!showingSingleFrame && !data.canResume && position > 0) return false
             timeStretchOverride = enabled
-            if (showingSingleFrame) return true
+            return showingSingleFrame || restartWithTimeStretch(position, previous)
+        }
+
+        private fun restartWithTimeStretch(
+            position: Long,
+            previous: Boolean?,
+        ): Boolean {
             val paused = !playRequested
             frameRequest?.cancel()
             current.value = current.value.copy(status = PlaybackStatus.OPENING)
@@ -2033,7 +2145,7 @@ class VlcPlayerEngine
         }
 
         override fun setVolume(percent: Int) {
-            softwareVolumePercent = percent.coerceIn(0, 200)
+            softwareVolumePercent = percent.coerceIn(0, MAX_SOFTWARE_VOLUME_PERCENT)
             player?.volume = softwareVolumePercent
         }
 
@@ -2077,6 +2189,15 @@ class VlcPlayerEngine
             job.invokeOnCompletion { if (captionCapture === job) captionCapture = null }
         }
 
+        private suspend fun externalCaptionTimeline(uri: Uri): ExternalSubtitleTimeline? =
+            withContext(io) {
+                externalTimelines[uri]
+                    ?: ExternalSubtitleTimeline.load(context, uri).also { externalTimelines[uri] = it }
+            }
+
+        private suspend fun readEmbeddedCaption(external: Uri?, source: PlaybackInput?, track: String, timeUs: Long) =
+            if (external == null) withContext(io) { source?.indexedCaption(track, timeUs) } else null
+
         private suspend fun capturePausedCaption(
             track: String,
             target: Long,
@@ -2090,7 +2211,7 @@ class VlcPlayerEngine
             if (uri == null) return null
             val state = current.value
             val timeUs = target - subtitleDelay
-            if (timeUs < 0 || (external == null && state.durationMs > 0 && timeUs >= state.durationMs * 1000)) return null
+            if (timeUs < 0 || (external == null && state.durationMs > 0 && timeUs >= state.durationMs * MICROS_PER_MILLISECOND)) return null
             val factor =
                 minOf(
                     1.0,
@@ -2102,64 +2223,54 @@ class VlcPlayerEngine
             val h = (state.videoHeight * factor).roundToInt().coerceAtLeast(1)
             var sidecarFile: File? = null
             return try {
-                val timeline =
-                    external?.let {
-                        withContext(io) {
-                            externalTimelines[it]
-                                ?: ExternalSubtitleTimeline.load(context, it).also { timeline -> externalTimelines[it] = timeline }
-                        }
-                    }
-                if (timeline != null && !timeline.hasActiveCue(timeUs)) return null
-                val indexed = confirmedCue ?: if (external == null) withContext(io) { sourceInput?.indexedCaption(track, timeUs) } else null
-                if (indexed?.text?.isEmpty() == true) return null
+                withOperationFailure(
+                    recover = { failure ->
+                        RedactingLogger.w("FrameStep", "无法绘制当前字幕：" + failure.javaClass.simpleName)
+                        null
+                    },
+                ) {
+                    val timeline = external?.let { externalCaptionTimeline(it) }
+                    if (timeline?.hasActiveCue(timeUs) == false) return@withOperationFailure null
+                    val indexed = confirmedCue ?: readEmbeddedCaption(external, sourceInput, track, timeUs)
+                    if (indexed?.text?.isEmpty() == true) return@withOperationFailure null
 
-                suspend fun capture(
-                    uri: Uri,
-                    id: String?,
-                    embedded: Boolean,
-                    position: Long,
-                    expectCue: Boolean,
-                ) = PausedCaptionMask.capture(
-                    context,
-                    view.surfaceControl,
-                    native,
-                    instanceOptions,
-                    uri,
-                    id,
-                    embedded,
-                    position,
-                    w,
-                    h,
-                    expectCue = expectCue,
-                )
+                    suspend fun capture(
+                        uri: Uri,
+                        id: String?,
+                        embedded: Boolean,
+                        position: Long,
+                        expectCue: Boolean,
+                    ) = PausedCaptionMask.capture(
+                        context,
+                        native,
+                        instanceOptions,
+                        PausedCaptionMask.Target(view.surfaceControl, w, h),
+                        PausedCaptionMask.Request(uri, id, embedded, position, expectCue),
+                    )
 
-                val fromIndex =
-                    indexed?.let {
-                        try {
-                            val file =
-                                withContext(io) {
-                                    File.createTempFile("paused-indexed-", "." + it.extension, context.cacheDir).also { file ->
-                                        sidecarFile = file
-                                        file.writeText(it.text)
+                    val fromIndex =
+                        indexed?.let {
+                            try {
+                                val file =
+                                    withContext(io) {
+                                        File.createTempFile("paused-indexed-", "." + it.extension, context.cacheDir).also { file ->
+                                            sidecarFile = file
+                                            file.writeText(it.text)
+                                        }
                                     }
-                                }
-                            capture(Uri.fromFile(file), null, false, it.renderTimeUs, true)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            null
+                                capture(Uri.fromFile(file), null, false, it.renderTimeUs, true)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
+                    if (confirmedCue != null) {
+                        fromIndex
+                    } else {
+                        fromIndex ?: capture(uri, track, external == null, timeUs, timeline != null || indexed != null)
                     }
-                if (confirmedCue != null) {
-                    fromIndex
-                } else {
-                    fromIndex ?: capture(uri, track, external == null, timeUs, timeline != null || indexed != null)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                RedactingLogger.w("FrameStep", "无法绘制当前字幕：" + e.javaClass.simpleName)
-                null
             } finally {
                 sidecarFile?.let { file ->
                     withContext(kotlinx.coroutines.NonCancellable + io) { file.delete() }
@@ -2247,70 +2358,63 @@ class VlcPlayerEngine
                     while (player === session) {
                         delay(PROGRESS_WATCHDOG_INTERVAL_MS.milliseconds)
                         if (player !== session) break
-                        val previous = current.value
-                        if (!playRequested ||
-                            (videoView == null && !audioOnly) ||
-                            showingSingleFrame ||
-                            frameStepModeActive ||
-                            pendingStartMs != 0L ||
-                            pausedSeekMs != null ||
-                            previous.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
-                        ) {
-                            continue
-                        }
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastTimeChangedElapsedMs < PROGRESS_WATCHDOG_SILENCE_MS) {
-                            continue
-                        }
-                        if (!session.isPlaying) continue
-                        val time = session.time
-                        if (time < 0L) continue
-                        val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
-                        if (activeSeekGuard.isActive) {
-                            val readyForOutput = activeSeekGuard.isReadyForOutputConfirmation(now)
-                            val hasPostBufferOutput = readyForOutput && recordOutput(session)
-                            if (!hasPostBufferOutput) continue
-                            val resolved = activeSeekGuard.resolveTimeChanged(time, hasPostBufferOutput = true, nowElapsedMs = now)
-                            val nextStatus =
-                                if (previous.status == PlaybackStatus.BUFFERING && previous.buffering >= 100f) {
-                                    PlaybackStatus.PLAYING
-                                } else {
-                                    previous.status
-                                }
-                            current.value =
-                                if (!activeSeekGuard.isActive) {
-                                    previous.copy(
-                                        status = nextStatus,
-                                        durationMs = duration,
-                                        positionMs = resolved,
-                                        confirmedPositionMs = resolved,
-                                    )
-                                } else {
-                                    previous.copy(
-                                        status = nextStatus,
-                                        durationMs = duration,
-                                        positionMs = resolved,
-                                    )
-                                }
-                            continue
-                        }
-                        if (recordOutput(session)) {
-                            val target = awaitingStartOutputMs
-                            if (target == null || time + 250 >= target) {
-                                awaitingStartOutputMs = null
-                                current.value =
-                                    previous.copy(
-                                        status = PlaybackStatus.PLAYING,
-                                        durationMs = duration,
-                                        positionMs = time,
-                                        confirmedPositionMs = time,
-                                    )
-                            }
-                        }
+                        readWatchdogProgress(session)
                     }
                 }
             progressWatchdogJob = job
             job.invokeOnCompletion { if (progressWatchdogJob === job) progressWatchdogJob = null }
+        }
+
+        private fun readWatchdogProgress(session: MediaPlayer) {
+            val previous = current.value
+            if (!canPollNativeProgress(previous.status)) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTimeChangedElapsedMs < PROGRESS_WATCHDOG_SILENCE_MS || !session.isPlaying) return
+            val time = session.time
+            if (time < 0L) return
+            val duration = if (previous.durationMs > 0L) previous.durationMs else maxOf(0L, session.length)
+            if (activeSeekGuard.isActive) {
+                pollGuardedSeek(session, previous, time, duration, now)
+            } else if (recordOutput(session)) {
+                val target = awaitingStartOutputMs
+                if (target == null || time + NATIVE_POSITION_TOLERANCE_MS >= target) {
+                    awaitingStartOutputMs = null
+                    current.value =
+                        previous.copy(
+                            status = PlaybackStatus.PLAYING,
+                            durationMs = duration,
+                            positionMs = time,
+                            confirmedPositionMs = time,
+                        )
+                }
+            }
+        }
+
+        private fun canPollNativeProgress(status: PlaybackStatus): Boolean {
+            val hasOutput = videoView != null || audioOnly
+            val ownsFrame = showingSingleFrame || frameStepModeActive
+            val pendingSeek = pendingStartMs != 0L || pausedSeekMs != null
+            if (!playRequested || !hasOutput || ownsFrame || pendingSeek) return false
+            return status == PlaybackStatus.PLAYING || status == PlaybackStatus.BUFFERING
+        }
+
+        private fun pollGuardedSeek(
+            session: MediaPlayer,
+            previous: PlaybackSessionState,
+            time: Long,
+            duration: Long,
+            now: Long,
+        ) {
+            if (!activeSeekGuard.isReadyForOutputConfirmation(now) || !recordOutput(session)) return
+            val resolved = activeSeekGuard.resolveTimeChanged(time, hasPostBufferOutput = true, nowElapsedMs = now)
+            val status =
+                if (previous.status == PlaybackStatus.BUFFERING && previous.buffering >= BUFFERING_COMPLETE_PERCENT) {
+                    PlaybackStatus.PLAYING
+                } else {
+                    previous.status
+                }
+            val next = previous.copy(status = status, durationMs = duration, positionMs = resolved)
+            current.value = if (activeSeekGuard.isActive) next else next.copy(confirmedPositionMs = resolved)
         }
 
         private fun releaseDecoder() {

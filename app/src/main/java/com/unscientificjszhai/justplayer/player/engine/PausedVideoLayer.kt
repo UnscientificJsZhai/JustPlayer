@@ -18,6 +18,8 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
+private const val CAPTION_LAYER_Z = 3
+
 /**
  * 将精确解码的暂停帧叠在 VLC 的视频层上，保留其独立字幕层，并用黑底遮住画幅以外的旧帧。
  *
@@ -125,7 +127,7 @@ internal class PausedVideoLayer(
                 .setGeometry(picture, frameBounds, destination, Surface.ROTATION_0)
             captions?.let { overlay ->
                 it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
-                if (showPreparedCaption) it.setLayer(overlay, 3).setVisibility(overlay, true)
+                if (showPreparedCaption) it.setLayer(overlay, CAPTION_LAYER_Z).setVisibility(overlay, true)
             }
             if (onVisible != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 it.addTransactionCommittedListener(view.context.mainExecutor) { view.postOnAnimation { onVisible() } }
@@ -199,7 +201,7 @@ internal class PausedVideoLayer(
         SurfaceControl.Transaction().use {
             it
                 .setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
-                .setLayer(overlay, 3)
+                .setLayer(overlay, CAPTION_LAYER_Z)
                 .setVisibility(overlay, true)
                 .apply()
         }

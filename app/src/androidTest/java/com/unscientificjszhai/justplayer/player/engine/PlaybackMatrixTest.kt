@@ -206,45 +206,7 @@ class PlaybackMatrixTest {
                         val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
                         if (diagnosticHold > 0) delay(diagnosticHold.milliseconds)
 
-                        // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面核对实际显示。
-                        fun sampleLuminanceLevels(): Set<Int> {
-                            val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-                            val bitmap = Bitmap.createScaledBitmap(capture, 120, 100, true)
-                            return try {
-                                buildSet {
-                                    for (y in 30..70) {
-                                        for (x in 10..110) {
-                                            val pixel = bitmap.getPixel(x, y)
-                                            add(Color.red(pixel) + Color.green(pixel) + Color.blue(pixel))
-                                        }
-                                    }
-                                }
-                            } finally {
-                                if (bitmap !== capture) bitmap.recycle()
-                                capture.recycle()
-                            }
-                        }
-
-                        val observedLevels = mutableSetOf<Int>()
-                        observedLevels += sampleLuminanceLevels()
-                        val initialRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
-                        val multiColorCard = observedLevels.size >= 4 && initialRange > 45
-                        if (!multiColorCard) {
-                            val deadline = android.os.SystemClock.elapsedRealtime() + 1_500L
-                            while (android.os.SystemClock.elapsedRealtime() < deadline) {
-                                val range = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
-                                if ((observedLevels.size >= 4 && range > 45) || (observedLevels.size >= 2 && range > 180)) {
-                                    break
-                                }
-                                delay(80.milliseconds)
-                                observedLevels += sampleLuminanceLevels()
-                            }
-                        }
-                        val finalRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
-                        assertTrue(
-                            "$path 渲染区域无有效明暗范围，亮度等级个数 ${observedLevels.size}，极差 $finalRange",
-                            (observedLevels.size >= 4 && finalRange > 45) || (observedLevels.size >= 2 && finalRange > 180),
-                        )
+                        assertRenderedLuminance(path)
                         val hold = args.getString("holdMs")?.toLong() ?: 0
                         if (hold > 0) delay(hold.milliseconds)
                     }
@@ -253,5 +215,47 @@ class PlaybackMatrixTest {
                 activity.onActivity { engine.close() }
             }
         }
+    }
+}
+
+private suspend fun assertRenderedLuminance(path: String) {
+    // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面核对实际显示。
+    val observedLevels = mutableSetOf<Int>()
+    observedLevels += sampleLuminanceLevels()
+    val initialRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
+    val multiColorCard = observedLevels.size >= 4 && initialRange > 45
+    if (!multiColorCard) {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1_500L
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val range = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
+            if ((observedLevels.size >= 4 && range > 45) || (observedLevels.size >= 2 && range > 180)) {
+                break
+            }
+            delay(80.milliseconds)
+            observedLevels += sampleLuminanceLevels()
+        }
+    }
+    val finalRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
+    assertTrue(
+        "$path 渲染区域无有效明暗范围，亮度等级个数 ${observedLevels.size}，极差 $finalRange",
+        (observedLevels.size >= 4 && finalRange > 45) || (observedLevels.size >= 2 && finalRange > 180),
+    )
+}
+
+private fun sampleLuminanceLevels(): Set<Int> {
+    val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+    val bitmap = Bitmap.createScaledBitmap(capture, 120, 100, true)
+    return try {
+        buildSet {
+            for (y in 30..70) {
+                for (x in 10..110) {
+                    val pixel = bitmap.getPixel(x, y)
+                    add(Color.red(pixel) + Color.green(pixel) + Color.blue(pixel))
+                }
+            }
+        }
+    } finally {
+        if (bitmap !== capture) bitmap.recycle()
+        capture.recycle()
     }
 }

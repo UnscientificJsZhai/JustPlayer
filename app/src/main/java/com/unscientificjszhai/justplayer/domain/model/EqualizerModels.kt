@@ -2,6 +2,9 @@ package com.unscientificjszhai.justplayer.domain.model
 
 import kotlinx.serialization.Serializable
 
+private const val EQUALIZER_BAND_COUNT = 10
+private val EqualizerGainRange = -20f..20f
+
 /**
  * 描述十段均衡器的前置增益和各频段增益，每项均限定在 -20 至 20 dB。
  *
@@ -11,10 +14,14 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class EqualizerCurve(
     val preAmp: Float = 0f,
-    val bands: List<Float> = List(10) { 0f },
+    val bands: List<Float> = List(EQUALIZER_BAND_COUNT) { 0f },
 ) {
     init {
-        require(preAmp in -20f..20f && bands.size == 10 && bands.all { it in -20f..20f }) { "均衡器需要十个频段，增益范围为 -20 至 20 dB" }
+        require(
+            preAmp in EqualizerGainRange && bands.size == EQUALIZER_BAND_COUNT && bands.all {
+            it in EqualizerGainRange
+        },
+        ) { "均衡器需要十个频段，增益范围为 -20 至 20 dB" }
     }
 }
 

@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
@@ -85,112 +86,15 @@ fun PlaylistsScreen(
     var deletingId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     AppPage(stringResource(R.string.playlists), onBack) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding =
-                PaddingValues(
-                    start = 16.dp,
-                    top = 16.dp,
-                    end = 16.dp,
-                    bottom = LocalBottomSystemInset.current + 24.dp,
-                ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            state.error?.let { message ->
-                item { Text(stringResource(message), color = MaterialTheme.colorScheme.error) }
-            }
-            if (state.playlists.isEmpty()) {
-                item { Text(stringResource(R.string.no_playlists)) }
-            } else {
-                itemsIndexed(state.playlists, key = { _, list -> "list-${list.playlistId}" }) { _, list ->
-                    val selected = list.playlistId == state.selectedId
-                    ElevatedCard(
-                        onClick = { onIntent(PlaylistsIntent.Select(list.playlistId)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                list.name,
-                                style = if (selected) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (selected && state.items.isNotEmpty()) {
-                                    Button({ onIntent(PlaylistsIntent.PlayItem(state.items.first())) }) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_play),
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(stringResource(R.string.play_playlist))
-                                    }
-                                }
-                                OutlinedButton({
-                                    renamingId = list.playlistId
-                                    renamingText = list.name
-                                }) {
-                                    Text(stringResource(R.string.rename_playlist))
-                                }
-                                TextButton({ deletingId = list.playlistId }) {
-                                    Icon(painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(stringResource(R.string.delete_playlist))
-                                }
-                            }
-                        }
-                    }
-                }
-                val selectedPlaylist = state.playlists.find { it.playlistId == state.selectedId }
-                if (selectedPlaylist != null) {
-                    item {
-                        Text(
-                            selectedPlaylist.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                    if (state.items.isEmpty()) {
-                        item { Text(stringResource(R.string.empty_playlist)) }
-                    } else {
-                        itemsIndexed(state.items, key = { _, item -> "item-${item.itemId}" }) { index, item ->
-                            ListItem(
-                                headlineContent = { Text(item.source.displayName) },
-                                modifier = Modifier.fillMaxWidth().clickable { onIntent(PlaylistsIntent.PlayItem(item)) },
-                                trailingContent = {
-                                    Row {
-                                        IconButton(
-                                            onClick = { onIntent(PlaylistsIntent.MoveItem(item.playlistId, item.itemId, index - 1)) },
-                                            enabled = index > 0,
-                                        ) {
-                                            Icon(
-                                                painterResource(R.drawable.ic_arrow_upward),
-                                                contentDescription = stringResource(R.string.move_up),
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onIntent(PlaylistsIntent.MoveItem(item.playlistId, item.itemId, index + 1)) },
-                                            enabled = index < state.items.lastIndex,
-                                        ) {
-                                            Icon(
-                                                painterResource(R.drawable.ic_arrow_downward),
-                                                contentDescription = stringResource(R.string.move_down),
-                                            )
-                                        }
-                                        IconButton(onClick = { onIntent(PlaylistsIntent.RemoveItem(item.itemId)) }) {
-                                            Icon(
-                                                painterResource(R.drawable.ic_delete),
-                                                contentDescription = stringResource(R.string.remove_playlist_item),
-                                            )
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        PlaylistCollection(
+            state,
+            onIntent,
+            onRename = { id, name ->
+                renamingId = id
+                renamingText = name
+            },
+            onDelete = { deletingId = it },
+        )
     }
 
     renamingId?.let { id ->
@@ -238,4 +142,123 @@ fun PlaylistsScreen(
             dismissButton = { TextButton({ deletingId = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
+}
+
+@Composable
+private fun PlaylistCollection(
+    state: PlaylistsState,
+    onIntent: (PlaylistsIntent) -> Unit,
+    onRename: (Long, String) -> Unit,
+    onDelete: (Long) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding =
+            PaddingValues(
+                start = 16.dp,
+                top = 16.dp,
+                end = 16.dp,
+                bottom = LocalBottomSystemInset.current + 24.dp,
+            ),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        state.error?.let { message ->
+            item { Text(stringResource(message), color = MaterialTheme.colorScheme.error) }
+        }
+        if (state.playlists.isEmpty()) {
+            item { Text(stringResource(R.string.no_playlists)) }
+        } else {
+            itemsIndexed(state.playlists, key = { _, list -> "list-${list.playlistId}" }) { _, list ->
+                val selected = list.playlistId == state.selectedId
+                ElevatedCard(
+                    onClick = { onIntent(PlaylistsIntent.Select(list.playlistId)) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            list.name,
+                            style = if (selected) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (selected && state.items.isNotEmpty()) {
+                                Button({ onIntent(PlaylistsIntent.PlayItem(state.items.first())) }) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_play),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(stringResource(R.string.play_playlist))
+                                }
+                            }
+                            OutlinedButton({
+                                onRename(list.playlistId, list.name)
+                            }) {
+                                Text(stringResource(R.string.rename_playlist))
+                            }
+                            TextButton({ onDelete(list.playlistId) }) {
+                                Icon(painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.delete_playlist))
+                            }
+                        }
+                    }
+                }
+            }
+            val selectedPlaylist = state.playlists.find { it.playlistId == state.selectedId }
+            if (selectedPlaylist != null) {
+                item {
+                    Text(
+                        selectedPlaylist.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                if (state.items.isEmpty()) {
+                    item { Text(stringResource(R.string.empty_playlist)) }
+                } else {
+                    itemsIndexed(state.items, key = { _, item -> "item-${item.itemId}" }) { index, item ->
+                        PlaylistItemRow(item, index, state.items.lastIndex, onIntent)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistItemRow(item: PlaylistItem, index: Int, lastIndex: Int, onIntent: (PlaylistsIntent) -> Unit) {
+    ListItem(
+        headlineContent = { Text(item.source.displayName) },
+        modifier = Modifier.fillMaxWidth().clickable { onIntent(PlaylistsIntent.PlayItem(item)) },
+        trailingContent = {
+            Row {
+                IconButton(
+                    onClick = { onIntent(PlaylistsIntent.MoveItem(item.playlistId, item.itemId, index - 1)) },
+                    enabled = index > 0,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_arrow_upward),
+                        contentDescription = stringResource(R.string.move_up),
+                    )
+                }
+                IconButton(
+                    onClick = { onIntent(PlaylistsIntent.MoveItem(item.playlistId, item.itemId, index + 1)) },
+                    enabled = index < lastIndex,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_arrow_downward),
+                        contentDescription = stringResource(R.string.move_down),
+                    )
+                }
+                IconButton(onClick = { onIntent(PlaylistsIntent.RemoveItem(item.itemId)) }) {
+                    Icon(
+                        painterResource(R.drawable.ic_delete),
+                        contentDescription = stringResource(R.string.remove_playlist_item),
+                    )
+                }
+            }
+        },
+    )
 }

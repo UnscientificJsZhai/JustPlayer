@@ -14,6 +14,11 @@ import java.io.InputStream
 import java.time.Duration
 import javax.inject.Inject
 
+private const val CONNECT_TIMEOUT_MS = 4_000
+private const val CONTROL_TIMEOUT_MS = 8_000
+private val DATA_TIMEOUT = Duration.ofSeconds(10)
+private const val MAX_SEQUENTIAL_SKIP_BYTES = 48 * 1024L
+
 /** 使用 FTP 列举目录并在服务端支持 REST 时按偏移读取视频。 */
 class FtpProtocolClient
     @Inject
@@ -24,30 +29,41 @@ class FtpProtocolClient
         ): FTPClient {
             val ftp =
                 FTPClient().apply {
-                    connectTimeout = 4_000
-                    defaultTimeout = 8_000
-                    dataTimeout = Duration.ofSeconds(10)
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    defaultTimeout = CONTROL_TIMEOUT_MS
+                    dataTimeout = DATA_TIMEOUT
                     controlEncoding = "UTF-8"
                 }
+            var ready = false
             try {
                 ftp.connect(server.host, server.port)
                 if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw ShareUnavailable("FTP 服务暂不可用")
-                if (!server.anonymousAccess && credentials == null) throw AuthenticationRequired()
-                val user = credentials?.username ?: "anonymous"
-                val password = credentials?.password ?: "anonymous@"
-                if (!ftp.login(user, password)) {
-                    if (ftp.replyCode == 530 || ftp.replyCode == 332) throw AuthenticationRequired()
-                    throw ShareUnavailable("FTP 服务器当前不能登录")
-                }
-                ftp.enterLocalPassiveMode()
-                ftp.sendCommand("OPTS", "UTF8 ON")
-                if (!ftp.setFileType(FTP.BINARY_FILE_TYPE)) throw ShareUnavailable("FTP 不支持二进制传输")
+                ftp.authenticate(server, credentials)
+                ftp.configureTransfers()
+                ready = true
                 return ftp
-            } catch (e: Exception) {
-                val unavailable = ftp.replyCode == 421
-                if (ftp.isConnected) ftp.disconnect()
-                if (unavailable) throw ShareUnavailable("FTP 服务暂不可用")
-                throw e
+            } catch (failure: IOException) {
+                throw if (ftp.replyCode == FTPReply.SERVICE_NOT_AVAILABLE) ShareUnavailable("FTP 服务暂不可用") else failure
+            } finally {
+                if (!ready && ftp.isConnected) runCatching { ftp.disconnect() }
+            }
+        }
+
+        private fun FTPClient.configureTransfers() {
+            enterLocalPassiveMode()
+            sendCommand("OPTS", "UTF8 ON")
+            if (!setFileType(FTP.BINARY_FILE_TYPE)) throw ShareUnavailable("FTP 不支持二进制传输")
+        }
+
+        private fun FTPClient.authenticate(
+            server: LanServerConfig,
+            credentials: LanCredentials?,
+        ) {
+            if (!server.anonymousAccess && credentials == null) throw AuthenticationRequired()
+            if (login(credentials?.username ?: "anonymous", credentials?.password ?: "anonymous@")) return
+            throw when (replyCode) {
+                FTPReply.NOT_LOGGED_IN, FTPReply.NEED_ACCOUNT -> AuthenticationRequired()
+                else -> ShareUnavailable("FTP 服务器当前不能登录")
             }
         }
 
@@ -58,9 +74,16 @@ class FtpProtocolClient
 
         private fun FTPClient.readFile(target: String): InputStream =
             retrieveFileStream(target) ?: when (replyCode) {
-                530, 332 -> throw AuthenticationRequired()
+                FTPReply.NOT_LOGGED_IN, FTPReply.NEED_ACCOUNT -> throw AuthenticationRequired()
                 else -> throw IOException("FTP 无法读取文件")
             }
+
+        private fun FTPClient.finishTransfer(): Boolean {
+            completePendingCommand()
+            // 提前关闭 RETR 可能同时收到 426 和 226，读到 NOOP 的 200 后才可复用控制连接。
+            val reply = noop()
+            return (if (reply == FTPReply.CLOSING_DATA_CONNECTION) this.reply else reply) == FTPReply.COMMAND_OK
+        }
 
         override fun probeEndpoint(
             server: LanServerConfig,
@@ -118,15 +141,17 @@ class FtpProtocolClient
         ): RandomAccessRemoteStream {
             val target = path(server, file.relativePath)
             val initialSession = connect(server, credentials)
+            var prepared = false
             val canSeek =
                 try {
                     val supported =
-                        initialSession.hasFeature("REST", "STREAM") || initialSession.sendCommand("REST", "0") == 350
+                        initialSession.hasFeature("REST", "STREAM") ||
+                            initialSession.sendCommand("REST", "0") == FTPReply.FILE_ACTION_PENDING
                     initialSession.restartOffset = 0L
+                    prepared = true
                     supported
-                } catch (failure: Exception) {
-                    runCatching { initialSession.disconnect() }
-                    throw failure
+                } finally {
+                    if (!prepared) runCatching { initialSession.disconnect() }
                 }
             return object : RandomAccessRemoteStream {
                 override val totalLengthBytes = file.sizeBytes
@@ -161,15 +186,7 @@ class FtpProtocolClient
                     val reusable =
                         try {
                             dataStream?.close()
-                            if (closed || !session.isConnected) {
-                                false
-                            } else {
-                                session.completePendingCommand()
-                                // 提前关闭 RETR 后部分服务会同时返回 426 和 226；等到 NOOP 的 200 后才能安全复用控制流。
-                                var reply = session.noop()
-                                if (reply == 226) reply = session.reply
-                                reply == 200
-                            }
+                            !closed && session.isConnected && session.finishTransfer()
                         } catch (_: Exception) {
                             false
                         }
@@ -196,24 +213,49 @@ class FtpProtocolClient
                 ): ByteArray {
                     require(count >= 0 && byteOffset >= 0 && (byteOffset == 0L || canSeek))
                     if (count == 0) return ByteArray(0)
-                    for (attempt in 0..1) {
-                        val (session, reused) = acquireSession()
-                        var input: InputStream? = null
+                    return withRetry { session ->
+                        session.restartOffset = byteOffset
+                        val bytes = ByteArray(count)
+                        val input = session.readFile(target)
+                        var complete = false
                         try {
-                            session.restartOffset = byteOffset
-                            val raw = session.readFile(target)
-                            input = raw
-                            val bytes = ByteArray(count)
-                            DataInputStream(raw).readFully(bytes)
-                            recycleSession(session, raw)
-                            return bytes
-                        } catch (failure: Exception) {
-                            runCatching { input?.close() }
-                            runCatching { session.disconnect() }
-                            if (!reused || attempt == 1 || closed || failure is AuthenticationRequired) throw failure
+                            DataInputStream(input).readFully(bytes)
+                            complete = true
+                        } finally {
+                            if (!complete) runCatching { input.close() }
                         }
+                        recycleSession(session, input)
+                        bytes
                     }
-                    throw IOException("FTP 区间读取失败")
+                }
+
+                private fun <T> withRetry(read: (FTPClient) -> T): T {
+                    var lastFailure: Exception? = null
+                    var retriesLeft = 1
+                    while (retriesLeft >= 0) {
+                        val (session, reused) = acquireSession()
+                        var succeeded = false
+                        lastFailure =
+                            try {
+                                val value = read(session)
+                                succeeded = true
+                                return value
+                            } catch (failure: AuthenticationRequired) {
+                                throw failure
+                            } catch (failure: IOException) {
+                                failure
+                            } catch (failure: IllegalArgumentException) {
+                                // Commons Net 可能将无效的服务端响应作为解析异常返回。
+                                failure
+                            } catch (failure: StringIndexOutOfBoundsException) {
+                                failure
+                            } finally {
+                                if (!succeeded) runCatching { session.disconnect() }
+                            }
+                        if (!reused || closed) break
+                        retriesLeft--
+                    }
+                    throw checkNotNull(lastFailure)
                 }
 
                 override fun <T> withRangeReader(block: ((Long, Int) -> ByteArray) -> T): T {
@@ -225,14 +267,10 @@ class FtpProtocolClient
                         return block { offset, count ->
                             val session = ftp ?: acquireSession().first.also { ftp = it }
                             val ahead = offset - position
-                            if (input == null || ahead !in 0L..minOf(48 * 1024L, skipBudget)) {
+                            if (input == null || ahead !in 0L..minOf(MAX_SEQUENTIAL_SKIP_BYTES, skipBudget)) {
                                 if (input != null) {
                                     input?.close()
-                                    session.completePendingCommand()
-                                    // 提前关闭 RETR 后部分服务会同时返回 426 和 226；等到 NOOP 的 200 后才能复用控制流。
-                                    var reply = session.noop()
-                                    if (reply == 226) reply = session.reply
-                                    if (reply != 200) throw IOException("FTP 无法继续按区间读取")
+                                    if (!session.finishTransfer()) throw IOException("FTP 无法继续按区间读取")
                                 }
                                 session.restartOffset = offset
                                 input = DataInputStream(session.readFile(target))
@@ -262,26 +300,19 @@ class FtpProtocolClient
 
                 override fun openAt(byteOffset: Long): InputStream {
                     require(byteOffset >= 0 && (byteOffset == 0L || canSeek))
-                    for (attempt in 0..1) {
-                        val (session, reused) = acquireSession()
-                        try {
-                            session.restartOffset = byteOffset
-                            val input = session.readFile(target)
-                            return object : FilterInputStream(input) {
-                                private var streamClosed = false
+                    return withRetry { session ->
+                        session.restartOffset = byteOffset
+                        val input = session.readFile(target)
+                        object : FilterInputStream(input) {
+                            private var streamClosed = false
 
-                                override fun close() {
-                                    if (streamClosed) return
-                                    streamClosed = true
-                                    recycleSession(session, `in`)
-                                }
+                            override fun close() {
+                                if (streamClosed) return
+                                streamClosed = true
+                                recycleSession(session, `in`)
                             }
-                        } catch (failure: Exception) {
-                            runCatching { session.disconnect() }
-                            if (!reused || attempt == 1 || closed || failure is AuthenticationRequired) throw failure
                         }
                     }
-                    throw IOException("FTP 无法打开文件流")
                 }
 
                 override fun close() {
