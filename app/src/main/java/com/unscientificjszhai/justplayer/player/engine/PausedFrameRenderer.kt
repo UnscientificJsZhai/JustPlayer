@@ -1,12 +1,12 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.SystemClock
+import androidx.core.graphics.scale
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -157,23 +157,34 @@ internal class PausedFrameRenderer(
      * @param defaultAnchorUs 依据时钟截断补偿算出的默认锚点时间戳，单位为微秒。
      * @param windowPtsUs 当前窗口内已排序去重的视频样本时间戳，单位为微秒。
      * @param screenThumb 进入逐帧查看前截取的屏幕视频区域缩略图，不可用时为空。
-     * @return 经校准后与当前暂停画面最一致的帧呈现时间戳，单位为微秒。
+     * @param requirePixelMatch 无法校准时是否拒绝回退到时钟锚点。
+     * @return 经校准后的帧呈现时间戳，单位为微秒。要求像素匹配却无法确认时为空。
      */
     suspend fun resolveInitialAnchor(
         candidatesUs: List<Long>,
         defaultAnchorUs: Long,
         windowPtsUs: List<Long>,
         screenThumb: Bitmap?,
-    ): Long {
-        if (closed) return defaultAnchorUs
+        requirePixelMatch: Boolean,
+    ): Long? {
+        val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
+        if (closed) return fallback
         val orderedCandidates = candidatesUs.distinct().sorted()
-        if (screenThumb == null || orderedCandidates.size <= 1 || isUniformThumbnail(screenThumb)) {
-            return defaultAnchorUs
+        if (screenThumb == null || orderedCandidates.size <= 1) {
+            return fallback
+        }
+        val thumbWidth = screenThumb.width
+        val thumbHeight = screenThumb.height
+        if (thumbWidth <= 0 || thumbHeight <= 0) return fallback
+        val screenPixels = IntArray(thumbWidth * thumbHeight)
+        screenThumb.getPixels(screenPixels, 0, thumbWidth, 0, 0, thumbWidth, thumbHeight)
+        if (FrameAnchorCalibrator.isUniformPixels(screenPixels, thumbWidth, thumbHeight)) {
+            return fallback
         }
         val lastCandidate = orderedCandidates.last()
         val waiter: CompletableDeferred<Boolean>?
         synchronized(cacheLock) {
-            if (closed) return defaultAnchorUs
+            if (closed) return fallback
             mergeKnownPtsLocked(windowPtsUs, defaultAnchorUs)
             anchorPtsUs = defaultAnchorUs
             val allCached = orderedCandidates.all { pts -> frameCache[pts]?.isRecycled == false }
@@ -191,24 +202,36 @@ internal class PausedFrameRenderer(
         if (waiter != null) {
             withTimeoutOrNull(INITIAL_CALIBRATION_TIMEOUT_MS.milliseconds) { waiter.await() }
         }
-        if (closed) return defaultAnchorUs
-        synchronized(cacheLock) {
-            val scores =
+        if (closed) return fallback
+        val candidatePixels =
+            synchronized(cacheLock) {
+                if (closed) return fallback
                 orderedCandidates.mapNotNull { pts ->
                     val candidate = frameCache[pts]?.takeUnless(Bitmap::isRecycled) ?: return@mapNotNull null
-                    pts to compareCenterRegion(screenThumb, candidate)
+                    val scaled =
+                        if (candidate.width == thumbWidth && candidate.height == thumbHeight) {
+                            candidate
+                        } else {
+                            candidate.scale(thumbWidth, thumbHeight)
+                        }
+                    try {
+                        val pixels = IntArray(thumbWidth * thumbHeight)
+                        scaled.getPixels(pixels, 0, thumbWidth, 0, 0, thumbWidth, thumbHeight)
+                        pts to pixels
+                    } finally {
+                        if (scaled !== candidate) scaled.recycle()
+                    }
                 }
-            val best = scores.minByOrNull { it.second } ?: return defaultAnchorUs
-            val defaultScore = scores.firstOrNull { it.first == defaultAnchorUs }?.second ?: Double.MAX_VALUE
-            return if (best.second < PIXEL_MATCH_THRESHOLD &&
-                defaultScore - best.second > PIXEL_IMPROVEMENT_MARGIN &&
-                best.second < defaultScore * PIXEL_RELATIVE_IMPROVEMENT_RATIO
-            ) {
-                best.first
-            } else {
-                defaultAnchorUs
             }
-        }
+        if (requirePixelMatch && candidatePixels.size != orderedCandidates.size) return null
+        return FrameAnchorCalibrator.selectBestAnchorPtsUs(
+            screenPixels = screenPixels,
+            width = thumbWidth,
+            height = thumbHeight,
+            candidates = candidatePixels,
+            defaultAnchorUs = defaultAnchorUs,
+            requirePixelMatch = requirePixelMatch,
+        )
     }
 
     /**
@@ -656,77 +679,7 @@ internal class PausedFrameRenderer(
         worker.shutdown()
     }
 
-    private fun isUniformThumbnail(thumb: Bitmap): Boolean {
-        val w = thumb.width
-        val h = thumb.height
-        if (w < 8 || h < 8) return true
-        val xStart = (w * 0.18f).roundToInt()
-        val xEnd = (w * 0.82f).roundToInt().coerceAtLeast(xStart + 1)
-        val yStart = (h * 0.18f).roundToInt()
-        val yEnd = (h * 0.82f).roundToInt().coerceAtLeast(yStart + 1)
-        var minLuma = 255
-        var maxLuma = 0
-        for (y in yStart until yEnd step 2) {
-            for (x in xStart until xEnd step 2) {
-                val p = thumb.getPixel(x, y)
-                val luma = (Color.red(p) * 3 + Color.green(p) * 6 + Color.blue(p)) / 10
-                if (luma < minLuma) minLuma = luma
-                if (luma > maxLuma) maxLuma = luma
-                if (maxLuma - minLuma >= 12) return false
-            }
-        }
-        return maxLuma - minLuma < 12
-    }
-
-    private fun compareCenterRegion(
-        screenThumb: Bitmap,
-        candidateFrame: Bitmap,
-    ): Double {
-        val w = screenThumb.width
-        val h = screenThumb.height
-        val scaled = Bitmap.createScaledBitmap(candidateFrame, w, h, true)
-        return try {
-            val xStart = (w * 0.15f).roundToInt()
-            val xEnd = (w * 0.85f).roundToInt().coerceAtLeast(xStart + 1)
-            val yStart = (h * 0.18f).roundToInt()
-            val yEnd = (h * 0.82f).roundToInt().coerceAtLeast(yStart + 1)
-            var sumDeltaR = 0L
-            var sumDeltaG = 0L
-            var sumDeltaB = 0L
-            var pixels = 0L
-            for (y in yStart until yEnd) {
-                for (x in xStart until xEnd) {
-                    val a = screenThumb.getPixel(x, y)
-                    val b = scaled.getPixel(x, y)
-                    sumDeltaR += Color.red(a) - Color.red(b)
-                    sumDeltaG += Color.green(a) - Color.green(b)
-                    sumDeltaB += Color.blue(a) - Color.blue(b)
-                    pixels++
-                }
-            }
-            if (pixels == 0L) return Double.MAX_VALUE
-            // 补偿硬解与离屏 GLES 管线间可能存在的轻微整体亮度/色彩范围偏移后再比较画面结构。
-            val biasR = (sumDeltaR / pixels).toInt().coerceIn(-24, 24)
-            val biasG = (sumDeltaG / pixels).toInt().coerceIn(-24, 24)
-            val biasB = (sumDeltaB / pixels).toInt().coerceIn(-24, 24)
-            var totalDiff = 0L
-            for (y in yStart until yEnd) {
-                for (x in xStart until xEnd) {
-                    val a = screenThumb.getPixel(x, y)
-                    val b = scaled.getPixel(x, y)
-                    totalDiff +=
-                        abs(Color.red(a) - Color.red(b) - biasR) +
-                        abs(Color.green(a) - Color.green(b) - biasG) +
-                        abs(Color.blue(a) - Color.blue(b) - biasB)
-                }
-            }
-            totalDiff.toDouble() / (pixels * 3L)
-        } finally {
-            if (scaled !== candidateFrame) scaled.recycle()
-        }
-    }
-
-    /** 预载窗口半径、内存预算及像素锚点校验阈值常量。 */
+    /** 预载窗口半径、内存预算及解码等待超时常量。 */
     private companion object {
         const val BACKWARD_PRELOAD_COUNT = 12
         const val FORWARD_PRELOAD_COUNT = 12
@@ -743,9 +696,6 @@ internal class PausedFrameRenderer(
         const val DEQUEUE_TIMEOUT_US = 4_000L
         const val DECODE_BATCH_TIMEOUT_MS = 8_000L
         const val DECODE_WAIT_TIMEOUT_MS = 8_500L
-        const val INITIAL_CALIBRATION_TIMEOUT_MS = 2_000L
-        const val PIXEL_MATCH_THRESHOLD = 12.0
-        const val PIXEL_IMPROVEMENT_MARGIN = 4.0
-        const val PIXEL_RELATIVE_IMPROVEMENT_RATIO = 0.75
+        const val INITIAL_CALIBRATION_TIMEOUT_MS = 2_500L
     }
 }

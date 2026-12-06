@@ -556,7 +556,7 @@ class PlaybackControls(
      */
     fun resetFrame(keepMode: Boolean = false) {
         frameRequest++
-        change { it.copy(frame = null, frameStepEnabled = if (keepMode) it.frameStepEnabled else false, stepping = false) }
+        change { it.copy(frame = null, frameStepEnabled = keepMode && it.frameStepEnabled, stepping = false) }
     }
 
     /**

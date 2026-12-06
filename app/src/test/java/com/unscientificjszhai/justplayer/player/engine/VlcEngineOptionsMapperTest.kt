@@ -80,9 +80,9 @@ class VlcEngineOptionsMapperTest {
         assertFalse(mapped.mediaOptions.any { it.startsWith(":network-caching=") })
     }
 
-    /** 比较普通内容、SDR 屏播放 HDR 和 HDR 屏直出三种情形，检查自动渲染器的优先级，并确认缺少硬解能力时关闭硬解。 */
+    /** 比较普通 SDR（SDR/HDR 屏）、SDR 屏播放 HDR 和 HDR 屏直出四种情形，确认自动模式仅在 HDR 屏播放 HDR 内容时使用直出后端。 */
     @Test
-    fun automaticModeUsesGlesOnlyForHdrOnSdrAndHonorsDecoderProbe() {
+    fun automaticModeUsesDirectDisplayOnlyForHdrOnHdrAndHonorsDecoderProbe() {
         val settings = AppSettings()
         val ordinary =
             VlcEngineOptionsMapper.map(
@@ -92,6 +92,14 @@ class VlcEngineOptionsMapperTest {
                 precise = false,
                 hdrContent = false,
                 automaticHardwareAvailable = false,
+            )
+        val sdrOnHdrDisplay =
+            VlcEngineOptionsMapper.map(
+                settings,
+                isLan = false,
+                hdrDisplay = true,
+                precise = false,
+                hdrContent = false,
             )
         val toneMapped =
             VlcEngineOptionsMapper.map(
@@ -109,8 +117,9 @@ class VlcEngineOptionsMapperTest {
                 precise = false,
                 hdrContent = true,
             )
-        assertTrue("--vout=android_display,gles2" in ordinary.instanceOptions)
+        assertTrue("--vout=gles2,android_display" in ordinary.instanceOptions)
         assertFalse(ordinary.hardwareEnabled)
+        assertTrue("--vout=gles2,android_display" in sdrOnHdrDisplay.instanceOptions)
         assertTrue("--vout=gles2,android_display" in toneMapped.instanceOptions)
         assertTrue("--vout=android_display,gles2" in direct.instanceOptions)
     }

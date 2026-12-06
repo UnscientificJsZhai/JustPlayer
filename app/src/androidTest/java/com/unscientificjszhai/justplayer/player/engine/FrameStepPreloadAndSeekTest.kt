@@ -145,11 +145,12 @@ class FrameStepPreloadAndSeekTest {
                         }
                     }
 
-                    // 1. 普通暂停不自动进入逐帧准备状态。
+                    // 1. 普通暂停不自动进入逐帧准备状态，且已确认位置与暂停时钟一致。
                     withContext(Dispatchers.Main) {
                         engine.pause()
                         assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
                         assertFalse("普通暂停不应默认启动逐帧覆盖层", engine.state.value.preparingPausedFrame)
+                        assertEquals(engine.state.value.positionMs, engine.state.value.confirmedPositionMs)
                     }
 
                     // 2. 显式启用逐帧查看并完成初始锚点锁定与前后帧预载。
@@ -592,10 +593,6 @@ class FrameStepPreloadAndSeekTest {
                         outputFormat = codec.outputFormat
                     }
 
-                    MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        Unit
-                    }
-
                     else -> {
                         if (outIndex >= 0) {
                             val buf = checkNotNull(codec.getOutputBuffer(outIndex))
@@ -701,10 +698,6 @@ class FrameStepPreloadAndSeekTest {
                 when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         outputFormat = codec.outputFormat
-                    }
-
-                    MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        Unit
                     }
 
                     else -> {

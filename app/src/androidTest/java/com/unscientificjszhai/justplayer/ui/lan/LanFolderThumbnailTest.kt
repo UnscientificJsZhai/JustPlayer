@@ -3,7 +3,7 @@ package com.unscientificjszhai.justplayer.ui.lan
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.performScrollToIndex
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry

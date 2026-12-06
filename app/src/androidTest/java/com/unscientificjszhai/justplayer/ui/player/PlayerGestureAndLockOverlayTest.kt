@@ -20,7 +20,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -28,7 +27,7 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -75,7 +74,6 @@ class PlayerGestureAndLockOverlayTest {
     @get:Rule val compose = createComposeRule()
 
     /** 控件隐藏时读屏可执行显示动作，锁定时键盘可唤回解锁入口。 */
-    @OptIn(ExperimentalTestApi::class)
     @Test
     fun hiddenControlsCanBeRevealedByAccessibilityAndKeyboard() {
         var control by mutableStateOf(ControlState(visible = false))
@@ -1177,9 +1175,7 @@ class PlayerGestureAndLockOverlayTest {
                                 }
                             }
 
-                            else -> {
-                                Unit
-                            }
+                            else -> {}
                         }
                     },
                 ) {}

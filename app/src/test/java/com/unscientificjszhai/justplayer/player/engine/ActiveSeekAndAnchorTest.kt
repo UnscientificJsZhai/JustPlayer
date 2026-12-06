@@ -1,7 +1,9 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -133,4 +135,247 @@ class ActiveSeekAndAnchorTest {
         assertEquals(29_500L, guard.resolveTimeChanged(reportedMs = 29_500L, hasPostBufferOutput = true, nowElapsedMs = 1_320L))
         assertFalse(guard.isActive)
     }
+
+    /** 构造 95% 背景静止、仅局部移动条与帧号区域变化的候选帧，叠加全局色偏与量化噪声后验证校准能精准选出真实屏幕帧。 */
+    @Test fun selectBestAnchorPtsUs_calibratesWhenOnlySmallRegionChangesAcrossFrames() {
+        val width = FrameAnchorCalibrator.THUMB_WIDTH
+        val height = FrameAnchorCalibrator.THUMB_HEIGHT
+        val candidates =
+            listOf(
+                233_333L to buildLocalMotionFrame(width, height, frameIndex = 7),
+                266_666L to buildLocalMotionFrame(width, height, frameIndex = 8),
+                300_000L to buildLocalMotionFrame(width, height, frameIndex = 9),
+                333_333L to buildLocalMotionFrame(width, height, frameIndex = 10),
+            )
+        val screenPixels =
+            applyBiasAndNoise(
+                source = candidates[1].second,
+                biasR = 10,
+                biasG = -8,
+                biasB = 6,
+                noiseAmplitude = 2,
+            )
+
+        val selected =
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(
+                screenPixels = screenPixels,
+                width = width,
+                height = height,
+                candidates = candidates,
+                defaultAnchorUs = 300_000L,
+            )
+        assertEquals(266_666L, selected)
+    }
+
+    /** 验证候选画面无法区分时普通逐帧保留时钟锚点，而要求像素确认的暂停字幕恢复不替换画面。 */
+    @Test fun selectBestAnchorPtsUs_keepsDefaultAnchorWhenCandidatesAreIdenticalOrUniform() {
+        val width = FrameAnchorCalibrator.THUMB_WIDTH
+        val height = FrameAnchorCalibrator.THUMB_HEIGHT
+        val staticBase = buildLocalMotionFrame(width, height, frameIndex = 8)
+        val identicalCandidates =
+            listOf(
+                233_333L to applyBiasAndNoise(staticBase, 0, 0, 0, noiseAmplitude = 1),
+                266_666L to staticBase.copyOf(),
+                300_000L to applyBiasAndNoise(staticBase, 0, 0, 0, noiseAmplitude = 1),
+            )
+        val staticScreen = applyBiasAndNoise(staticBase, biasR = 4, biasG = -3, biasB = 2, noiseAmplitude = 1)
+        assertEquals(
+            300_000L,
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(
+                screenPixels = staticScreen,
+                width = width,
+                height = height,
+                candidates = identicalCandidates,
+                defaultAnchorUs = 300_000L,
+            ),
+        )
+        assertNull(
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(
+                screenPixels = staticScreen,
+                width = width,
+                height = height,
+                candidates = identicalCandidates,
+                defaultAnchorUs = 300_000L,
+                requirePixelMatch = true,
+            ),
+        )
+
+        val uniformScreen = IntArray(width * height) { argb(40, 120, 200) }
+        val varyingCandidates =
+            listOf(
+                233_333L to IntArray(width * height) { argb(40, 120, 200) },
+                266_666L to buildLocalMotionFrame(width, height, frameIndex = 8),
+                300_000L to buildLocalMotionFrame(width, height, frameIndex = 9),
+            )
+        assertTrue(FrameAnchorCalibrator.isUniformPixels(uniformScreen, width, height))
+        assertEquals(
+            300_000L,
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(
+                screenPixels = uniformScreen,
+                width = width,
+                height = height,
+                candidates = varyingCandidates,
+                defaultAnchorUs = 300_000L,
+            ),
+        )
+    }
+
+    /** 验证非同比例视口下计算出的视频裁剪区域能剥离黑边，而铺满视口或填充裁剪越界时返回空以回退全表面拷贝。 */
+    @Test fun computeVideoCaptureBounds_stripsBlackBarsAndSkipsOutOfBoundsCrop() {
+        assertEquals(
+            PixelBounds(left = 240, top = 0, right = 2160, bottom = 1080),
+            FrameAnchorCalibrator.computeVideoCaptureBounds(
+                viewWidth = 2400,
+                viewHeight = 1080,
+                surfaceWidth = 2400,
+                surfaceHeight = 1080,
+                videoWidth = 1280,
+                videoHeight = 720,
+                mode = VideoScaleMode.BEST_FIT,
+            ),
+        )
+        assertNull(
+            FrameAnchorCalibrator.computeVideoCaptureBounds(
+                viewWidth = 1920,
+                viewHeight = 1080,
+                surfaceWidth = 1920,
+                surfaceHeight = 1080,
+                videoWidth = 1280,
+                videoHeight = 720,
+                mode = VideoScaleMode.BEST_FIT,
+            ),
+        )
+        assertNull(
+            FrameAnchorCalibrator.computeVideoCaptureBounds(
+                viewWidth = 2400,
+                viewHeight = 1080,
+                surfaceWidth = 2400,
+                surfaceHeight = 1080,
+                videoWidth = 1280,
+                videoHeight = 720,
+                mode = VideoScaleMode.FILL_CROP,
+            ),
+        )
+    }
+
+    /** 验证正常播放后暂停时已确认时间与暂停时钟同步，而在途未落地定位或尚未确认输出时不覆写已确认位置。 */
+    @Test fun resolvePausedConfirmedPositionMs_syncsConfirmedTimeOnlyWithoutUnconfirmedSeek() {
+        assertEquals(
+            8_234L,
+            resolvePausedConfirmedPositionMs(
+                previousConfirmedMs = 8_356L,
+                pausePositionMs = 8_234L,
+                hasActiveUnconfirmedSeek = false,
+            ),
+        )
+        assertEquals(
+            8_356L,
+            resolvePausedConfirmedPositionMs(
+                previousConfirmedMs = 8_356L,
+                pausePositionMs = 15_000L,
+                hasActiveUnconfirmedSeek = true,
+            ),
+        )
+        assertNull(
+            resolvePausedConfirmedPositionMs(
+                previousConfirmedMs = null,
+                pausePositionMs = 1_200L,
+                hasActiveUnconfirmedSeek = false,
+            ),
+        )
+    }
+
+    /** 验证存在跨解码器色彩增益偏移且底部叠加静态控制栏遮罩与白色按钮时，仍能通过仿射对齐与基线残差准确校准锚点。 */
+    @Test fun selectBestAnchorPtsUs_calibratesAcrossColorRangeGainAndStaticUiOverlay() {
+        val width = FrameAnchorCalibrator.THUMB_WIDTH
+        val height = FrameAnchorCalibrator.THUMB_HEIGHT
+        val candidates =
+            listOf(
+                466_666L to buildLocalMotionFrame(width, height, frameIndex = 3),
+                500_000L to buildLocalMotionFrame(width, height, frameIndex = 4),
+                533_333L to buildLocalMotionFrame(width, height, frameIndex = 5),
+                566_666L to buildLocalMotionFrame(width, height, frameIndex = 6),
+            )
+        // 模拟 TV/PC 色彩范围拉伸与增益偏差（足以令旧版全局 MAE 超过 12）并在底部 25% 叠加半透明黑底与白色控制按钮。
+        val rawScreen = candidates[1].second
+        val screenWithGainAndUi =
+            IntArray(width * height) { index ->
+                val x = index % width
+                val y = index / width
+                val p = rawScreen[index]
+                val r = ((((p ushr 16) and 0xFF) * 1.18) - 18.0).toInt().coerceIn(0, 255)
+                val g = ((((p ushr 8) and 0xFF) * 1.16) - 14.0).toInt().coerceIn(0, 255)
+                val b = (((p and 0xFF) * 1.15) - 16.0).toInt().coerceIn(0, 255)
+                when {
+                    y >= height * 75 / 100 && x in (width / 2 - 12)..(width / 2 + 12) && y in (height - 20)..(height - 6) -> {
+                        argb(250, 250, 250)
+                    }
+
+                    y >= height * 75 / 100 -> {
+                        argb((r * 35) / 100, (g * 35) / 100, (b * 35) / 100)
+                    }
+
+                    else -> {
+                        argb(r, g, b)
+                    }
+                }
+            }
+        assertEquals(
+            500_000L,
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(
+                screenPixels = screenWithGainAndUi,
+                width = width,
+                height = height,
+                candidates = candidates,
+                defaultAnchorUs = 533_333L,
+            ),
+        )
+    }
+
+    private fun buildLocalMotionFrame(
+        width: Int,
+        height: Int,
+        frameIndex: Int,
+    ): IntArray {
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val baseR = 40 + (x * 140 / width)
+                val baseG = 50 + (y * 120 / height)
+                val baseB = 70 + ((x + y) * 60 / (width + height))
+                pixels[y * width + x] = argb(baseR, baseG, baseB)
+            }
+        }
+        // 仅在约 4% 面积的局部区块绘制随帧号位移的高对比滑块，模拟 testsrc2 帧号与局部运动。
+        val boxX = 24 + frameIndex * 14
+        val boxY = 18
+        for (y in boxY until (boxY + 26).coerceAtMost(height - 4)) {
+            for (x in boxX until (boxX + 30).coerceAtMost(width - 4)) {
+                pixels[y * width + x] = argb(245, 240, 20)
+            }
+        }
+        return pixels
+    }
+
+    private fun applyBiasAndNoise(
+        source: IntArray,
+        biasR: Int,
+        biasG: Int,
+        biasB: Int,
+        noiseAmplitude: Int,
+    ): IntArray =
+        IntArray(source.size) { index ->
+            val p = source[index]
+            val delta = ((index * 31) % (noiseAmplitude * 2 + 1)) - noiseAmplitude
+            val r = (((p ushr 16) and 0xFF) + biasR + delta).coerceIn(0, 255)
+            val g = (((p ushr 8) and 0xFF) + biasG - delta).coerceIn(0, 255)
+            val b = ((p and 0xFF) + biasB + delta).coerceIn(0, 255)
+            argb(r, g, b)
+        }
+
+    private fun argb(
+        r: Int,
+        g: Int,
+        b: Int,
+    ): Int = (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
 }

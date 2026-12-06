@@ -166,7 +166,7 @@ class SavedLanServers
             val sameAccount = old?.config()?.credentialBinding() == config.credentialBinding()
             val priorSession =
                 if (sameAccount && !config.anonymousAccess) {
-                    session[id] ?: old?.takeIf { it.savePasswordEnabled }?.config()?.let(vault::get)
+                    session[id] ?: old.takeIf { it.savePasswordEnabled }?.config()?.let(vault::get)
                 } else {
                     null
                 }

@@ -48,10 +48,10 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -344,8 +344,8 @@ private fun ServerFormDialog(
     onConfirm: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val configuration = LocalConfiguration.current
-    val fullScreen = configuration.screenHeightDp < 600 * configuration.fontScale.coerceAtLeast(1f)
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val fullScreen = LocalWindowInfo.current.containerDpSize.height < 600.dp * fontScale
     val scroll = rememberScrollState()
     Dialog(
         onDismissRequest = { if (cancelEnabled) onDismiss() },

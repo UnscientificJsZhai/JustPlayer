@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -43,6 +44,7 @@ class MatroskaTrackOutputTest {
             lateinit var engine: VlcPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
+                host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
@@ -91,7 +93,11 @@ class MatroskaTrackOutputTest {
 
                     withContext(Dispatchers.Main) { engine.pause() }
                     val paused = awaitVideo(engine, red.id, PlaybackStatus.PAUSED)
-                    assertOutput(video, evidence, "05-paused-red-top", Picture.RED, Caption.TOP)
+                    val redBeforeSwitch = assertOutput(video, evidence, "05-paused-red-top", Picture.RED, Caption.TOP)
+                    // 锁住当前画面的同时，经过下一个字幕周期后仍须显示同一暂停帧的字幕。
+                    delay(1_100.milliseconds)
+                    assertEquals(paused.confirmedPositionMs, engine.state.value.confirmedPositionMs)
+                    assertOutput(video, evidence, "05b-paused-red-top-held", Picture.RED, Caption.TOP) { it == redBeforeSwitch.markerX }
                     withContext(Dispatchers.Main) {
                         engine.selectVideo(blue.id)
                         assertEquals(PlaybackStatus.PAUSED, engine.state.value.status)
@@ -162,7 +168,7 @@ class MatroskaTrackOutputTest {
                     assertOutput(video, evidence, "17-resumed-blue-bottom", Picture.BLUE, Caption.BOTTOM)
 
                     withContext(Dispatchers.Main) { engine.pause() }
-                    awaitVideo(engine, blue.id, PlaybackStatus.PAUSED)
+                    // 刚暂停就立即逐帧，不等待普通字幕恢复，仍须从当前原生画面建立锚点。
                     val steppedMs = (step(engine, FrameStepDirection.FORWARD) + 999) / 1000
                     withContext(Dispatchers.Main.immediate) {
                         withTimeout(15_000.milliseconds) {
@@ -222,10 +228,22 @@ class MatroskaTrackOutputTest {
         matchesMarker: (Int) -> Boolean = { true },
     ): OutputPixels {
         val location = IntArray(2)
-        withContext(Dispatchers.Main) { view.getLocationOnScreen(location) }
         val deadline = SystemClock.elapsedRealtime() + 12_000
         var last: OutputPixels? = null
         while (SystemClock.elapsedRealtime() < deadline) {
+            val ready =
+                withContext(Dispatchers.Main) {
+                    if (!view.holder.surface.isValid || view.width <= 0 || view.height <= 0) {
+                        false
+                    } else {
+                        view.getLocationOnScreen(location)
+                        true
+                    }
+                }
+            if (!ready) {
+                delay(100.milliseconds)
+                continue
+            }
             val full = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
             val crop = Bitmap.createBitmap(full, location[0], location[1], view.width, view.height)
             try {

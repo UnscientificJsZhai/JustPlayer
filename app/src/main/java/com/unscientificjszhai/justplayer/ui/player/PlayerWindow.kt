@@ -13,16 +13,21 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.util.Rational
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -35,6 +40,7 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import kotlinx.coroutines.delay
 
 /**
  * 根据多窗口状态、系统版本和显示屏最小宽度判断方向控制能力。
@@ -57,6 +63,18 @@ internal fun canRequestPlayerOrientation(lockCurrent: Boolean = false): Boolean 
     return configuration.smallestScreenWidthDp < 600 && smallestDp < 600
 }
 
+/** 判断系统是否保持相反的显示方向，并将固定方向的播放器压缩到了兼容窗口。 */
+private fun PlayerActivity.isWindowLetterboxedFor(orientation: Int): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || isInMultiWindowMode) return false
+    val display = windowManager.maximumWindowMetrics.bounds
+    val window = windowManager.currentWindowMetrics.bounds
+    return when (orientation) {
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE -> display.height() > display.width() && window.width() > window.height()
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT -> display.width() > display.height() && window.height() > window.width()
+        else -> false
+    }
+}
+
 /**
  * 协调播放页与 Android 窗口生命周期、系统画中画和锁屏策略。
  *
@@ -71,6 +89,10 @@ class PlayerWindow(
     private var inPipSession = false
     private var awaitingPipExitResolution = false
     val pipAvailable: Boolean get() = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun isScreenLocked(): Boolean =
+        !activity.getSystemService(PowerManager::class.java).isInteractive ||
+            activity.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
     /**
      * 判断当前播放会话与系统权限是否满足进入画中画的条件。
@@ -204,9 +226,27 @@ class PlayerWindow(
         }
     }
 
-    /** 在页面恢复交互时清除未决的画中画退出过渡标记。 */
+    /** 在页面恢复交互时清除未决的画中画退出标记并恢复前台输出。 */
     fun onResume() {
         awaitingPipExitResolution = false
+        restoreInteractiveOutput()
+    }
+
+    /** 回到可操作的窗口时恢复前台输出，等待系统锁屏解除后再重新挂载视频。 */
+    internal fun restoreInteractiveOutput() {
+        if (!isScreenLocked()) model.dispatch(PlayerIntent.Foreground)
+    }
+
+    /** 熄屏或锁屏时，在 Surface 销毁前应用后台策略。 */
+    internal fun onScreenOff() {
+        if (!isScreenLocked() || activity.isChangingConfigurations || activity.isFinishing) return
+        model.dispatch(PlayerIntent.Background)
+        model.background(locked = true, inPip = activity.isInPictureInPictureMode, allowPip = false, enter = ::enterPip)
+    }
+
+    /** 熄屏可能只触发 ON_PAUSE，先处理此时系统已进入的非交互状态。 */
+    internal fun onPause() {
+        if (isScreenLocked()) onScreenOff()
     }
 
     /** 在非配置变更导致的窗口停止时，根据锁屏与画中画状态应用后台策略。 */
@@ -218,14 +258,14 @@ class PlayerWindow(
             model.pipChanged(active = false, started = false)
             return
         }
-        val locked = activity.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val locked = isScreenLocked()
         model.dispatch(PlayerIntent.Background)
         model.background(locked, activity.isInPictureInPictureMode || pendingPip || inPipSession, false, ::enterPip)
     }
 
     /** 响应用户主动离开窗口，视当前偏好尝试画中画或延续后台音频。 */
     override fun onLeaveHint() {
-        val locked = activity.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val locked = isScreenLocked()
         model.background(locked, activity.isInPictureInPictureMode, canEnterPip(), ::enterPip)
     }
 
@@ -296,7 +336,8 @@ fun rememberPlayerWindow(
             LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_STOP -> window.onStop()
-                    Lifecycle.Event.ON_START -> model.dispatch(PlayerIntent.Foreground)
+                    Lifecycle.Event.ON_START -> window.restoreInteractiveOutput()
+                    Lifecycle.Event.ON_PAUSE -> window.onPause()
                     Lifecycle.Event.ON_RESUME -> window.onResume()
                     else -> Unit
                 }
@@ -307,6 +348,14 @@ fun rememberPlayerWindow(
                     context: Context,
                     intent: Intent,
                 ) {
+                    if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.onScreenOff()
+                        return
+                    }
+                    if (intent.action == Intent.ACTION_USER_PRESENT) {
+                        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.restoreInteractiveOutput()
+                        return
+                    }
                     model.uiState.value.askResumeMs?.let { saved ->
                         when (intent.action) {
                             PlayerWindow.ACTION_PIP_RESUME -> model.dispatch(PlayerIntent.Resume(saved))
@@ -329,6 +378,8 @@ fun rememberPlayerWindow(
                 addAction(PlayerWindow.ACTION_PIP_NEXT)
                 addAction(PlayerWindow.ACTION_PIP_RESUME)
                 addAction(PlayerWindow.ACTION_PIP_RESTART)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
             },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
@@ -366,57 +417,58 @@ fun rememberPlayerWindow(
     val allowOrientation = canRequestPlayerOrientation()
     val allowLock = canRequestPlayerOrientation(lockCurrent = true)
     val orientation = state.settings.playback.defaultOrientation
-    LaunchedEffect(
-        allowOrientation,
-        allowLock,
-        controls.orientationLocked,
-        orientation,
-        state.playback.videoWidth,
-        state.playback.videoHeight,
-    ) {
-        if (!activity.isInPictureInPictureMode) {
-            activity.requestedOrientation =
-                when {
-                    controls.orientationLocked && allowLock -> {
-                        ActivityInfo.SCREEN_ORIENTATION_LOCKED
+    val desiredOrientation =
+        when {
+            controls.orientationLocked && allowLock -> {
+                ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            }
+
+            !allowOrientation && (!allowLock || orientation != DefaultScreenOrientation.SENSOR_AUTO) -> {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+
+            else -> {
+                when (orientation) {
+                    DefaultScreenOrientation.PORTRAIT -> {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     }
 
-                    !allowOrientation && (!allowLock || orientation != DefaultScreenOrientation.SENSOR_AUTO) -> {
-                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    DefaultScreenOrientation.LANDSCAPE -> {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
 
-                    else -> {
-                        when (orientation) {
-                            DefaultScreenOrientation.PORTRAIT -> {
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                            }
+                    DefaultScreenOrientation.SENSOR_AUTO -> {
+                        ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    }
 
-                            DefaultScreenOrientation.LANDSCAPE -> {
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            }
-
-                            DefaultScreenOrientation.SENSOR_AUTO -> {
-                                ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-                            }
-
-                            DefaultScreenOrientation.MATCH_VIDEO -> {
-                                when {
-                                    state.playback.videoWidth <= 0 || state.playback.videoHeight <= 0 -> {
-                                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                    }
-
-                                    state.playback.videoWidth >= state.playback.videoHeight -> {
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                    }
-
-                                    else -> {
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                    }
-                                }
-                            }
+                    DefaultScreenOrientation.MATCH_VIDEO -> {
+                        when {
+                            state.playback.videoWidth <= 0 || state.playback.videoHeight <= 0 -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            state.playback.videoWidth >= state.playback.videoHeight -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                         }
                     }
                 }
+            }
+        }
+    val windowSize = LocalWindowInfo.current.containerDpSize
+    var yieldsToDisplay by remember(activity, desiredOrientation, controls.currentMediaKey) { mutableStateOf(false) }
+    LaunchedEffect(
+        activity,
+        desiredOrientation,
+        controls.inPip,
+        windowSize,
+        yieldsToDisplay,
+    ) {
+        if (activity.isInPictureInPictureMode) return@LaunchedEffect
+        val requestedOrientation = if (yieldsToDisplay) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else desiredOrientation
+        if (activity.requestedOrientation != requestedOrientation) activity.requestedOrientation = requestedOrientation
+        if (activity.isWindowLetterboxedFor(requestedOrientation)) {
+            // 正常旋转会短暂改变窗口边界，等尺寸稳定后再向系统方向让步。
+            delay(300)
+            if (activity.isWindowLetterboxedFor(requestedOrientation)) {
+                yieldsToDisplay = true
+            }
         }
     }
     LaunchedEffect(state.playback.status) {

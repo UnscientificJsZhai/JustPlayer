@@ -108,6 +108,13 @@ interface PlayerEngine : Closeable {
      */
     fun setAudioOnly(enabled: Boolean)
 
+    /**
+     * 熄屏时暂停并停止向窗口渲染，解锁后恢复原暂停位置的画面。
+     *
+     * @param suspended 为真时停止视频输出，为假时恢复视频输出。
+     */
+    fun setVideoOutputSuspended(suspended: Boolean) = Unit
+
     /** 开始或恢复当前媒体的播放。 */
     fun play()
 

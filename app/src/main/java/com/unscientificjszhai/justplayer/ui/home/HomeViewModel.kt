@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 描述首页根列表的本地目录、直属视频、加载刷新态及其存储/媒体授权范围。
@@ -207,10 +208,10 @@ class HomeViewModel internal constructor(
                             )
                         }
                         library.refresh()
-                        withTimeoutOrNull(5_000L) {
+                        withTimeoutOrNull(5_000L.milliseconds) {
                             library.scanning.first { it }
                             library.scanning.first { !it }
-                        } ?: withTimeoutOrNull(1_500L) {
+                        } ?: withTimeoutOrNull(1_500L.milliseconds) {
                             library.library.first { emissions > baseline }
                         }
                         updateState { it.copy(refreshing = false) }

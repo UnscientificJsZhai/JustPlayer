@@ -237,9 +237,7 @@ internal fun PredictiveBackNavHost(
                 // AnimatedContent 保持页面实例和状态，预览的绘制矩阵由手势直接驱动。
                 transitionState.seekTo(0f, preview.entering)
                 when (preview.end) {
-                    null -> {
-                        Unit
-                    }
+                    null -> {}
 
                     BackGestureEnd.CANCEL -> {
                         animate(preview.progress, 0f, animationSpec = spring(stiffness = Spring.StiffnessMedium)) { value, _ ->

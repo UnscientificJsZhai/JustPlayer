@@ -18,6 +18,9 @@ import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * 在解码工作线程上维护离屏 EGL/GLES2 上下文，通过 `SurfaceTexture` 与 FBO 将解码帧直接转换为正立的 `ARGB_8888` 位图。
@@ -34,7 +37,8 @@ internal class OffscreenFrameCapturer(
 ) : Closeable {
     private val callbackThread = HandlerThread("JustPlayer-FrameTex").apply { start() }
     private val callbackHandler = Handler(callbackThread.looper)
-    private val frameSignal = Object()
+    private val frameLock = ReentrantLock()
+    private val frameSignal = frameLock.newCondition()
     private var frameAvailable = false
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -75,9 +79,9 @@ internal class OffscreenFrameCapturer(
                     setDefaultBufferSize(width, height)
                     setOnFrameAvailableListener(
                         {
-                            synchronized(frameSignal) {
+                            frameLock.withLock {
                                 frameAvailable = true
-                                frameSignal.notifyAll()
+                                frameSignal.signalAll()
                             }
                         },
                         callbackHandler,
@@ -92,7 +96,7 @@ internal class OffscreenFrameCapturer(
 
     /** 丢弃尚未消费的待到达帧信号，为下一次指定帧渲染复位同步状态。 */
     fun resetPendingFrame() {
-        synchronized(frameSignal) {
+        frameLock.withLock {
             frameAvailable = false
         }
     }
@@ -106,11 +110,11 @@ internal class OffscreenFrameCapturer(
     fun captureRenderedFrame(timeoutMs: Long = 1_500L): Bitmap? {
         if (closed) return null
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        synchronized(frameSignal) {
+        frameLock.withLock {
             while (!frameAvailable && !closed) {
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) return null
-                frameSignal.wait(remaining)
+                frameSignal.await(remaining, TimeUnit.MILLISECONDS)
             }
             if (closed || !frameAvailable) return null
             frameAvailable = false
@@ -268,10 +272,10 @@ internal class OffscreenFrameCapturer(
 
     /** 释放所有 EGL/GLES 资源、表面及后台回调线程。 */
     override fun close() {
-        if (closed) return
-        closed = true
-        synchronized(frameSignal) {
-            frameSignal.notifyAll()
+        frameLock.withLock {
+            if (closed) return
+            closed = true
+            frameSignal.signalAll()
         }
         runCatching { surface.release() }
         runCatching { surfaceTexture.release() }

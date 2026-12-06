@@ -65,7 +65,7 @@ object VlcEngineOptionsMapper {
             }
         val gles =
             when (advanced.videoRenderer) {
-                VideoRendererOption.AUTO -> hdrContent && !hdrDisplay
+                VideoRendererOption.AUTO -> !(hdrContent && hdrDisplay)
                 VideoRendererOption.OPENGL_ES2 -> true
                 VideoRendererOption.ANDROID_SURFACE -> false
             }

@@ -108,15 +108,15 @@ class PlayerActivity : ComponentActivity() {
     /**
      * 通知正在显示的播放器同步系统画中画状态。
      *
-     * @param inPip 系统窗口当前是否处于画中画。
+     * @param isInPictureInPictureMode 系统窗口当前是否处于画中画。
      * @param newConfig 切换窗口模式后 Android 提供的新配置。
      */
     override fun onPictureInPictureModeChanged(
-        inPip: Boolean,
+        isInPictureInPictureMode: Boolean,
         newConfig: Configuration,
     ) {
-        super.onPictureInPictureModeChanged(inPip, newConfig)
-        playerWindow?.onPipChanged(inPip)
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        playerWindow?.onPipChanged(isInPictureInPictureMode)
     }
 
     /**
@@ -136,9 +136,7 @@ class PlayerActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            window.isNavigationBarContrastEnforced = false
-        }
+        window.isNavigationBarContrastEnforced = false
         if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             window.attributes =
                 window.attributes.apply {

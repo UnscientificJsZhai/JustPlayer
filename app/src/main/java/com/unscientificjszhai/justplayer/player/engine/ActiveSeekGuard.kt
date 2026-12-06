@@ -91,10 +91,8 @@ internal class ActiveSeekGuard {
      * @param nowElapsedMs 当前系统单调时钟，单位为毫秒。
      * @return 已完成本次定位缓冲重置，或超时未触发缓冲事件时为真。
      */
-    fun isReadyForOutputConfirmation(nowElapsedMs: Long): Boolean {
-        if (!isActive) return true
-        return sawBufferingComplete || (!sawBuffering && nowElapsedMs - startedElapsedMs >= NO_BUFFERING_FALLBACK_MS)
-    }
+    fun isReadyForOutputConfirmation(nowElapsedMs: Long): Boolean =
+        !isActive || sawBufferingComplete || (!sawBuffering && nowElapsedMs - startedElapsedMs >= NO_BUFFERING_FALLBACK_MS)
 
     /**
      * 根据引擎新上报的时间与缓冲后的媒体输出确认状态，计算界面应展示的稳定进度并决定是否结束保护。
@@ -194,5 +192,19 @@ internal fun resolvePauseAnchorPtsUs(
     val upperBoundUs = (baseUs + PAUSE_CLOCK_SNAP_TOLERANCE_US).coerceAtMost(clampedDuration)
     return sorted.lastOrNull { it <= upperBoundUs } ?: sorted.firstOrNull()
 }
+
+/**
+ * 计算暂停瞬间应保留的已确认播放位置，避免播放态音频缓冲时钟与暂停时钟不一致导致换轨或保存进度回退。
+ *
+ * @param previousConfirmedMs 暂停前状态中的已确认播放位置，单位为毫秒；尚未确认输出时为空。
+ * @param pausePositionMs 暂停时引擎返回的当前位置，单位为毫秒。
+ * @param hasActiveUnconfirmedSeek 暂停瞬间是否存在尚未落地输出的在途定位目标。
+ * @return 暂停态应使用的已确认播放位置，单位为毫秒；尚未确认或存在未落地定位时保持原值。
+ */
+internal fun resolvePausedConfirmedPositionMs(
+    previousConfirmedMs: Long?,
+    pausePositionMs: Long,
+    hasActiveUnconfirmedSeek: Boolean,
+): Long? = if (!hasActiveUnconfirmedSeek && previousConfirmedMs != null) pausePositionMs else previousConfirmedMs
 
 private const val PAUSE_CLOCK_SNAP_TOLERANCE_US = 1_500L

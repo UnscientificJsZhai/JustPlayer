@@ -439,6 +439,7 @@ class PlayerViewModel
             when (choice) {
                 BackgroundDecision.PAUSE -> {
                     backgroundAudio.stop(this)
+                    if (locked) engine.setVideoOutputSuspended(true)
                     pauseAudio()
                 }
 
@@ -678,6 +679,7 @@ class PlayerViewModel
                     inBackground = false
                     finishPickerIfForeground()
                     backgroundAudio.stop(this)
+                    engine.setVideoOutputSuspended(false)
                     if (audioOnly) {
                         audioOnly = false
                         engine.setAudioOnly(false)
@@ -1061,6 +1063,5 @@ class PlayerViewModel
             if (!leaving) save()
             backgroundAudio.stop(this)
             engine.close()
-            super.onCleared()
         }
     }

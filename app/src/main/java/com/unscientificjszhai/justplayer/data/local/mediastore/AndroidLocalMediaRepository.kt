@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -17,7 +19,6 @@ import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
-import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
@@ -282,13 +283,17 @@ class AndroidLocalMediaRepository
         ): CanonicalFileIdentity? {
             if (uri.scheme == ContentResolver.SCHEME_FILE) {
                 val rawPath = uri.path ?: return null
-                val path = runCatching { File(rawPath).canonicalPath }.getOrNull() ?: rawPath
-                val relative =
-                    when {
-                        path.startsWith("/storage/emulated/0/") -> path.removePrefix("/storage/emulated/0/")
-                        path.startsWith("/sdcard/") -> path.removePrefix("/sdcard/")
-                        else -> return null
-                    }.trim('/')
+                val storageRoot =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        context.getSystemService(StorageManager::class.java)?.primaryStorageVolume?.directory
+                    } else {
+                        @Suppress("DEPRECATION") // API 29 没有 StorageVolume.directory。
+                        Environment.getExternalStorageDirectory()
+                    } ?: return null
+                val prefix = runCatching { storageRoot.canonicalPath }.getOrDefault(storageRoot.path) + "/"
+                val path = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
+                if (!path.startsWith(prefix)) return null
+                val relative = path.removePrefix(prefix).trim('/')
                 val fileName = relative.substringAfterLast('/')
                 if (fileName.isEmpty()) return null
                 val dir = relative.substringBeforeLast('/', "")

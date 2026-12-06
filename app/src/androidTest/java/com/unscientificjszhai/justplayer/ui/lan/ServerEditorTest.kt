@@ -1,12 +1,13 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
-import android.content.res.Configuration
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -16,11 +17,13 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
@@ -49,8 +52,7 @@ class ServerEditorTest {
         val intents = mutableListOf<ServersIntent>()
 
         compose.setContent {
-            val configuration = Configuration(LocalConfiguration.current).apply { screenHeightDp = height.intValue }
-            CompositionLocalProvider(LocalConfiguration provides configuration) {
+            WithWindowHeight(height.intValue.dp) {
                 ServerEditor(initial, login = false, existing = false, busy = busy.value, error = null, onIntent = intents::add)
             }
         }
@@ -92,8 +94,7 @@ class ServerEditorTest {
             )
 
         compose.setContent {
-            val configuration = Configuration(LocalConfiguration.current).apply { screenHeightDp = 420 }
-            CompositionLocalProvider(LocalConfiguration provides configuration) {
+            WithWindowHeight(420.dp) {
                 ServerEditor(
                     initial,
                     login = false,
@@ -121,5 +122,18 @@ class ServerEditorTest {
             .performClick()
         serverName.assertDoesNotExist()
         moreOptions.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已折叠"))
+    }
+
+    @Composable
+    private fun WithWindowHeight(
+        height: Dp,
+        content: @Composable () -> Unit,
+    ) {
+        val windowInfo = LocalWindowInfo.current
+        val resizedWindow =
+            object : WindowInfo by windowInfo {
+                override val containerDpSize = DpSize(windowInfo.containerDpSize.width, height)
+            }
+        CompositionLocalProvider(LocalWindowInfo provides resizedWindow, content = content)
     }
 }

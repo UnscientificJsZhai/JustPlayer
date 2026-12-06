@@ -117,13 +117,15 @@ class PausedVideoOutputTest {
                         engine.setSubtitleDelay(0)
                         engine.setSubtitleDelay(frameTime - 510_000L)
                     }
-                    withTimeout(6_000.milliseconds) {
+                    withTimeout(10_000.milliseconds) {
+                        engine.awaitPausedCaptionForTest()
                         do {
                             delay(120.milliseconds)
                         } while (captionPixels(takeFrame(video, evidence, "after-cue")) < 600)
                     }
                     withContext(Dispatchers.Main) { engine.setSubtitleDelay(frameTime - 7_990_000L) }
-                    withTimeout(6_000.milliseconds) {
+                    withTimeout(10_000.milliseconds) {
+                        engine.awaitPausedCaptionForTest()
                         do {
                             delay(120.milliseconds)
                         } while (captionPixels(takeFrame(video, evidence, "before-cue-end")) < 600)

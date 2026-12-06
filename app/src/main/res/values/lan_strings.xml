@@ -17,7 +17,6 @@
     <string name="server_port_invalid">请输入 1 至 65535 之间的端口号。</string>
     <string name="server_field_required">必填</string>
     <string name="protocol_selection">协议：%1$s</string>
-    <string name="server_host">主机名或 IP 地址</string>
     <string name="server_port">端口</string>
     <string name="smb_share">共享名称或路径</string>
     <string name="server_path">起始路径</string>

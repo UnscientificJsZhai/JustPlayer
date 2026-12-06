@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.view.Gravity
 import android.view.SurfaceView
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
@@ -39,6 +40,7 @@ class FramePresentationTest {
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             lateinit var engine: VlcPlayerEngine
             activity.onActivity { host ->
+                host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
@@ -98,6 +100,7 @@ class FramePresentationTest {
             lateinit var engine: VlcPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
+                host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
@@ -148,6 +151,7 @@ class FramePresentationTest {
             lateinit var engine: VlcPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
+                host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)

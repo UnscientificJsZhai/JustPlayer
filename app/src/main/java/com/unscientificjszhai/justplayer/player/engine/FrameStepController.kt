@@ -97,9 +97,13 @@ internal class FrameStepController(
      * 显示覆盖指定时刻的画面；可变帧率视频中的长静帧可能早于目标时刻开始。
      *
      * @param positionUs 需要显示的媒体时刻，单位为微秒。
+     * @param present 提交目标帧的操作，默认使用后端的标准逐帧输出。
      * @return 是否找到并成功呈现覆盖该时刻的画面。
      */
-    suspend fun showAt(positionUs: Long): Boolean =
+    suspend fun showAt(
+        positionUs: Long,
+        present: suspend (Long) -> Boolean = { backend.render(it, null, false) },
+    ): Boolean =
         mutex.withLock {
             val duration = backend.durationUs
             if (!backend.canStep || duration <= 0) return@withLock false
@@ -111,7 +115,7 @@ internal class FrameStepController(
                 val samples = backend.samples(start, end)
                 val target = samples.filter { it <= position }.maxOrNull() ?: samples.minOrNull()?.takeIf { start == 0L }
                 if (target != null) {
-                    val rendered = backend.render(target, null, false)
+                    val rendered = present(target)
                     if (rendered) presented = target
                     return@withLock rendered
                 }
@@ -144,21 +148,9 @@ internal class FrameStepController(
             val hasBefore = frames.any { it < targetUs }
             val hasAfter = frames.any { it > targetUs }
             val atFirst =
-                if (hasBefore) {
-                    false
-                } else if (start == 0L) {
-                    true
-                } else {
-                    !hasSampleInRange(0L, targetUs)
-                }
+                !hasBefore && (start == 0L || !hasSampleInRange(0L, targetUs))
             val atLast =
-                if (hasAfter) {
-                    false
-                } else if (end > duration) {
-                    true
-                } else {
-                    !hasSampleInRange(targetUs + 1L, duration + 1L)
-                }
+                !hasAfter && (end > duration || !hasSampleInRange(targetUs + 1L, duration + 1L))
             FrameStepResult.Success(targetUs, atFirstFrame = atFirst, atLastFrame = atLast)
         }
 
@@ -189,31 +181,16 @@ internal class FrameStepController(
             val hasBefore = frames.any { it < targetUs }
             val hasAfter = frames.any { it > targetUs }
             val atFirst =
-                if (hasBefore) {
-                    false
-                } else if (start == 0L) {
-                    true
-                } else {
-                    !hasSampleInRange(0L, targetUs)
-                }
+                !hasBefore && (start == 0L || !hasSampleInRange(0L, targetUs))
             val atLast =
-                if (hasAfter) {
-                    false
-                } else if (end > duration) {
-                    true
-                } else {
-                    !hasSampleInRange(targetUs + 1L, duration + 1L)
-                }
+                !hasAfter && (end > duration || !hasSampleInRange(targetUs + 1L, duration + 1L))
             FrameStepResult.Success(targetUs, atFirstFrame = atFirst, atLastFrame = atLast)
         }
 
     private suspend fun hasSampleInRange(
         start: Long,
         end: Long,
-    ): Boolean {
-        if (start >= end) return false
-        return backend.samples(start, end).any { it in start until end }
-    }
+    ): Boolean = start < end && backend.samples(start, end).any { it in start until end }
 
     /**
      * 从已确认呈现的暂停帧出发，扩展搜索窗口并显示指定方向的相邻帧。

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.content.Intent
 import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -10,11 +11,13 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.core.net.toUri
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -44,6 +47,81 @@ import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证前台起播等待视频输出，而纯音频模式能继续播放下一项并在重绑表面和局域网逐帧场景保持正常呈现。 */
 class BackgroundAudioPlaybackTest {
+    /** 模拟默认熄屏策略停止视频输出和销毁双表面，唤醒后在新表面显示原位置的暂停画面。 */
+    @Test
+    fun suspendingVideoForScreenOff_restoresPausedPositionAndPicture() {
+        val env = PlaybackTestEnvironment()
+        val sample = SyntheticMp4Fixture.create(env.context.cacheDir, "screen-off-resume.mp4")
+        val source =
+            MediaSource.LocalVideo(
+                mediaKey = "test://synthetic/screen-off-resume",
+                displayName = sample.name,
+                signature = ContentSignature(sample.length(), sample.lastModified()),
+                playbackUri = sample.toUri().toString(),
+                canonicalIdentity = null,
+                safParentTreeUri = null,
+                durationMs = 6_000L,
+            )
+        try {
+            val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
+                lateinit var engine: VlcPlayerEngine
+                lateinit var video: SurfaceView
+                lateinit var subtitles: SurfaceView
+                activity.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val root = FrameLayout(host)
+                    video = SurfaceView(host)
+                    subtitles = SurfaceView(host)
+                    root.addView(video, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
+                    root.addView(subtitles, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
+                    host.setContentView(root)
+                    engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                    engine.attach(video, subtitles)
+                }
+                try {
+                    runBlocking {
+                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        withTimeout(15_000.milliseconds) {
+                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= 1_300L }
+                        }
+                        withContext(Dispatchers.Main) {
+                            engine.setVideoOutputSuspended(true)
+                            video.visibility = View.GONE
+                            subtitles.visibility = View.GONE
+                        }
+                        val paused = engine.state.value
+                        assertEquals(PlaybackStatus.PAUSED, paused.status)
+                        withTimeout(5_000.milliseconds) {
+                            while (withContext(Dispatchers.Main) { video.holder.surface.isValid }) delay(25.milliseconds)
+                        }
+                        withContext(Dispatchers.Main) {
+                            engine.setVideoOutputSuspended(false)
+                            video.visibility = View.VISIBLE
+                            subtitles.visibility = View.VISIBLE
+                        }
+                        withTimeout(12_000.milliseconds) {
+                            while (true) {
+                                if (withContext(Dispatchers.Main) { video.holder.surface.isValid }) {
+                                    val restored = sampleVideoArea(video)
+                                    if (restored.avgBlue > 100 && restored.avgBlue > restored.avgRed + 60) break
+                                }
+                                delay(80.milliseconds)
+                            }
+                        }
+                        val restored = engine.state.value
+                        assertEquals(PlaybackStatus.PAUSED, restored.status)
+                        assertEquals(paused.positionMs.toDouble(), restored.positionMs.toDouble(), 250.0)
+                    }
+                } finally {
+                    activity.onActivity { engine.close() }
+                }
+            }
+        } finally {
+            sample.delete()
+        }
+    }
+
     /** 打开未绑定画面的样片，确认绑定后才开始推进；切到纯音频模式打开下一项，检查音轨和进度，恢复视频后时间继续推进。 */
     @Test
     fun nextItemOpensWithAudioWhileForegroundStartupWaitsForVideo() {
@@ -127,6 +205,7 @@ class BackgroundAudioPlaybackTest {
                 lateinit var video: SurfaceView
                 lateinit var subtitles: SurfaceView
                 activity.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val root = FrameLayout(host)
                     video = SurfaceView(host)
                     subtitles = SurfaceView(host)
@@ -146,9 +225,11 @@ class BackgroundAudioPlaybackTest {
                             }
                         }
                         var initialLitRatio = 0f
-                        withTimeout(4_000.milliseconds) {
-                            while (initialLitRatio < 0.5f) {
-                                initialLitRatio = sampleVideoArea(video).litRatio
+                        withTimeout(8_000.milliseconds) {
+                            while (!withContext(Dispatchers.Main) { video.holder.surface.isValid } || initialLitRatio < 0.5f) {
+                                if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                                    initialLitRatio = sampleVideoArea(video).litRatio
+                                }
                                 if (initialLitRatio < 0.5f) delay(50.milliseconds)
                             }
                         }
@@ -179,11 +260,13 @@ class BackgroundAudioPlaybackTest {
                         }
 
                         var restored = VideoAreaSample(0f, 0, 0, 0)
-                        val deadline = SystemClock.elapsedRealtime() + 4_000L
+                        val deadline = SystemClock.elapsedRealtime() + 8_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
-                            restored = sampleVideoArea(video)
-                            if (restored.litRatio > 0.5f && (engine.state.value.confirmedPositionMs ?: 0L) > audioTime) {
-                                break
+                            if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                                restored = sampleVideoArea(video)
+                                if (restored.litRatio > 0.5f && (engine.state.value.confirmedPositionMs ?: 0L) > audioTime) {
+                                    break
+                                }
                             }
                             delay(80.milliseconds)
                         }
@@ -265,6 +348,7 @@ class BackgroundAudioPlaybackTest {
                 lateinit var engine: VlcPlayerEngine
                 lateinit var video: SurfaceView
                 activity.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val root = FrameLayout(host)
                     video = SurfaceView(host)
                     val subtitles = SurfaceView(host)
@@ -308,10 +392,12 @@ class BackgroundAudioPlaybackTest {
                         )
 
                         var sample = VideoAreaSample(0f, 0, 0, 0)
-                        val deadline = SystemClock.elapsedRealtime() + 1_500L
+                        val deadline = SystemClock.elapsedRealtime() + 4_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
-                            sample = sampleVideoArea(video)
-                            if (sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
+                            if (withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }) {
+                                sample = sampleVideoArea(video)
+                                if (sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
+                            }
                             delay(50.milliseconds)
                         }
                         assertTrue(
@@ -507,10 +593,6 @@ class BackgroundAudioPlaybackTest {
                             outputFormat = codec.outputFormat
                         }
 
-                        MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            Unit
-                        }
-
                         else -> {
                             if (outIndex >= 0) {
                                 val buf = checkNotNull(codec.getOutputBuffer(outIndex))
@@ -642,10 +724,6 @@ class BackgroundAudioPlaybackTest {
                     when (val outIndex = codec.dequeueOutputBuffer(info, 10_000)) {
                         MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             outputFormat = codec.outputFormat
-                        }
-
-                        MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            Unit
                         }
 
                         else -> {

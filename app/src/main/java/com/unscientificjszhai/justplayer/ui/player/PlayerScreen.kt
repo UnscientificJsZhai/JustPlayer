@@ -106,6 +106,7 @@ import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 
 private const val MENU_ENTER_DURATION_MS = 220
 private const val MENU_EXIT_DURATION_MS = 180
@@ -273,7 +274,7 @@ fun PlayerScreen(
         if (!shouldAutoHideControls) return@LaunchedEffect
         val timeoutMs = resolveControlsTimeoutMs(context)
         if (timeoutMs == Long.MAX_VALUE) return@LaunchedEffect
-        delay(timeoutMs)
+        delay(timeoutMs.milliseconds)
         latestOnIntent(PlayerIntent.Control(ControlAction.SetVisible(false)))
     }
     Box(
@@ -671,7 +672,7 @@ private fun SyncPlayerSystemBars(visible: Boolean) {
     LaunchedEffect(visible) {
         if (visible) {
             // 稍作延后以规避全屏沉浸态下双击手势首击引发的系统栏短暂抽动，并等待顶底栏深色衬底铺开。
-            delay(SYSTEM_BARS_SHOW_DELAY_MS)
+            delay(SYSTEM_BARS_SHOW_DELAY_MS.milliseconds)
         }
         applyBars(visible)
     }

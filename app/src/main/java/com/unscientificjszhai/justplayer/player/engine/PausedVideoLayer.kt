@@ -85,6 +85,7 @@ internal class PausedVideoLayer(
      * @param width 计入旋转和像素宽高比后的视频宽度。
      * @param height 计入旋转和像素宽高比后的视频高度。
      * @param mode 当前画面比例或缩放方式。
+     * @param showPreparedCaption 是否在本次事务中显示已写入缓冲的字幕。
      * @param onVisible 首次显示时，等图层事务进入显示周期后通知调用方。
      */
     @Suppress("DEPRECATION")
@@ -92,6 +93,7 @@ internal class PausedVideoLayer(
         width: Int,
         height: Int,
         mode: VideoScaleMode,
+        showPreparedCaption: Boolean = false,
         onVisible: (() -> Unit)? = null,
     ): Boolean {
         if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0) return false
@@ -121,7 +123,10 @@ internal class PausedVideoLayer(
                 .setVisibility(backdrop, true)
                 .setVisibility(picture, true)
                 .setGeometry(picture, frameBounds, destination, Surface.ROTATION_0)
-            captions?.let { overlay -> it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0) }
+            captions?.let { overlay ->
+                it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
+                if (showPreparedCaption) it.setLayer(overlay, 3).setVisibility(overlay, true)
+            }
             if (onVisible != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 it.addTransactionCommittedListener(view.context.mainExecutor) { view.postOnAnimation { onVisible() } }
             }
@@ -147,16 +152,30 @@ internal class PausedVideoLayer(
         frameBounds.set(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
     }
 
-    /** 在目标帧就绪后一起显示画面和黑边，等屏幕有机会合成该事务后才确认首次暂停；表面过渡期间最多等待 300 毫秒。 */
+    /**
+     * 一起显示目标帧、黑边和已准备好的字幕，并等待首次合成。
+     *
+     * @param width 计入旋转和像素宽高比后的视频宽度。
+     * @param height 计入旋转和像素宽高比后的视频高度。
+     * @param mode 当前画面比例或缩放方式。
+     * @param preparedCaption 应与画面在同一显示事务提交的字幕图，可为空。
+     * @return 是否成功提交显示事务。等待合成最多 300 毫秒。
+     */
     suspend fun reveal(
         width: Int,
         height: Int,
         mode: VideoScaleMode,
+        preparedCaption: Bitmap? = null,
     ): Boolean {
+        preparedCaption?.let(::writeCaptions)
         var applied = true
         withTimeoutOrNull(300.milliseconds) {
             suspendCancellableCoroutine { pending ->
-                if (!layout(width, height, mode) { if (pending.isActive) pending.resume(true) }) {
+                val submitted =
+                    layout(width, height, mode, showPreparedCaption = preparedCaption != null) {
+                        if (pending.isActive) pending.resume(true)
+                    }
+                if (!submitted) {
                     applied = false
                     if (pending.isActive) pending.resume(false)
                 }
@@ -176,6 +195,17 @@ internal class PausedVideoLayer(
             captions?.let { overlay -> SurfaceControl.Transaction().use { it.setVisibility(overlay, false).apply() } }
             return
         }
+        val overlay = writeCaptions(bitmap)
+        SurfaceControl.Transaction().use {
+            it
+                .setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
+                .setLayer(overlay, 3)
+                .setVisibility(overlay, true)
+                .apply()
+        }
+    }
+
+    private fun writeCaptions(bitmap: Bitmap): SurfaceControl {
         val overlay =
             captions ?: SurfaceControl
                 .Builder()
@@ -184,7 +214,10 @@ internal class PausedVideoLayer(
                 .setBufferSize(bitmap.width, bitmap.height)
                 .setFormat(PixelFormat.RGBA_8888)
                 .build()
-                .also { captions = it }
+                .also {
+                    captions = it
+                    SurfaceControl.Transaction().use { transaction -> transaction.setVisibility(it, false).apply() }
+                }
         val output = Surface(overlay)
         try {
             val canvas = output.lockCanvas(null)
@@ -195,13 +228,7 @@ internal class PausedVideoLayer(
         } finally {
             output.release()
         }
-        SurfaceControl.Transaction().use {
-            it
-                .setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
-                .setLayer(overlay, 3)
-                .setVisibility(overlay, true)
-                .apply()
-        }
+        return overlay
     }
 
     /**

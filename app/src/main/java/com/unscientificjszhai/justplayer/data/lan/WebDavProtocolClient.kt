@@ -162,7 +162,7 @@ class WebDavProtocolClient(
                                 previous?.digestParams?.let { old ->
                                     old["nonce"] == params["nonce"] && old["realm"] == params["realm"]
                                 } == true
-                            CachedAuth(params, if (sameNonce) previous?.nonce else DigestNonce())
+                            CachedAuth(params, if (sameNonce) previous.nonce else DigestNonce())
                         }
                     }
                 }!!
