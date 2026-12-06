@@ -13,6 +13,7 @@ tasks.named("check") {
 android {
     packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES", "META-INF/{AL2.0,LGPL2.1}")
     namespace = "com.unscientificjszhai.justplayer"
+    ndkVersion = "28.2.13676358"
     compileSdk {
         version = release(37)
     }
@@ -25,6 +26,24 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += setOf("arm64-v8a", "x86_64")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O2")
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
     }
 
     buildTypes {
@@ -91,7 +110,12 @@ dependencies {
     implementation(libs.kotlinx.serialization)
 
     // 播放与局域网协议
-    implementation(libs.libvlc)
+    implementation(libs.androidx.media3.common)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.decoder)
+    implementation(libs.androidx.media3.datasource)
+    implementation(libs.androidx.media3.extractor)
+    implementation(libs.androidx.media3.container)
     implementation(libs.okhttp.asProvider())
     implementation(libs.commons.net)
     implementation(libs.smbj)

@@ -52,8 +52,13 @@ jobs:
         name: Install Android SDK packages
         if: matrix.check != 'detekt'
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-37.0' 'build-tools;36.0.0'
+          if [ "${{ matrix.check }}" = "instrumented-tests" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.31.6'
+          else
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              'platforms;android-37.0' 'build-tools;36.0.0'
+          fi
 
       - name: Run Gradle check
         if: matrix.check != 'instrumented-tests'

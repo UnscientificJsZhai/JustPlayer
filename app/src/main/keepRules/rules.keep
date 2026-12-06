@@ -1,9 +1,5 @@
-# JNI 通过类名与签名回调 Java 层。按当前锁定的 LibVLC AAR 所含包保留类和成员。
--keep class org.videolan.libvlc.* { *; }
--keep class org.videolan.libvlc.interfaces.* { *; }
--keep class org.videolan.libvlc.media.* { *; }
--keep class org.videolan.libvlc.stubs.* { *; }
--keep class org.videolan.libvlc.util.* { *; }
+# JNI 通过类名与签名调用 FFmpeg 原生桥接方法，保留 ffmpeg 包内的类与成员。
+-keep class com.unscientificjszhai.justplayer.player.ffmpeg.** { *; }
 
 # SMBJ 通过 MBassador 的运行时注解注册响应及断连事件。
 -keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,InnerClasses,EnclosingMethod,Signature

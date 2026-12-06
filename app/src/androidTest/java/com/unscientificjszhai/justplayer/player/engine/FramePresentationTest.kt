@@ -38,7 +38,7 @@ class FramePresentationTest {
         assumeTrue(env.args.containsKey("matrix"))
         val source = runBlocking { env.source("local/frame_step_cfr_gop30.mp4") }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
@@ -47,7 +47,7 @@ class FramePresentationTest {
                 root.addView(video)
                 root.addView(subtitles)
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -97,7 +97,7 @@ class FramePresentationTest {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix"))
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
                 host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -106,7 +106,7 @@ class FramePresentationTest {
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(576, 324, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -148,14 +148,14 @@ class FramePresentationTest {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix"))
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
                 host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
                 listOf(video, subtitles).forEach { layer ->
                     root.addView(layer, FrameLayout.LayoutParams(576, 324, Gravity.CENTER))
@@ -240,7 +240,7 @@ class FramePresentationTest {
                         }
                         withContext(Dispatchers.Main) { engine.play() }
                         if (longHold) {
-                            // 稀疏视频可能在两次 VLC 时钟事件之间播完，直接检查恢复后合成的画面。
+                            // 稀疏视频可能在两次时钟事件之间播完，直接检查恢复后合成的画面。
                             val presented =
                                 withTimeoutOrNull(5000.milliseconds) {
                                     var actual = captureClosest(video, reference)

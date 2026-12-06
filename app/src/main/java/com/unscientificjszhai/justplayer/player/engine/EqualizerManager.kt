@@ -12,12 +12,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
-import org.videolan.libvlc.MediaPlayer
 import java.io.IOException
 import javax.inject.Inject
 
 /**
- * 读取 VLC 的频段与内置预设，并持久化用户命名的均衡器曲线。
+ * 提供标准十频段均衡器的中心频率和内置预设，并持久化用户命名的自定义均衡器曲线。
  *
  * @param store 保存自定义预设列表的偏好存储。
  */
@@ -41,26 +40,18 @@ class EqualizerManager
                 }.map(::decode)
 
         /**
-         * 读取原生均衡器各频段的中心频率。
+         * 读取十段均衡器各频段的中心频率。
          *
-         * @return 按频段索引排列的中心频率，单位为 Hz。
+         * @return 按频段索引排列的十个中心频率，单位为 Hz。
          */
-        fun bandFrequenciesHz(): List<Float> = List(MediaPlayer.Equalizer.getBandCount(), MediaPlayer.Equalizer::getBandFrequency)
+        fun bandFrequenciesHz(): List<Float> = STANDARD_BAND_FREQUENCIES_HZ
 
         /**
-         * 将 VLC 内置均衡器预设转换为可编辑的曲线。
+         * 返回内置均衡器预设列表，供控制面板直接选用或二次微调。
          *
-         * @return 按 VLC 预设顺序排列的名称、前置增益及频段增益。
+         * @return 按默认顺序排列的内置预设名称、前置增益及十频段增益。
          */
-        fun builtInPresets(): List<EqualizerPreset> =
-            List(MediaPlayer.Equalizer.getPresetCount()) { index ->
-                val eq = MediaPlayer.Equalizer.createFromPreset(index)
-                EqualizerPreset(
-                    MediaPlayer.Equalizer.getPresetName(index),
-                    EqualizerCurve(eq.preAmp, List(MediaPlayer.Equalizer.getBandCount(), eq::getAmp)),
-                    builtIn = true,
-                )
-            }
+        fun builtInPresets(): List<EqualizerPreset> = BUILT_IN_PRESETS
 
         /**
          * 保存命名预设；已有同名预设时原位替换其曲线。
@@ -106,27 +97,38 @@ class EqualizerManager
                     }
             } ?: emptyList()
 
-        /** 提供将应用均衡器曲线写入 VLC 播放器的入口。 */
+        /** 存放标准 ISO 十段中心频率与经典内置预设曲线。 */
         companion object {
-            /**
-             * 按频段设置原生均衡器，并将其应用于播放器。
-             *
-             * @param player 接收均衡器设置的 VLC 播放器。
-             * @param curve 要应用的曲线，空值关闭均衡器。
-             * @return VLC 是否接受本次均衡器设置。
-             */
-            fun apply(
-                player: MediaPlayer,
-                curve: EqualizerCurve?,
-            ): Boolean {
-                val native =
-                    curve?.let { values ->
-                        MediaPlayer.Equalizer.create().apply {
-                            preAmp = values.preAmp
-                            values.bands.forEachIndexed(::setAmp)
-                        }
-                    }
-                return player.setEqualizer(native)
-            }
+            /** 标准十段均衡器各频段中心频率，单位为 Hz。 */
+            val STANDARD_BAND_FREQUENCIES_HZ: List<Float> =
+                listOf(31.25f, 62.5f, 125f, 250f, 500f, 1_000f, 2_000f, 4_000f, 8_000f, 16_000f)
+
+            internal val BUILT_IN_PRESETS: List<EqualizerPreset> =
+                listOf(
+                    preset("Flat", 0f, listOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)),
+                    preset("Classical", 0f, listOf(0f, 0f, 0f, 0f, 0f, 0f, -4.5f, -4.5f, -4.5f, -6f)),
+                    preset("Club", 0f, listOf(0f, 0f, 4.8f, 3.3f, 3.3f, 3.3f, 1.9f, 0f, 0f, 0f)),
+                    preset("Dance", 0f, listOf(5.7f, 4.3f, 1.4f, 0f, 0f, -3.3f, -4.3f, -4.3f, 0f, 0f)),
+                    preset("Full Bass", 0f, listOf(-4.8f, 5.7f, 5.7f, 3.3f, 1.0f, -2.4f, -4.8f, -6.2f, -6.7f, -6.7f)),
+                    preset("Full Bass and Treble", 0f, listOf(4.3f, 3.3f, 0f, -4.3f, -2.9f, 1.0f, 4.8f, 6.7f, 7.2f, 7.2f)),
+                    preset("Full Treble", 0f, listOf(-5.7f, -5.7f, -5.7f, -2.4f, 1.4f, 6.7f, 9.6f, 9.6f, 9.6f, 10.1f)),
+                    preset("Headphones", 0f, listOf(2.9f, 6.7f, 3.3f, -1.9f, -1.4f, 1.0f, 2.9f, 5.7f, 7.6f, 8.6f)),
+                    preset("Large Hall", 0f, listOf(6.2f, 6.2f, 3.3f, 3.3f, 0f, -2.9f, -2.9f, -2.9f, 0f, 0f)),
+                    preset("Live", 0f, listOf(-2.9f, 0f, 2.4f, 3.3f, 3.3f, 3.3f, 2.4f, 1.4f, 1.4f, 1.4f)),
+                    preset("Party", 0f, listOf(4.3f, 4.3f, 0f, 0f, 0f, 0f, 0f, 0f, 4.3f, 4.3f)),
+                    preset("Pop", 0f, listOf(-1.0f, 2.9f, 4.3f, 4.8f, 3.3f, 0f, -1.4f, -1.4f, -1.0f, -1.0f)),
+                    preset("Reggae", 0f, listOf(0f, 0f, 0f, -3.3f, 0f, 3.8f, 3.8f, 0f, 0f, 0f)),
+                    preset("Rock", 0f, listOf(4.8f, 2.9f, -3.3f, -4.8f, -1.9f, 2.4f, 5.3f, 6.7f, 6.7f, 6.7f)),
+                    preset("Ska", 0f, listOf(-1.4f, -2.9f, -2.4f, 0f, 2.4f, 3.3f, 5.3f, 5.7f, 6.7f, 5.7f)),
+                    preset("Soft", 0f, listOf(2.9f, 1.0f, 0f, -1.4f, 0f, 2.4f, 4.8f, 5.7f, 6.7f, 7.2f)),
+                    preset("Soft Rock", 0f, listOf(2.4f, 2.4f, 1.4f, 0f, -2.4f, -3.3f, -1.9f, 0f, 1.4f, 5.3f)),
+                    preset("Techno", 0f, listOf(4.8f, 3.3f, 0f, -3.3f, -2.9f, 0f, 4.8f, 5.7f, 5.7f, 5.3f)),
+                )
+
+            private fun preset(
+                name: String,
+                preAmp: Float,
+                bands: List<Float>,
+            ): EqualizerPreset = EqualizerPreset(name, EqualizerCurve(preAmp, bands), builtIn = true)
         }
     }

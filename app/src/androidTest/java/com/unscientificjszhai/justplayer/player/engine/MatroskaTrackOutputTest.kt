@@ -41,7 +41,7 @@ class MatroskaTrackOutputTest {
         assumeTrue(env.args.containsKey("multiTrack"))
         val evidence = File(env.context.filesDir, "acceptance/multitrack-output").apply { mkdirs() }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
                 host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -50,7 +50,7 @@ class MatroskaTrackOutputTest {
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 360, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -196,7 +196,7 @@ class MatroskaTrackOutputTest {
     }
 
     private suspend fun awaitVideo(
-        engine: VlcPlayerEngine,
+        engine: ExoFfmpegPlayerEngine,
         id: String,
         status: PlaybackStatus,
     ): PlaybackSessionState =
@@ -208,7 +208,7 @@ class MatroskaTrackOutputTest {
         } ?: throw AssertionError("等待视频轨 $id 进入 $status，实际为 ${engine.state.value}")
 
     private suspend fun step(
-        engine: VlcPlayerEngine,
+        engine: ExoFfmpegPlayerEngine,
         direction: FrameStepDirection,
     ): Long =
         withTimeout(15_000.milliseconds) {

@@ -57,7 +57,7 @@ internal class IndexedMatroskaCaptions(
     /**
      * 保留文本格式与动画时钟的单轨字幕。
      *
-     * @property extension VLC 解复用时使用的文件扩展名。
+     * @property extension 字幕解析器识别格式时使用的文件扩展名。
      * @property text 字幕正文及原轨样式，空字符串表示经真实块完整核实的无字幕区间。
      * @property renderTimeUs 合成器应当采样的时间，单位微秒。
      */
@@ -188,9 +188,9 @@ internal class IndexedMatroskaCaptions(
     /**
      * 定位半开时间区间内的文本包；没有可信结果时保留原容器解码路径。
      *
-     * @param trackId VLC 的原容器字幕轨标识。
+     * @param trackId 播放引擎的原容器字幕轨标识。
      * @param timeUs 已校正用户延迟的播放时间，单位微秒。
-     * @return 可供 VLC 选取首轨渲染的独立字幕，未命中或格式不可可靠重建时为空。
+     * @return 可供字幕渲染器绘制的独立字幕，未命中或格式不可可靠重建时为空。
      */
     fun at(
         trackId: String,

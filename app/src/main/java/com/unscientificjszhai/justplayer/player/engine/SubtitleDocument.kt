@@ -1,0 +1,997 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import android.graphics.Path
+import java.util.Locale
+
+private const val DEFAULT_PLAY_RES_X = 384f
+private const val DEFAULT_PLAY_RES_Y = 288f
+private const val DEFAULT_FONT_SIZE = 20f
+private const val DEFAULT_ALIGNMENT = 2
+private const val DEFAULT_OUTLINE = 1.5f
+private const val DEFAULT_SHADOW = 1f
+private const val DEFAULT_MARGIN = 10f
+private const val DEFAULT_SHADOW_ALPHA = 128
+private const val MAX_ASS_ALIGNMENT = 9
+private const val ASS_CUBIC_COORDS = 6
+private const val ASS_TAG_MOVE_PREFIX_LEN = 5
+private const val ASS_TAG_POS_PREFIX_LEN = 4
+private const val ASS_TAG_ALPHA_PREFIX_LEN = 5
+private const val ASS_TAG_SCALE_PREFIX_LEN = 4
+private const val ASS_TAG_BORD_PREFIX_LEN = 4
+private const val ASS_TAG_FRZ_PREFIX_LEN = 3
+private const val ASS_HEX_WITH_ALPHA_LEN = 8
+private const val ASS_MOVE_START_MS_INDEX = 4
+private const val ASS_MOVE_END_MS_INDEX = 5
+private const val ASS_MOVE_Y2_INDEX = 3
+private const val ASS_DRAW_Y2_OFFSET = 3
+private const val ASS_DRAW_X3_OFFSET = 4
+private const val ASS_DRAW_Y3_OFFSET = 5
+private val LEGACY_V4_ALIGNMENT_MAP =
+    mapOf(
+        1 to 1,
+        2 to 2,
+        3 to 3,
+        5 to 7,
+        6 to 8,
+        7 to 9,
+        9 to 4,
+        10 to 5,
+        11 to 6,
+    )
+private const val SECONDS_PER_MINUTE = 60L
+private const val SECONDS_PER_HOUR = 3_600L
+private const val MILLIS_PER_SECOND = 1_000L
+private const val MICROS_PER_MILLISECOND = 1_000L
+private const val MILLIS_PER_CENTISECOND = 10L
+private const val FULL_OPAQUE = 255
+private const val BYTE_MASK = 0xFF
+private const val HEX_RADIX = 16
+private const val COLOR_MASK_RGB = 0x00FFFFFF
+private const val ALPHA_SHIFT = 24
+private const val RED_SHIFT = 16
+private const val BLUE_SHIFT = 16
+private const val GREEN_SHIFT = 8
+private const val COLOR_WHITE = -0x1
+private const val COLOR_BLACK = -0x1000000
+private const val DEFAULT_PERCENT = 100f
+
+private fun packArgb(
+    alpha: Int,
+    red: Int,
+    green: Int,
+    blue: Int,
+): Int =
+    ((alpha and BYTE_MASK) shl ALPHA_SHIFT) or
+        ((red and BYTE_MASK) shl RED_SHIFT) or
+        ((green and BYTE_MASK) shl GREEN_SHIFT) or
+        (blue and BYTE_MASK)
+
+private fun unpackAlpha(argb: Int): Int = (argb ushr ALPHA_SHIFT) and BYTE_MASK
+
+/** 描述单条已解析的字幕事件样式来源类型。 */
+internal enum class SubtitleFormatKind {
+    /** 普通文本字幕（SRT / WebVTT / TX3G），渲染时应用全局用户字幕样式设置。 */
+    PLAIN_TEXT,
+
+    /** 高级脚本字幕（ASS v4.00+ / SSA v4.00），渲染时保留原脚本排版、颜色与矢量绘图。 */
+    ASS_SSA,
+}
+
+/**
+ * 描述 ASS/SSA 脚本中一条命名样式的基础渲染属性。
+ *
+ * @property name 样式名称。
+ * @property fontSize 基准字号，单位为脚本坐标像素。
+ * @property primaryColor 主填充颜色（Android ARGB）。
+ * @property outlineColor 描边颜色（Android ARGB）。
+ * @property backColor 阴影或背景颜色（Android ARGB）。
+ * @property bold 是否加粗。
+ * @property italic 是否斜体。
+ * @property underline 是否下划线。
+ * @property strikeOut 是否删除线。
+ * @property scaleX 水平缩放百分比，默认 100。
+ * @property scaleY 垂直缩放百分比，默认 100。
+ * @property angle Z 轴旋转角度，单位为度。
+ * @property borderStyle 边框样式：1 为描边+阴影，3 为不透明背景框。
+ * @property outline 描边宽度，单位为脚本像素。
+ * @property shadow 阴影偏移，单位为脚本像素。
+ * @property alignment 数字键盘风格对齐码（1..9）。
+ * @property marginL 左边距。
+ * @property marginR 右边距。
+ * @property marginV 垂直边距。
+ */
+internal data class AssStyle(
+    val name: String = "Default",
+    val fontSize: Float = DEFAULT_FONT_SIZE,
+    val primaryColor: Int = COLOR_WHITE,
+    val outlineColor: Int = COLOR_BLACK,
+    val backColor: Int = packArgb(DEFAULT_SHADOW_ALPHA, 0, 0, 0),
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikeOut: Boolean = false,
+    val scaleX: Float = DEFAULT_PERCENT,
+    val scaleY: Float = DEFAULT_PERCENT,
+    val angle: Float = 0f,
+    val borderStyle: Int = 1,
+    val outline: Float = DEFAULT_OUTLINE,
+    val shadow: Float = DEFAULT_SHADOW,
+    val alignment: Int = DEFAULT_ALIGNMENT,
+    val marginL: Float = DEFAULT_MARGIN,
+    val marginR: Float = DEFAULT_MARGIN,
+    val marginV: Float = DEFAULT_MARGIN,
+)
+
+/**
+ * 描述 ASS/SSA 单条对白中的局部样式与文本/矢量片段。
+ *
+ * @property text 文本内容，当 [drawingScale] 大于 0 时为 ASS 矢量绘图命令串。
+ * @property drawingScale 矢量绘图缩放等级（`\p1` 为 1）；0 表示普通文本。
+ * @property primaryColor 主填充颜色（Android ARGB）。
+ * @property outlineColor 描边颜色（Android ARGB）。
+ * @property backColor 阴影或背景颜色（Android ARGB）。
+ * @property fontSize 字号（脚本坐标系）。
+ * @property bold 是否加粗。
+ * @property italic 是否斜体。
+ * @property underline 是否下划线。
+ * @property strikeOut 是否删除线。
+ * @property outline 描边宽度。
+ * @property shadow 阴影偏移。
+ * @property scaleX 水平缩放百分比。
+ * @property scaleY 垂直缩放百分比。
+ * @property angle 旋转角度。
+ */
+internal data class SubtitleSpan(
+    val text: String,
+    val drawingScale: Int = 0,
+    val primaryColor: Int = COLOR_WHITE,
+    val outlineColor: Int = COLOR_BLACK,
+    val backColor: Int = packArgb(DEFAULT_SHADOW_ALPHA, 0, 0, 0),
+    val fontSize: Float = DEFAULT_FONT_SIZE,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikeOut: Boolean = false,
+    val outline: Float = DEFAULT_OUTLINE,
+    val shadow: Float = DEFAULT_SHADOW,
+    val scaleX: Float = DEFAULT_PERCENT,
+    val scaleY: Float = DEFAULT_PERCENT,
+    val angle: Float = 0f,
+)
+
+/**
+ * 描述一条在指定时间区间生效的字幕事件。
+ *
+ * @property startUs 生效起点，单位为微秒（含）。
+ * @property endUs 生效终点，单位为微秒（不含）。
+ * @property layer 渲染层级，数值越大越靠上层。
+ * @property readOrder 原始读取顺序，用于同层稳定排序。
+ * @property format 字幕格式类型（普通文本或 ASS/SSA）。
+ * @property alignment 数字键盘风格对齐码（1..9）。
+ * @property posX 显式指定的 X 定位坐标（脚本坐标系），未指定时为空。
+ * @property posY 显式指定的 Y 定位坐标（脚本坐标系），未指定时为空。
+ * @property moveToX `\move` 动画终点 X 坐标，未指定时为空。
+ * @property moveToY `\move` 动画终点 Y 坐标，未指定时为空。
+ * @property moveStartMs `\move` 相对事件起点的动画开始毫秒数，可为空。
+ * @property moveEndMs `\move` 相对事件起点的动画结束毫秒数，可为空。
+ * @property marginL 左边距（脚本坐标系）。
+ * @property marginR 右边距（脚本坐标系）。
+ * @property marginV 垂直边距（脚本坐标系）。
+ * @property borderStyle 边框模式（1=描边阴影，3=背景框）。
+ * @property spans 该事件拆解后的文本或矢量绘图片段列表。
+ */
+internal data class SubtitleCueEvent(
+    val startUs: Long,
+    val endUs: Long,
+    val layer: Int = 0,
+    val readOrder: Int = 0,
+    val format: SubtitleFormatKind = SubtitleFormatKind.PLAIN_TEXT,
+    val alignment: Int = DEFAULT_ALIGNMENT,
+    val posX: Float? = null,
+    val posY: Float? = null,
+    val moveToX: Float? = null,
+    val moveToY: Float? = null,
+    val moveStartMs: Long? = null,
+    val moveEndMs: Long? = null,
+    val marginL: Float = DEFAULT_MARGIN,
+    val marginR: Float = DEFAULT_MARGIN,
+    val marginV: Float = DEFAULT_MARGIN,
+    val borderStyle: Int = 1,
+    val spans: List<SubtitleSpan> = emptyList(),
+)
+
+/**
+ * 保存一份完整或流式字幕轨道的脚本头信息、样式表与事件列表。
+ *
+ * @property format 字幕格式类型。
+ * @property playResX 脚本水平分辨率。
+ * @property playResY 脚本垂直分辨率。
+ * @property styles 已解析的 ASS/SSA 样式映射（按小写名称索引）。
+ * @property eventFormatColumns `[Events]` 中 `Format:` 声明的列名序列（小写）。
+ * @property cues 已解析的字幕事件列表。
+ */
+internal data class SubtitleDocument(
+    val format: SubtitleFormatKind,
+    val playResX: Float = DEFAULT_PLAY_RES_X,
+    val playResY: Float = DEFAULT_PLAY_RES_Y,
+    val styles: Map<String, AssStyle> = mapOf("default" to AssStyle()),
+    val eventFormatColumns: List<String> = emptyList(),
+    val cues: List<SubtitleCueEvent> = emptyList(),
+) {
+    /**
+     * 查询指定时刻全部生效的字幕事件，按层级和原始顺序排序。
+     *
+     * @param timeUs 媒体时间，单位为微秒。
+     * @return 在 [timeUs] 生效的事件列表。
+     */
+    fun activeCues(timeUs: Long): List<SubtitleCueEvent> =
+        cues
+            .filter { timeUs in it.startUs until it.endUs }
+            .sortedWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
+}
+
+/**
+ * 解析 SRT、WebVTT、ASS (`v4.00+`) 与 SSA (`v4.00`) 字幕脚本以及 ASS 矢量路径命令。
+ */
+@Suppress("LargeClass") // 集中解析 SRT、WebVTT、ASS/SSA 脚本及矢量路径命令，避免跨文件分散解析状态。
+internal object SubtitleParser {
+    private val srtVttTimeRegex =
+        Regex("""(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})\s+-->\s+(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})""")
+    private val assTimeRegex = Regex("""^(\d+):(\d{1,2}):(\d{1,2})[.,:](\d{1,3})$""")
+    private val htmlTagRegex = Regex("""</?[^>]+>""")
+    private val overrideBlockRegex = Regex("""\{([^}]*)\}""")
+    private val drawingTokenRegex = Regex("""[a-zA-Z]|-?\d+(?:\.\d+)?""")
+
+    /**
+     * 解析完整字幕文本（外挂文件或内嵌重建脚本）。
+     *
+     * @param rawText 字幕全文。
+     * @param extension 可选扩展名提示（如 `ass`、`ssa`、`srt`、`vtt`）。
+     * @return 解析后的 [SubtitleDocument]。
+     */
+    fun parse(
+        rawText: String,
+        extension: String? = null,
+    ): SubtitleDocument {
+        val text = rawText.removePrefix("\uFEFF")
+        val ext = extension?.lowercase(Locale.ROOT)
+        val isAss =
+            ext == "ass" || ext == "ssa" ||
+                text.contains("[Events]", ignoreCase = true) ||
+                text.contains("[V4+ Styles]", ignoreCase = true) ||
+                text.contains("[V4 Styles]", ignoreCase = true)
+        return if (isAss) {
+            parseAssDocument(text)
+        } else {
+            parseSrtOrVtt(text)
+        }
+    }
+
+    /**
+     * 仅解析 ASS/SSA 脚本头部信息（用于 Matroska / 流式轨道初始化）。
+     *
+     * @param headerChunks `Format.initializationData` 提供的全部头文本块。
+     * @return 不含事件的头部 [SubtitleDocument] 模板。
+     */
+    fun parseAssHeader(headerChunks: List<String>): SubtitleDocument {
+        val merged = headerChunks.joinToString("\n")
+        val doc = parseAssDocument(merged).copy(cues = emptyList())
+        val streamFormatLine =
+            headerChunks
+                .asSequence()
+                .flatMap { it.lineSequence() }
+                .map(String::trim)
+                .firstOrNull { line ->
+                    line.startsWith("Format:", ignoreCase = true) &&
+                        line.contains("readorder", ignoreCase = true)
+                }
+        return if (streamFormatLine != null) {
+            doc.copy(eventFormatColumns = splitColumns(streamFormatLine.substringAfter(':')))
+        } else {
+            doc
+        }
+    }
+
+    /**
+     * 使用已有 ASS/SSA 头模板解析单条流式对白样本。
+     *
+     * @param header 已解析的脚本头与样式表。
+     * @param line 单条对白文本（可带 `Dialogue:` 前缀或 Matroska 原始字段）。
+     * @param fallbackStartUs 样本时间起点，单位为微秒。
+     * @param fallbackEndUs 样本时间终点，单位为微秒；不可用时可小于等于起点。
+     * @param readOrder 样本递增顺序号。
+     * @return 解析出的字幕事件；格式无效时为空。
+     */
+    fun parseAssSampleLine(
+        header: SubtitleDocument,
+        line: String,
+        fallbackStartUs: Long,
+        fallbackEndUs: Long,
+        readOrder: Int,
+    ): SubtitleCueEvent? {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return null
+        val columns =
+            header.eventFormatColumns.ifEmpty {
+                listOf("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text")
+            }
+        val payload =
+            when {
+                trimmed.startsWith("Dialogue:", ignoreCase = true) -> trimmed.substringAfter(':').trimStart()
+                trimmed.startsWith("Comment:", ignoreCase = true) -> return null
+                else -> trimmed
+            }
+        return parseDialogueFields(header, columns, payload, fallbackStartUs, fallbackEndUs, readOrder)
+    }
+
+    /**
+     * 将 ASS 矢量绘图命令串（如 `m 0 0 l 180 0 180 40 0 40`）解析为 Android [Path]。
+     *
+     * @param command 矢量绘图命令文本。
+     * @param drawingScale `\p` 缩放级别（1 表示 1:1，2 表示缩小 2 倍）。
+     * @return 解析后的路径对象；无有效顶点时为空。
+     */
+    fun parseDrawingPath(
+        command: String,
+        drawingScale: Int,
+    ): Path? {
+        val scaleDivisor = (1 shl (drawingScale - 1).coerceAtLeast(0)).toFloat()
+        val tokens = drawingTokenRegex.findAll(command).map { it.value }.toList()
+        if (tokens.isEmpty()) return null
+        val path = Path()
+        var currentCmd = ""
+        var index = 0
+        var hasPoints = false
+        while (index < tokens.size) {
+            val token = tokens[index]
+            if (token.length == 1 && token[0].isLetter()) {
+                currentCmd = token.lowercase(Locale.ROOT)
+                if (currentCmd == "c" && hasPoints) path.close()
+                index++
+                continue
+            }
+            val consumed = applyDrawingNumbers(path, currentCmd, tokens, index, scaleDivisor)
+            if (consumed <= 0) {
+                index++
+            } else {
+                hasPoints = true
+                index += consumed
+                if (currentCmd == "m" || currentCmd == "n") currentCmd = "l"
+            }
+        }
+        return path.takeIf { hasPoints }
+    }
+
+    private fun applyDrawingNumbers(
+        path: Path,
+        cmd: String,
+        tokens: List<String>,
+        index: Int,
+        divisor: Float,
+    ): Int {
+        fun num(offset: Int): Float? = tokens.getOrNull(index + offset)?.toFloatOrNull()?.div(divisor)
+        return when (cmd) {
+            "m", "n", "l" -> {
+                val x = num(0)
+                val y = num(1)
+                if (x == null || y == null) {
+                    0
+                } else {
+                    if (cmd == "l") path.lineTo(x, y) else path.moveTo(x, y)
+                    2
+                }
+            }
+
+            "b", "s" -> {
+                val coords = (0 until ASS_CUBIC_COORDS).map { num(it) }
+                if (coords.any { it == null }) {
+                    0
+                } else {
+                    path.cubicTo(
+                        coords[0]!!,
+                        coords[1]!!,
+                        coords[2]!!,
+                        coords[ASS_DRAW_Y2_OFFSET]!!,
+                        coords[ASS_DRAW_X3_OFFSET]!!,
+                        coords[ASS_DRAW_Y3_OFFSET]!!,
+                    )
+                    ASS_CUBIC_COORDS
+                }
+            }
+
+            else -> 0
+        }
+    }
+
+    private fun parseSrtOrVtt(text: String): SubtitleDocument {
+        val cues = mutableListOf<SubtitleCueEvent>()
+        val lines = text.replace("\r\n", "\n").replace('\r', '\n').lines()
+        var i = 0
+        var order = 0
+        while (i < lines.size) {
+            val match = srtVttTimeRegex.find(lines[i])
+            if (match == null) {
+                i++
+                continue
+            }
+            val startUs =
+                hmsMillisToUs(
+                    match.groupValues[1].toLongOrNull() ?: 0L,
+                    match.groupValues[2].toLong(),
+                    match.groupValues[3].toLong(),
+                    match.groupValues[4].toLong(),
+                )
+            val endUs =
+                hmsMillisToUs(
+                    match.groupValues[5].toLongOrNull() ?: 0L,
+                    match.groupValues[6].toLong(),
+                    match.groupValues[7].toLong(),
+                    match.groupValues[8].toLong(),
+                )
+            i++
+            val body = mutableListOf<String>()
+            while (i < lines.size && lines[i].isNotBlank()) {
+                body += lines[i]
+                i++
+            }
+            val clean = stripSimpleMarkup(body.joinToString("\n"))
+            if (endUs > startUs && clean.isNotBlank()) {
+                cues +=
+                    SubtitleCueEvent(
+                        startUs = startUs,
+                        endUs = endUs,
+                        readOrder = order++,
+                        format = SubtitleFormatKind.PLAIN_TEXT,
+                        spans = listOf(SubtitleSpan(text = clean)),
+                    )
+            }
+        }
+        return SubtitleDocument(format = SubtitleFormatKind.PLAIN_TEXT, cues = cues)
+    }
+
+    private fun stripSimpleMarkup(text: String): String =
+        htmlTagRegex
+            .replace(text, "")
+            .replace(overrideBlockRegex, "")
+            .trim()
+
+    /** 保存 ASS 脚本逐行解析过程中的中间可变状态。 */
+    private class AssDocumentBuilder {
+        var playResX = DEFAULT_PLAY_RES_X
+        var playResY = DEFAULT_PLAY_RES_Y
+        var isV4Legacy = false
+        var section = ""
+        var styleColumns = emptyList<String>()
+        var eventColumns = emptyList<String>()
+        val styles = linkedMapOf("default" to AssStyle())
+        val rawDialogues = mutableListOf<String>()
+    }
+
+    private fun parseAssDocument(text: String): SubtitleDocument {
+        val builder = AssDocumentBuilder()
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith(';') || line.startsWith("!:")) continue
+            if (line.startsWith('[') && line.endsWith(']')) {
+                builder.section = line.lowercase(Locale.ROOT)
+                if (builder.section == "[v4 styles]") builder.isV4Legacy = true
+            } else {
+                consumeAssSectionLine(builder, line)
+            }
+        }
+        val header =
+            SubtitleDocument(
+                format = SubtitleFormatKind.ASS_SSA,
+                playResX = builder.playResX,
+                playResY = builder.playResY,
+                styles = builder.styles,
+                eventFormatColumns = builder.eventColumns,
+            )
+        val effectiveCols =
+            builder.eventColumns.ifEmpty {
+                listOf("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text")
+            }
+        val cues =
+            builder.rawDialogues.mapIndexedNotNull { idx, payload ->
+                parseDialogueFields(header, effectiveCols, payload, -1L, -1L, idx)
+            }
+        return header.copy(cues = cues)
+    }
+
+    private fun consumeAssSectionLine(
+        builder: AssDocumentBuilder,
+        line: String,
+    ) {
+        when (builder.section) {
+            "[script info]", "" -> consumeScriptInfoLine(builder, line)
+            "[v4+ styles]", "[v4 styles]" -> consumeStyleLine(builder, line)
+            "[events]" -> consumeEventLine(builder, line)
+        }
+    }
+
+    private fun consumeScriptInfoLine(
+        builder: AssDocumentBuilder,
+        line: String,
+    ) {
+        when {
+            line.startsWith("PlayResX:", ignoreCase = true) -> {
+                line.substringAfter(':').trim().toFloatOrNull()?.takeIf { it > 0f }?.let { builder.playResX = it }
+            }
+
+            line.startsWith("PlayResY:", ignoreCase = true) -> {
+                line.substringAfter(':').trim().toFloatOrNull()?.takeIf { it > 0f }?.let { builder.playResY = it }
+            }
+
+            line.startsWith("ScriptType:", ignoreCase = true) -> {
+                if (line.substringAfter(':').trim().equals("v4.00", ignoreCase = true)) builder.isV4Legacy = true
+            }
+
+            line.startsWith("Format:", ignoreCase = true) -> {
+                val cols = splitColumns(line.substringAfter(':'))
+                if ("text" in cols) builder.eventColumns = cols
+            }
+        }
+    }
+
+    private fun consumeStyleLine(
+        builder: AssDocumentBuilder,
+        line: String,
+    ) {
+        when {
+            line.startsWith("Format:", ignoreCase = true) -> {
+                builder.styleColumns = splitColumns(line.substringAfter(':'))
+            }
+
+            line.startsWith("Style:", ignoreCase = true) -> {
+                val legacy = builder.isV4Legacy || builder.section == "[v4 styles]"
+                val parsed = parseAssStyle(line.substringAfter(':'), builder.styleColumns, legacy)
+                if (parsed != null) builder.styles[parsed.name.lowercase(Locale.ROOT)] = parsed
+            }
+        }
+    }
+
+    private fun consumeEventLine(
+        builder: AssDocumentBuilder,
+        line: String,
+    ) {
+        when {
+            line.startsWith("Format:", ignoreCase = true) -> {
+                builder.eventColumns = splitColumns(line.substringAfter(':'))
+            }
+
+            line.startsWith("Dialogue:", ignoreCase = true) -> {
+                builder.rawDialogues += line.substringAfter(':').trimStart()
+            }
+        }
+    }
+
+    private fun splitColumns(raw: String): List<String> = raw.split(',').map { it.trim().lowercase(Locale.ROOT) }
+
+    private fun parseAssStyle(
+        rawValues: String,
+        columns: List<String>,
+        legacyV4: Boolean,
+    ): AssStyle? {
+        val values = rawValues.split(',').map { it.trim() }
+        if (values.isEmpty()) return null
+        val cols = columns.ifEmpty { defaultStyleColumns(legacyV4) }
+        val map = cols.indices.associate { idx -> cols[idx] to values.getOrElse(idx) { "" } }
+        val name = map["name"]?.takeIf { it.isNotEmpty() } ?: return null
+        val rawAlign = map["alignment"]?.toIntOrNull() ?: DEFAULT_ALIGNMENT
+        val alignment = if (legacyV4) mapLegacyAlignment(rawAlign) else rawAlign.coerceIn(1, MAX_ASS_ALIGNMENT)
+        return AssStyle(
+            name = name,
+            fontSize = map["fontsize"]?.toFloatOrNull()?.takeIf { it > 0f } ?: DEFAULT_FONT_SIZE,
+            primaryColor = parseAssColor(map["primarycolour"], COLOR_WHITE),
+            outlineColor = parseAssColor(map["outlinecolour"] ?: map["tertiarycolour"], COLOR_BLACK),
+            backColor = parseAssColor(map["backcolour"], packArgb(DEFAULT_SHADOW_ALPHA, 0, 0, 0)),
+            bold = parseAssBoolean(map["bold"]),
+            italic = parseAssBoolean(map["italic"]),
+            underline = parseAssBoolean(map["underline"]),
+            strikeOut = parseAssBoolean(map["strikeout"]),
+            scaleX = map["scalex"]?.toFloatOrNull()?.takeIf { it > 0f } ?: DEFAULT_PERCENT,
+            scaleY = map["scaley"]?.toFloatOrNull()?.takeIf { it > 0f } ?: DEFAULT_PERCENT,
+            angle = map["angle"]?.toFloatOrNull() ?: 0f,
+            borderStyle = map["borderstyle"]?.toIntOrNull() ?: 1,
+            outline = map["outline"]?.toFloatOrNull()?.coerceAtLeast(0f) ?: DEFAULT_OUTLINE,
+            shadow = map["shadow"]?.toFloatOrNull()?.coerceAtLeast(0f) ?: DEFAULT_SHADOW,
+            alignment = alignment,
+            marginL = map["marginl"]?.toFloatOrNull()?.coerceAtLeast(0f) ?: DEFAULT_MARGIN,
+            marginR = map["marginr"]?.toFloatOrNull()?.coerceAtLeast(0f) ?: DEFAULT_MARGIN,
+            marginV = map["marginv"]?.toFloatOrNull()?.coerceAtLeast(0f) ?: DEFAULT_MARGIN,
+        )
+    }
+
+    private fun defaultStyleColumns(legacyV4: Boolean): List<String> =
+        if (legacyV4) {
+            listOf(
+                "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "tertiarycolour",
+                "backcolour", "bold", "italic", "borderstyle", "outline", "shadow", "alignment",
+                "marginl", "marginr", "marginv", "alphalevel", "encoding",
+            )
+        } else {
+            listOf(
+                "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "outlinecolour",
+                "backcolour", "bold", "italic", "underline", "strikeout", "scalex", "scaley",
+                "spacing", "angle", "borderstyle", "outline", "shadow", "alignment",
+                "marginl", "marginr", "marginv", "encoding",
+            )
+        }
+
+    private fun parseDialogueFields(
+        header: SubtitleDocument,
+        columns: List<String>,
+        payload: String,
+        fallbackStartUs: Long,
+        fallbackEndUs: Long,
+        readOrder: Int,
+    ): SubtitleCueEvent? {
+        val fields = payload.split(',', limit = columns.size)
+        if (fields.size < columns.size) return null
+        val fieldMap = columns.indices.associate { idx -> columns[idx] to fields[idx] }
+        val parsedStart = fieldMap["start"]?.trim()?.let(::parseAssTimeUs)
+        val parsedEnd = fieldMap["end"]?.trim()?.let(::parseAssTimeUs)
+        val isRelativeStreamDuration = fallbackStartUs >= 0L && parsedStart == 0L && parsedEnd != null && parsedEnd > 0L
+        val useParsed = parsedStart != null && parsedEnd != null && parsedEnd > parsedStart
+        val startUs =
+            when {
+                isRelativeStreamDuration -> fallbackStartUs
+                useParsed -> parsedStart
+                else -> fallbackStartUs
+            }
+        val endUs =
+            when {
+                isRelativeStreamDuration -> fallbackStartUs + parsedEnd
+                useParsed -> parsedEnd
+                else -> fallbackEndUs
+            }
+        if (startUs < 0L || endUs <= startUs) return null
+
+        val layerRaw = (fieldMap["layer"] ?: fieldMap["marked"])?.trim().orEmpty()
+        val layer = layerRaw.removePrefix("Marked=").removePrefix("marked=").toIntOrNull() ?: 0
+        val order = fieldMap["readorder"]?.trim()?.toIntOrNull() ?: readOrder
+        val styleName = fieldMap["style"]?.trim()?.removePrefix("*").orEmpty().lowercase(Locale.ROOT)
+        val baseStyle = header.styles[styleName] ?: header.styles["default"] ?: AssStyle()
+        val marginL = fieldMap["marginl"]?.trim()?.toFloatOrNull()?.takeIf { it > 0f } ?: baseStyle.marginL
+        val marginR = fieldMap["marginr"]?.trim()?.toFloatOrNull()?.takeIf { it > 0f } ?: baseStyle.marginR
+        val marginV = fieldMap["marginv"]?.trim()?.toFloatOrNull()?.takeIf { it > 0f } ?: baseStyle.marginV
+        val rawText = fieldMap["text"].orEmpty()
+
+        return buildCueFromOverrides(
+            DialogueMeta(
+                startUs = startUs,
+                endUs = endUs,
+                layer = layer,
+                readOrder = order,
+                baseStyle = baseStyle,
+                marginL = marginL,
+                marginR = marginR,
+                marginV = marginV,
+            ),
+            rawText = rawText,
+        )
+    }
+
+    /**
+     * 汇总单条 ASS/SSA 对白的公共元数据，用于构造解析后的字幕事件。
+     *
+     * @property startUs 生效起点微秒数。
+     * @property endUs 生效终点微秒数。
+     * @property layer 渲染层级。
+     * @property readOrder 原始读取顺序。
+     * @property baseStyle 解析引用的基准样式。
+     * @property marginL 左边距。
+     * @property marginR 右边距。
+     * @property marginV 垂直边距。
+     */
+    private data class DialogueMeta(
+        val startUs: Long,
+        val endUs: Long,
+        val layer: Int,
+        val readOrder: Int,
+        val baseStyle: AssStyle,
+        val marginL: Float,
+        val marginR: Float,
+        val marginV: Float,
+    )
+
+    private fun buildCueFromOverrides(
+        meta: DialogueMeta,
+        rawText: String,
+    ): SubtitleCueEvent? {
+        val state = MutableOverrideState(meta.baseStyle)
+        val spans = mutableListOf<SubtitleSpan>()
+        var cursor = 0
+        for (match in overrideBlockRegex.findAll(rawText)) {
+            if (match.range.first > cursor) {
+                emitSpan(spans, rawText.substring(cursor, match.range.first), state)
+            }
+            applyOverrideBlock(match.groupValues[1], state, meta.baseStyle)
+            cursor = match.range.last + 1
+        }
+        if (cursor < rawText.length) {
+            emitSpan(spans, rawText.substring(cursor), state)
+        }
+        if (spans.isEmpty()) return null
+        return SubtitleCueEvent(
+            startUs = meta.startUs,
+            endUs = meta.endUs,
+            layer = meta.layer,
+            readOrder = meta.readOrder,
+            format = SubtitleFormatKind.ASS_SSA,
+            alignment = state.alignment,
+            posX = state.posX,
+            posY = state.posY,
+            moveToX = state.moveToX,
+            moveToY = state.moveToY,
+            moveStartMs = state.moveStartMs,
+            moveEndMs = state.moveEndMs,
+            marginL = meta.marginL,
+            marginR = meta.marginR,
+            marginV = meta.marginV,
+            borderStyle = meta.baseStyle.borderStyle,
+            spans = spans,
+        )
+    }
+
+    private fun emitSpan(
+        target: MutableList<SubtitleSpan>,
+        rawSegment: String,
+        state: MutableOverrideState,
+    ) {
+        val content =
+            if (state.drawingScale > 0) {
+                rawSegment.trim()
+            } else {
+                rawSegment
+                    .replace("\\N", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\h", "\u00A0")
+            }
+        if (content.isEmpty()) return
+        target +=
+            SubtitleSpan(
+                text = content,
+                drawingScale = state.drawingScale,
+                primaryColor = state.primaryColor,
+                outlineColor = state.outlineColor,
+                backColor = state.backColor,
+                fontSize = state.fontSize,
+                bold = state.bold,
+                italic = state.italic,
+                underline = state.underline,
+                strikeOut = state.strikeOut,
+                outline = state.outline,
+                shadow = state.shadow,
+                scaleX = state.scaleX,
+                scaleY = state.scaleY,
+                angle = state.angle,
+            )
+    }
+
+    private fun applyOverrideBlock(
+        block: String,
+        state: MutableOverrideState,
+        baseStyle: AssStyle,
+    ) {
+        val tags = block.split('\\').drop(1)
+        for (rawTag in tags) {
+            val tag = rawTag.trim()
+            if (tag.isEmpty()) continue
+            applySingleTag(tag, state, baseStyle)
+        }
+    }
+
+    @Suppress("CyclomaticComplexMethod") // ASS 行内覆盖标签集合固定，平铺分支更清晰可读。
+    private fun applySingleTag(
+        tag: String,
+        state: MutableOverrideState,
+        baseStyle: AssStyle,
+    ) {
+        when {
+            tag.startsWith("an") -> tag.substring(2).toIntOrNull()?.takeIf { it in 1..MAX_ASS_ALIGNMENT }?.let { state.alignment = it }
+            tag.startsWith("a") && tag.length >= 2 && tag[1].isDigit() -> {
+                tag.substring(1).toIntOrNull()?.let { state.alignment = mapLegacyAlignment(it) }
+            }
+
+            tag.startsWith("pos(") && tag.endsWith(')') -> parsePosTag(tag, state)
+            tag.startsWith("move(") && tag.endsWith(')') -> parseMoveTag(tag, state)
+            tag.startsWith("p") && (tag.length == 1 || tag[1].isDigit()) -> {
+                state.drawingScale = tag.substring(1).toIntOrNull()?.coerceAtLeast(0) ?: 0
+            }
+
+            tag.startsWith("1c") -> state.primaryColor = applyBgrColor(tag.substring(2), state.primaryColor)
+            tag.startsWith("c") -> state.primaryColor = applyBgrColor(tag.substring(1), state.primaryColor)
+            tag.startsWith("3c") -> state.outlineColor = applyBgrColor(tag.substring(2), state.outlineColor)
+            tag.startsWith("4c") -> state.backColor = applyBgrColor(tag.substring(2), state.backColor)
+            tag.startsWith("alpha") -> {
+                val alpha = parseAssAlpha(tag.substring(ASS_TAG_ALPHA_PREFIX_LEN)) ?: return
+                state.primaryColor = withAlpha(state.primaryColor, alpha)
+                state.outlineColor = withAlpha(state.outlineColor, alpha)
+                state.backColor = withAlpha(state.backColor, alpha)
+            }
+
+            tag.startsWith("1a") -> parseAssAlpha(tag.substring(2))?.let { state.primaryColor = withAlpha(state.primaryColor, it) }
+            tag.startsWith("3a") -> parseAssAlpha(tag.substring(2))?.let { state.outlineColor = withAlpha(state.outlineColor, it) }
+            tag.startsWith("4a") -> parseAssAlpha(tag.substring(2))?.let { state.backColor = withAlpha(state.backColor, it) }
+            tag.startsWith("fscx") -> tag.substring(ASS_TAG_SCALE_PREFIX_LEN).toFloatOrNull()?.takeIf { it > 0f }?.let { state.scaleX = it }
+            tag.startsWith("fscy") -> tag.substring(ASS_TAG_SCALE_PREFIX_LEN).toFloatOrNull()?.takeIf { it > 0f }?.let { state.scaleY = it }
+            tag.startsWith("fs") -> tag.substring(2).toFloatOrNull()?.takeIf { it > 0f }?.let { state.fontSize = it }
+            tag.startsWith("frz") -> tag.substring(ASS_TAG_FRZ_PREFIX_LEN).toFloatOrNull()?.let { state.angle = it }
+            tag.startsWith("fr") && tag.length > 2 && (tag[2].isDigit() || tag[2] == '-') -> {
+                tag.substring(2).toFloatOrNull()?.let { state.angle = it }
+            }
+
+            tag.startsWith("bord") -> tag.substring(ASS_TAG_BORD_PREFIX_LEN).toFloatOrNull()?.coerceAtLeast(0f)?.let { state.outline = it }
+            tag.startsWith("shad") -> tag.substring(ASS_TAG_BORD_PREFIX_LEN).toFloatOrNull()?.coerceAtLeast(0f)?.let { state.shadow = it }
+            tag.startsWith("b") && (tag.length == 1 || tag[1].isDigit()) -> state.bold = parseAssBoolean(tag.substring(1))
+            tag.startsWith("i") && (tag.length == 1 || tag[1].isDigit()) -> state.italic = parseAssBoolean(tag.substring(1))
+            tag.startsWith("u") && (tag.length == 1 || tag[1].isDigit()) -> state.underline = parseAssBoolean(tag.substring(1))
+            tag.startsWith("s") && (tag.length == 1 || tag[1].isDigit()) -> state.strikeOut = parseAssBoolean(tag.substring(1))
+            tag == "r" -> state.resetTo(baseStyle)
+        }
+    }
+
+    private fun parsePosTag(
+        tag: String,
+        state: MutableOverrideState,
+    ) {
+        val parts = tag.substring(ASS_TAG_POS_PREFIX_LEN, tag.length - 1).split(',')
+        val x = parts.getOrNull(0)?.trim()?.toFloatOrNull()
+        val y = parts.getOrNull(1)?.trim()?.toFloatOrNull()
+        if (x != null && y != null) {
+            state.posX = x
+            state.posY = y
+        }
+    }
+
+    private fun parseMoveTag(
+        tag: String,
+        state: MutableOverrideState,
+    ) {
+        val parts = tag.substring(ASS_TAG_MOVE_PREFIX_LEN, tag.length - 1).split(',')
+        val x1 = parts.getOrNull(0)?.trim()?.toFloatOrNull()
+        val y1 = parts.getOrNull(1)?.trim()?.toFloatOrNull()
+        val x2 = parts.getOrNull(2)?.trim()?.toFloatOrNull()
+        val y2 = parts.getOrNull(ASS_MOVE_Y2_INDEX)?.trim()?.toFloatOrNull()
+        if (x1 != null && y1 != null && x2 != null && y2 != null) {
+            state.posX = x1
+            state.posY = y1
+            state.moveToX = x2
+            state.moveToY = y2
+            state.moveStartMs = parts.getOrNull(ASS_MOVE_START_MS_INDEX)?.trim()?.toLongOrNull()
+            state.moveEndMs = parts.getOrNull(ASS_MOVE_END_MS_INDEX)?.trim()?.toLongOrNull()
+        }
+    }
+
+    private fun applyBgrColor(
+        raw: String,
+        currentColor: Int,
+    ): Int {
+        val clean = raw.trim().removePrefix("&").removePrefix("H").removePrefix("h").removeSuffix("&")
+        val value = clean.toLongOrNull(HEX_RADIX) ?: return currentColor
+        val r = (value and BYTE_MASK.toLong()).toInt()
+        val g = ((value ushr GREEN_SHIFT) and BYTE_MASK.toLong()).toInt()
+        val b = ((value ushr BLUE_SHIFT) and BYTE_MASK.toLong()).toInt()
+        return packArgb(unpackAlpha(currentColor), r, g, b)
+    }
+
+    private fun parseAssAlpha(raw: String): Int? {
+        val clean = raw.trim().removePrefix("&").removePrefix("H").removePrefix("h").removeSuffix("&")
+        val assTransparency = clean.toIntOrNull(HEX_RADIX) ?: return null
+        return (FULL_OPAQUE - (assTransparency and BYTE_MASK)).coerceIn(0, FULL_OPAQUE)
+    }
+
+    private fun withAlpha(
+        argb: Int,
+        alpha: Int,
+    ): Int = (alpha shl ALPHA_SHIFT) or (argb and COLOR_MASK_RGB)
+
+    /**
+     * 解析 ASS (`&HAABBGGRR`) 或 SSA v4 十进制 BGR 颜色为 Android ARGB。
+     *
+     * @param raw 原始颜色字段文本。
+     * @param fallback 解析失败时的默认颜色。
+     * @return Android ARGB 整数色值。
+     */
+    internal fun parseAssColor(
+        raw: String?,
+        fallback: Int,
+    ): Int {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return fallback
+        val value =
+            if (trimmed.startsWith("&H", ignoreCase = true) || trimmed.startsWith("H", ignoreCase = true)) {
+                val hex = trimmed.removePrefix("&").removePrefix("H").removePrefix("h").removeSuffix("&")
+                hex.toLongOrNull(HEX_RADIX) ?: return fallback
+            } else {
+                trimmed.toLongOrNull() ?: return fallback
+            }
+        val unsigned = value and 0xFFFFFFFFL
+        val r = (unsigned and BYTE_MASK.toLong()).toInt()
+        val g = ((unsigned ushr GREEN_SHIFT) and BYTE_MASK.toLong()).toInt()
+        val b = ((unsigned ushr BLUE_SHIFT) and BYTE_MASK.toLong()).toInt()
+        val isHexWithAlpha = trimmed.startsWith("&H", ignoreCase = true) && trimmed.length > ASS_HEX_WITH_ALPHA_LEN
+        val highByte = ((unsigned ushr ALPHA_SHIFT) and BYTE_MASK.toLong()).toInt()
+        val hasExplicitAlpha = isHexWithAlpha || (!trimmed.startsWith("&H", ignoreCase = true) && highByte != 0)
+        val assTransparency = if (hasExplicitAlpha) highByte else 0
+        val alpha = (FULL_OPAQUE - assTransparency).coerceIn(0, FULL_OPAQUE)
+        return packArgb(alpha, r, g, b)
+    }
+
+    private fun parseAssBoolean(raw: String?): Boolean {
+        val value = raw?.trim()?.toIntOrNull() ?: return false
+        return value != 0
+    }
+
+    private fun mapLegacyAlignment(v4Align: Int): Int = LEGACY_V4_ALIGNMENT_MAP[v4Align] ?: DEFAULT_ALIGNMENT
+
+    private fun parseAssTimeUs(value: String): Long? {
+        val match = assTimeRegex.matchEntire(value) ?: return null
+        val hours = match.groupValues[1].toLong()
+        val minutes = match.groupValues[2].toLong()
+        val seconds = match.groupValues[3].toLong()
+        val frac = match.groupValues[4]
+        val millis =
+            when (frac.length) {
+                1 -> frac.toLong() * 100L
+                2 -> frac.toLong() * MILLIS_PER_CENTISECOND
+                else -> frac.take(3).toLong()
+            }
+        return hmsMillisToUs(hours, minutes, seconds, millis)
+    }
+
+    private fun hmsMillisToUs(
+        hours: Long,
+        minutes: Long,
+        seconds: Long,
+        millis: Long,
+    ): Long {
+        val totalSeconds = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds
+        return (totalSeconds * MILLIS_PER_SECOND + millis) * MICROS_PER_MILLISECOND
+    }
+
+    /** 记录解析单条对白行内覆盖标签时的可变状态。 */
+    private class MutableOverrideState(
+        base: AssStyle,
+    ) {
+        var alignment = base.alignment
+        var posX: Float? = null
+        var posY: Float? = null
+        var moveToX: Float? = null
+        var moveToY: Float? = null
+        var moveStartMs: Long? = null
+        var moveEndMs: Long? = null
+        var drawingScale = 0
+        var primaryColor = base.primaryColor
+        var outlineColor = base.outlineColor
+        var backColor = base.backColor
+        var fontSize = base.fontSize
+        var bold = base.bold
+        var italic = base.italic
+        var underline = base.underline
+        var strikeOut = base.strikeOut
+        var outline = base.outline
+        var shadow = base.shadow
+        var scaleX = base.scaleX
+        var scaleY = base.scaleY
+        var angle = base.angle
+
+        fun resetTo(base: AssStyle) {
+            drawingScale = 0
+            primaryColor = base.primaryColor
+            outlineColor = base.outlineColor
+            backColor = base.backColor
+            fontSize = base.fontSize
+            bold = base.bold
+            italic = base.italic
+            underline = base.underline
+            strikeOut = base.strikeOut
+            outline = base.outline
+            shadow = base.shadow
+            scaleX = base.scaleX
+            scaleY = base.scaleY
+            angle = base.angle
+        }
+    }
+}

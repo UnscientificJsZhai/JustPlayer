@@ -425,7 +425,7 @@ internal fun DelayCalibration(
     modifier: Modifier = Modifier,
 ) {
     val delay = if (track == DelayTrack.AUDIO) control.audioDelayUs else control.subtitleDelayUs
-    // 缓冲、暂停或变速会中断这次对时。使用单调时钟以免受 VLC 低频进度回调的量化误差影响。
+    // 缓冲、暂停或变速会中断这次对时。使用单调时钟以免受低频进度回调的量化误差影响。
     var firstMark by remember(track, status, control.speed, delay) { mutableStateOf<DelayMark?>(null) }
     val mark = { isTrack: Boolean ->
         val now = SystemClock.elapsedRealtime()

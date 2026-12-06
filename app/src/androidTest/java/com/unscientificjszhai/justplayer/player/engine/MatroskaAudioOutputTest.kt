@@ -25,7 +25,7 @@ class MatroskaAudioOutputTest {
         assumeTrue(env.args.getString("multiTrack") == "true")
         val source = runBlocking { env.source("multitrack/multi-track.mkv") }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val frame = FrameLayout(host)
                 val video = SurfaceView(host)
@@ -33,7 +33,7 @@ class MatroskaAudioOutputTest {
                 frame.addView(video)
                 frame.addView(captions)
                 host.setContentView(frame)
-                engine = VlcPlayerEngine(host, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(host, Dispatchers.IO, env.remote)
                 engine.attach(video, captions)
             }
             try {

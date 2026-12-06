@@ -173,7 +173,7 @@ sealed interface PlayerIntent : UiIntent {
     /**
      * 切换本次播放使用的视频轨。
      *
-     * @property id 目标视频轨的 LibVLC ID。
+     * @property id 目标视频轨的引擎标识。
      */
     data class Video(
         val id: String,
@@ -182,7 +182,7 @@ sealed interface PlayerIntent : UiIntent {
     /**
      * 选择当前媒体中的一条音轨或关闭声音轨道。
      *
-     * @property id LibVLC 音轨 ID，关闭音轨时为 -1。
+     * @property id 引擎音轨标识，关闭音轨时为 -1。
      */
     data class Audio(
         val id: String,

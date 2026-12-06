@@ -22,7 +22,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
-import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
+import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -238,7 +238,7 @@ class SavedLanServersLifecycleTest {
                 val permissions = LanPermissionManager(context)
                 val servers = SavedLanServers(database.lanServers(), vault, clients, permissions, Dispatchers.IO)
                 val files = RemoteFiles(servers, clients, permissions, Dispatchers.IO)
-                val engine = VlcPlayerEngine(context, Dispatchers.IO, files)
+                val engine = ExoFfmpegPlayerEngine(context, Dispatchers.IO, files)
                 try {
                     servers.save(config)
                     val file = files.list(config.serverId, "nested").single()

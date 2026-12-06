@@ -29,7 +29,7 @@ import java.io.File
 import java.io.InputStream
 import kotlin.time.Duration.Companion.milliseconds
 
-/** 用设备上的 VLC 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
+/** 用设备上的 ExoPlayer + FFmpeg 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
 class PlaybackMatrixTest {
     /** 用只允许从零读取的共享打开已知长度 MP4 和漏报长度的 HDR MKV，验证首次确认的播放位置、HDR 元数据及逐帧降级。 */
     @Test fun sequentialFilesResumeAtSavedTime_andDetectHdrWithoutDeclaredLength() {
@@ -55,7 +55,7 @@ class PlaybackMatrixTest {
                 }
             }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val frame = FrameLayout(host)
                 val video = SurfaceView(host)
@@ -63,7 +63,7 @@ class PlaybackMatrixTest {
                 frame.addView(video)
                 frame.addView(captions)
                 host.setContentView(frame)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
                 engine.attach(video, captions)
             }
             try {
@@ -98,7 +98,7 @@ class PlaybackMatrixTest {
         assumeTrue(env.args.containsKey("matrix"))
         val source = runBlocking { env.source("local/h264_1080p_multi_audio.mp4") }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
@@ -106,7 +106,7 @@ class PlaybackMatrixTest {
                 root.addView(video)
                 root.addView(subtitles)
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -157,13 +157,13 @@ class PlaybackMatrixTest {
         assumeTrue(args.containsKey("matrix"))
         val env = PlaybackTestEnvironment()
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
                 val frame = FrameLayout(host)
                 video = SurfaceView(host)
                 val sub = SurfaceView(host)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, sub)
                 frame.addView(video)
                 frame.addView(sub)

@@ -81,7 +81,7 @@ class LoopbackRangeMediaServer(
     // 显式绑定 IPv4 127.0.0.1，规避 Android 15+ getLoopbackAddress() 返回 ::1 导致连接被拒
     private val serverSocket = ServerSocket(0, 64, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
 
-    // 使用并发线程池处理客户端连接，避免 LibVLC 并发读取 MP4 尾部 moov 原子时发生单线程死锁
+    // 使用并发线程池处理客户端连接，避免播放器并发读取 MP4 尾部 moov 原子时发生单线程死锁
     private val connectionPool: ExecutorService =
         Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "JustPlayer-LoopbackBridge").apply { isDaemon = true }
@@ -336,7 +336,7 @@ class LoopbackRangeMediaServer(
                         read
                     }
                 if (count < 0) break
-                // 写入已取消的 VLC 连接会失败，这不代表远端共享中断。
+                // 写入已取消的播放器连接会失败，这不代表远端共享中断。
                 output.write(buffer, 0, count)
                 delivered += count
             }

@@ -59,14 +59,14 @@ class FrameStepPreloadAndSeekTest {
                 durationMs = null,
             )
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -124,14 +124,14 @@ class FrameStepPreloadAndSeekTest {
                 durationMs = null,
             )
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -235,14 +235,14 @@ class FrameStepPreloadAndSeekTest {
                 durationMs = null,
             )
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
@@ -404,14 +404,14 @@ class FrameStepPreloadAndSeekTest {
                 signature = ContentSignature(sample.length(), sample.lastModified()),
             )
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
                 listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 272, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, fakeRemote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, fakeRemote)
                 engine.attach(video, subtitles)
             }
             try {

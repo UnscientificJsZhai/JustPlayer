@@ -19,11 +19,11 @@ import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
+import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
-import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
@@ -113,7 +113,7 @@ class SessionOptionsTest {
     @Test fun speedFollowsConfirmedEngineRateAndOnlyRemembersSuccessfulChanges() =
         runBlocking {
             val env = PlaybackTestEnvironment()
-            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             val engine =
                 object : PlayerEngine by actual {
                     override suspend fun setSpeed(speed: Float) = speed < 2f
@@ -136,7 +136,7 @@ class SessionOptionsTest {
     @Test fun endOfVideoTimerPrecedesRepeatAndQueueAndCanBeCancelled() =
         runBlocking {
             val env = PlaybackTestEnvironment()
-            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
                 PlaybackControlsFixture(env.context, actual, this).use { fixture ->
                     val first = video("first")
@@ -173,7 +173,7 @@ class SessionOptionsTest {
     @Test fun siblingNavigation_movesBetweenAdjacentMediaWhilePlaylistTakesPrecedence() =
         runBlocking {
             val env = PlaybackTestEnvironment()
-            val actual = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
                 PlaybackControlsFixture(env.context, actual, this).use { fixture ->
                     val first = video("first")
@@ -255,12 +255,12 @@ class SessionOptionsTest {
     }
 
     /** 在真实 440 Hz 音轨上以 1.37 倍速依次保持、取消、恢复音调；每段持续到解码确认，供设备输出录音验证频率。 */
-    @Test fun realVlcConfirmsFractionalSpeedAndResumesAfterPitchSwitch() =
+    @Test fun realEngineConfirmsFractionalSpeedAndResumesAfterPitchSwitch() =
         runBlocking {
             val env = PlaybackTestEnvironment()
             assumeTrue(env.args.containsKey("matrix"))
             val source = env.source("local/h264_1080p_multi_audio.mp4")
-            val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
                 engine.use { engine ->
                     engine.setAudioOnly(true)

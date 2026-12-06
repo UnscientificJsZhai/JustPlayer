@@ -21,9 +21,9 @@ import kotlin.time.Duration.Companion.milliseconds
 private const val CAPTION_LAYER_Z = 3
 
 /**
- * 将精确解码的暂停帧叠在 VLC 的视频层上，保留其独立字幕层，并用黑底遮住画幅以外的旧帧。
+ * 将精确解码的暂停帧叠在主播放器的视频层上，保留其独立字幕层，并用黑底遮住画幅以外的旧帧。
  *
- * @param view 当前绑定给 VLC 的视频输出视图。
+ * @param view 当前绑定给播放器的视频输出视图。
  * @param width 画面缓冲区的初始宽度。
  * @param height 画面缓冲区的初始高度。
  */

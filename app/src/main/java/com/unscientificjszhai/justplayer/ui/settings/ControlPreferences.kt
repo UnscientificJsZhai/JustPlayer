@@ -57,7 +57,7 @@ internal fun ControlPreferences(
 }
 
 /**
- * 显示影响 LibVLC 播放行为的高级选项。
+ * 显示影响播放引擎解码与缓冲行为的高级选项。
  *
  * @param advanced 当前网络和解码等高级设置。
  * @param dispatch 处理用户确认的高级设置更新。

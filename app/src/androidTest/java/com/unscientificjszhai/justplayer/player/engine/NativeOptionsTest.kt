@@ -1,27 +1,38 @@
 package com.unscientificjszhai.justplayer.player.engine
 
-import android.content.Context
-import androidx.test.core.app.ApplicationProvider
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.util.UnstableApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
-import org.junit.Assert.assertNotNull
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.MediaPlayer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-/** 在设备上用随包提供的 LibVLC 验证播放选项与均衡器接口可实际使用。 */
+/** 在设备上用随包提供的纯 LGPL-2.1 FFmpeg 原生库验证许可声明、选项映射与十段均衡器处理链路。 */
 @RunWith(AndroidJUnit4::class)
 class NativeOptionsTest {
-    /** 遍历硬件加速模式创建原生 VLC 实例，检查内置均衡预设可读，并在真实播放器上启用自定义十段曲线后成功关闭。 */
+    /** 验证随包 FFmpeg 动态库严格以 LGPL-2.1 编译、所有硬件模式配置有效，且均衡器与音频处理管线可处理 PCM 数据。 */
+    @OptIn(UnstableApi::class)
     @Test
     fun packagedNativeLibrary_acceptsPlaybackAndStepOptionsAndAppliesEditedEqualizerCurve() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertTrue("随包 FFmpeg 动态库应可正常加载", FfmpegLibrary.isAvailable())
+        assertEquals("LGPL version 2.1 or later", FfmpegLibrary.license())
+        val config = FfmpegLibrary.configuration()
+        assertFalse("FFmpeg 编译配置不得启用 GPL：$config", config.contains("--enable-gpl"))
+        assertFalse("FFmpeg 编译配置不得启用 version3：$config", config.contains("--enable-version3"))
+        assertFalse("FFmpeg 编译配置不得启用 nonfree：$config", config.contains("--enable-nonfree"))
+
         for (hardware in HardwareAccelerationMode.entries) {
             val settings =
                 AppSettings(
@@ -29,27 +40,30 @@ class NativeOptionsTest {
                     subtitle = SubtitleSettings(defaultTextEncoding = "GB18030"),
                 )
             val options =
-                VlcEngineOptionsMapper.map(
+                ExoFfmpegOptionsMapper.map(
                     settings,
                     isLan = true,
                     hdrDisplay = true,
-                    precise =
-                        hardware == HardwareAccelerationMode.DISABLED,
+                    precise = hardware == HardwareAccelerationMode.DISABLED,
                 )
-            val lib = LibVLC(context, options.instanceOptions)
-            try {
-                assertTrue(MediaPlayer.Equalizer.getPresetCount() > 0)
-                assertNotNull(MediaPlayer.Equalizer.getPresetName(0))
-                val player = MediaPlayer(lib)
-                try {
-                    assertTrue(EqualizerManager.apply(player, EqualizerCurve(preAmp = 1f, bands = List(10) { it * 0.5f })))
-                    assertTrue(EqualizerManager.apply(player, null))
-                } finally {
-                    player.release()
-                }
-            } finally {
-                lib.release()
-            }
+            assertEquals("GB18030", options.subtitleSettings.defaultTextEncoding)
         }
+
+        val presets = EqualizerManager.BUILT_IN_PRESETS
+        assertTrue(presets.isNotEmpty())
+        assertTrue(presets.any { it.name == "Rock" })
+
+        val processor = AudioEffectsProcessor()
+        processor.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT))
+        processor.flush()
+        processor.setEqualizer(EqualizerCurve(preAmp = 1f, bands = List(10) { it * 0.5f }))
+        val sample = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder())
+        repeat(32) { sample.putShort(1_000) }
+        sample.flip()
+        processor.queueInput(sample)
+        assertTrue(processor.output.remaining() == 64)
+        assertTrue(processor.playedAudioBuffers >= 1L)
+        processor.setEqualizer(null)
+        processor.reset()
     }
 }

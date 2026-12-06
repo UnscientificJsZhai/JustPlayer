@@ -66,7 +66,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.videolan.libvlc.LibVLC
 import java.io.File
 import java.nio.file.Files
 import kotlin.time.Duration.Companion.milliseconds
@@ -308,7 +307,6 @@ class PipCloseProgressTest {
         val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
         val history = WatchProgressRepository(db)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val native = LibVLC(context, arrayListOf())
         val eqStore = PreferenceDataStoreFactory.create(scope = appScope) { File(directory, "eq.preferences_pb") }
         val backgroundAudio = BackgroundAudioSession(context)
         val source =
@@ -404,7 +402,6 @@ class PipCloseProgressTest {
             }
         } finally {
             appScope.cancel()
-            native.release()
             db.close()
             directory.deleteRecursively()
         }

@@ -196,7 +196,7 @@ internal class PlaybackInput : Closeable {
         extractor.setDataSource(descriptorDataSource(descriptor))
     }
 
-    // dup 共享文件偏移。pread 探测不改变 VLC 读取时使用的位置。
+    // dup 共享文件偏移。pread 探测不改变主播放引擎读取时使用的位置。
     private fun descriptorDataSource(descriptor: ParcelFileDescriptor): MediaDataSource =
         object : MediaDataSource() {
             override fun getSize(): Long = descriptor.statSize
@@ -209,15 +209,15 @@ internal class PlaybackInput : Closeable {
             override fun close() = Unit
         }
 
-    /** 将 VLC 选中的视频轨映射到 Android 提取器，无法确认对应关系时不解码其他轨。 */
+    /** 将播放引擎选中的视频轨映射到 Android 提取器，无法确认对应关系时不解码其他轨。 */
     fun videoTrackIndex(
         extractor: MediaExtractor,
         videoId: String?,
-        vlcVideoCount: Int,
+        engineVideoCount: Int,
     ): Int? {
         val formats = (0 until extractor.trackCount).associateWith(extractor::getTrackFormat)
         val videos = formats.filterValues { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
-        if (videos.size <= 1 && vlcVideoCount <= 1) return videos.keys.singleOrNull()
+        if (videos.size <= 1 && engineVideoCount <= 1) return videos.keys.singleOrNull()
         val number = videoId?.substringAfter("video/", "")?.toIntOrNull() ?: return null
         return if (containerMime in setOf("video/x-matroska", "video/webm")) {
             val numbers = synchronized(this) { withMatroskaIndex(IndexedMatroskaCaptions::videoTrackNumbers) }
@@ -230,9 +230,9 @@ internal class PlaybackInput : Closeable {
     /**
      * 从独立读取位置核对 Matroska 文本字幕索引；不改变原生主播放的文件偏移。
      *
-     * @param trackId VLC 当前选择的内置字幕轨。
+     * @param trackId 播放引擎当前选择的内置字幕轨。
      * @param timeUs 已扣除字幕延迟的媒体时间，单位微秒。
-     * @return 可交给 VLC 绘制的原始字幕文本，不能可靠地据索引取字时为空。
+     * @return 可交给字幕渲染器绘制的原始字幕文本，不能可靠地据索引取字时为空。
      */
     @Synchronized
     fun indexedCaption(

@@ -30,10 +30,10 @@ import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
+import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
-import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +51,6 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
-import org.videolan.libvlc.LibVLC
 import java.io.File
 import java.net.SocketTimeoutException
 import java.util.UUID
@@ -413,10 +412,9 @@ class SubtitleChoiceRaceTest {
 
                 override fun refresh() = Unit
             }
-        val native = LibVLC(context, arrayListOf())
         val playlists = PlaylistRepositoryImpl(db)
         val engine =
-            object : PlayerEngine by VlcPlayerEngine(context, Dispatchers.IO, remote) {
+            object : PlayerEngine by ExoFfmpegPlayerEngine(context, Dispatchers.IO, remote) {
                 override val state = playback
 
                 override suspend fun open(
@@ -464,7 +462,6 @@ class SubtitleChoiceRaceTest {
             withContext(Dispatchers.Main) {
                 model?.viewModelScope?.cancel()
                 engine.close()
-                native.release()
             }
             job.cancelAndJoin()
             db.close()

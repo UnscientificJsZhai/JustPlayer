@@ -46,7 +46,7 @@ class SequentialMp4PlaybackTest {
                     }
                 }
             val hdrFile = env.args.getString("tailMp4")
-            val engine = VlcPlayerEngine(env.context, Dispatchers.IO, remote)
+            val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
             withContext(Dispatchers.Main) {
                 engine.use { engine ->
                     engine.setAudioOnly(true)

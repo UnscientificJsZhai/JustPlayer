@@ -120,7 +120,7 @@ fun OpenSourceLicensesScreen(onBack: () -> Unit) {
                         ListItem(
                             headlineContent = { Text(name) },
                             supportingContent =
-                                if (component.usageNotice) ({ Text(stringResource(R.string.libvlc_usage_notice)) }) else null,
+                                if (component.usageNotice) ({ Text(stringResource(R.string.ffmpeg_usage_notice)) }) else null,
                             modifier =
                                 Modifier.fillMaxWidth().semantics { stateDescription = description }.clickable {
                                     expandedName = if (expanded) null else name

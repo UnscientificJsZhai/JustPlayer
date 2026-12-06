@@ -67,18 +67,17 @@ class AdvancedSettingsTest {
         }
     }
 
-    /** 展开 LibVLC 的离线许可，确认使用声明可见、重建 Activity 后保持展开，收起后隐藏许可证正文。 */
-    @Test fun libVlcUseNoticeAndOfflineLicenseSurviveActivityRecreation() {
+    /** 展开 FFmpeg 的离线许可，确认使用声明可见、重建 Activity 后保持展开，收起后隐藏许可证正文。 */
+    @Test fun ffmpegUseNoticeAndOfflineLicenseSurviveActivityRecreation() {
         openSettings()
         compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo().performClick()
-        val name = hasText("LibVLC for Android")
-        val useNotice = compose.onNodeWithText("JustPlayer 使用 LibVLC。", substring = true, useUnmergedTree = true)
+        val name = hasText("FFmpeg")
+        val useNotice = compose.onNodeWithText("JustPlayer 动态链接以严格 LGPL-2.1 模式编译的 FFmpeg", substring = true, useUnmergedTree = true)
         val terms = compose.onNodeWithText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
         compose.waitUntil(8_000) { compose.onAllNodes(name).fetchSemanticsNodes().isNotEmpty() }
         useNotice.assertIsDisplayed()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).performClick()
         terms.assertIsDisplayed()
-        compose.onNodeWithText("org.videolan.android:libvlc-all", substring = true).assertDoesNotExist()
         compose.activityRule.scenario.recreate()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).assertExists().performClick()
         terms.assertDoesNotExist()

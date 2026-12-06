@@ -1,0 +1,392 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.metadata.MetadataOutput
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.util.Locale
+
+private const val DEFAULT_ALLOWED_JOINING_TIME_MS = 5_000L
+private const val MAX_DROPPED_FRAMES_TO_NOTIFY = 50
+private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
+
+/**
+ * 基于 POSIX `Os.pread` 读取本地或已缓存 [ParcelFileDescriptor] 的 Media3 数据源。
+ *
+ * 读取不会改动内核共享文件偏移量，允许主播放器与逐帧 `MediaExtractor`、Matroska 字幕索引安全并发读取。
+ *
+ * @param descriptor 可随机定位的文件描述符，生命周期由 [PlaybackInput] 统一管理。
+ */
+@OptIn(UnstableApi::class)
+internal class PreadFileDescriptorDataSource(
+    private val descriptor: ParcelFileDescriptor,
+) : BaseDataSource(false) {
+    private var uri: Uri? = null
+    private var position: Long = 0L
+    private var bytesRemaining: Long = 0L
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        uri = dataSpec.uri
+        transferInitializing(dataSpec)
+        val totalSize = descriptor.statSize
+        if (totalSize < 0L) throw IOException("无法读取文件描述符大小")
+        if (dataSpec.position > totalSize) {
+            throw IOException("定位超出文件末尾：${dataSpec.position} > $totalSize")
+        }
+        position = dataSpec.position
+        val available = (totalSize - position).coerceAtLeast(0L)
+        bytesRemaining =
+            if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                minOf(dataSpec.length, available)
+            } else {
+                available
+            }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val toRead = minOf(length.toLong(), bytesRemaining).toInt()
+        val read =
+            try {
+                Os.pread(descriptor.fileDescriptor, buffer, offset, toRead, position)
+            } catch (error: ErrnoException) {
+                throw IOException("pread 读取媒体失败", error)
+            }
+        if (read <= 0) return C.RESULT_END_OF_INPUT
+        position += read
+        bytesRemaining -= read
+        bytesTransferred(read)
+        return read
+    }
+
+    override fun getUri(): Uri? = uri
+
+    override fun close() {
+        uri = null
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+
+    /** 为 [PreadFileDescriptorDataSource] 提供 Media3 数据源工厂包装。 */
+    class Factory(
+        private val descriptor: ParcelFileDescriptor,
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource = PreadFileDescriptorDataSource(descriptor)
+    }
+}
+
+/**
+ * 扩展 Media3 [MediaCodecVideoRenderer]，支持在渲染调度时应用用户的音频延迟偏移。
+ *
+ * @param context 应用上下文。
+ * @param mediaCodecSelector 解码器选择器（默认或纯软解筛选）。
+ * @param eventHandler 事件回调处理器。
+ * @param eventListener 视频渲染事件监听器。
+ * @param audioDelayOffsetUsProvider 提供音频相对画面延迟（微秒）的回调。
+ */
+@OptIn(UnstableApi::class)
+internal class AudioDelayMediaCodecVideoRenderer(
+    context: Context,
+    mediaCodecSelector: MediaCodecSelector,
+    eventHandler: Handler?,
+    eventListener: VideoRendererEventListener?,
+    private val audioDelayOffsetUsProvider: () -> Long,
+) : MediaCodecVideoRenderer(
+        Builder(context)
+            .setMediaCodecSelector(mediaCodecSelector)
+            .setAllowedJoiningTimeMs(DEFAULT_ALLOWED_JOINING_TIME_MS)
+            .setEnableDecoderFallback(true)
+            .setEventHandler(eventHandler)
+            .setEventListener(eventListener)
+            .setMaxDroppedFramesToNotify(MAX_DROPPED_FRAMES_TO_NOTIFY),
+    ) {
+    override fun render(
+        positionUs: Long,
+        elapsedRealtimeUs: Long,
+    ) {
+        val adjusted = (positionUs + audioDelayOffsetUsProvider()).coerceAtLeast(0L)
+        super.render(adjusted, elapsedRealtimeUs)
+    }
+}
+
+/**
+ * 按 [ExoFfmpegOptions] 组装 ExoPlayer 渲染器集合的工厂：
+ * - 视频：支持硬解优先+FFmpeg 兜底，或纯软解模式（FFmpeg 优先 + 系统纯软解 MediaCodec 兜底 AV1）。
+ * - 音频：FFmpeg 软解优先 + MediaCodec 兜底，共用挂载 [AudioEffectsProcessor] 且启用 Sonic 倍速的 [DefaultAudioSink]。
+ * - 字幕：自定义 [JustPlayerSubtitleRenderer]（支持 ASS/SSA 矢量与样式）+ 默认 [TextRenderer]（处理图形字幕）。
+ *
+ * @param context 应用上下文。
+ * @param options 本次播放会话的解码与渲染选项。
+ * @param audioEffectsProcessor 挂载 10 段均衡器、软件音量增益与输出块统计的音频处理器。
+ * @param audioDelayUsProvider 实时读取音频延迟偏移（微秒）的回调。
+ * @param subtitleDelayUsProvider 实时读取字幕延迟偏移（微秒）的回调。
+ * @param defaultCharsetProvider 实时读取用户默认非 UTF-8 字幕字符集的回调。
+ * @param onSubtitleRendererCreated 创建 [JustPlayerSubtitleRenderer] 时的注册回调。
+ * @param onSubtitleUpdate 内嵌文本字幕更新回调。
+ */
+@OptIn(UnstableApi::class)
+@Suppress("LongParameterList") // 聚合单次会话全部渲染管线协作者，避免隐式全局状态。
+internal class ExoFfmpegRenderersFactory(
+    private val context: Context,
+    private val options: ExoFfmpegOptions,
+    private val audioEffectsProcessor: AudioEffectsProcessor,
+    private val audioDelayUsProvider: () -> Long,
+    private val subtitleDelayUsProvider: () -> Long,
+    private val defaultCharsetProvider: () -> Charset,
+    private val onSubtitleRendererCreated: (JustPlayerSubtitleRenderer) -> Unit,
+    private val onSubtitleUpdate: (SubtitleDocument?, List<SubtitleCueEvent>, Long) -> Unit,
+) : RenderersFactory {
+    override fun createRenderers(
+        eventHandler: Handler,
+        videoRendererEventListener: VideoRendererEventListener,
+        audioRendererEventListener: AudioRendererEventListener,
+        textRendererOutput: TextOutput,
+        metadataRendererOutput: MetadataOutput,
+    ): Array<Renderer> {
+        val ffmpegVideoConfig =
+            FfmpegVideoConfig(
+                deblockingMode = options.deblockingMode,
+                frameSkipEnabled = options.frameSkipEnabled,
+                toneMapHdrToSdr = options.toneMapHdrToSdr,
+            )
+        val audioSink: AudioSink =
+            DefaultAudioSink
+                .Builder(context)
+                .setAudioProcessors(arrayOf(audioEffectsProcessor))
+                .setEnableAudioTrackPlaybackParams(false)
+                .build()
+        val subtitleRenderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = eventHandler,
+                defaultCharsetProvider = defaultCharsetProvider,
+                subtitleDelayUsProvider = subtitleDelayUsProvider,
+                onSubtitleUpdate = onSubtitleUpdate,
+            ).also(onSubtitleRendererCreated)
+
+        val renderers = mutableListOf<Renderer>()
+        if (options.hardwareEnabled) {
+            val selector = if (options.forceHardware) HARDWARE_FIRST_SELECTOR else MediaCodecSelector.DEFAULT
+            renderers +=
+                AudioDelayMediaCodecVideoRenderer(
+                    context = context,
+                    mediaCodecSelector = selector,
+                    eventHandler = eventHandler,
+                    eventListener = videoRendererEventListener,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                )
+            renderers +=
+                FfmpegVideoRenderer(
+                    eventHandler = eventHandler,
+                    eventListener = videoRendererEventListener,
+                    config = ffmpegVideoConfig,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                )
+        } else {
+            renderers +=
+                FfmpegVideoRenderer(
+                    eventHandler = eventHandler,
+                    eventListener = videoRendererEventListener,
+                    config = ffmpegVideoConfig,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                )
+            renderers +=
+                AudioDelayMediaCodecVideoRenderer(
+                    context = context,
+                    mediaCodecSelector = SOFTWARE_ONLY_SELECTOR,
+                    eventHandler = eventHandler,
+                    eventListener = videoRendererEventListener,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                )
+        }
+        renderers += FfmpegAudioRenderer(eventHandler, audioRendererEventListener, audioSink)
+        renderers +=
+            MediaCodecAudioRenderer(
+                context,
+                MediaCodecSelector.DEFAULT,
+                eventHandler,
+                audioRendererEventListener,
+                audioSink,
+            )
+        renderers += subtitleRenderer
+        renderers += TextRenderer(textRendererOutput, eventHandler.looper)
+        return renderers.toTypedArray()
+    }
+
+    /** 提供按硬解优先或纯软解筛选系统 MediaCodec 的选择器实现。 */
+    private companion object {
+        val HARDWARE_FIRST_SELECTOR =
+            MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                all.sortedByDescending { info -> if (isRealHardwareCodec(info)) 1 else 0 }
+            }
+
+        val SOFTWARE_ONLY_SELECTOR =
+            MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                MediaCodecSelector.DEFAULT
+                    .getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                    .filter { info -> info.softwareOnly }
+            }
+
+        private fun isRealHardwareCodec(info: MediaCodecInfo): Boolean =
+            info.hardwareAccelerated &&
+                !info.name.contains("goldfish", ignoreCase = true) &&
+                !info.name.contains("ranchu", ignoreCase = true)
+    }
+}
+
+/**
+ * 描述一条已加载到内存的外挂字幕轨道。
+ *
+ * @property id 稳定的引擎外挂字幕轨标识（格式 `ext:<序号>`）。
+ * @property uri 外挂字幕来源 URI。
+ * @property label 展示给用户的字幕文件名。
+ * @property document 已解析的完整字幕文档。
+ */
+internal data class ExternalSubtitleEntry(
+    val id: String,
+    val uri: Uri,
+    val label: String,
+    val document: SubtitleDocument,
+)
+
+/**
+ * 管理当前播放会话加载的全部外挂字幕文件，提供 URI 去重、编码自动检测与完整文本解析。
+ */
+internal class ExternalSubtitleStore {
+    private val entries = linkedMapOf<Uri, ExternalSubtitleEntry>()
+    private var nextIndex = 1
+
+    /** 返回当前已加载的全部外挂字幕条目，保持添加顺序。 */
+    fun all(): List<ExternalSubtitleEntry> = entries.values.toList()
+
+    /**
+     * 按轨道标识查找已加载的外挂字幕条目。
+     *
+     * @param id 外挂字幕轨标识。
+     * @return 匹配条目，未找到时为空。
+     */
+    fun findById(id: String): ExternalSubtitleEntry? = entries.values.firstOrNull { it.id == id }
+
+    /**
+     * 从本地文件或 `content://` URI 读取、解码并注册外挂字幕；相同 URI 复用既有标识。
+     *
+     * @param context 应用上下文，用于读取 `content://` 流与解析显示文件名。
+     * @param uri 外挂字幕 URI。
+     * @param fallbackCharset 非 UTF-8 文件的回退字符集。
+     * @return 注册成功的外挂字幕条目；读取或解析失败时为空。
+     */
+    fun addOrGet(
+        context: Context,
+        uri: Uri,
+        fallbackCharset: Charset,
+    ): ExternalSubtitleEntry? {
+        entries[uri]?.let { return it }
+        val bytes = readBytes(context, uri)?.takeIf { it.isNotEmpty() && it.size <= MAX_EXTERNAL_SUBTITLE_BYTES } ?: return null
+        val text = decodeSubtitleBytes(bytes, fallbackCharset)
+        val displayName = resolveDisplayName(context, uri)
+        val extension = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val document = SubtitleParser.parse(text, extension = extension)
+        if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) return null
+        val id = "ext:${nextIndex++}"
+        return ExternalSubtitleEntry(id = id, uri = uri, label = displayName, document = document).also {
+            entries[uri] = it
+        }
+    }
+
+    /** 清空全部已加载的外挂字幕条目（切换媒体时调用）。 */
+    fun clear() {
+        entries.clear()
+        nextIndex = 1
+    }
+
+    private fun readBytes(
+        context: Context,
+        uri: Uri,
+    ): ByteArray? =
+        try {
+            when (uri.scheme) {
+                "file" -> File(checkNotNull(uri.path)).takeIf { it.isFile }?.readBytes()
+                "content" -> context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+    private fun decodeSubtitleBytes(
+        bytes: ByteArray,
+        fallbackCharset: Charset,
+    ): String {
+        val utf8 =
+            try {
+                Charsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            } catch (_: CharacterCodingException) {
+                null
+            }
+        return utf8 ?: String(bytes, fallbackCharset)
+    }
+
+    private fun resolveDisplayName(
+        context: Context,
+        uri: Uri,
+    ): String {
+        if (uri.scheme == "content") {
+            val queried =
+                try {
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            if (!queried.isNullOrBlank()) return queried
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "外挂字幕"
+    }
+}

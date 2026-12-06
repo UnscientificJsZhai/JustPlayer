@@ -271,8 +271,8 @@ class AccessibilityAuditTest {
             SettingsCategory.entries.map { it.name } + "licenses") {
             compose.runOnIdle { screen = page }
             if (page == "licenses") {
-                compose.waitUntil(5_000) { compose.onAllNodes(hasText("LibVLC for Android")).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithText("LibVLC for Android").performClick()
+                compose.waitUntil(5_000) { compose.onAllNodes(hasText("FFmpeg")).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText("FFmpeg").performClick()
             }
             audit(page)
         }

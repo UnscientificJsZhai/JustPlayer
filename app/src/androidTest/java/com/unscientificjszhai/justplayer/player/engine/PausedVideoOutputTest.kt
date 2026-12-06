@@ -60,7 +60,7 @@ class PausedVideoOutputTest {
         )
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             var testMedia: Uri? = null
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
@@ -68,7 +68,7 @@ class PausedVideoOutputTest {
                 val captions = SurfaceView(host)
                 listOf(video, captions).forEach { root.addView(it, FrameLayout.LayoutParams(480, 360, Gravity.CENTER)) }
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, captions)
             }
             try {
@@ -232,7 +232,7 @@ class PausedVideoOutputTest {
     }
 
     private suspend fun redrawSubtitleAt(
-        engine: VlcPlayerEngine,
+        engine: ExoFfmpegPlayerEngine,
         trackId: String,
         targetUs: Long,
         cueMs: Long,

@@ -30,6 +30,11 @@ class LicenseCatalogTest {
                 for (j in 0 until notices.length()) assertTrue(notices.getString(j).isNotBlank())
             }
         }
-        assertTrue("SMBJ" in names && "LibVLC for Android" in names)
+        val licenseKeys = terms.keys().asSequence().toSet()
+        assertTrue(
+            "不应包含任何 GPL 或 LGPLv3 许可证：$licenseKeys",
+            licenseKeys.none { it.startsWith("GPL") || it.contains("LGPL-3") || it.contains("LGPLv3") },
+        )
+        assertTrue("SMBJ" in names && "FFmpeg" in names && "AndroidX · media3" in names)
     }
 }

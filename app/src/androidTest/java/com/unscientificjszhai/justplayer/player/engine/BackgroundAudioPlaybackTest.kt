@@ -62,7 +62,7 @@ class BackgroundAudioPlaybackTest {
         try {
             val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
             ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
-                lateinit var engine: VlcPlayerEngine
+                lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
                 lateinit var subtitles: SurfaceView
                 activity.onActivity { host ->
@@ -73,7 +73,7 @@ class BackgroundAudioPlaybackTest {
                     root.addView(video, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
                     root.addView(subtitles, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
                     host.setContentView(root)
-                    engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                    engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                     engine.attach(video, subtitles)
                 }
                 try {
@@ -127,7 +127,7 @@ class BackgroundAudioPlaybackTest {
         val first = runBlocking { env.source("local/frame_step_cfr_gop30.mp4") }
         val next = runBlocking { env.source("local/h264_1080p_multi_audio.mp4") }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
@@ -137,7 +137,7 @@ class BackgroundAudioPlaybackTest {
                 root.addView(video)
                 root.addView(subtitles)
                 host.setContentView(root)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             }
             try {
                 runBlocking {
@@ -198,7 +198,7 @@ class BackgroundAudioPlaybackTest {
             }
         try {
             ActivityScenario.launch(MainActivity::class.java).use { activity ->
-                lateinit var engine: VlcPlayerEngine
+                lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
                 lateinit var subtitles: SurfaceView
                 activity.onActivity { host ->
@@ -210,7 +210,7 @@ class BackgroundAudioPlaybackTest {
                     root.addView(video, params)
                     root.addView(subtitles, params)
                     host.setContentView(root)
-                    engine = VlcPlayerEngine(context, Dispatchers.IO, noRemote)
+                    engine = ExoFfmpegPlayerEngine(context, Dispatchers.IO, noRemote)
                     engine.attach(video, subtitles)
                 }
                 try {
@@ -342,7 +342,7 @@ class BackgroundAudioPlaybackTest {
             )
         try {
             ActivityScenario.launch(MainActivity::class.java).use { activity ->
-                lateinit var engine: VlcPlayerEngine
+                lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
                 activity.onActivity { host ->
                     host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -353,7 +353,7 @@ class BackgroundAudioPlaybackTest {
                     root.addView(video, params)
                     root.addView(subtitles, params)
                     host.setContentView(root)
-                    engine = VlcPlayerEngine(context, Dispatchers.IO, remote)
+                    engine = ExoFfmpegPlayerEngine(context, Dispatchers.IO, remote)
                     engine.attach(video, subtitles)
                 }
                 try {

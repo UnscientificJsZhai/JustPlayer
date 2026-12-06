@@ -7,13 +7,13 @@ import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
+import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
-import com.unscientificjszhai.justplayer.player.engine.VlcPlayerEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,7 +31,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import kotlin.time.Duration.Companion.milliseconds
 
-/** 在实际 VLC 会话与控制面板间验证当前媒体的控制作用域和循环回跳。 */
+/** 在实际播放引擎会话与控制面板间验证当前媒体的控制作用域和循环回跳。 */
 class MediaControlScopeTest {
     /** 暂停换轨前后沿用真实控制层，确认原轨尾帧不会锁住新轨的前进一步。 */
     @Test
@@ -39,7 +39,7 @@ class MediaControlScopeTest {
         runBlocking {
             withContext(Dispatchers.Main) {
                 val env = PlaybackTestEnvironment()
-                val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
                 val first = EngineTrack("video/1", "主画面", selected = true)
                 val second = EngineTrack("video/2", "第二角度", selected = false)
@@ -109,7 +109,7 @@ class MediaControlScopeTest {
             }
         }
 
-    /** 开启快速定位后标记两个非关键帧时刻，检查循环使用精确模式，并核对 VLC 首次确认的回跳位置。 */
+    /** 开启快速定位后标记两个非关键帧时刻，检查循环使用精确模式，并核对播放引擎首次确认的回跳位置。 */
     @Test
     fun abLoopReturnsToMarkedTimeWithFastSeekEnabled() {
         val seeks = mutableListOf<Pair<Long, Boolean>>()
@@ -137,13 +137,13 @@ class MediaControlScopeTest {
 
     private fun withControls(
         onSeek: (Long, Boolean) -> Unit = { _, _ -> },
-        test: suspend (PlaybackTestEnvironment, VlcPlayerEngine, PlaybackControlsFixture) -> Unit,
+        test: suspend (PlaybackTestEnvironment, ExoFfmpegPlayerEngine, PlaybackControlsFixture) -> Unit,
     ) {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix") && !env.args.containsKey("lanProtocol"))
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-            val engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+            val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             lateinit var fixture: PlaybackControlsFixture
             activity.onActivity { host ->
                 val video = SurfaceView(host)

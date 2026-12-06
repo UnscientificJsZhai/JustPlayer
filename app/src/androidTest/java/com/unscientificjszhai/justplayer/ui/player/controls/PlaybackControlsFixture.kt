@@ -14,7 +14,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import org.videolan.libvlc.LibVLC
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Files
@@ -36,7 +35,6 @@ internal class PlaybackControlsFixture(
     private val directory = Files.createTempDirectory(context.cacheDir.toPath(), "controls-").toFile()
     private val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
     private val history = WatchProgressRepository(db)
-    private val native = LibVLC(context, arrayListOf())
     private val store =
         PreferenceDataStoreFactory.create(
             scope = CoroutineScope(job + Dispatchers.IO),
@@ -82,7 +80,6 @@ internal class PlaybackControlsFixture(
     /** 注销观察任务，并在任务结束时关闭私有测试库及移除其设置文件。 */
     override fun close() {
         job.invokeOnCompletion {
-            native.release()
             db.close()
             directory.deleteRecursively()
         }

@@ -20,7 +20,7 @@ import org.junit.Test
 import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 
-/** 在真实 VLC 会话中验证内置和外挂字幕轨道的互斥选择。 */
+/** 在真实播放引擎会话中验证内置和外挂字幕轨道的互斥选择。 */
 class SubtitleTrackSelectionTest {
     /** 依次选择外挂 ASS、WebVTT、内置字幕和关闭字幕，检查每次的原生选轨状态，并在同一路径换片后检查旧外挂与静音均已清除。 */
     @Test
@@ -28,7 +28,7 @@ class SubtitleTrackSelectionTest {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("captions"))
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: VlcPlayerEngine
+            lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val frame = FrameLayout(host)
                 val video = SurfaceView(host)
@@ -36,7 +36,7 @@ class SubtitleTrackSelectionTest {
                 frame.addView(video)
                 frame.addView(captions)
                 host.setContentView(frame)
-                engine = VlcPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, captions)
             }
             try {
