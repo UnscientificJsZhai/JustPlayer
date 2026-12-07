@@ -17,7 +17,7 @@
         "ffmpeg · LICENSE.md"
       ],
       "notices": [
-        "FFmpeg is dynamically linked as shared libraries (libavutil, libswresample, libswscale, libavcodec) built strictly under LGPL-2.1 (--disable-gpl --disable-version3 --disable-nonfree)."
+        "FFmpeg is dynamically linked as shared libraries (libavutil, libswresample, libswscale, libavcodec, libavformat) built strictly under LGPL-2.1 (--disable-gpl --disable-version3 --disable-nonfree)."
       ],
       "usageNotice": true
     },

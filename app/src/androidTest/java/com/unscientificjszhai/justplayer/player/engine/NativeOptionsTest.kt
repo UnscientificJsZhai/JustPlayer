@@ -28,6 +28,7 @@ class NativeOptionsTest {
     fun packagedNativeLibrary_acceptsPlaybackAndStepOptionsAndAppliesEditedEqualizerCurve() {
         assertTrue("随包 FFmpeg 动态库应可正常加载", FfmpegLibrary.isAvailable())
         assertEquals("LGPL version 2.1 or later", FfmpegLibrary.license())
+        assertEquals("LGPL version 2.1 or later", FfmpegLibrary.avformatLicense())
         val config = FfmpegLibrary.configuration()
         assertFalse("FFmpeg 编译配置不得启用 GPL：$config", config.contains("--enable-gpl"))
         assertFalse("FFmpeg 编译配置不得启用 version3：$config", config.contains("--enable-version3"))

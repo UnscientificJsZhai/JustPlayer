@@ -1,0 +1,171 @@
+package com.unscientificjszhai.justplayer.player.engine
+
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.DecoderInputBuffer
+import androidx.media3.exoplayer.FormatHolder
+import androidx.media3.exoplayer.RendererConfiguration
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SampleStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.charset.StandardCharsets
+
+/** 验证 [JustPlayerSubtitleRenderer] 在 Media3 存在非零 `streamOffsetUs` 偏移时播放与暂停查询的时间域一致性。 */
+@OptIn(UnstableApi::class)
+class JustPlayerSubtitleRendererTest {
+    /**
+     * 模拟 Media3 注入 `1_000_000_000_000L` 微秒的 `streamOffsetUs` 并推送顶部 ASS 字幕，
+     * 验证播放回调、暂停时 `snapshotAt` 与 `refreshAt` 均以 0 基媒体时间准确命中该字幕。
+     */
+    @Test
+    fun streamOffset_isRemovedSoPausedSnapshotMatchesPlayingCue() {
+        val updates = mutableListOf<Triple<SubtitleDocument?, List<SubtitleCueEvent>, Long>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { doc, cues, timeUs -> updates += Triple(doc, cues, timeUs) },
+            )
+        val header =
+            """
+            [Script Info]
+            ScriptType: v4.00+
+            PlayResX: 640
+            PlayResY: 360
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            Style: Top,sans-serif,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,0,0,0,1
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            """.trimIndent()
+        val format =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                .setInitializationData(
+                    listOf(
+                        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
+                        header.toByteArray(),
+                    ),
+                ).build()
+        val sampleLine = "Dialogue: 0,0:00:03.25,0:00:04.25,Top,,0,0,0,,{\\an8}TOP-SUBTITLE"
+        val stream = FakeSubtitleSampleStream(format, listOf(3_250_000L to sampleLine.toByteArray()))
+        val streamOffsetUs = 1_000_000_000_000L
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            streamOffsetUs,
+            false,
+            true,
+            streamOffsetUs,
+            streamOffsetUs,
+            mediaPeriodId,
+        )
+        renderer.start()
+        renderer.render(streamOffsetUs + 3_800_000L, 0L)
+
+        val playingUpdate = updates.last()
+        assertEquals(3_800_000L, playingUpdate.third)
+        assertEquals(1, playingUpdate.second.size)
+        assertEquals(8, playingUpdate.second.single().alignment)
+        assertEquals("TOP-SUBTITLE", playingUpdate.second.single().spans.single().text)
+
+        val (_, pausedCues) = renderer.snapshotAt(3_800_000L)
+        assertEquals(1, pausedCues.size)
+        assertEquals("TOP-SUBTITLE", pausedCues.single().spans.single().text)
+
+        updates.clear()
+        renderer.refreshAt(3_800_000L)
+        assertEquals(1, updates.size)
+        assertEquals("TOP-SUBTITLE", updates.single().second.single().spans.single().text)
+        assertTrue(renderer.snapshotAt(4_300_000L).second.isEmpty())
+    }
+
+    /** 发射纯文本 SRT 样本并带有非零 `streamOffsetUs`，验证暂停查询仍能按 0 基媒体时间命中。 */
+    @Test
+    fun plainTextSample_withStreamOffset_preservesZeroBasedSnapshot() {
+        val updates = mutableListOf<List<SubtitleCueEvent>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { _, cues, _ -> updates += cues },
+            )
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build()
+        val stream = FakeSubtitleSampleStream(format, listOf(2_000_000L to "PLAIN-TOP".toByteArray()))
+        val streamOffsetUs = 1_000_000_000_000L
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            streamOffsetUs,
+            false,
+            true,
+            streamOffsetUs,
+            streamOffsetUs,
+            mediaPeriodId,
+        )
+        renderer.start()
+        renderer.render(streamOffsetUs + 2_500_000L, 0L)
+
+        assertEquals("PLAIN-TOP", updates.last().single().spans.single().text)
+        val (_, snapshot) = renderer.snapshotAt(2_500_000L)
+        assertEquals("PLAIN-TOP", snapshot.single().spans.single().text)
+    }
+
+    /**
+     * 按顺序输出字幕格式与带时间戳原始样本的轻量 [SampleStream] 测试替身。
+     *
+     * @param format 轨道声明格式。
+     * @param samples 以媒体时间（微秒）和载荷字节组成的样本列表。
+     */
+    private class FakeSubtitleSampleStream(
+        private val format: Format,
+        private val samples: List<Pair<Long, ByteArray>>,
+    ) : SampleStream {
+        private var formatSent = false
+        private var index = 0
+
+        override fun isReady(): Boolean = true
+
+        override fun maybeThrowError() = Unit
+
+        override fun readData(
+            formatHolder: FormatHolder,
+            buffer: DecoderInputBuffer,
+            readFlags: Int,
+        ): Int {
+            if (!formatSent) {
+                formatSent = true
+                formatHolder.format = format
+                return C.RESULT_FORMAT_READ
+            }
+            if (index >= samples.size) {
+                buffer.addFlag(C.BUFFER_FLAG_END_OF_STREAM)
+                return C.RESULT_BUFFER_READ
+            }
+            val (ptsUs, payload) = samples[index++]
+            buffer.ensureSpaceForWrite(payload.size)
+            buffer.data?.put(payload)
+            buffer.timeUs = ptsUs
+            return C.RESULT_BUFFER_READ
+        }
+
+        override fun skipData(positionUs: Long): Int = 0
+    }
+}

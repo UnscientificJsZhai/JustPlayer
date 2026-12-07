@@ -24,6 +24,7 @@ object FfmpegLibrary {
             System.loadLibrary("swresample")
             System.loadLibrary("swscale")
             System.loadLibrary("avcodec")
+            System.loadLibrary("avformat")
             System.loadLibrary("justplayer_ffmpeg_jni")
             true
         } catch (error: UnsatisfiedLinkError) {
@@ -53,6 +54,13 @@ object FfmpegLibrary {
     fun license(): String = if (loaded) nativeGetLicense() else ""
 
     /**
+     * 读取 `libavformat` 编译期写入的许可证标识文本。
+     *
+     * @return 许可证描述，严格 LGPL-2.1 模式下应为 `LGPL version 2.1 or later`。
+     */
+    fun avformatLicense(): String = if (loaded) nativeGetAvformatLicense() else ""
+
+    /**
      * 读取 FFmpeg 编译配置参数，供运行期合规审计验证未开启 GPL 或非自由组件。
      *
      * @return `avcodec_configuration()` 返回的原始参数字符串。
@@ -76,7 +84,8 @@ object FfmpegLibrary {
     fun audioCodecName(mimeType: String?): String? =
         when (mimeType) {
             MimeTypes.AUDIO_AAC -> "aac"
-            MimeTypes.AUDIO_MPEG, MimeTypes.AUDIO_MPEG_L1, MimeTypes.AUDIO_MPEG_L2 -> "mp3"
+            MimeTypes.AUDIO_MPEG, MimeTypes.AUDIO_MPEG_L1 -> "mp3"
+            MimeTypes.AUDIO_MPEG_L2 -> "mp2"
             MimeTypes.AUDIO_AC3 -> "ac3"
             MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "eac3"
             MimeTypes.AUDIO_TRUEHD -> "truehd"
@@ -109,6 +118,10 @@ object FfmpegLibrary {
             MimeTypes.VIDEO_MPEG -> "mpeg1video"
             MimeTypes.VIDEO_VC1 -> "vc1"
             MimeTypes.VIDEO_MJPEG -> "mjpeg"
+            "video/x-ms-wmv" -> "wmv3"
+            "video/x-msmpeg" -> "msmpeg4v3"
+            "video/x-dnxhd" -> "dnxhd"
+            "video/prores" -> "prores"
             else -> null
         }
 
@@ -191,9 +204,56 @@ object FfmpegLibrary {
 
     internal fun releaseVideoDecoder(handle: Long) = nativeReleaseVideoDecoder(handle)
 
+    internal fun probeContainer(
+        probeBytes: ByteArray,
+        fileNameHint: String?,
+    ): String? = if (loaded) nativeProbeContainer(probeBytes, fileNameHint) else null
+
+    internal fun createDemuxer(
+        callback: FfmpegAvioCallback,
+        seekable: Boolean,
+        fileNameHint: String?,
+    ): Long = if (loaded) nativeCreateDemuxer(callback, seekable, fileNameHint) else 0L
+
+    internal fun getDemuxerInfo(
+        handle: Long,
+        outLongs: LongArray,
+    ): String? = nativeGetDemuxerInfo(handle, outLongs)
+
+    internal fun getDemuxerTrackMeta(
+        handle: Long,
+        streamIndex: Int,
+        outInts: IntArray,
+        outFrameRate: FloatArray,
+    ): String? = nativeGetDemuxerTrackMeta(handle, streamIndex, outInts, outFrameRate)
+
+    internal fun getDemuxerTrackExtraData(
+        handle: Long,
+        streamIndex: Int,
+    ): ByteArray? = nativeGetDemuxerTrackExtraData(handle, streamIndex)
+
+    internal fun getDemuxerTrackLanguage(
+        handle: Long,
+        streamIndex: Int,
+    ): String? = nativeGetDemuxerTrackLanguage(handle, streamIndex)
+
+    internal fun readDemuxerPacket(
+        handle: Long,
+        outMeta: LongArray,
+    ): ByteArray? = nativeReadDemuxerPacket(handle, outMeta)
+
+    internal fun seekDemuxer(
+        handle: Long,
+        timeUs: Long,
+    ): Long = nativeSeekDemuxer(handle, timeUs)
+
+    internal fun releaseDemuxer(handle: Long) = nativeReleaseDemuxer(handle)
+
     private external fun nativeGetVersion(): String
 
     private external fun nativeGetLicense(): String
+
+    private external fun nativeGetAvformatLicense(): String
 
     private external fun nativeGetConfiguration(): String
 
@@ -255,4 +315,49 @@ object FfmpegLibrary {
     private external fun nativeFlushVideoDecoder(handle: Long)
 
     private external fun nativeReleaseVideoDecoder(handle: Long)
+
+    private external fun nativeProbeContainer(
+        probeBytes: ByteArray,
+        fileNameHint: String?,
+    ): String?
+
+    private external fun nativeCreateDemuxer(
+        callback: FfmpegAvioCallback,
+        seekable: Boolean,
+        fileNameHint: String?,
+    ): Long
+
+    private external fun nativeGetDemuxerInfo(
+        handle: Long,
+        outLongs: LongArray,
+    ): String?
+
+    private external fun nativeGetDemuxerTrackMeta(
+        handle: Long,
+        streamIndex: Int,
+        outInts: IntArray,
+        outFrameRate: FloatArray,
+    ): String?
+
+    private external fun nativeGetDemuxerTrackExtraData(
+        handle: Long,
+        streamIndex: Int,
+    ): ByteArray?
+
+    private external fun nativeGetDemuxerTrackLanguage(
+        handle: Long,
+        streamIndex: Int,
+    ): String?
+
+    private external fun nativeReadDemuxerPacket(
+        handle: Long,
+        outMeta: LongArray,
+    ): ByteArray?
+
+    private external fun nativeSeekDemuxer(
+        handle: Long,
+        timeUs: Long,
+    ): Long
+
+    private external fun nativeReleaseDemuxer(handle: Long)
 }

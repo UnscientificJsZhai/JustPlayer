@@ -11,6 +11,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -28,6 +29,9 @@ import kotlin.math.roundToInt
 
 private const val GL_THREAD_TIMEOUT_MS = 1_500L
 private const val GL_DRAIN_TIMEOUT_MS = 100L
+private const val EGL_CREATE_MAX_ATTEMPTS = 5
+private const val EGL_CREATE_RETRY_DELAY_MS = 10L
+private const val PBUFFER_SIDE_PX = 1
 private const val FLOATS_PER_VERTEX = 4
 private const val STRIDE_BYTES = FLOATS_PER_VERTEX * Float.SIZE_BYTES
 private const val MATRIX_SIZE = 16
@@ -46,10 +50,13 @@ private const val QUAD_VERTEX_COUNT = 4
  * - `useOpenGl = false`：通过子 `SurfaceControl` 图层与 `setGeometry` 缩放，保留 HDR10 直通输出。
  *
  * @param useOpenGl 是否启用 OpenGL ES 2 渲染后端。
+ * @param onFirstFrameRendered OpenGL 后端首次向目标窗口提交有效视频帧时的可选回调。
  * @param onDecoderSurfaceChanged 提供给播放器的解码输入 `Surface` 变化时的回调（主线程或调用方线程）。
  */
+@Suppress("TooManyFunctions") // 集中管理 EGL/GLES2 与 SurfaceControl 双渲染后端生命周期。
 internal class GlVideoSurfaceManager(
     private val useOpenGl: Boolean,
+    private val onFirstFrameRendered: (() -> Unit)? = null,
     private val onDecoderSurfaceChanged: (Surface?) -> Unit,
 ) : Closeable {
     private val renderedFrames = AtomicLong(0L)
@@ -63,6 +70,12 @@ internal class GlVideoSurfaceManager(
 
     @Volatile
     private var videoHeight = 0
+
+    @Volatile
+    private var bufferWidth = 0
+
+    @Volatile
+    private var bufferHeight = 0
 
     @Volatile
     private var scaleMode = VideoScaleMode.BEST_FIT
@@ -79,7 +92,9 @@ internal class GlVideoSurfaceManager(
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
+    private var eglPbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var boundWindowSurface: Surface? = null
     private var program = 0
     private var oesTextureId = 0
     private var surfaceTexture: SurfaceTexture? = null
@@ -117,6 +132,9 @@ internal class GlVideoSurfaceManager(
             val width = frame.width().takeIf { it > 0 } ?: view.width.coerceAtLeast(1)
             val height = frame.height().takeIf { it > 0 } ?: view.height.coerceAtLeast(1)
             onTargetSurfaceReady(view, width, height)
+        } else if (useOpenGl) {
+            ensureGlThread()
+            runOnGlSync { ensureDecoderSurfaceLocked() }
         }
     }
 
@@ -141,7 +159,9 @@ internal class GlVideoSurfaceManager(
             runOnGlSync {
                 setupEglWindowLocked(surface, width, height)
                 if (hasReceivedFrame) {
-                    renderCurrentFrameLocked()
+                    if (renderCurrentFrameLocked()) {
+                        markFrameRendered()
+                    }
                 } else {
                     clearWindowBlackLocked()
                 }
@@ -170,19 +190,31 @@ internal class GlVideoSurfaceManager(
     }
 
     /**
-     * 更新视频显示宽高并立即重算画幅几何。
+     * 更新视频显示宽高与解码缓冲区宽高并立即重算画幅几何。
      *
      * @param width 计入像素比与旋转后的视频显示宽度。
      * @param height 计入像素比与旋转后的视频显示高度。
+     * @param bufferWidth 解码旋转后的缓冲区像素宽度，直出模式用于 `setGeometry` 源裁剪。
+     * @param bufferHeight 解码旋转后的缓冲区像素高度，直出模式用于 `setGeometry` 源裁剪。
      */
     fun updateVideoSize(
         width: Int,
         height: Int,
+        bufferWidth: Int = width,
+        bufferHeight: Int = height,
     ) {
         if (width <= 0 || height <= 0) return
-        if (videoWidth == width && videoHeight == height) return
+        val resolvedBufW = bufferWidth.takeIf { it > 0 } ?: width
+        val resolvedBufH = bufferHeight.takeIf { it > 0 } ?: height
+        if (videoWidth == width && videoHeight == height &&
+            this.bufferWidth == resolvedBufW && this.bufferHeight == resolvedBufH
+        ) {
+            return
+        }
         videoWidth = width
         videoHeight = height
+        this.bufferWidth = resolvedBufW
+        this.bufferHeight = resolvedBufH
         requestRelayout()
     }
 
@@ -296,27 +328,18 @@ internal class GlVideoSurfaceManager(
         latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun setupEglWindowLocked(
-        windowSurface: Surface,
-        width: Int,
-        height: Int,
-    ) {
+    private fun ensureDecoderSurfaceLocked() {
         if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
             initEglContextLocked()
         }
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) return
-        destroyEglWindowOnlyLocked()
-        val config = eglConfig ?: return
-        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-        val created = EGL14.eglCreateWindowSurface(eglDisplay, config, windowSurface, surfaceAttribs, 0)
-        if (created == null || created == EGL14.EGL_NO_SURFACE) return
-        eglSurface = created
-        glSurfaceWidth = width
-        glSurfaceHeight = height
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-            destroyEglWindowOnlyLocked()
-            return
-        }
+        val activeSurface =
+            when {
+                eglSurface != EGL14.EGL_NO_SURFACE -> eglSurface
+                eglPbufferSurface != EGL14.EGL_NO_SURFACE -> eglPbufferSurface
+                else -> return
+            }
+        if (!EGL14.eglMakeCurrent(eglDisplay, activeSurface, activeSurface, eglContext)) return
         if (program == 0) {
             initGlPipelineLocked()
         }
@@ -325,11 +348,98 @@ internal class GlVideoSurfaceManager(
         }
     }
 
+    private fun setupEglWindowLocked(
+        windowSurface: Surface,
+        width: Int,
+        height: Int,
+    ) {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+            initEglContextLocked()
+        }
+        val contextReady = eglDisplay != EGL14.EGL_NO_DISPLAY && eglContext != EGL14.EGL_NO_CONTEXT
+        if (!contextReady) return
+        val reused =
+            eglSurface != EGL14.EGL_NO_SURFACE &&
+                boundWindowSurface === windowSurface &&
+                windowSurface.isValid &&
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        if (reused) {
+            glSurfaceWidth = width
+            glSurfaceHeight = height
+            ensureDecoderSurfaceLocked()
+            return
+        }
+        destroyEglWindowOnlyLocked()
+        val config = eglConfig ?: return
+        val created = createWindowSurfaceWithRetryLocked(config, windowSurface) ?: return
+        eglSurface = created
+        boundWindowSurface = windowSurface
+        glSurfaceWidth = width
+        glSurfaceHeight = height
+        if (EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            ensureDecoderSurfaceLocked()
+        } else {
+            destroyEglWindowOnlyLocked()
+        }
+    }
+
+    private fun createWindowSurfaceWithRetryLocked(
+        config: EGLConfig,
+        windowSurface: Surface,
+    ): EGLSurface? {
+        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+        repeat(EGL_CREATE_MAX_ATTEMPTS) { attempt ->
+            if (!windowSurface.isValid) return null
+            val created = EGL14.eglCreateWindowSurface(eglDisplay, config, windowSurface, surfaceAttribs, 0)
+            if (created != null && created != EGL14.EGL_NO_SURFACE) return created
+            if (attempt + 1 < EGL_CREATE_MAX_ATTEMPTS) {
+                try {
+                    Thread.sleep(EGL_CREATE_RETRY_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+        return null
+    }
+
     private fun initEglContextLocked() {
         val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         if (display == EGL14.EGL_NO_DISPLAY) return
         val version = IntArray(2)
         if (!EGL14.eglInitialize(display, version, 0, version, 1)) return
+        val config = chooseEglConfig(display, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT)
+            ?: chooseEglConfig(display, EGL14.EGL_WINDOW_BIT)
+        if (config == null) {
+            EGL14.eglTerminate(display)
+            return
+        }
+        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        val context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+            EGL14.eglTerminate(display)
+            return
+        }
+        val pbufferAttribs =
+            intArrayOf(
+                EGL14.EGL_WIDTH,
+                PBUFFER_SIDE_PX,
+                EGL14.EGL_HEIGHT,
+                PBUFFER_SIDE_PX,
+                EGL14.EGL_NONE,
+            )
+        val pbuffer = EGL14.eglCreatePbufferSurface(display, config, pbufferAttribs, 0)
+        eglDisplay = display
+        eglConfig = config
+        eglContext = context
+        eglPbufferSurface = if (pbuffer != null && pbuffer != EGL14.EGL_NO_SURFACE) pbuffer else EGL14.EGL_NO_SURFACE
+    }
+
+    private fun chooseEglConfig(
+        display: EGLDisplay,
+        surfaceType: Int,
+    ): EGLConfig? {
         val configAttribs =
             intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
@@ -337,24 +447,13 @@ internal class GlVideoSurfaceManager(
                 EGL14.EGL_BLUE_SIZE, 8,
                 EGL14.EGL_ALPHA_SIZE, 8,
                 EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT_VALUE,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_SURFACE_TYPE, surfaceType,
                 EGL14.EGL_NONE,
             )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
-            EGL14.eglTerminate(display)
-            return
-        }
-        val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        val context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
-            EGL14.eglTerminate(display)
-            return
-        }
-        eglDisplay = display
-        eglConfig = configs[0]
-        eglContext = context
+        val matched = EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)
+        return if (matched && numConfigs[0] > 0) configs[0] else null
     }
 
     private fun initGlPipelineLocked() {
@@ -392,14 +491,20 @@ internal class GlVideoSurfaceManager(
         val texture = SurfaceTexture(oesTextureId)
         texture.setOnFrameAvailableListener(
             {
-                if (closed || eglSurface == EGL14.EGL_NO_SURFACE) return@setOnFrameAvailableListener
-                if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return@setOnFrameAvailableListener
+                if (closed) return@setOnFrameAvailableListener
+                val hasWindow = eglSurface != EGL14.EGL_NO_SURFACE
+                val targetSurface = if (hasWindow) eglSurface else eglPbufferSurface
+                if (targetSurface == EGL14.EGL_NO_SURFACE) return@setOnFrameAvailableListener
+                if (!EGL14.eglMakeCurrent(eglDisplay, targetSurface, targetSurface, eglContext)) {
+                    return@setOnFrameAvailableListener
+                }
                 try {
                     texture.updateTexImage()
                     texture.getTransformMatrix(stMatrix)
                     hasReceivedFrame = true
-                    renderCurrentFrameLocked()
-                    renderedFrames.incrementAndGet()
+                    if (hasWindow && renderCurrentFrameLocked()) {
+                        markFrameRendered()
+                    }
                 } catch (_: Exception) {
                     // 表面切换瞬间的更新异常忽略，等待下一帧。
                 }
@@ -412,6 +517,12 @@ internal class GlVideoSurfaceManager(
         onDecoderSurfaceChanged(surface)
     }
 
+    private fun markFrameRendered() {
+        if (renderedFrames.incrementAndGet() == 1L) {
+            onFirstFrameRendered?.invoke()
+        }
+    }
+
     private fun clearWindowBlackLocked() {
         if (eglSurface == EGL14.EGL_NO_SURFACE) return
         if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
@@ -421,9 +532,9 @@ internal class GlVideoSurfaceManager(
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
     }
 
-    private fun renderCurrentFrameLocked() {
-        if (eglSurface == EGL14.EGL_NO_SURFACE || program == 0) return
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+    private fun renderCurrentFrameLocked(): Boolean {
+        if (eglSurface == EGL14.EGL_NO_SURFACE || program == 0) return false
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
         val sw = glSurfaceWidth.coerceAtLeast(1)
         val sh = glSurfaceHeight.coerceAtLeast(1)
         GLES20.glViewport(0, 0, sw, sh)
@@ -441,7 +552,7 @@ internal class GlVideoSurfaceManager(
         val toneLoc = GLES20.glGetUniformLocation(program, "uToneMap")
         val samplerLoc = GLES20.glGetUniformLocation(program, "uTexture")
 
-        val vertices = vertexBuffer ?: return
+        val vertices = vertexBuffer ?: return false
         vertices.position(0)
         GLES20.glEnableVertexAttribArray(posLoc)
         GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, vertices)
@@ -458,17 +569,25 @@ internal class GlVideoSurfaceManager(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, QUAD_VERTEX_COUNT)
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(texLoc)
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        return EGL14.eglSwapBuffers(eglDisplay, eglSurface)
     }
 
     private fun destroyEglWindowOnlyLocked() {
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                if (EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                    GLES20.glFinish()
+                }
+                if (eglPbufferSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)
+                } else {
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                }
                 EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 eglSurface = EGL14.EGL_NO_SURFACE
             }
         }
+        boundWindowSurface = null
     }
 
     private fun releaseAllGlResourcesLocked() {
@@ -478,7 +597,11 @@ internal class GlVideoSurfaceManager(
         surfaceTexture?.release()
         surfaceTexture = null
         hasReceivedFrame = false
+        boundWindowSurface = null
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            if (eglSurface != EGL14.EGL_NO_SURFACE && EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                GLES20.glFinish()
+            }
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (program != 0) {
                 GLES20.glDeleteProgram(program)
@@ -491,6 +614,10 @@ internal class GlVideoSurfaceManager(
             if (eglSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 eglSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (eglPbufferSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, eglPbufferSurface)
+                eglPbufferSurface = EGL14.EGL_NO_SURFACE
             }
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
@@ -548,13 +675,19 @@ internal class GlVideoSurfaceManager(
         val vpW = viewport.width().takeIf { it > 0 } ?: view.width
         val vpH = viewport.height().takeIf { it > 0 } ?: view.height
         val dst = computeDestinationRect(vpW, vpH, videoWidth, videoHeight, scaleMode)
+        val srcW = bufferWidth.takeIf { it > 0 } ?: videoWidth
+        val srcH = bufferHeight.takeIf { it > 0 } ?: videoHeight
+        val src = if (srcW > 0 && srcH > 0) Rect(0, 0, srcW, srcH) else null
         SurfaceControl.Transaction().use { tx ->
+            if (src != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                tx.setBufferSize(videoLayer, srcW, srcH)
+            }
             tx
                 .setLayer(backdrop, DIRECT_BACKDROP_LAYER_Z)
                 .setGeometry(backdrop, Rect(0, 0, 1, 1), Rect(0, 0, vpW, vpH), Surface.ROTATION_0)
                 .setVisibility(backdrop, true)
                 .setLayer(videoLayer, DIRECT_VIDEO_LAYER_Z)
-                .setGeometry(videoLayer, null, dst, Surface.ROTATION_0)
+                .setGeometry(videoLayer, src, dst, Surface.ROTATION_0)
                 .setVisibility(videoLayer, true)
                 .apply()
         }

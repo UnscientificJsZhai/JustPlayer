@@ -24,14 +24,14 @@ private const val ASS_EVENT_TYPE_ASS = 2
  * 保留原始 `Format.initializationData` 样式头与完整样本载荷，按扣除用户字幕延迟后的媒体时间
  * 驱动 [SubtitleOverlayRenderer] 渲染。图形位图字幕（PGS/DVB/VobSub）返回不支持以交由默认 `TextRenderer` 处理。
  *
- * @param callbackHandler 派发字幕快照更新的主线程处理器。
+ * @param callbackHandler 派发字幕快照更新的主线程处理器；为空时在当前线程直接同步回调（便于单元测试）。
  * @param defaultCharsetProvider 提供用户配置的非 UTF-8 默认文本编码的回调。
  * @param subtitleDelayUsProvider 提供当前字幕延迟（微秒）的回调。
  * @param onSubtitleUpdate 当前生效字幕集合变更时的回调（文档模板、生效事件列表、采样时刻）。
  */
 @OptIn(UnstableApi::class)
 internal class JustPlayerSubtitleRenderer(
-    private val callbackHandler: Handler,
+    private val callbackHandler: Handler?,
     private val defaultCharsetProvider: () -> Charset,
     private val subtitleDelayUsProvider: () -> Long,
     private val onSubtitleUpdate: (SubtitleDocument?, List<SubtitleCueEvent>, Long) -> Unit,
@@ -86,11 +86,12 @@ internal class JustPlayerSubtitleRenderer(
         joining: Boolean,
         sampleStreamIsResetToKeyFrame: Boolean,
     ) {
+        val mediaPositionUs = toMediaTimeUs(positionUs)
         inputStreamEnded = false
         cachedCues.clear()
         lastPublishedSignature = null
-        lastSampleTimeUs = positionUs
-        publishIfChanged(positionUs - subtitleDelayUsProvider(), force = true)
+        lastSampleTimeUs = mediaPositionUs
+        publishIfChanged(mediaPositionUs - subtitleDelayUsProvider(), force = true)
     }
 
     override fun onDisabled() {
@@ -108,7 +109,8 @@ internal class JustPlayerSubtitleRenderer(
         if (!inputStreamEnded) {
             drainInputPackets()
         }
-        val sampleTimeUs = positionUs - subtitleDelayUsProvider()
+        val mediaPositionUs = toMediaTimeUs(positionUs)
+        val sampleTimeUs = mediaPositionUs - subtitleDelayUsProvider()
         lastSampleTimeUs = sampleTimeUs
         publishIfChanged(sampleTimeUs, force = false)
     }
@@ -184,7 +186,7 @@ internal class JustPlayerSubtitleRenderer(
         data.get(bytes)
         val raw = decodeBytes(bytes)
         if (raw.isBlank()) return
-        val startUs = buffer.timeUs
+        val startUs = toMediaTimeUs(buffer.timeUs)
         if (streamKind == ASS_EVENT_TYPE_ASS) {
             consumeAssPacket(raw, startUs)
         } else {
@@ -192,6 +194,8 @@ internal class JustPlayerSubtitleRenderer(
         }
         trimCacheIfNeeded()
     }
+
+    private fun toMediaTimeUs(rendererTimeUs: Long): Long = (rendererTimeUs - streamOffsetUs).coerceAtLeast(0L)
 
     private fun consumeAssPacket(
         raw: String,
@@ -267,7 +271,7 @@ internal class JustPlayerSubtitleRenderer(
             }
         if (!force && signature == lastPublishedSignature) return
         lastPublishedSignature = signature
-        callbackHandler.post { onSubtitleUpdate(header, active, sampleTimeUs) }
+        dispatchSubtitleUpdate(header, active, sampleTimeUs)
     }
 
     private fun clearState(notifyEmpty: Boolean) {
@@ -279,7 +283,20 @@ internal class JustPlayerSubtitleRenderer(
         sampleOrder = 0
         lastPublishedSignature = null
         if (notifyEmpty) {
-            callbackHandler.post { onSubtitleUpdate(null, emptyList(), 0L) }
+            dispatchSubtitleUpdate(null, emptyList(), 0L)
+        }
+    }
+
+    private fun dispatchSubtitleUpdate(
+        header: SubtitleDocument?,
+        active: List<SubtitleCueEvent>,
+        sampleTimeUs: Long,
+    ) {
+        val handler = callbackHandler
+        if (handler != null) {
+            handler.post { onSubtitleUpdate(header, active, sampleTimeUs) }
+        } else {
+            onSubtitleUpdate(header, active, sampleTimeUs)
         }
     }
 

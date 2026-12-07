@@ -16,7 +16,6 @@ import android.widget.FrameLayout
 import androidx.core.net.toUri
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
@@ -25,6 +24,7 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -126,7 +126,8 @@ class BackgroundAudioPlaybackTest {
         assumeTrue(env.args.containsKey("matrix"))
         val first = runBlocking { env.source("local/frame_step_cfr_gop30.mp4") }
         val next = runBlocking { env.source("local/h264_1080p_multi_audio.mp4") }
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+        ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             lateinit var subtitles: SurfaceView
@@ -197,7 +198,8 @@ class BackgroundAudioPlaybackTest {
                 ): RandomAccessRemoteStream = error("本地测试未使用共享")
             }
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val hostIntent = Intent(context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
                 lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
                 lateinit var subtitles: SurfaceView
@@ -341,7 +343,8 @@ class BackgroundAudioPlaybackTest {
                 signature = ContentSignature(sampleFile.length(), sampleFile.lastModified()),
             )
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val hostIntent = Intent(context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
                 lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
                 activity.onActivity { host ->
@@ -408,6 +411,151 @@ class BackgroundAudioPlaybackTest {
             }
         } finally {
             sampleFile.delete()
+        }
+    }
+
+    /**
+     * 在较窄视口下以 Android Surface 直出模式播放 640×384 外红内白测试样片，
+     * 验证 `SurfaceControl.Transaction.setGeometry` 按完整缓冲区源区域缩放到目标矩形，视口中央呈现亮白而非左上红角。
+     */
+    @Test
+    fun directSurfaceRenderer_scalesHighResFrameSoCenterShowsCenterPattern() {
+        val env = PlaybackTestEnvironment()
+        val sample = SyntheticMp4Fixture.createCenterWhiteOnRed(env.context.cacheDir, "direct-scale-center-white.mp4")
+        val source =
+            MediaSource.LocalVideo(
+                mediaKey = "test://synthetic/direct-scale-center-white",
+                displayName = sample.name,
+                signature = ContentSignature(sample.length(), sample.lastModified()),
+                playbackUri = sample.toUri().toString(),
+                canonicalIdentity = null,
+                safParentTreeUri = null,
+                durationMs = 3_000L,
+            )
+        val settings =
+            AppSettings(
+                advanced = AdvancedPlaybackSettings(videoRenderer = VideoRendererOption.ANDROID_SURFACE),
+            )
+        try {
+            val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
+                lateinit var engine: ExoFfmpegPlayerEngine
+                lateinit var video: SurfaceView
+                activity.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val root = FrameLayout(host)
+                    video = SurfaceView(host)
+                    val subtitles = SurfaceView(host)
+                    // 使用小于视频原始 640×384 分辨率的 320×192 视口，缺失 sourceCrop 时中心会落入左上纯红区。
+                    root.addView(video, FrameLayout.LayoutParams(320, 192, Gravity.CENTER))
+                    root.addView(subtitles, FrameLayout.LayoutParams(320, 192, Gravity.CENTER))
+                    host.setContentView(root)
+                    engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                    engine.attach(video, subtitles)
+                }
+                try {
+                    runBlocking {
+                        withContext(Dispatchers.Main) { engine.open(source, settings) }
+                        withTimeout(15_000.milliseconds) {
+                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 150L }
+                        }
+                        var center = VideoAreaSample(0f, 0, 0, 0)
+                        val deadline = SystemClock.elapsedRealtime() + 8_000L
+                        while (SystemClock.elapsedRealtime() < deadline) {
+                            if (isVideoReadyForSampling(video)) {
+                                center = sampleVideoArea(video)
+                                if (center.avgRed > 160 && center.avgGreen > 160 && center.avgBlue > 160) break
+                            }
+                            delay(60.milliseconds)
+                        }
+                        assertTrue(
+                            "Android Surface 直出缩放后中心应为亮白而非左上纯红，实际 rgb=(${center.avgRed},${center.avgGreen},${center.avgBlue})",
+                            center.avgRed > 160 && center.avgGreen > 160 && center.avgBlue > 160,
+                        )
+                    }
+                } finally {
+                    activity.onActivity { engine.close() }
+                }
+            }
+        } finally {
+            sample.delete()
+        }
+    }
+
+    /** 模拟锁屏挂起后直接调用 `play()`（不先显式解除挂起），验证视频轨与输出表面自动恢复为非黑亮色画面并推进进度。 */
+    @Test
+    fun playingWhileVideoOutputSuspended_restoresNonBlackVideoFrames() {
+        val env = PlaybackTestEnvironment()
+        val sample = SyntheticMp4Fixture.create(env.context.cacheDir, "suspended-play-restore.mp4")
+        val source =
+            MediaSource.LocalVideo(
+                mediaKey = "test://synthetic/suspended-play-restore",
+                displayName = sample.name,
+                signature = ContentSignature(sample.length(), sample.lastModified()),
+                playbackUri = sample.toUri().toString(),
+                canonicalIdentity = null,
+                safParentTreeUri = null,
+                durationMs = 6_000L,
+            )
+        try {
+            val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+            ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
+                lateinit var engine: ExoFfmpegPlayerEngine
+                lateinit var video: SurfaceView
+                lateinit var subtitles: SurfaceView
+                activity.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val root = FrameLayout(host)
+                    video = SurfaceView(host)
+                    subtitles = SurfaceView(host)
+                    root.addView(video, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
+                    root.addView(subtitles, FrameLayout.LayoutParams(640, 384, Gravity.CENTER))
+                    host.setContentView(root)
+                    engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
+                    engine.attach(video, subtitles)
+                }
+                try {
+                    runBlocking {
+                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        withTimeout(15_000.milliseconds) {
+                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= 1_200L }
+                        }
+                        withContext(Dispatchers.Main) {
+                            engine.setVideoOutputSuspended(true)
+                            video.visibility = View.GONE
+                            subtitles.visibility = View.GONE
+                        }
+                        withTimeout(5_000.milliseconds) {
+                            while (withContext(Dispatchers.Main) { video.holder.surface.isValid }) delay(25.milliseconds)
+                        }
+                        val pausedPos = engine.state.value.positionMs
+                        withContext(Dispatchers.Main) {
+                            video.visibility = View.VISIBLE
+                            subtitles.visibility = View.VISIBLE
+                            engine.play()
+                        }
+                        var restored = VideoAreaSample(0f, 0, 0, 0)
+                        val deadline = SystemClock.elapsedRealtime() + 10_000L
+                        while (SystemClock.elapsedRealtime() < deadline) {
+                            if (isVideoReadyForSampling(video)) {
+                                restored = sampleVideoArea(video)
+                                val confirmed = engine.state.value.confirmedPositionMs ?: 0L
+                                if (restored.litRatio > 0.5f && confirmed > pausedPos + 200L) break
+                            }
+                            delay(80.milliseconds)
+                        }
+                        val finalConfirmed = engine.state.value.confirmedPositionMs ?: 0L
+                        assertTrue(
+                            "挂起态直接点播放应恢复亮色画面且推进进度：litRatio=${restored.litRatio}, confirmed=$finalConfirmed vs $pausedPos",
+                            restored.litRatio > 0.5f && finalConfirmed > pausedPos + 200L,
+                        )
+                    }
+                } finally {
+                    activity.onActivity { engine.close() }
+                }
+            }
+        } finally {
+            sample.delete()
         }
     }
 
@@ -539,6 +687,167 @@ class BackgroundAudioPlaybackTest {
                 muxer.release()
             }
             return output
+        }
+
+        /**
+         * 生成 640×384 外围纯红、中央亮白矩形的 H.264 MP4 样片，用于验证高分辨率缩放到小视口时不裁切偏角。
+         *
+         * @param cacheDir 测试可写的缓存目录。
+         * @param fileName 目标 MP4 文件名。
+         * @return 写入完成的临时 MP4 文件。
+         */
+        fun createCenterWhiteOnRed(
+            cacheDir: File,
+            fileName: String,
+        ): File {
+            val output = File(cacheDir, fileName).apply { delete() }
+            val video = encodeCenterWhiteOnRedVideo(width = 640, height = 384, frameCount = 90)
+            val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            try {
+                val videoTrack = muxer.addTrack(video.format)
+                muxer.start()
+                writeTrack(muxer, videoTrack, video.samples)
+                muxer.stop()
+            } finally {
+                muxer.release()
+            }
+            return output
+        }
+
+        private fun encodeCenterWhiteOnRedVideo(
+            width: Int,
+            height: Int,
+            frameCount: Int,
+        ): EncodedTrack {
+            val format =
+                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val samples = mutableListOf<EncodedSample>()
+            var outputFormat: MediaFormat? = null
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.start()
+                val info = MediaCodec.BufferInfo()
+                var frameIndex = 0
+                var inputDone = false
+                var outputDone = false
+                while (!outputDone) {
+                    val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        if (frameIndex >= frameCount) {
+                            codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            val size = fillCenterWhiteOnRedInput(codec, inIndex, width, height)
+                            codec.queueInputBuffer(inIndex, 0, size, frameIndex * 1_000_000L / FPS, 0)
+                            frameIndex++
+                        }
+                    }
+                    val outIndex = codec.dequeueOutputBuffer(info, 10_000)
+                    if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        outputFormat = codec.outputFormat
+                    } else if (outIndex >= 0) {
+                        codec.copyFixtureSample(
+                            outIndex,
+                            info,
+                        )?.let { (bytes, sampleInfo) -> samples += EncodedSample(bytes, sampleInfo) }
+                        codec.releaseOutputBuffer(outIndex, false)
+                        outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    }
+                }
+            } finally {
+                codec.stop()
+                codec.release()
+            }
+            return EncodedTrack(checkNotNull(outputFormat), samples)
+        }
+
+        private fun fillCenterWhiteOnRedInput(
+            codec: MediaCodec,
+            index: Int,
+            width: Int,
+            height: Int,
+        ): Int {
+            val whiteLeft = width / 4
+            val whiteRight = width * 3 / 4
+            val whiteTop = height / 4
+            val whiteBottom = height * 3 / 4
+            val image = codec.getInputImage(index)
+            image?.use { img ->
+                val planes = img.planes
+                val lumaRect = PatternRect(whiteLeft, whiteRight, whiteTop, whiteBottom, 76, 235)
+                val chromaU = PatternRect(whiteLeft / 2, whiteRight / 2, whiteTop / 2, whiteBottom / 2, 85, 128)
+                val chromaV = PatternRect(whiteLeft / 2, whiteRight / 2, whiteTop / 2, whiteBottom / 2, 255, 128)
+                fillPatternPlane(planes[0].buffer, width, height, planes[0].rowStride, planes[0].pixelStride, lumaRect)
+                fillPatternPlane(planes[1].buffer, width / 2, height / 2, planes[1].rowStride, planes[1].pixelStride, chromaU)
+                fillPatternPlane(planes[2].buffer, width / 2, height / 2, planes[2].rowStride, planes[2].pixelStride, chromaV)
+                return width * height * 3 / 2
+            }
+            val buf = checkNotNull(codec.getInputBuffer(index))
+            buf.clear()
+            for (y in 0 until height) {
+                val inY = y in whiteTop until whiteBottom
+                for (x in 0 until width) {
+                    buf.put((if (inY && x in whiteLeft until whiteRight) 235 else 76).toByte())
+                }
+            }
+            for (y in 0 until height / 2) {
+                val inY = y in (whiteTop / 2) until (whiteBottom / 2)
+                for (x in 0 until width / 2) {
+                    buf.put((if (inY && x in (whiteLeft / 2) until (whiteRight / 2)) 128 else 85).toByte())
+                }
+            }
+            for (y in 0 until height / 2) {
+                val inY = y in (whiteTop / 2) until (whiteBottom / 2)
+                for (x in 0 until width / 2) {
+                    buf.put((if (inY && x in (whiteLeft / 2) until (whiteRight / 2)) 128 else 255).toByte())
+                }
+            }
+            return width * height * 3 / 2
+        }
+
+        /**
+         * 描述测试视频平面上的内外双色矩形填充参数。
+         *
+         * @property left 内部矩形左边界像素坐标（含）。
+         * @property right 内部矩形右边界像素坐标（不含）。
+         * @property top 内部矩形上边界像素坐标（含）。
+         * @property bottom 内部矩形下边界像素坐标（不含）。
+         * @property outerValue 外部区域填充值。
+         * @property innerValue 内部矩形填充值。
+         */
+        private data class PatternRect(
+            val left: Int,
+            val right: Int,
+            val top: Int,
+            val bottom: Int,
+            val outerValue: Int,
+            val innerValue: Int,
+        )
+
+        private fun fillPatternPlane(
+            buffer: ByteBuffer,
+            width: Int,
+            height: Int,
+            rowStride: Int,
+            pixelStride: Int,
+            rect: PatternRect,
+        ) {
+            val outer = rect.outerValue.toByte()
+            val inner = rect.innerValue.toByte()
+            for (row in 0 until height) {
+                val rowBase = row * rowStride
+                val inRow = row in rect.top until rect.bottom
+                for (col in 0 until width) {
+                    val value = if (inRow && col in rect.left until rect.right) inner else outer
+                    buffer.put(rowBase + col * pixelStride, value)
+                }
+            }
         }
 
         private fun writeTrack(

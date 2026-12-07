@@ -42,6 +42,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.IoDispatcher
@@ -53,6 +54,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegContainerExtractor
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -101,6 +103,55 @@ private const val VOLUME_PERCENT_DIVISOR = 100f
 
 /** 软件音量基准百分比，100 表示不额外放大也不衰减。 */
 internal const val UNITY_VOLUME_PERCENT = 100
+
+private val EXTENSION_TO_CONTAINER_MIME =
+    mapOf(
+        "mp4" to "video/mp4",
+        "m4v" to "video/mp4",
+        "m4a" to "audio/mp4",
+        "mkv" to "video/x-matroska",
+        "webm" to "video/webm",
+        "ts" to "video/mp2t",
+        "m2ts" to "video/mp2t",
+        "mts" to "video/mp2t",
+        "mpg" to "video/mp2p",
+        "mpeg" to "video/mp2p",
+        "avi" to "video/x-msvideo",
+        "flv" to "video/x-flv",
+        "mxf" to "application/mxf",
+        "asf" to "video/x-ms-asf",
+        "wmv" to "video/x-ms-asf",
+        "ogg" to "application/ogg",
+        "ogv" to "application/ogg",
+        "mov" to "video/quicktime",
+        "3gp" to "video/3gpp",
+    )
+
+private val CONTAINER_MIME_LABELS =
+    mapOf(
+        "video/mp4" to "MP4",
+        "audio/mp4" to "MP4",
+        "application/mp4" to "MP4",
+        "video/x-matroska" to "Matroska",
+        "audio/x-matroska" to "Matroska",
+        "video/webm" to "WebM",
+        "audio/webm" to "WebM",
+        "video/mp2t" to "MPEG-TS",
+        "video/mp2p" to "MPEG-PS",
+        "video/mpeg" to "MPEG-PS",
+        "video/avi" to "AVI",
+        "video/x-msvideo" to "AVI",
+        "video/x-flv" to "FLV",
+        "application/mxf" to "MXF",
+        "video/mxf" to "MXF",
+        "video/x-ms-asf" to "ASF/WMV",
+        "video/x-ms-wmv" to "ASF/WMV",
+        "application/ogg" to "Ogg",
+        "video/ogg" to "Ogg",
+        "audio/ogg" to "Ogg",
+        "video/quicktime" to "QuickTime",
+        "video/3gpp" to "3GP",
+    )
 
 /**
  * 索引 Media3 单条轨道在 [Tracks.Group] 中的位置与媒体格式。
@@ -253,6 +304,10 @@ class ExoFfmpegPlayerEngine
                     val w = frame.width().takeIf { it > 0 } ?: view.width.coerceAtLeast(1)
                     val h = frame.height().takeIf { it > 0 } ?: view.height.coerceAtLeast(1)
                     surfaceManager?.onTargetSurfaceReady(view, w, h)
+                    val decoderSurface = surfaceManager?.decoderSurface
+                    if (decoderSurface != null && decoderSurface.isValid) {
+                        exoPlayer?.setVideoSurface(decoderSurface)
+                    }
                     onSurfacesReady()
                 }
 
@@ -297,6 +352,9 @@ class ExoFfmpegPlayerEngine
                 }
 
                 override fun onRenderedFirstFrame() {
+                    if (currentOptions?.useOpenGlRenderer == true && !audioOnly && surfaceManager != null) {
+                        return
+                    }
                     firstFrameRendered = true
                     onVideoFrameOutputObserved()
                 }
@@ -516,33 +574,61 @@ class ExoFfmpegPlayerEngine
         }
 
         private fun buildMediaSource(sourceInput: PlaybackInput): androidx.media3.exoplayer.source.MediaSource {
-            val extractors = DefaultExtractorsFactory().experimentalSetTextTrackTranscodingEnabled(false)
+            val defaultFactory = DefaultExtractorsFactory().experimentalSetTextTrackTranscodingEnabled(false)
             val descriptor = sourceInput.fd
-            return if (descriptor != null) {
-                val uri = "justplayer://fd/${descriptor.fd}".toUri()
-                ProgressiveMediaSource
-                    .Factory(PreadFileDescriptorDataSource.Factory(descriptor), extractors)
-                    .createMediaSource(MediaItem.fromUri(uri))
-            } else {
-                val url = checkNotNull(sourceInput.location)
-                val httpFactory =
-                    DefaultHttpDataSource
-                        .Factory()
-                        .setAllowCrossProtocolRedirects(true)
-                ProgressiveMediaSource
-                    .Factory(httpFactory, extractors)
-                    .createMediaSource(MediaItem.fromUri(url))
-            }
+            val fileNameHint = openedSource?.displayName
+            val (uri, dataSourceFactory, seekable) =
+                if (descriptor != null) {
+                    Triple(
+                        "justplayer://fd/${descriptor.fd}".toUri(),
+                        PreadFileDescriptorDataSource.Factory(descriptor),
+                        true,
+                    )
+                } else {
+                    val url = checkNotNull(sourceInput.location)
+                    val httpFactory =
+                        DefaultHttpDataSource
+                            .Factory()
+                            .setAllowCrossProtocolRedirects(true)
+                    Triple(url, httpFactory, sourceInput.exact)
+                }
+            val extractors =
+                ExtractorsFactory {
+                    defaultFactory.createExtractors() +
+                        FfmpegContainerExtractor(
+                            dataSourceFactory = dataSourceFactory,
+                            streamUri = uri,
+                            exactSeekable = seekable,
+                            fileNameHint = fileNameHint,
+                        )
+                }
+            return ProgressiveMediaSource
+                .Factory(dataSourceFactory, extractors)
+                .createMediaSource(MediaItem.fromUri(uri))
         }
 
         private fun setupSurfaceManager(useOpenGl: Boolean) {
             surfaceManager?.close()
             surfaceManager = null
-            if (audioOnly || videoOutputSuspended) return
-            val manager =
-                GlVideoSurfaceManager(useOpenGl = useOpenGl) { decoderSurface ->
-                    mainHandler.post {
-                        val session = exoPlayer ?: return@post
+            if (audioOnly || videoOutputSuspended || videoView == null) return
+            lateinit var manager: GlVideoSurfaceManager
+            manager =
+                GlVideoSurfaceManager(
+                    useOpenGl = useOpenGl,
+                    onFirstFrameRendered = {
+                        runOnMainThread {
+                            if (surfaceManager !== manager) return@runOnMainThread
+                            firstFrameRendered = true
+                            onVideoFrameOutputObserved()
+                        }
+                    },
+                ) { decoderSurface ->
+                    runOnMainThread {
+                        if (decoderSurface != null && surfaceManager !== manager) return@runOnMainThread
+                        if (decoderSurface == null && surfaceManager != null && surfaceManager !== manager) {
+                            return@runOnMainThread
+                        }
+                        val session = exoPlayer ?: return@runOnMainThread
                         if (decoderSurface != null && decoderSurface.isValid) {
                             session.setVideoSurface(decoderSurface)
                         } else {
@@ -551,12 +637,24 @@ class ExoFfmpegPlayerEngine
                     }
                 }
             manager.updateScaleMode(videoScale)
-            if (current.value.videoWidth > 0 && current.value.videoHeight > 0) {
-                manager.updateVideoSize(current.value.videoWidth, current.value.videoHeight)
+            val initW = current.value.videoWidth
+            val initH = current.value.videoHeight
+            val bufW = input?.videoBufferWidth?.takeIf { it > 0 } ?: initW
+            val bufH = input?.videoBufferHeight?.takeIf { it > 0 } ?: initH
+            if (initW > 0 && initH > 0) {
+                manager.updateVideoSize(initW, initH, bufW, bufH)
             }
             surfaceManager = manager
             updateShaderToneMapping()
             videoView?.let(manager::attach)
+        }
+
+        private fun runOnMainThread(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post(block)
+            }
         }
 
         private fun updateShaderToneMapping() {
@@ -997,10 +1095,10 @@ class ExoFfmpegPlayerEngine
             if (videoSize.width <= 0 || videoSize.height <= 0) return
             val scaledWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt().coerceAtLeast(1)
             val scaledHeight = videoSize.height
+            surfaceManager?.updateVideoSize(scaledWidth, scaledHeight, videoSize.width, videoSize.height)
             val previous = current.value
             if (scaledWidth != previous.videoWidth || scaledHeight != previous.videoHeight) {
                 current.value = previous.copy(videoWidth = scaledWidth, videoHeight = scaledHeight)
-                surfaceManager?.updateVideoSize(scaledWidth, scaledHeight)
                 if (pausedTargetUs != null) pausedLayer?.layout(scaledWidth, scaledHeight, videoScale)
                 refreshActiveSubtitleSurface()
             }
@@ -1035,8 +1133,27 @@ class ExoFfmpegPlayerEngine
                     seekable = session.isCurrentMediaItemSeekable && input?.exact == true,
                     preparingPausedFrame = if (changed) redraw else previous.preparingPausedFrame,
                 )
-            if (nextWidth > 0 && nextHeight > 0) surfaceManager?.updateVideoSize(nextWidth, nextHeight)
+            if (nextWidth > 0 && nextHeight > 0) {
+                val (bufW, bufH) = resolveTrackBufferSize(selectedVideoRef?.format, nextWidth, nextHeight)
+                surfaceManager?.updateVideoSize(nextWidth, nextHeight, bufW, bufH)
+            }
             if (redraw && !playRequested) showPausedFrame(timeUs)
+        }
+
+        private fun resolveTrackBufferSize(
+            fmt: Format?,
+            fallbackWidth: Int,
+            fallbackHeight: Int,
+        ): Pair<Int, Int> {
+            val rawW = fmt?.width?.takeIf { it > 0 }
+            val rawH = fmt?.height?.takeIf { it > 0 }
+            if (rawW != null && rawH != null) {
+                val orientation = VideoOrientation.fromRotationDegrees(fmt.rotationDegrees)
+                return if (orientation.swapsAxes) rawH to rawW else rawW to rawH
+            }
+            val inputW = input?.videoBufferWidth?.takeIf { it > 0 } ?: fallbackWidth
+            val inputH = input?.videoBufferHeight?.takeIf { it > 0 } ?: fallbackHeight
+            return inputW to inputH
         }
 
         private fun handleExoVideoTrackChange(
@@ -1246,6 +1363,7 @@ class ExoFfmpegPlayerEngine
 
         private fun videoDisplayedPictures(): Long {
             val glCount = surfaceManager?.renderedFrameCount ?: 0L
+            if (currentOptions?.useOpenGlRenderer == true) return glCount
             val codecCount = videoDecoderCounters?.renderedOutputBufferCount?.toLong() ?: 0L
             return max(glCount, codecCount)
         }
@@ -1501,6 +1619,7 @@ class ExoFfmpegPlayerEngine
         }
 
         override fun play() {
+            if (resumeSuspendedVideoForPlay()) return
             initialPausedPositionMs = null
             restorePausedFrameOnSurface = false
             val switchTimeUs = pausedVideoSwitchTimeUs ?: suspendedFrameUs
@@ -1536,6 +1655,25 @@ class ExoFfmpegPlayerEngine
                     }
                 }
             }
+        }
+
+        private fun resumeSuspendedVideoForPlay(): Boolean {
+            if (!videoOutputSuspended) return false
+            val resumePosition = suspendedPositionMs ?: current.value.positionMs
+            videoOutputSuspended = false
+            suspendedPositionMs = null
+            suspendedFrameUs = null
+            if (exoPlayer == null && input != null) {
+                startPlayer(resumePosition, paused = false)
+                return true
+            }
+            if (!audioOnly) {
+                restoreVideoTrack()
+                if (surfaceManager == null && currentOptions != null) {
+                    setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                }
+            }
+            return false
         }
 
         private fun resumeNativePause() {
@@ -1732,6 +1870,7 @@ class ExoFfmpegPlayerEngine
             timeUs: Long,
             restoringVideoOutput: Boolean = false,
         ) {
+            if (playRequested) return
             restorePausedFrameOnSurface = false
             frameRequest?.cancel()
             current.value = current.value.copy(status = PlaybackStatus.PAUSED, preparingPausedFrame = true)
@@ -1841,7 +1980,7 @@ class ExoFfmpegPlayerEngine
                         videoTracks = previous.videoTracks.map { it.copy(selected = it.id == id) },
                         preparingPausedFrame = redraw,
                     )
-                if (redraw) showPausedFrame(timeUs)
+                if (redraw && !playRequested) showPausedFrame(timeUs)
             } else {
                 current.value =
                     previous.copy(
@@ -1871,7 +2010,8 @@ class ExoFfmpegPlayerEngine
             return entry.id
         }
 
-        override val canStep: Boolean get() = current.value.seekable && (input?.exact == true || input?.fd != null)
+        override val canStep: Boolean
+            get() = current.value.seekable && input?.videoMime != null && (input?.exact == true || input?.fd != null)
         override val durationUs: Long get() = current.value.durationMs * MICROS_PER_MILLISECOND
 
         override suspend fun samples(
@@ -2528,7 +2668,12 @@ class ExoFfmpegPlayerEngine
 
         override fun mediaInfo(): String {
             if (exoPlayer == null) return ""
-            val container = input?.containerMime?.takeIf(String::isNotBlank) ?: "未知"
+            val rawContainer =
+                input?.containerMime?.takeIf(String::isNotBlank)
+                    ?: videoTracksById.values.firstOrNull()?.format?.containerMimeType?.takeIf(String::isNotBlank)
+                    ?: audioTracksById.values.firstOrNull()?.format?.containerMimeType?.takeIf(String::isNotBlank)
+                    ?: EXTENSION_TO_CONTAINER_MIME[openedSource?.displayName?.substringAfterLast('.', "")?.lowercase()]
+            val container = formatContainerDisplayName(rawContainer)
             val header = listOfNotNull("容器：$container", input?.colorDescription)
             val videos =
                 videoTracksById.values.map { ref ->
@@ -2550,6 +2695,12 @@ class ExoFfmpegPlayerEngine
                     "字幕 $codec · ${fmt.language.orEmpty()}"
                 }
             return (header + videos + audios + subs).joinToString("\n")
+        }
+
+        private fun formatContainerDisplayName(rawMime: String?): String {
+            val mime = rawMime?.trim()?.takeIf(String::isNotEmpty) ?: return "未知"
+            val label = CONTAINER_MIME_LABELS[mime.lowercase()]
+            return if (label != null) "$label ($mime)" else mime
         }
 
         private fun releaseExoPlayer() {

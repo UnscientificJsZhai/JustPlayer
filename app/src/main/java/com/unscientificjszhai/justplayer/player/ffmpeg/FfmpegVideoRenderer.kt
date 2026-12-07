@@ -176,42 +176,45 @@ internal class FfmpegVideoRenderer(
                 return
             }
         }
-        val handle = nativeHandle
-        if (handle == 0L) return
+        if (nativeHandle == 0L) return
 
         val effectivePositionUs = positionUs + audioDelayOffsetUsProvider()
         var steps = 0
-        while (steps++ < MAX_PACKETS_PER_RENDER_LOOP && !outputStreamEnded) {
+        while (steps++ < MAX_PACKETS_PER_RENDER_LOOP && !outputStreamEnded && nativeHandle != 0L) {
             if (!hasPendingFrame) {
-                drainOrFeed(handle)
+                drainOrFeed()
             }
             if (!hasPendingFrame) break
-            if (!processPendingFrame(handle, effectivePositionUs)) break
+            if (!processPendingFrame(effectivePositionUs)) break
         }
     }
 
-    private fun drainOrFeed(handle: Long) {
-        val recv = FfmpegLibrary.receiveVideoFrame(handle, frameMeta)
-        if (recv == FRAME_READY_STATUS) {
-            onFrameReceived()
-            return
-        }
-        if (recv == FRAME_EOF_STATUS) {
-            outputStreamEnded = true
-            return
+    private fun drainOrFeed() {
+        val initialHandle = nativeHandle
+        if (initialHandle == 0L) return
+        when (FfmpegLibrary.receiveVideoFrame(initialHandle, frameMeta)) {
+            FRAME_READY_STATUS -> {
+                onFrameReceived()
+                return
+            }
+
+            FRAME_EOF_STATUS -> {
+                outputStreamEnded = true
+                return
+            }
         }
         if (!inputStreamEnded) {
-            feedOnePacket(handle)
-            val afterFeed = FfmpegLibrary.receiveVideoFrame(handle, frameMeta)
-            if (afterFeed == FRAME_READY_STATUS) {
-                onFrameReceived()
-            } else if (afterFeed == FRAME_EOF_STATUS) {
-                outputStreamEnded = true
+            feedOnePacket()
+            val currentHandle = nativeHandle
+            if (currentHandle == 0L) return
+            when (FfmpegLibrary.receiveVideoFrame(currentHandle, frameMeta)) {
+                FRAME_READY_STATUS -> onFrameReceived()
+                FRAME_EOF_STATUS -> outputStreamEnded = true
             }
         }
     }
 
-    private fun feedOnePacket(handle: Long) {
+    private fun feedOnePacket() {
         if (!hasBufferedPacket) {
             val holder = formatHolder
             holder.clear()
@@ -219,8 +222,10 @@ internal class FfmpegVideoRenderer(
             when (readSource(holder, inputBuffer, 0)) {
                 C.RESULT_FORMAT_READ -> {
                     holder.format?.let { format ->
-                        currentFormat = format
-                        openDecoder(format)
+                        if (format != currentFormat || nativeHandle == 0L) {
+                            currentFormat = format
+                            openDecoder(format)
+                        }
                     }
                     return
                 }
@@ -228,7 +233,10 @@ internal class FfmpegVideoRenderer(
                 C.RESULT_BUFFER_READ -> {
                     if (inputBuffer.isEndOfStream) {
                         inputStreamEnded = true
-                        FfmpegLibrary.sendVideoPacket(handle, null, 0, C.TIME_UNSET, true)
+                        val handle = nativeHandle
+                        if (handle != 0L) {
+                            FfmpegLibrary.sendVideoPacket(handle, null, 0, C.TIME_UNSET, true)
+                        }
                         return
                     }
                     inputBuffer.flip()
@@ -240,6 +248,8 @@ internal class FfmpegVideoRenderer(
                 }
             }
         }
+        val handle = nativeHandle
+        if (handle == 0L) return
         val data = inputBuffer.data
         val size = data?.limit() ?: 0
         val sendResult = FfmpegLibrary.sendVideoPacket(handle, data, size, inputBuffer.timeUs, false)
@@ -267,10 +277,9 @@ internal class FfmpegVideoRenderer(
         }
     }
 
-    private fun processPendingFrame(
-        handle: Long,
-        effectivePositionUs: Long,
-    ): Boolean {
+    private fun processPendingFrame(effectivePositionUs: Long): Boolean {
+        val handle = nativeHandle
+        if (handle == 0L) return false
         val surface = outputSurface
         val earlyUs = pendingFramePtsUs - effectivePositionUs
         val waitingForClock = renderedFirstFrame && (state != STATE_STARTED || earlyUs > EARLY_RENDER_THRESHOLD_US)

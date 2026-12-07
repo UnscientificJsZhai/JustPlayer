@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import android.util.Rational
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -336,35 +337,10 @@ fun rememberPlayerWindow(
     DisposableEffect(activity, model) {
         val previousOrientation = activity.requestedOrientation
         val brightness = activity.window.attributes.screenBrightness
-        val observer =
-            LifecycleEventObserver { _, event ->
-                when (event) {
-                    Lifecycle.Event.ON_STOP -> window.onStop()
-                    Lifecycle.Event.ON_START -> window.restoreInteractiveOutput()
-                    Lifecycle.Event.ON_PAUSE -> window.onPause()
-                    Lifecycle.Event.ON_RESUME -> window.onResume()
-                    else -> Unit
-                }
-            }
-        val pipReceiver = playerBroadcastReceiver(activity, model, window)
-        ContextCompat.registerReceiver(
-            activity,
-            pipReceiver,
-            IntentFilter(PlayerWindow.ACTION_PIP_TOGGLE).apply {
-                addAction(PlayerWindow.ACTION_PIP_PREVIOUS)
-                addAction(PlayerWindow.ACTION_PIP_NEXT)
-                addAction(PlayerWindow.ACTION_PIP_RESUME)
-                addAction(PlayerWindow.ACTION_PIP_RESTART)
-                addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_USER_PRESENT)
-            },
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
+        val cleanupObservers = bindWindowObservers(activity, model, window)
         activity.playerWindow = window
-        activity.lifecycle.addObserver(observer)
         onDispose {
-            activity.lifecycle.removeObserver(observer)
-            runCatching { activity.unregisterReceiver(pipReceiver) }
+            cleanupObservers()
             if (activity.playerWindow === window) {
                 window.clearPipParams()
                 activity.playerWindow = null
@@ -462,20 +438,85 @@ private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlStat
         }
 }
 
-private fun playerBroadcastReceiver(activity: PlayerActivity, model: PlayerViewModel, window: PlayerWindow): BroadcastReceiver =
+private fun bindWindowObservers(
+    activity: PlayerActivity,
+    model: PlayerViewModel,
+    window: PlayerWindow,
+): () -> Unit {
+    val observer =
+        LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> window.onStop()
+                Lifecycle.Event.ON_START -> window.restoreInteractiveOutput()
+                Lifecycle.Event.ON_PAUSE -> window.onPause()
+                Lifecycle.Event.ON_RESUME -> window.onResume()
+                else -> Unit
+            }
+        }
+    val pipReceiver = pipControlReceiver(model)
+    ContextCompat.registerReceiver(
+        activity,
+        pipReceiver,
+        IntentFilter(PlayerWindow.ACTION_PIP_TOGGLE).apply {
+            addAction(PlayerWindow.ACTION_PIP_PREVIOUS)
+            addAction(PlayerWindow.ACTION_PIP_NEXT)
+            addAction(PlayerWindow.ACTION_PIP_RESUME)
+            addAction(PlayerWindow.ACTION_PIP_RESTART)
+        },
+        ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
+    // Android 14+ 上 ACTION_USER_PRESENT 由 SystemUI 发出，需以 RECEIVER_EXPORTED 接收。
+    val screenReceiver = screenStateReceiver(activity, window)
+    ContextCompat.registerReceiver(
+        activity,
+        screenReceiver,
+        IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+        },
+        ContextCompat.RECEIVER_EXPORTED,
+    )
+    val focusListener =
+        ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                window.restoreInteractiveOutput()
+            }
+        }
+    activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+    activity.lifecycle.addObserver(observer)
+    return {
+        activity.lifecycle.removeObserver(observer)
+        runCatching { activity.unregisterReceiver(pipReceiver) }
+        runCatching { activity.unregisterReceiver(screenReceiver) }
+        val treeObserver = activity.window.decorView.viewTreeObserver
+        if (treeObserver.isAlive) {
+            treeObserver.removeOnWindowFocusChangeListener(focusListener)
+        }
+    }
+}
+
+private fun screenStateReceiver(
+    activity: PlayerActivity,
+    window: PlayerWindow,
+): BroadcastReceiver =
     object : BroadcastReceiver() {
         override fun onReceive(
             context: Context,
             intent: Intent,
         ) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) {
-                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.onScreenOff()
-                return
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> window.onScreenOff()
+                Intent.ACTION_USER_PRESENT -> window.restoreInteractiveOutput()
             }
-            if (intent.action == Intent.ACTION_USER_PRESENT) {
-                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) window.restoreInteractiveOutput()
-                return
-            }
+        }
+    }
+
+private fun pipControlReceiver(model: PlayerViewModel): BroadcastReceiver =
+    object : BroadcastReceiver() {
+        override fun onReceive(
+            context: Context,
+            intent: Intent,
+        ) {
             model.uiState.value.askResumeMs?.let { saved ->
                 when (intent.action) {
                     PlayerWindow.ACTION_PIP_RESUME -> model.dispatch(PlayerIntent.Resume(saved))

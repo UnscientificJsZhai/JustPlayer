@@ -9,7 +9,7 @@ set(FFMPEG_SHA256 "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 set(FFMPEG_CACHE_ROOT "${REPO_ROOT}/.gradle/ffmpeg-cache")
 set(FFMPEG_TARBALL "${FFMPEG_CACHE_ROOT}/ffmpeg-${FFMPEG_VERSION}.tar.xz")
-set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/install-lgpl21-v1/${ANDROID_ABI}")
+set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/install-lgpl21-v2/${ANDROID_ABI}")
 set(FFMPEG_LIB_DIR "${FFMPEG_INSTALL_DIR}/lib")
 set(FFMPEG_INC_DIR "${FFMPEG_INSTALL_DIR}/include")
 
@@ -18,6 +18,7 @@ set(FFMPEG_SHARED_LIBS
     "${FFMPEG_LIB_DIR}/libswresample.so"
     "${FFMPEG_LIB_DIR}/libswscale.so"
     "${FFMPEG_LIB_DIR}/libavcodec.so"
+    "${FFMPEG_LIB_DIR}/libavformat.so"
 )
 
 file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}")
@@ -55,7 +56,7 @@ foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
         set(FFMPEG_READY FALSE)
     endif()
 endforeach()
-if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h")
+if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h")
     set(FFMPEG_READY FALSE)
 endif()
 
@@ -120,10 +121,16 @@ if(NOT FFMPEG_READY)
     file(MAKE_DIRECTORY "${FFMPEG_STAGING_DIR}")
 
     set(FFMPEG_DECODERS
-        "h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,msmpeg4v2,msmpeg4v3,vc1,wmv3,mjpeg,aac,aac_latm,ac3,eac3,dca,truehd,mlp,flac,alac,opus,vorbis,mp3,mp3float,mp2,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
+        "h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,msmpeg4v2,msmpeg4v3,vc1,wmv3,mjpeg,dnxhd,prores,aac,aac_latm,ac3,eac3,dca,truehd,mlp,flac,alac,opus,vorbis,mp3,mp3float,mp2,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
     )
     set(FFMPEG_PARSERS
-        "h264,hevc,vp8,vp9,mpeg4video,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
+        "h264,hevc,vp8,vp9,mpeg4video,mpegvideo,vc1,mjpeg,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
+    )
+    set(FFMPEG_DEMUXERS
+        "mxf,asf,avi,flv,matroska,mov,mpegps,mpegts,ogg,wav"
+    )
+    set(FFMPEG_BSFS
+        "h264_mp4toannexb,hevc_mp4toannexb"
     )
 
     message(STATUS "正在以严格 LGPL-2.1 模式配置 FFmpeg ${FFMPEG_VERSION} (${ANDROID_ABI})...")
@@ -154,13 +161,15 @@ if(NOT FFMPEG_READY)
             "--disable-doc"
             "--disable-avdevice"
             "--disable-avfilter"
-            "--disable-avformat"
+            "--enable-avformat"
             "--disable-network"
             "--disable-everything"
             "--enable-swresample"
             "--enable-swscale"
             "--enable-decoder=${FFMPEG_DECODERS}"
             "--enable-parser=${FFMPEG_PARSERS}"
+            "--enable-demuxer=${FFMPEG_DEMUXERS}"
+            "--enable-bsf=${FFMPEG_BSFS}"
             ${FF_EXTRA_CONFIG_ARGS}
         WORKING_DIRECTORY "${FFMPEG_OBJ_DIR}"
         RESULT_VARIABLE _cfg_result
@@ -190,14 +199,14 @@ if(NOT FFMPEG_READY)
 
     # 将编好的产物原子化同步至持久缓存目录，支持增量复用与 clean 后免重编
     file(REMOVE_RECURSE "${FFMPEG_INSTALL_DIR}")
-    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/install-lgpl21-v1")
+    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/install-lgpl21-v2")
     file(RENAME "${FFMPEG_STAGING_DIR}" "${FFMPEG_INSTALL_DIR}")
     file(REMOVE_RECURSE "${FFMPEG_BUILD_WORK}")
 endif()
 file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
 
-# 声明四个 FFmpeg 纯 LGPL 动态库导入目标
-foreach(_name IN ITEMS avutil swresample swscale avcodec)
+# 声明五个 FFmpeg 纯 LGPL 动态库导入目标
+foreach(_name IN ITEMS avutil swresample swscale avcodec avformat)
     add_library("ffmpeg_${_name}" SHARED IMPORTED)
     set_target_properties("ffmpeg_${_name}" PROPERTIES
         IMPORTED_LOCATION "${FFMPEG_LIB_DIR}/lib${_name}.so"
@@ -205,7 +214,7 @@ foreach(_name IN ITEMS avutil swresample swscale avcodec)
     )
 endforeach()
 
-# 将四个 FFmpeg 动态库同步至 AGP 输出目录，确保 APK 打包完整
+# 将五个 FFmpeg 动态库同步至 AGP 输出目录，确保 APK 打包完整
 if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
     file(MAKE_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
     foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
@@ -226,6 +235,7 @@ target_link_options(justplayer_ffmpeg_jni PRIVATE
 )
 
 target_link_libraries(justplayer_ffmpeg_jni
+    ffmpeg_avformat
     ffmpeg_avcodec
     ffmpeg_swscale
     ffmpeg_swresample

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.SystemClock
@@ -10,7 +11,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
@@ -40,7 +41,8 @@ class MatroskaTrackOutputTest {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("multiTrack"))
         val evidence = File(env.context.filesDir, "acceptance/multitrack-output").apply { mkdirs() }
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
+        ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
