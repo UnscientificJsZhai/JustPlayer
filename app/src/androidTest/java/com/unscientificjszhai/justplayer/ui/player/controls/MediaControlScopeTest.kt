@@ -119,10 +119,10 @@ class MediaControlScopeTest {
             engine.open(source, settings)
             fixture.open(source, settings)
             withTimeout(15000.milliseconds) { engine.state.first { it.seekable && (it.confirmedPositionMs ?: 0) > 1450 } }
-            fixture.controls.dispatch(ControlAction.LoopMarker)
+            fixture.controls.dispatch(ControlAction.LoopMarker(LoopPoint.A))
             val a = requireNotNull(fixture.controls.state.value.a)
             withTimeout(10000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0) > a + 1350 } }
-            fixture.controls.dispatch(ControlAction.LoopMarker)
+            fixture.controls.dispatch(ControlAction.LoopMarker(LoopPoint.B))
             val b = requireNotNull(fixture.controls.state.value.b)
             fixture.controls.onPlayback(engine.state.value)
             assertEquals(listOf(a to true), seeks)

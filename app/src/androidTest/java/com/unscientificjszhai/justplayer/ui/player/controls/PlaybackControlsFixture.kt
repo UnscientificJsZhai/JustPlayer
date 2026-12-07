@@ -8,6 +8,7 @@ import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +43,8 @@ internal class PlaybackControlsFixture(
     val library = PlaylistRepositoryImpl(db)
     val equalizers = EqualizerManager(store)
     val recordedSpeeds = mutableListOf<Float>()
+    val recordedBrightness = mutableListOf<RecentPlaybackBrightness?>()
+    val shownToasts = mutableListOf<Int>()
     val switchedMedia = mutableListOf<MediaSource>()
     var loopReopens = 0
         private set
@@ -58,7 +61,8 @@ internal class PlaybackControlsFixture(
                 pauseAndSave = {},
                 rememberAudio = {},
                 rememberSpeed = { recordedSpeeds.add(it) },
-                rememberBrightness = {},
+                rememberBrightness = { recordedBrightness.add(it) },
+                showToast = { shownToasts.add(it) },
             ),
         )
 

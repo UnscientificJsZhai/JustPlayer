@@ -116,9 +116,6 @@ internal fun PlaybackPreferences(
     ToggleSetting(stringResource(R.string.remember_playback_speed), playback.rememberPlaybackSpeedPerMedia) { value ->
         dispatch(SettingsIntent.Playback { it.copy(rememberPlaybackSpeedPerMedia = value) })
     }
-    ToggleSetting(stringResource(R.string.remember_brightness), playback.rememberBrightness) { value ->
-        dispatch(SettingsIntent.Playback { it.copy(rememberBrightness = value) })
-    }
     var confirming by rememberSaveable { mutableStateOf(false) }
     ListItem(headlineContent = { Text(stringResource(R.string.clear_progress)) }, modifier = Modifier.clickable { confirming = true })
     if (confirming) {

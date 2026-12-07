@@ -124,19 +124,17 @@ class ExoFfmpegOptionsMapperTest {
         assertFalse(direct.toneMapHdrToSdr)
     }
 
-    /** 归一化越界缓冲、异常字号、未知编码及无效亮度，检查回退值和传给引擎的缓冲、字幕参数。 */
+    /** 归一化越界缓冲、异常字号和未知编码，检查回退值和传给引擎的缓冲、字幕参数。 */
     @Test
     fun oldInvalidValues_cannotReachTheDecoder() {
         val old =
             AppSettings(
                 advanced = AdvancedPlaybackSettings(networkCachingMs = Int.MAX_VALUE),
                 subtitle = SubtitleSettings(fontSizeSp = Int.MIN_VALUE, defaultTextEncoding = "unknown!"),
-                playback = PlaybackSettings(rememberedScreenBrightness = Float.NaN),
             )
         val settings = SettingsValues.normalize(old)
         assertEquals(60_000, settings.advanced.networkCachingMs)
         assertEquals("UTF-8", settings.subtitle.defaultTextEncoding)
-        assertEquals(null, settings.playback.rememberedScreenBrightness)
         val mapped =
             ExoFfmpegOptionsMapper.map(
                 settings,

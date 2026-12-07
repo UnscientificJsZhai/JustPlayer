@@ -18,6 +18,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -94,17 +95,11 @@ class PlayerControlInteractionsTest {
         compose.onNodeWithText("中文字幕").assertIsNotSelected()
     }
 
-    /** 禁用调节手势后检查滑动不发送命令、单击仍能显隐控件，锁定时播放按钮不可见，解锁后点击只发送一次播放命令。 */
+    /** 关闭双击跳转后检查三种滑动仍可用，锁定时隐藏播放按钮，解锁后点击只发送一次播放命令。 */
     @Test
-    fun disabledGesturesPreserveTapAndLockPreventsPlaybackButtons() {
+    fun dragsStayEnabledAndLockPreventsPlaybackButtons() {
         val transmitted = mutableListOf<PlayerIntent>()
-        val preferences =
-            ControlSettings(
-                brightnessGestureEnabled = false,
-                volumeGestureEnabled = false,
-                seekDragGestureEnabled = false,
-                doubleTapGestureEnabled = false,
-            )
+        val preferences = ControlSettings(doubleTapGestureEnabled = false)
         compose.setContent {
             var controls by remember { mutableStateOf(ControlState()) }
             PlayerScreen(
@@ -131,68 +126,115 @@ class PlayerControlInteractionsTest {
             swipe(mid.copy(x = width * .2f), Offset(width * .2f, height * .15f))
             swipe(mid.copy(x = width * .8f), Offset(width * .8f, height * .15f))
         }
-        compose.runOnIdle { assertEquals(emptyList<PlayerIntent>(), transmitted) }
+        compose.runOnIdle {
+            assertTrue(transmitted.any { it is PlayerIntent.Seek })
+            val commands = transmitted.filterIsInstance<PlayerIntent.Control>().map { it.action }
+            assertTrue(commands.any { it is ControlAction.Brightness })
+            assertTrue(commands.any { it is ControlAction.Volume })
+            transmitted.clear()
+        }
         canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
+        compose.waitUntil(2_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("锁定控制层")).fetchSemanticsNodes().isEmpty()
+        }
         compose.onNodeWithContentDescription("锁定控制层").assertDoesNotExist()
-        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
+        canvas.performClick()
+        compose.waitUntil(2_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("锁定控制层")).fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithContentDescription("锁定控制层").performClick()
         compose.onNodeWithContentDescription("播放").assertDoesNotExist()
         canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("player-unlock-left").assertIsDisplayed()
+        compose.onNodeWithTag("player-unlock-right").assertIsDisplayed().performClick()
         compose.onNodeWithContentDescription("播放").performClick()
         compose.runOnIdle { assertEquals(listOf(PlayerIntent.TogglePlay), transmitted) }
     }
 
-    /** 逐个关闭亮度、音量、拖动定位和双击开关，执行相同触摸序列，确认只屏蔽对应操作并保留其他手势。 */
+    /** 关闭双击跳转后分别双击两侧和中央，确认左中右均响应暂停/播放；同时开启单击暂停时双击任意位置均展示播放器菜单。 */
     @Test
-    fun eachGestureSwitchOnlyDisablesItsOwnGesture() {
-        var preferences by mutableStateOf(ControlSettings())
+    fun disablingDoubleTapSeek_togglesPlaybackOrShowsMenuAcrossAllZones() {
         val sent = mutableListOf<PlayerIntent>()
+        var tapPlayback by mutableStateOf(false)
         compose.setContent {
-            PlayerGestures(preferences, ControlState(brightness = .4f), 20000, 120000, true, sent::add)
+            PlayerGestures(
+                ControlSettings(doubleTapGestureEnabled = false, tapPlaybackEnabled = tapPlayback),
+                ControlState(),
+                20000,
+                120000,
+                true,
+                sent::add,
+            )
         }
         val canvas = compose.onNodeWithTag("player-gestures")
-
-        fun exercise() {
-            canvas.performTouchInput {
-                swipe(Offset(width * .2f, height * .75f), Offset(width * .2f, height * .25f))
-                swipe(Offset(width * .8f, height * .75f), Offset(width * .8f, height * .25f))
-                swipe(Offset(width * .2f, centerY), Offset(width * .8f, centerY))
-                doubleClick(Offset(centerX, centerY))
-            }
+        canvas.performTouchInput {
+            doubleClick(Offset(width * .15f, centerY))
+            doubleClick(Offset(width * .85f, centerY))
+            doubleClick(Offset(centerX, centerY))
         }
-
-        fun verify(settings: ControlSettings) {
-            compose.runOnIdle {
-                sent.clear()
-                preferences = settings
-            }
-            exercise()
-            compose.runOnIdle {
-                val commands = sent.filterIsInstance<PlayerIntent.Control>().map { it.action }
-                assertEquals(settings.brightnessGestureEnabled, commands.any { it is ControlAction.Brightness })
-                assertEquals(settings.volumeGestureEnabled, commands.any { it is ControlAction.Volume })
-                assertEquals(settings.seekDragGestureEnabled, sent.any { it is PlayerIntent.Seek })
-                assertEquals(settings.doubleTapGestureEnabled, PlayerIntent.TogglePlay in sent)
-                if (!settings.doubleTapGestureEnabled) assertTrue(ControlAction.ToggleVisible in commands)
-            }
+        compose.runOnIdle {
+            assertFalse(sent.any { it is PlayerIntent.Seek })
+            assertEquals(3, sent.count { it == PlayerIntent.TogglePlay })
+            sent.clear()
+            tapPlayback = true
         }
-        verify(ControlSettings(brightnessGestureEnabled = false))
-        verify(ControlSettings(volumeGestureEnabled = false))
-        verify(ControlSettings(seekDragGestureEnabled = false))
-        verify(ControlSettings(doubleTapGestureEnabled = false))
+        canvas.performTouchInput {
+            doubleClick(Offset(width * .15f, centerY))
+            doubleClick(Offset(width * .85f, centerY))
+            doubleClick(Offset(centerX, centerY))
+        }
+        compose.runOnIdle {
+            assertFalse(sent.any { it is PlayerIntent.Seek })
+            assertEquals(3, sent.count { it == PlayerIntent.Control(ControlAction.SetVisible(true)) })
+        }
     }
 
-    /** 校验低于触摸阈值的横向微动不会触发定位，越过阈值拖动时显示实时进度预览 HUD 并于抬手后提交最终定位。 */
+    /** 启用单击播放模式后双击中央、双击右侧及单击，依次检查显示面板、快进和暂停只触发各自的动作。 */
+    @Test
+    fun tapPlaybackModeKeepsDoubleTapActionsIndependent() {
+        val sent = mutableListOf<PlayerIntent>()
+        compose.setContent {
+            PlayerGestures(ControlSettings(tapPlaybackEnabled = true), ControlState(), 20000, 120000, true, sent::add)
+        }
+        val canvas = compose.onNodeWithTag("player-gestures")
+        canvas.performTouchInput {
+            doubleClick(Offset(centerX, centerY))
+            doubleClick(Offset(width * .85f, centerY))
+            click(Offset(centerX, centerY))
+        }
+        compose.waitUntil(2_000) { PlayerIntent.TogglePlay in sent }
+        compose.runOnIdle {
+            assertEquals(
+                listOf(PlayerIntent.Control(ControlAction.SetVisible(true)), PlayerIntent.Seek(30000), PlayerIntent.TogglePlay),
+                sent,
+            )
+        }
+    }
+
+    /** 播放中长按再松手，应成对发送临时两倍速命令且不触发单击或拖动。 */
+    @Test
+    fun holdAndReleaseOnlyControlsTemporarySpeed() {
+        val sent = mutableListOf<PlayerIntent>()
+        compose.setContent {
+            PlayerGestures(ControlSettings(holdForDoubleSpeed = true), ControlState(), 20000, 120000, true, sent::add, playing = true)
+        }
+        compose.onNodeWithTag("player-gestures").performTouchInput { longClick() }
+        compose.runOnIdle {
+            assertEquals(listOf(true, false).map { PlayerIntent.Control(ControlAction.HoldDoubleSpeed(it)) }, sent)
+        }
+    }
+
+    /** 校验播放与暂停态下横向滑动预览及松手行为：微动不定位，播放态松手继续播放，暂停态松手保持暂停。 */
     @Test
     fun horizontalScrubShowsPreviewHudAndSubSlopJitterDoesNotSeek() {
         val sent = mutableListOf<PlayerIntent>()
+        var status by mutableStateOf(PlaybackStatus.PLAYING)
         compose.setContent {
             var controls by remember { mutableStateOf(ControlState(visible = false)) }
             PlayerScreen(
                 PlayerUiState(
                     settings = AppSettings(control = ControlSettings()),
-                    playback = PlaybackSessionState(PlaybackStatus.PLAYING, 30_000L, 120_000L, true),
+                    playback = PlaybackSessionState(status, 30_000L, 120_000L, true),
                 ),
                 controls,
                 false,
@@ -235,7 +277,20 @@ class PlayerControlInteractionsTest {
         compose.runOnIdle {
             val previews = sent.mapNotNull { (it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview }
             assertEquals(null, previews.last().targetMs)
-            assertTrue(sent.any { it is PlayerIntent.Seek })
+            val seekIntent = sent.filterIsInstance<PlayerIntent.Seek>().single()
+            assertTrue("播放态横向拖动松手后应继续从目标位置播放", seekIntent.resumePlayback)
+            sent.clear()
+            status = PlaybackStatus.PAUSED
+        }
+
+        canvas.performTouchInput {
+            down(Offset(width * .2f, centerY))
+            moveBy(Offset(width * .3f, 0f))
+            up()
+        }
+        compose.runOnIdle {
+            val pausedSeek = sent.filterIsInstance<PlayerIntent.Seek>().single()
+            assertFalse("暂停态横向拖动松手后应保持暂停，不得自动继续播放", pausedSeek.resumePlayback)
         }
     }
 
@@ -357,9 +412,10 @@ class PlayerControlInteractionsTest {
             compose.onNodeWithTag("player-gestures").performTouchInput {
                 click(Offset(centerX, height * .35f))
             }
-            compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed()
+            compose.onNodeWithTag("player-unlock-left").assertIsDisplayed()
+            compose.onNodeWithTag("player-unlock-right").assertIsDisplayed()
             compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
-            compose.onNodeWithContentDescription("解锁控制层").performClick()
+            compose.onNodeWithTag("player-unlock-left").performClick()
 
             compose.onNodeWithContentDescription("锁定控制层").assertIsDisplayed()
             compose.onNodeWithContentDescription("快进 10 秒").assertIsDisplayed()
@@ -685,8 +741,17 @@ class PlayerControlInteractionsTest {
                 ) {}
             }
 
-            // 播放、缓冲与暂停态下时间进度旁均不显示多余状态文案。
-            compose.onNodeWithText("00:10 / 01:40").assertIsDisplayed()
+            // 播放、缓冲与暂停态下时间进度旁均不显示多余状态文案，当前时间在进度条左侧同行、完整时间在右侧同行。
+            val currentTimeNode = compose.onNodeWithTag("player-current-time").assertIsDisplayed()
+            val totalTimeNode = compose.onNodeWithTag("player-total-time").assertIsDisplayed()
+            val sliderBounds = compose.onNodeWithContentDescription("播放进度").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+            val currentBounds = currentTimeNode.fetchSemanticsNode().boundsInWindow
+            val totalBounds = totalTimeNode.fetchSemanticsNode().boundsInWindow
+            compose.onNodeWithText("00:10").assertIsDisplayed()
+            compose.onNodeWithText("01:40").assertIsDisplayed()
+            assertTrue("当前时间应位于进度条左侧", currentBounds.right <= sliderBounds.left + 1f)
+            assertTrue("完整时间应位于进度条右侧", totalBounds.left >= sliderBounds.right - 1f)
+            assertEquals("当前时间与完整时间应与进度条同一水平行", currentBounds.center.y, totalBounds.center.y, 4f)
             compose.onNodeWithText("播放中", substring = true).assertDoesNotExist()
             compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.BUFFERING, buffering = 50f) }
             compose.onNodeWithText("缓冲中", substring = true).assertDoesNotExist()
@@ -735,7 +800,7 @@ class PlayerControlInteractionsTest {
             compose.runOnIdle {
                 assertTrue("定位后的进度应保持在目标位置附近", engineState.value.positionMs in 60_000L..80_000L)
             }
-            compose.onNodeWithText("00:10 / 01:40").assertDoesNotExist()
+            compose.onNodeWithText("00:10").assertDoesNotExist()
         } finally {
             compose.runOnUiThread { fixture?.close() }
         }

@@ -7,8 +7,6 @@
     <string name="controls">操控</string>
     <string name="subtitles">字幕</string>
     <string name="advanced">高级播放</string>
-    <string name="global_scope">全局默认设置：对所有新打开的视频生效</string>
-    <string name="current_video_scope">当前视频生效</string>
     <string name="theme_system">跟随系统</string>
     <string name="theme_light">浅色</string>
     <string name="theme_dark">深色</string>

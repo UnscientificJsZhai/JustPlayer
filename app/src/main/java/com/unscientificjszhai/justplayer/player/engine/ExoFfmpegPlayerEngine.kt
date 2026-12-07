@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.Display
 import android.view.PixelCopy
@@ -39,6 +40,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -72,7 +74,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.Charset
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlin.math.abs
@@ -100,6 +101,10 @@ private const val PROGRESS_POLL_INTERVAL_MS = 50L
 private const val BUFFERING_FULL_PERCENT = 100f
 private const val SAR_SCALE_DENOMINATOR = 1_000
 private const val VOLUME_PERCENT_DIVISOR = 100f
+private const val MIN_VIDEO_ZOOM = 0.25f
+private const val MAX_VIDEO_ZOOM = 4.0f
+private const val SCRUB_SEEK_THROTTLE_MS = 50L
+private const val EXTERNAL_AUDIO_WAIT_MS = 4_000L
 
 /** 软件音量基准百分比，100 表示不额外放大也不衰减。 */
 internal const val UNITY_VOLUME_PERCENT = 100
@@ -160,6 +165,8 @@ private val CONTAINER_MIME_LABELS =
  * @property group Media3 所属轨道组。
  * @property trackIndex 组内轨道索引。
  * @property format 原始轨道媒体格式。
+ * @property externalSourceId 若为外挂音轨则记录其来源标识，内嵌轨道为空。
+ * @property externalDisplayName 若为外挂音轨则记录其文件名，内嵌轨道为空。
  */
 @OptIn(UnstableApi::class)
 private data class Media3TrackRef(
@@ -167,6 +174,8 @@ private data class Media3TrackRef(
     val group: Tracks.Group,
     val trackIndex: Int,
     val format: Format,
+    val externalSourceId: String? = null,
+    val externalDisplayName: String? = null,
 )
 
 /**
@@ -197,6 +206,7 @@ class ExoFfmpegPlayerEngine
         private val audioEffectsProcessor = AudioEffectsProcessor()
         private val subtitleOverlayRenderer = SubtitleOverlayRenderer()
         private val externalSubtitles = ExternalSubtitleStore()
+        private val externalAudios = ExternalAudioStore()
         private val activeSeekGuard = ActiveSeekGuard()
         private val frames = FrameStepController(this)
 
@@ -241,6 +251,14 @@ class ExoFfmpegPlayerEngine
         private var frameRequest: Job? = null
         private var pauseCaptionRequest: Job? = null
         private var captionCapture: Job? = null
+        private var pendingScrubJob: Job? = null
+
+        private var scrubbingActive = false
+        private var lastScrubDispatchMs = 0L
+        private var pendingExternalAudioSourceId: String? = null
+        private var pendingExternalAudioSavedPosMs = 0L
+        private var pendingExternalAudioPlayWhenReady = false
+        private var pendingExternalAudioDeferred: CompletableDeferred<String?>? = null
 
         private var frameStepModeActive = false
         private var steppedFromPauseAnchor = false
@@ -260,6 +278,7 @@ class ExoFfmpegPlayerEngine
         private var audioDelay = 0L
         private var subtitleDelay = 0L
         private var videoScale = VideoScaleMode.BEST_FIT
+        private var videoZoom = 1f
         private var equalizer: EqualizerCurve? = null
         private var selectedAudioId: String? = null
         private var selectedVideoId: String? = null
@@ -367,6 +386,7 @@ class ExoFfmpegPlayerEngine
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (recoverFromExternalAudioFailure()) return
                     activeSeekGuard.clear()
                     failed(error)
                 }
@@ -424,7 +444,7 @@ class ExoFfmpegPlayerEngine
                 resetSessionPreferences()
             }
             openedSource = source
-            current.value = PlaybackSessionState(PlaybackStatus.OPENING, positionMs = positionMs)
+            current.value = PlaybackSessionState(PlaybackStatus.OPENING, positionMs = positionMs, ioBuffering = true)
             val prepared = PlaybackInput()
             try {
                 withOperationFailure(
@@ -466,6 +486,8 @@ class ExoFfmpegPlayerEngine
 
         private fun resetSessionPreferences() {
             externalSubtitles.clear()
+            externalAudios.clear()
+            clearPendingExternalAudio()
             selectedAudioId = null
             selectedVideoId = null
             selectedSubtitleId = null
@@ -476,6 +498,7 @@ class ExoFfmpegPlayerEngine
             audioDelay = 0L
             subtitleDelay = 0L
             videoScale = VideoScaleMode.BEST_FIT
+            videoZoom = 1f
             equalizer = null
         }
 
@@ -574,23 +597,54 @@ class ExoFfmpegPlayerEngine
         }
 
         private fun buildMediaSource(sourceInput: PlaybackInput): androidx.media3.exoplayer.source.MediaSource {
+            val primarySource =
+                buildProgressiveSource(
+                    fd = sourceInput.fd,
+                    location = sourceInput.location,
+                    exactSeekable = sourceInput.exact,
+                    fileNameHint = openedSource?.displayName,
+                )
+            val extEntries = externalAudios.all()
+            if (extEntries.isEmpty()) return primarySource
+            val extSources =
+                extEntries.map { entry ->
+                    buildProgressiveSource(
+                        fd = entry.fd,
+                        location = entry.loopbackUri,
+                        exactSeekable = entry.exactSeekable,
+                        fileNameHint = entry.displayName,
+                    )
+                }
+            val allSources =
+                buildList {
+                    add(primarySource)
+                    addAll(extSources)
+                }.toTypedArray()
+            @Suppress("SpreadOperator") // Media3 MergingMediaSource 仅提供变参构造器。
+            return MergingMediaSource(true, false, *allSources)
+        }
+
+        private fun buildProgressiveSource(
+            fd: ParcelFileDescriptor?,
+            location: Uri?,
+            exactSeekable: Boolean,
+            fileNameHint: String?,
+        ): androidx.media3.exoplayer.source.MediaSource {
             val defaultFactory = DefaultExtractorsFactory().experimentalSetTextTrackTranscodingEnabled(false)
-            val descriptor = sourceInput.fd
-            val fileNameHint = openedSource?.displayName
             val (uri, dataSourceFactory, seekable) =
-                if (descriptor != null) {
+                if (fd != null) {
                     Triple(
-                        "justplayer://fd/${descriptor.fd}".toUri(),
-                        PreadFileDescriptorDataSource.Factory(descriptor),
+                        "justplayer://fd/${fd.fd}".toUri(),
+                        PreadFileDescriptorDataSource.Factory(fd),
                         true,
                     )
                 } else {
-                    val url = checkNotNull(sourceInput.location)
+                    val url = checkNotNull(location)
                     val httpFactory =
                         DefaultHttpDataSource
                             .Factory()
                             .setAllowCrossProtocolRedirects(true)
-                    Triple(url, httpFactory, sourceInput.exact)
+                    Triple(url, httpFactory, exactSeekable)
                 }
             val extractors =
                 ExtractorsFactory {
@@ -637,6 +691,7 @@ class ExoFfmpegPlayerEngine
                     }
                 }
             manager.updateScaleMode(videoScale)
+            manager.updateZoom(videoZoom)
             val initW = current.value.videoWidth
             val initH = current.value.videoHeight
             val bufW = input?.videoBufferWidth?.takeIf { it > 0 } ?: initW
@@ -822,7 +877,7 @@ class ExoFfmpegPlayerEngine
         private fun onVideoViewLayoutChanged() {
             surfaceManager?.requestRelayout()
             if (pausedTargetUs != null) {
-                pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale)
+                pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale, zoom = videoZoom)
             }
             refreshActiveSubtitleSurface()
         }
@@ -1022,6 +1077,7 @@ class ExoFfmpegPlayerEngine
                     pausedSeekMs != null && !playRequested -> pausedSeekMs!!
                     else -> previous.positionMs
                 }
+            val ioBuffering = playbackState == Player.STATE_BUFFERING || nextStatus == PlaybackStatus.OPENING
             current.value =
                 previous.copy(
                     status = nextStatus,
@@ -1029,6 +1085,7 @@ class ExoFfmpegPlayerEngine
                     durationMs = durationMs,
                     seekable = seekable,
                     buffering = buffering,
+                    ioBuffering = ioBuffering,
                 )
             if (playbackState == Player.STATE_READY) {
                 onExoReadyConfirmOutput(session)
@@ -1099,7 +1156,7 @@ class ExoFfmpegPlayerEngine
             val previous = current.value
             if (scaledWidth != previous.videoWidth || scaledHeight != previous.videoHeight) {
                 current.value = previous.copy(videoWidth = scaledWidth, videoHeight = scaledHeight)
-                if (pausedTargetUs != null) pausedLayer?.layout(scaledWidth, scaledHeight, videoScale)
+                if (pausedTargetUs != null) pausedLayer?.layout(scaledWidth, scaledHeight, videoScale, zoom = videoZoom)
                 refreshActiveSubtitleSurface()
             }
         }
@@ -1108,11 +1165,23 @@ class ExoFfmpegPlayerEngine
             session: ExoPlayer,
             tracks: Tracks,
         ) {
+            val isScrubbing = scrubbingActive || session.isScrubbingModeEnabled
             val (videoMap, audioMap, subMap) = collectTracksByType(tracks)
             videoTracksById = videoMap
             audioTracksById = audioMap
             embeddedSubtitlesById = subMap
-            applySavedTrackOverridesIfNeeded(videoMap, audioMap, subMap)
+            applySavedTrackOverridesIfNeeded(videoMap, audioMap, subMap, skipAudioOverride = isScrubbing)
+
+            val pendingExtId = pendingExternalAudioSourceId
+            if (pendingExtId != null) {
+                val newlyLoaded = audioMap.values.firstOrNull { it.externalSourceId == pendingExtId }
+                if (newlyLoaded != null) {
+                    pendingExternalAudioSourceId = null
+                    selectAudio(newlyLoaded.id)
+                    pendingExternalAudioDeferred?.complete(newlyLoaded.id)
+                    pendingExternalAudioDeferred = null
+                }
+            }
 
             val selectedVideoRef =
                 selectedVideoId?.let { videoMap[it] }
@@ -1122,9 +1191,10 @@ class ExoFfmpegPlayerEngine
             val (changed, redraw, timeUs) = handleExoVideoTrackChange(selectedVideoRef, videoMap.size, previous)
             val nextWidth = size?.first ?: previous.videoWidth
             val nextHeight = size?.second ?: previous.videoHeight
+            val audioList = if (isScrubbing) previous.audioTracks else buildAudioTrackList(audioMap)
             current.value =
                 previous.copy(
-                    audioTracks = buildAudioTrackList(audioMap),
+                    audioTracks = audioList,
                     subtitleTracks = buildSubtitleTrackList(subMap),
                     videoTracks = videoMap.values.map { ref -> toEngineTrack(ref, selected = ref.id == selectedVideoRef?.id) },
                     videoWidth = nextWidth,
@@ -1188,30 +1258,65 @@ class ExoFfmpegPlayerEngine
             val videoMap = linkedMapOf<String, Media3TrackRef>()
             val audioMap = linkedMapOf<String, Media3TrackRef>()
             val subMap = linkedMapOf<String, Media3TrackRef>()
-            var videoCounter = 0
-            var audioCounter = 0
-            var subCounter = 0
+            val extAudios = externalAudios.all()
+            val counters = IntArray(3)
             for (group in tracks.groups) {
-                val (target, prefix) =
-                    when (group.type) {
-                        C.TRACK_TYPE_VIDEO -> videoMap to "video"
-                        C.TRACK_TYPE_AUDIO -> audioMap to "audio"
-                        C.TRACK_TYPE_TEXT -> subMap to "spu"
-                        else -> continue
+                val childIndex =
+                    if (extAudios.isNotEmpty()) {
+                        group.mediaTrackGroup.id.substringBefore(':').toIntOrNull() ?: 0
+                    } else {
+                        0
                     }
-                for (i in 0 until group.length) {
-                    val fmt = group.getTrackFormat(i)
-                    val seq =
-                        when (group.type) {
-                            C.TRACK_TYPE_VIDEO -> ++videoCounter
-                            C.TRACK_TYPE_AUDIO -> ++audioCounter
-                            else -> ++subCounter
-                        }
-                    val id = uniqueTrackId(target, prefix, fmt.id, seq)
-                    target[id] = Media3TrackRef(id, group, i, fmt)
+                if (childIndex >= 1) {
+                    collectExternalAudioGroup(group, extAudios.getOrNull(childIndex - 1), audioMap)
+                } else {
+                    collectPrimaryTrackGroup(group, videoMap, audioMap, subMap, counters)
                 }
             }
             return Triple(videoMap, audioMap, subMap)
+        }
+
+        private fun collectExternalAudioGroup(
+            group: Tracks.Group,
+            entry: ExternalAudioEntry?,
+            audioMap: MutableMap<String, Media3TrackRef>,
+        ) {
+            if (group.type != C.TRACK_TYPE_AUDIO || entry == null) return
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                val id = uniqueTrackId(audioMap, entry.sourceId, (i + 1).toString(), i + 1)
+                audioMap[id] =
+                    Media3TrackRef(
+                        id = id,
+                        group = group,
+                        trackIndex = i,
+                        format = fmt,
+                        externalSourceId = entry.sourceId,
+                        externalDisplayName = entry.displayName,
+                    )
+            }
+        }
+
+        private fun collectPrimaryTrackGroup(
+            group: Tracks.Group,
+            videoMap: MutableMap<String, Media3TrackRef>,
+            audioMap: MutableMap<String, Media3TrackRef>,
+            subMap: MutableMap<String, Media3TrackRef>,
+            counters: IntArray,
+        ) {
+            val (target, prefix, counterIndex) =
+                when (group.type) {
+                    C.TRACK_TYPE_VIDEO -> Triple(videoMap, "video", 0)
+                    C.TRACK_TYPE_AUDIO -> Triple(audioMap, "audio", 1)
+                    C.TRACK_TYPE_TEXT -> Triple(subMap, "spu", 2)
+                    else -> return
+                }
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                val seq = ++counters[counterIndex]
+                val id = uniqueTrackId(target, prefix, fmt.id, seq)
+                target[id] = Media3TrackRef(id, group, i, fmt)
+            }
         }
 
         private fun computeFormatDisplaySize(fmt: Format): Pair<Int, Int>? {
@@ -1240,6 +1345,7 @@ class ExoFfmpegPlayerEngine
             videoMap: Map<String, Media3TrackRef>,
             audioMap: Map<String, Media3TrackRef>,
             subMap: Map<String, Media3TrackRef>,
+            skipAudioOverride: Boolean = false,
         ) {
             val selector = trackSelector ?: return
             val builder = selector.buildUponParameters()
@@ -1252,18 +1358,20 @@ class ExoFfmpegPlayerEngine
                     modified = true
                 }
             }
-            selectedAudioId?.let { id ->
-                if (id == "-1") {
-                    if (!selector.parameters.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) {
-                        builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                        modified = true
-                    }
-                } else {
-                    val ref = audioMap[id]
-                    if (ref != null && !ref.group.isTrackSelected(ref.trackIndex)) {
-                        builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                        builder.setOverrideForType(TrackSelectionOverride(ref.group.mediaTrackGroup, ref.trackIndex))
-                        modified = true
+            if (!skipAudioOverride) {
+                selectedAudioId?.let { id ->
+                    if (id == "-1") {
+                        if (!selector.parameters.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) {
+                            builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                            modified = true
+                        }
+                    } else {
+                        val ref = audioMap[id]
+                        if (ref != null && !ref.group.isTrackSelected(ref.trackIndex)) {
+                            builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            builder.setOverrideForType(TrackSelectionOverride(ref.group.mediaTrackGroup, ref.trackIndex))
+                            modified = true
+                        }
                     }
                 }
             }
@@ -1306,6 +1414,8 @@ class ExoFfmpegPlayerEngine
                         selected = activeExt?.id == entry.id,
                         language = null,
                         external = true,
+                        supportingText = TrackMetadataFormatter.formatExternalSubtitleMetadata(null, entry.formatLabel),
+                        externalSourceId = entry.id,
                     )
                 }
             return embedded + external
@@ -1329,20 +1439,33 @@ class ExoFfmpegPlayerEngine
             selected: Boolean,
         ): EngineTrack {
             val lang = ref.format.language?.takeIf { it.isNotBlank() && it != C.LANGUAGE_UNDETERMINED }
-            val displayLang =
-                lang?.let { code ->
-                    Locale.forLanguageTag(code).getDisplayLanguage(Locale.ENGLISH).takeIf { it.isNotBlank() } ?: code
-                }
+            val displayLang = TrackMetadataFormatter.formatLanguage(lang)
+            val isExternalAudio = ref.externalSourceId != null
             val label =
-                listOf(ref.format.label, displayLang, lang, ref.id)
-                    .first { !it.isNullOrBlank() }
-                    .orEmpty()
+                if (isExternalAudio) {
+                    val fileName = ref.externalDisplayName?.takeIf(String::isNotBlank) ?: ref.id
+                    val subLabel = ref.format.label?.takeIf(String::isNotBlank)
+                    if (subLabel != null && subLabel != fileName) "$fileName · $subLabel" else fileName
+                } else {
+                    listOf(ref.format.label, displayLang, lang, ref.id)
+                        .first { !it.isNullOrBlank() }
+                        .orEmpty()
+                }
+            val supportingText =
+                when (ref.group.type) {
+                    C.TRACK_TYPE_AUDIO -> TrackMetadataFormatter.formatAudioMetadata(ref.format, external = isExternalAudio)
+                    C.TRACK_TYPE_TEXT -> TrackMetadataFormatter.formatEmbeddedSubtitleMetadata(ref.format)
+                    C.TRACK_TYPE_VIDEO -> TrackMetadataFormatter.formatVideoMetadata(ref.format)
+                    else -> null
+                }
             return EngineTrack(
                 id = ref.id,
                 label = label,
                 selected = selected,
                 language = lang,
-                external = false,
+                external = isExternalAudio,
+                supportingText = supportingText,
+                externalSourceId = ref.externalSourceId,
             )
         }
 
@@ -1497,6 +1620,7 @@ class ExoFfmpegPlayerEngine
                 videoHeight = current.value.videoHeight,
                 scaleMode = videoScale,
                 settings = settings.subtitle,
+                zoom = videoZoom,
             )
         }
 
@@ -1507,9 +1631,9 @@ class ExoFfmpegPlayerEngine
             val hasAnim = active.any { it.moveToX != null && it.moveToY != null }
             val key =
                 if (hasAnim) {
-                    "${entry.id}:anim:$sampleTimeUs"
+                    "${entry.id}:anim:$sampleTimeUs:$videoZoom"
                 } else {
-                    "${entry.id}:${videoScale.name}:${current.value.videoWidth}x${current.value.videoHeight}:" +
+                    "${entry.id}:${videoScale.name}:$videoZoom:${current.value.videoWidth}x${current.value.videoHeight}:" +
                         active.joinToString("|") { "${it.startUs}:${it.endUs}:${it.readOrder}" }
                 }
             if (key == lastExternalRenderKey) return
@@ -1524,15 +1648,17 @@ class ExoFfmpegPlayerEngine
                 videoHeight = current.value.videoHeight,
                 scaleMode = videoScale,
                 settings = settings.subtitle,
+                zoom = videoZoom,
             )
         }
 
-        private fun refreshActiveSubtitleSurface() {
+        private fun refreshActiveSubtitleSurface(overridePositionMs: Long? = null) {
             if (showingSingleFrame) return
             val view = subtitleView ?: return
             if (!view.holder.surface.isValid) return
             val external = activeExternalSubtitle()
-            val posUs = (exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: current.value.positionMs) * MICROS_PER_MILLISECOND
+            val posMs = overridePositionMs ?: (exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: current.value.positionMs)
+            val posUs = posMs * MICROS_PER_MILLISECOND
             if (external != null) {
                 lastExternalRenderKey = null
                 renderExternalSubtitleIfChanged(posUs)
@@ -1556,6 +1682,7 @@ class ExoFfmpegPlayerEngine
                     videoHeight = current.value.videoHeight,
                     scaleMode = videoScale,
                     settings = settings.subtitle,
+                    zoom = videoZoom,
                 )
             } else {
                 subtitleOverlayRenderer.clearSurface(view)
@@ -1615,10 +1742,12 @@ class ExoFfmpegPlayerEngine
                     message = message,
                     lanAccessIssue = issue,
                     preparingPausedFrame = false,
+                    ioBuffering = false,
                 )
         }
 
         override fun play() {
+            endScrub()
             if (resumeSuspendedVideoForPlay()) return
             initialPausedPositionMs = null
             restorePausedFrameOnSurface = false
@@ -1775,6 +1904,7 @@ class ExoFfmpegPlayerEngine
         }
 
         override fun pause() {
+            endScrub()
             if (!playRequested) return
             playRequested = false
             cancelPreviewTransitions()
@@ -1825,6 +1955,7 @@ class ExoFfmpegPlayerEngine
             positionMs: Long,
             precise: Boolean,
         ) {
+            endScrub()
             cancelPreviewTransitions()
             if (!showingSingleFrame && pausedLayer != null) releasePreviewLayerOnly()
             frameRequest?.cancel()
@@ -1851,19 +1982,72 @@ class ExoFfmpegPlayerEngine
             if (session != null) {
                 refreshOutputBaseline()
                 val seekParam =
-                    if (!precise && settings.playback.fastSeekEnabled) {
+                    if (playRequested && !precise && settings.playback.fastSeekEnabled) {
                         SeekParameters.CLOSEST_SYNC
                     } else {
                         SeekParameters.EXACT
                     }
                 session.setSeekParameters(seekParam)
                 session.seekTo(time)
+                if (!playRequested) refreshActiveSubtitleSurface(overridePositionMs = time)
             }
             if (playRequested) return
             val hasFramePreview = frameStepModeActive || pausedLayer?.isRevealed == true
             if (!hasFramePreview || videoView == null || audioOnly || !canStep) return
             steppedFromPauseAnchor = true
             showPausedFrame(time * MICROS_PER_MILLISECOND + PAUSED_FRAME_TOLERANCE_US)
+        }
+
+        override fun previewScrub(positionMs: Long) {
+            if (!current.value.seekable) return
+            val session = exoPlayer ?: return
+            if (showingSingleFrame || frameStepModeActive || pausedLayer != null) {
+                frameStepModeActive = false
+                steppedFromPauseAnchor = false
+                frameRequest?.cancel()
+                frames.reset()
+                showingSingleFrame = false
+                releasePreview()
+            }
+            val clamped = positionMs.coerceIn(0L, current.value.durationMs.coerceAtLeast(0L))
+            if (!scrubbingActive) {
+                scrubbingActive = true
+                session.setScrubbingModeEnabled(true)
+            }
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - lastScrubDispatchMs
+            if (elapsed >= SCRUB_SEEK_THROTTLE_MS) {
+                pendingScrubJob?.cancel()
+                pendingScrubJob = null
+                dispatchScrubSeek(session, clamped)
+            } else {
+                pendingScrubJob?.cancel()
+                val waitMs = SCRUB_SEEK_THROTTLE_MS - elapsed
+                pendingScrubJob =
+                    previewScope.launch {
+                        delay(waitMs.milliseconds)
+                        if (scrubbingActive && exoPlayer === session) {
+                            dispatchScrubSeek(session, clamped)
+                        }
+                    }
+            }
+        }
+
+        private fun dispatchScrubSeek(
+            session: ExoPlayer,
+            positionMs: Long,
+        ) {
+            lastScrubDispatchMs = SystemClock.elapsedRealtime()
+            session.seekTo(positionMs)
+            refreshActiveSubtitleSurface(overridePositionMs = positionMs)
+        }
+
+        override fun endScrub() {
+            pendingScrubJob?.cancel()
+            pendingScrubJob = null
+            if (!scrubbingActive) return
+            scrubbingActive = false
+            exoPlayer?.setScrubbingModeEnabled(false)
         }
 
         private fun showPausedFrame(
@@ -2010,6 +2194,121 @@ class ExoFfmpegPlayerEngine
             return entry.id
         }
 
+        override fun removeExternalSubtitle(id: String) {
+            if (!externalSubtitles.removeById(id)) return
+            if (selectedSubtitleId == id) {
+                explicitSubtitle = true
+                selectedSubtitleId = null
+                trackSelector?.let { selector ->
+                    selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                }
+                if (showingSingleFrame || pausedLayer != null) {
+                    refreshPausedSubtitles()
+                } else {
+                    subtitleOverlayRenderer.clearSurface(subtitleView)
+                }
+            }
+            current.value =
+                current.value.copy(
+                    subtitleTracks = buildSubtitleTrackList(embeddedSubtitlesById),
+                )
+        }
+
+        override suspend fun addExternalAudio(
+            key: String,
+            displayName: String?,
+        ): String? {
+            val session = exoPlayer ?: return null
+            val sourceInput = input ?: return null
+            val entry =
+                withOperationFailure(recover = { null }) {
+                    withContext(io) { externalAudios.addOrGet(context, browser, key, displayName) }
+                } ?: return null
+            val existing = audioTracksById.values.firstOrNull { it.externalSourceId == entry.sourceId }
+            if (existing != null) {
+                selectAudio(existing.id)
+                return existing.id
+            }
+            val savedPos = session.currentPosition.coerceAtLeast(0L)
+            val savedPlay = playRequested
+            clearPendingExternalAudio()
+            val deferred = CompletableDeferred<String?>()
+            pendingExternalAudioSourceId = entry.sourceId
+            pendingExternalAudioSavedPosMs = savedPos
+            pendingExternalAudioPlayWhenReady = savedPlay
+            pendingExternalAudioDeferred = deferred
+            reloadMediaSourcePreservingPosition(session, sourceInput, savedPos, savedPlay)
+            val loadedId = withTimeoutOrNull(EXTERNAL_AUDIO_WAIT_MS.milliseconds) { deferred.await() }
+            if (loadedId == null && pendingExternalAudioSourceId == entry.sourceId) {
+                pendingExternalAudioSourceId = null
+                pendingExternalAudioDeferred = null
+                externalAudios.removeBySourceId(entry.sourceId)
+                exoPlayer?.let { active ->
+                    reloadMediaSourcePreservingPosition(active, sourceInput, savedPos, savedPlay)
+                }
+            }
+            return loadedId
+        }
+
+        override fun removeExternalAudio(sourceId: String) {
+            if (!externalAudios.removeBySourceId(sourceId)) return
+            val session = exoPlayer ?: return
+            val sourceInput = input ?: return
+            if (selectedAudioId?.startsWith("$sourceId/") == true) {
+                selectedAudioId = null
+                trackSelector?.let { selector ->
+                    selector.parameters =
+                        selector
+                            .buildUponParameters()
+                            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .build()
+                }
+            }
+            val savedPos = session.currentPosition.coerceAtLeast(0L)
+            reloadMediaSourcePreservingPosition(session, sourceInput, savedPos, playRequested)
+        }
+
+        private fun reloadMediaSourcePreservingPosition(
+            session: ExoPlayer,
+            sourceInput: PlaybackInput,
+            positionMs: Long,
+            resumePlayback: Boolean,
+        ) {
+            endScrub()
+            val mediaSource = buildMediaSource(sourceInput)
+            if (positionMs > 0L) {
+                session.setMediaSource(mediaSource, positionMs)
+            } else {
+                session.setMediaSource(mediaSource)
+            }
+            session.playWhenReady = resumePlayback && (videoView != null || audioOnly)
+            session.prepare()
+        }
+
+        private fun recoverFromExternalAudioFailure(): Boolean {
+            val badSourceId = pendingExternalAudioSourceId ?: return false
+            val deferred = pendingExternalAudioDeferred
+            val savedPos = pendingExternalAudioSavedPosMs
+            val savedPlay = pendingExternalAudioPlayWhenReady
+            pendingExternalAudioSourceId = null
+            pendingExternalAudioDeferred = null
+            externalAudios.removeBySourceId(badSourceId)
+            val session = exoPlayer
+            val sourceInput = input
+            if (session != null && sourceInput != null) {
+                reloadMediaSourcePreservingPosition(session, sourceInput, savedPos, savedPlay)
+            }
+            deferred?.complete(null)
+            return true
+        }
+
+        private fun clearPendingExternalAudio() {
+            pendingExternalAudioSourceId = null
+            pendingExternalAudioDeferred?.complete(null)
+            pendingExternalAudioDeferred = null
+        }
+
         override val canStep: Boolean
             get() = current.value.seekable && input?.videoMime != null && (input?.exact == true || input?.fd != null)
         override val durationUs: Long get() = current.value.durationMs * MICROS_PER_MILLISECOND
@@ -2137,7 +2436,7 @@ class ExoFfmpegPlayerEngine
             val stateHeight = current.value.videoHeight
             val (revealWidth, revealHeight) =
                 if (stateWidth > 0 && stateHeight > 0) stateWidth to stateHeight else renderer.decodedVideoSize ?: (0 to 0)
-            if (!layer.isRevealed && !layer.reveal(revealWidth, revealHeight, videoScale, caption)) {
+            if (!layer.isRevealed && !layer.reveal(revealWidth, revealHeight, videoScale, caption, zoom = videoZoom)) {
                 releasePreview()
                 showingSingleFrame = false
                 return null
@@ -2433,6 +2732,7 @@ class ExoFfmpegPlayerEngine
                     surface = PixelDimensions(surfaceFrame.width(), surfaceFrame.height()),
                     video = PixelDimensions(videoWidth, videoHeight),
                     mode = videoScale,
+                    zoom = videoZoom,
                 )
             val srcRect = cropBounds?.let { Rect(it.left, it.top, it.right, it.bottom) }
             val surfaceCopy =
@@ -2526,7 +2826,8 @@ class ExoFfmpegPlayerEngine
                 withTimeoutOrNull(5.seconds) {
                     state.first { it.status !in setOf(PlaybackStatus.OPENING, PlaybackStatus.BUFFERING) }
                 }
-            if (session !== exoPlayer || ready?.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED)) {
+            // 已播放结束的会话仍可重新开始，先恢复临时变速前的倍率。
+            if (session !== exoPlayer || ready?.status !in setOf(PlaybackStatus.PLAYING, PlaybackStatus.PAUSED, PlaybackStatus.COMPLETED)) {
                 return false
             }
             this.speed = speed
@@ -2661,10 +2962,75 @@ class ExoFfmpegPlayerEngine
             videoScale = mode
             surfaceManager?.updateScaleMode(mode)
             if (pausedTargetUs != null) {
-                pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, mode)
+                pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, mode, zoom = videoZoom)
             }
             refreshActiveSubtitleSurface()
         }
+
+        override fun setZoom(zoom: Float) {
+            val clamped = zoom.coerceIn(MIN_VIDEO_ZOOM, MAX_VIDEO_ZOOM)
+            if (videoZoom == clamped) return
+            videoZoom = clamped
+            surfaceManager?.updateZoom(clamped)
+            if (pausedTargetUs != null) {
+                pausedLayer?.layout(current.value.videoWidth, current.value.videoHeight, videoScale, zoom = clamped)
+            }
+            refreshActiveSubtitleSurface()
+        }
+
+        override fun updateSettings(settings: AppSettings) {
+            val previous = this.settings
+            this.settings = settings
+            val session = exoPlayer ?: return
+            val sourceInput = input ?: return
+            val oldOptions = currentOptions
+            val desiredStretch =
+                if (previous.advanced.timeStretchingAudio != settings.advanced.timeStretchingAudio) {
+                    timeStretchOverride = null
+                    settings.advanced.timeStretchingAudio
+                } else {
+                    timeStretchOverride ?: settings.advanced.timeStretchingAudio
+                }
+            val automaticDecoder = sourceInput.videoMime?.let(::hasHardwareDecoder) ?: true
+            val newOptions =
+                ExoFfmpegOptionsMapper.map(
+                    settings = settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = desiredStretch)),
+                    isLan = openedSource is MediaSource.LanVideo,
+                    hdrDisplay = hdrDisplay(),
+                    precise = false,
+                    hdrContent = sourceInput.hdrSource || (!sourceInput.exact && sourceInput.videoMime == null),
+                    automaticHardwareAvailable = automaticDecoder,
+                )
+            if (hasPipelineOptionsChanged(oldOptions, newOptions)) {
+                val pos = session.currentPosition.coerceAtLeast(0L).takeIf { it > 0L } ?: current.value.positionMs
+                startPlayer(pos, paused = !playRequested)
+                return
+            }
+            currentOptions = newOptions
+            session.setSeekParameters(if (newOptions.fastSeek) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
+            session.playbackParameters = PlaybackParameters(speed, if (desiredStretch) 1f else speed)
+            lastExternalRenderKey = null
+            if (showingSingleFrame || pausedLayer != null) {
+                refreshPausedSubtitles()
+            } else {
+                refreshActiveSubtitleSurface()
+            }
+        }
+
+        private fun hasPipelineOptionsChanged(
+            old: ExoFfmpegOptions?,
+            next: ExoFfmpegOptions,
+        ): Boolean =
+            old != null &&
+                (
+                    old.hardwareEnabled != next.hardwareEnabled ||
+                        old.forceHardware != next.forceHardware ||
+                        old.useOpenGlRenderer != next.useOpenGlRenderer ||
+                        old.deblockingMode != next.deblockingMode ||
+                        old.frameSkipEnabled != next.frameSkipEnabled ||
+                        old.toneMapHdrToSdr != next.toneMapHdrToSdr ||
+                        old.cachingMs != next.cachingMs
+                )
 
         override fun mediaInfo(): String {
             if (exoPlayer == null) return ""
@@ -2704,6 +3070,9 @@ class ExoFfmpegPlayerEngine
         }
 
         private fun releaseExoPlayer() {
+            pendingScrubJob?.cancel()
+            pendingScrubJob = null
+            scrubbingActive = false
             progressPollJob?.cancel()
             progressPollJob = null
             val session = exoPlayer.also { exoPlayer = null }
@@ -2770,7 +3139,10 @@ class ExoFfmpegPlayerEngine
             frameRequest?.cancel()
             frames.reset()
             showingSingleFrame = false
+            videoZoom = 1f
             externalSubtitles.clear()
+            externalAudios.clear()
+            clearPendingExternalAudio()
             releaseSession()
             subtitleOverlayRenderer.clearSurface(subtitleView)
             current.value = PlaybackSessionState()

@@ -39,6 +39,8 @@ private const val EGL_OPENGL_ES2_BIT_VALUE = 4
 private const val DIRECT_BACKDROP_LAYER_Z = 0
 private const val DIRECT_VIDEO_LAYER_Z = 1
 private const val QUAD_VERTEX_COUNT = 4
+private const val MIN_VIDEO_ZOOM = 0.25f
+private const val MAX_VIDEO_ZOOM = 4.0f
 
 /**
  * 管理视频输出表面，在不修改外部 `videoView` 布局尺寸的前提下，实现全部六种 [VideoScaleMode]
@@ -79,6 +81,9 @@ internal class GlVideoSurfaceManager(
 
     @Volatile
     private var scaleMode = VideoScaleMode.BEST_FIT
+
+    @Volatile
+    private var videoZoom = 1f
 
     @Volatile
     private var toneMapHdrInShader = false
@@ -226,6 +231,18 @@ internal class GlVideoSurfaceManager(
     fun updateScaleMode(mode: VideoScaleMode) {
         if (scaleMode == mode) return
         scaleMode = mode
+        requestRelayout()
+    }
+
+    /**
+     * 更新视频画面的自由缩放倍率并立即重算输出画幅。
+     *
+     * @param zoom 目标缩放倍率，自动限幅在 0.25× 至 4.0×。
+     */
+    fun updateZoom(zoom: Float) {
+        val clamped = zoom.coerceIn(MIN_VIDEO_ZOOM, MAX_VIDEO_ZOOM)
+        if (videoZoom == clamped) return
+        videoZoom = clamped
         requestRelayout()
     }
 
@@ -541,7 +558,7 @@ internal class GlVideoSurfaceManager(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val dst = computeDestinationRect(sw, sh, videoWidth, videoHeight, scaleMode)
+        val dst = computeDestinationRect(sw, sh, videoWidth, videoHeight, scaleMode, videoZoom)
         val glY = sh - dst.bottom
         GLES20.glViewport(dst.left, glY, dst.width().coerceAtLeast(1), dst.height().coerceAtLeast(1))
 
@@ -674,12 +691,13 @@ internal class GlVideoSurfaceManager(
         val viewport = view.holder.surfaceFrame
         val vpW = viewport.width().takeIf { it > 0 } ?: view.width
         val vpH = viewport.height().takeIf { it > 0 } ?: view.height
-        val dst = computeDestinationRect(vpW, vpH, videoWidth, videoHeight, scaleMode)
+        val dst = computeDestinationRect(vpW, vpH, videoWidth, videoHeight, scaleMode, videoZoom)
         val srcW = bufferWidth.takeIf { it > 0 } ?: videoWidth
         val srcH = bufferHeight.takeIf { it > 0 } ?: videoHeight
-        val src = if (srcW > 0 && srcH > 0) Rect(0, 0, srcW, srcH) else null
+        val rawSrc = if (srcW > 0 && srcH > 0) Rect(0, 0, srcW, srcH) else null
+        val (clippedSrc, clippedDst) = clipGeometryToViewport(rawSrc, dst, vpW, vpH)
         SurfaceControl.Transaction().use { tx ->
-            if (src != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            if (rawSrc != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 tx.setBufferSize(videoLayer, srcW, srcH)
             }
             tx
@@ -687,7 +705,7 @@ internal class GlVideoSurfaceManager(
                 .setGeometry(backdrop, Rect(0, 0, 1, 1), Rect(0, 0, vpW, vpH), Surface.ROTATION_0)
                 .setVisibility(backdrop, true)
                 .setLayer(videoLayer, DIRECT_VIDEO_LAYER_Z)
-                .setGeometry(videoLayer, src, dst, Surface.ROTATION_0)
+                .setGeometry(videoLayer, clippedSrc, clippedDst, Surface.ROTATION_0)
                 .setVisibility(videoLayer, true)
                 .apply()
         }
@@ -779,13 +797,14 @@ internal class GlVideoSurfaceManager(
             """
 
         /**
-         * 按 [VideoScaleMode] 计算视频在目标表面中的像素绘制矩形。
+         * 按 [VideoScaleMode] 与缩放倍率计算视频在目标表面中的像素绘制矩形。
          *
          * @param viewportWidth 目标表面像素宽度。
          * @param viewportHeight 目标表面像素高度。
          * @param videoWidth 视频显示宽度。
          * @param videoHeight 视频显示高度。
          * @param mode 当前缩放模式。
+         * @param zoom 额外画面缩放倍率，默认 `1f`。
          * @return 视频在表面内的目标绘制矩形。
          */
         fun computeDestinationRect(
@@ -794,11 +813,20 @@ internal class GlVideoSurfaceManager(
             videoWidth: Int,
             videoHeight: Int,
             mode: VideoScaleMode,
+            zoom: Float = 1f,
         ): Rect {
             if (viewportWidth <= 0 || viewportHeight <= 0) return Rect(0, 0, 1, 1)
-            if (videoWidth <= 0 || videoHeight <= 0) return Rect(0, 0, viewportWidth, viewportHeight)
+            val clampedZoom = zoom.coerceIn(MIN_VIDEO_ZOOM, MAX_VIDEO_ZOOM)
+            if (videoWidth <= 0 || videoHeight <= 0) {
+                val targetW = (viewportWidth * clampedZoom).roundToInt().coerceAtLeast(1)
+                val targetH = (viewportHeight * clampedZoom).roundToInt().coerceAtLeast(1)
+                val left = (viewportWidth - targetW) / 2
+                val top = (viewportHeight - targetH) / 2
+                return Rect(left, top, left + targetW, top + targetH)
+            }
             val ratio =
                 when (mode) {
+                    VideoScaleMode.FIT_SCREEN -> viewportWidth.toFloat() / viewportHeight.toFloat()
                     VideoScaleMode.RATIO_16_9 -> 16f / 9f
                     VideoScaleMode.RATIO_4_3 -> 4f / 3f
                     else -> videoWidth.toFloat() / videoHeight.toFloat()
@@ -806,15 +834,61 @@ internal class GlVideoSurfaceManager(
             val fitHeight = minOf(viewportHeight.toFloat(), viewportWidth.toFloat() / ratio)
             val displayHeight =
                 when (mode) {
+                    VideoScaleMode.FIT_SCREEN -> viewportHeight.toFloat()
                     VideoScaleMode.ORIGINAL_CENTER -> videoHeight.toFloat()
                     VideoScaleMode.FILL_CROP -> maxOf(viewportHeight.toFloat(), viewportWidth.toFloat() / ratio)
                     else -> fitHeight
                 }
-            val targetWidth = (displayHeight * ratio).roundToInt().coerceAtLeast(1)
-            val targetHeight = displayHeight.roundToInt().coerceAtLeast(1)
+            val targetWidth = (displayHeight * ratio * clampedZoom).roundToInt().coerceAtLeast(1)
+            val targetHeight = (displayHeight * clampedZoom).roundToInt().coerceAtLeast(1)
             val left = (viewportWidth - targetWidth) / 2
             val top = (viewportHeight - targetHeight) / 2
             return Rect(left, top, left + targetWidth, top + targetHeight)
+        }
+
+        /**
+         * 将可能超出视口的目标矩形裁剪至视口内，并按对应比例同步裁剪源缓冲矩形，避免 `SurfaceControl.setGeometry` 越界。
+         *
+         * @param src 原始源缓冲矩形，可为空。
+         * @param dst 原始目标绘制矩形。
+         * @param viewportWidth 视口像素宽度。
+         * @param viewportHeight 视口像素高度。
+         * @return 裁剪后的源矩形与目标矩形对。
+         */
+        fun clipGeometryToViewport(
+            src: Rect?,
+            dst: Rect,
+            viewportWidth: Int,
+            viewportHeight: Int,
+        ): Pair<Rect?, Rect> {
+            val dstW = dst.width()
+            val dstH = dst.height()
+            if (dstW <= 0 || dstH <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return src to dst
+            val clippedLeft = dst.left.coerceIn(0, viewportWidth)
+            val clippedTop = dst.top.coerceIn(0, viewportHeight)
+            val clippedRight = dst.right.coerceIn(clippedLeft, viewportWidth)
+            val clippedBottom = dst.bottom.coerceIn(clippedTop, viewportHeight)
+            if (clippedLeft == dst.left && clippedTop == dst.top &&
+                clippedRight == dst.right && clippedBottom == dst.bottom
+            ) {
+                return src to dst
+            }
+            val clippedDst =
+                Rect(clippedLeft, clippedTop, clippedRight.coerceAtLeast(clippedLeft + 1), clippedBottom.coerceAtLeast(clippedTop + 1))
+            if (src == null || src.width() <= 0 || src.height() <= 0) return src to clippedDst
+            val srcW = src.width().toFloat()
+            val srcH = src.height().toFloat()
+            val cropLeft = (src.left + (clippedDst.left - dst.left) * srcW / dstW).roundToInt().coerceIn(src.left, src.right - 1)
+            val cropTop = (src.top + (clippedDst.top - dst.top) * srcH / dstH).roundToInt().coerceIn(src.top, src.bottom - 1)
+            val cropRight =
+                (src.left + (clippedDst.right - dst.left) * srcW / dstW)
+                    .roundToInt()
+                    .coerceIn(cropLeft + 1, src.right)
+            val cropBottom =
+                (src.top + (clippedDst.bottom - dst.top) * srcH / dstH)
+                    .roundToInt()
+                    .coerceIn(cropTop + 1, src.bottom)
+            return Rect(cropLeft, cropTop, cropRight, cropBottom) to clippedDst
         }
     }
 }

@@ -12,8 +12,6 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
-import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
@@ -304,11 +302,17 @@ class AccessibilityAuditTest {
         }
         compose.onNode(state("已到达尾帧") and hasContentDescription("下一帧")).assertIsNotEnabled()
         compose.runOnIdle { control = control.copy(locked = true) }
-        compose.onNode(state("控制层已锁定") and hasContentDescription("解锁控制层")).assertExists()
+        assertEquals(
+            2,
+            compose
+                .onAllNodes(state("控制层已锁定") and hasContentDescription("解锁控制层"))
+                .fetchSemanticsNodes()
+                .size,
+        )
         audit("播放器已锁定", iconButtonsOnly = true)
     }
 
-    /** 逐一打开六个播放器面板，检查操作与开关的读屏语义、居中且不超过 640 dp 的面板宽度，以及亮度、速度和音轨延迟的记忆范围提示。 */
+    /** 从顶栏及更多操作打开六个面板，检查读屏语义、面板居中和更多子页的标题说明是否已移除。 */
     @Test fun everyPlayerPanelHasReadableControlsAndSwitchState() {
         val playback =
             PlaybackSessionState(
@@ -318,13 +322,12 @@ class AccessibilityAuditTest {
                 durationMs = 12_000,
             )
         var active by mutableStateOf(0)
-        var settings by mutableStateOf(PlaybackSettings())
         compose.setContent {
             key(active) {
                 PlayerScreen(
                     PlayerUiState(
                         playback = playback,
-                        settings = AppSettings(playback = settings),
+                        settings = AppSettings(playback = PlaybackSettings(rememberAudioDelayPerMedia = true)),
                     ),
                     ControlState(equalizer = EqualizerCurve()),
                     true,
@@ -334,33 +337,19 @@ class AccessibilityAuditTest {
                 ) {}
             }
         }
-        val panels = listOf("音轨与字幕", "画面、亮度与音量", "速度、定位与延迟", "均衡器", "播放列表", "媒体信息")
+        val panels = listOf("音轨与字幕", "画面、亮度与音量", "定位与同步", "均衡器", "播放列表", "媒体信息")
         panels.forEachIndexed { index, panel ->
             compose.runOnIdle { active = index }
-            compose.onNodeWithContentDescription("更多操作").performClick()
-            compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
-            audit("更多操作", iconButtonsOnly = true)
-            val inSheet = hasScrollAction() and hasAnyDescendant(hasText("单片循环"))
-            val panelButton = hasAnyAncestor(inSheet) and hasClickAction() and hasContentDescription(panel)
-            compose.onNode(panelButton).performScrollTo().performClick()
-            val sheet =
-                compose
-                    .onNode(
-                        hasScrollAction() and
-                            hasAnyDescendant(
-                                hasText(
-                                    if (panel ==
-                                        "音轨与字幕"
-                                    ) {
-                                        "音轨"
-                                    } else {
-                                        panel
-                                    },
-                                ),
-                            ),
-                        useUnmergedTree = false,
-                    ).fetchSemanticsNode()
-                    .boundsInWindow
+            if (panel == "音轨与字幕") {
+                compose.onNodeWithContentDescription(panel).performClick()
+            } else {
+                compose.onNodeWithContentDescription("更多操作").performClick()
+                compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
+                audit("更多操作", iconButtonsOnly = true)
+                compose.onNode(hasClickAction() and hasText(panel)).performScrollTo().performClick()
+            }
+            val sheetMatcher = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, panel)
+            val sheet = compose.onNode(sheetMatcher).fetchSemanticsNode().boundsInWindow
             val viewport =
                 compose
                     .onAllNodes(isRoot())
@@ -372,26 +361,12 @@ class AccessibilityAuditTest {
             assertEquals("$panel 面板水平居中", viewport.center.x, sheet.center.x, 1f)
             if (panel == "均衡器") compose.onNode(state("已开启") and hasText(panel)).assertExists()
             audit(panel, iconButtonsOnly = true)
-            val scope =
-                when (panel) {
-                    "画面、亮度与音量" -> "音量调节使用设备媒体音量。软件增益、画面比例和方向锁仅用于当前视频。"
-                    "均衡器" -> "曲线应用于当前视频。保存的自定义预设可供其他视频使用。"
-                    "播放列表" -> "列表和条目会保存，退出播放后仍可使用。"
-                    "音轨与字幕" -> "音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。"
-                    else -> null
-                }
-            if (scope != null) compose.onNodeWithText(scope).assertExists()
-            if (panel == "画面、亮度与音量") {
-                compose.runOnIdle { settings = settings.copy(rememberBrightness = true) }
-                compose.onNodeWithText("亮度会保存为下次播放的默认值").assertExists()
-            }
-            if (panel == "速度、定位与延迟") {
-                compose.runOnIdle { settings = settings.copy(rememberPlaybackSpeedPerMedia = true) }
-                compose.onNodeWithText("已为当前视频记忆播放速度").assertExists()
-                compose.runOnIdle { settings = settings.copy(rememberAudioDelayPerMedia = true) }
-                compose.onNodeWithText("已为当前视频记忆播放速度和音轨延迟").assertExists()
-                compose.runOnIdle { settings = settings.copy(rememberPlaybackSpeedPerMedia = false) }
-                compose.onNodeWithText("已为当前视频记忆音轨延迟").assertExists()
+            when (panel) {
+                "画面、亮度与音量" -> compose.onNodeWithText("亮度仅用于播放窗口。音量调节使用设备媒体音量。").assertDoesNotExist()
+                "定位与同步" -> compose.onNodeWithText("已为当前视频记忆音轨延迟").assertDoesNotExist()
+                "均衡器" -> compose.onNodeWithText("曲线应用于当前视频。保存的自定义预设可供其他视频使用。").assertDoesNotExist()
+                "播放列表" -> compose.onNodeWithText("列表和条目会保存，退出播放后仍可使用。").assertDoesNotExist()
+                "音轨与字幕" -> compose.onNodeWithText("音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。").assertDoesNotExist()
             }
         }
     }

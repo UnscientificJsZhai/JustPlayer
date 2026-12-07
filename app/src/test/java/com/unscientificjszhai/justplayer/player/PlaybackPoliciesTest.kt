@@ -4,6 +4,7 @@ import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.player.background.BackgroundDecision
 import com.unscientificjszhai.justplayer.player.background.PipAndBackgroundCoordinator
 import com.unscientificjszhai.justplayer.ui.player.controls.AbLoopController
+import com.unscientificjszhai.justplayer.ui.player.controls.LoopPoint
 import com.unscientificjszhai.justplayer.ui.player.controls.parsePlaybackTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,17 +18,21 @@ class PlaybackPoliciesTest {
     @Test
     fun abLoop_returnsOncePerCrossingAndOnlyAfterValidEnd() {
         val loop = AbLoopController()
-        assertTrue(loop.mark(6000))
-        assertFalse(loop.mark(5000))
+        assertTrue(loop.toggle(LoopPoint.A, 6000))
+        assertFalse(loop.toggle(LoopPoint.B, 5000))
         assertNull(loop.seekTarget(7000))
-        assertTrue(loop.mark(10000))
+        assertTrue(loop.toggle(LoopPoint.B, 10000))
         assertNull(loop.seekTarget(9999))
         assertEquals(6000L, loop.seekTarget(10000))
         assertNull(loop.seekTarget(10040))
         assertNull(loop.seekTarget(6050))
         assertEquals(6000L, loop.seekTarget(10100))
-        loop.clear()
+        assertTrue(loop.toggle(LoopPoint.A, 9000))
         assertNull(loop.seekTarget(12000))
+        assertEquals(10000L, loop.end)
+        assertFalse(loop.toggle(LoopPoint.A, 10000))
+        assertTrue(loop.toggle(LoopPoint.A, 8000))
+        assertEquals(8000L, loop.seekTarget(10000))
     }
 
     /** 组合用户的后台偏好、锁屏和画中画状态，检查暂停、申请画中画、继续音频，以及退出画中画时保留或结束会话的决定。 */

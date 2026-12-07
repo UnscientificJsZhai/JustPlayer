@@ -25,6 +25,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
+import com.unscientificjszhai.justplayer.domain.model.isAudioTrackFileName
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.usecase.MatchExternalSubtitlesUseCase
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
@@ -41,31 +42,41 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+/** 标识局域网远端外挂文件选择器当前浏览的轨道类型。 */
+enum class RemoteTrackKind {
+    AUDIO,
+    SUBTITLE,
+}
+
 /**
- * 描述局域网字幕选择器的当前位置及目录读取结果。
+ * 描述局域网外挂文件选择器的当前位置及目录读取结果。
  *
  * @property folder 当前共享目录，为空时显示服务器列表。
- * @property nodes 可进入的子目录及支持的字幕文件。
+ * @property kind 当前筛选的轨道类型（字幕或音轨）。
+ * @property nodes 可进入的子目录及支持的目标轨道文件。
  * @property loading 是否正在请求目录内容。
  * @property error 列目录失败时的字符串资源。
  */
 @Immutable
 data class SubtitleBrowserState(
     val folder: LanFolderRoute? = null,
+    val kind: RemoteTrackKind = RemoteTrackKind.SUBTITLE,
     val nodes: List<LanRemoteNode> = emptyList(),
     val loading: Boolean = false,
     val error: Int? = null,
 ) : UiState
 
-/** 表示局域网字幕选择器中的层级导航。 */
+/** 表示局域网外挂文件选择器中的层级导航。 */
 sealed interface SubtitleBrowserIntent : UiIntent {
     /**
-     * 进入所选共享目录以列举字幕文件。
+     * 进入所选共享目录以列举目标外挂轨道文件。
      *
      * @property folder 目标服务器和目录位置。
+     * @property kind 需要筛选展示的轨道类型。
      */
     data class Enter(
         val folder: LanFolderRoute,
+        val kind: RemoteTrackKind = RemoteTrackKind.SUBTITLE,
     ) : SubtitleBrowserIntent
 
     /** 返回可供选择的服务器列表。 */
@@ -73,7 +84,7 @@ sealed interface SubtitleBrowserIntent : UiIntent {
 }
 
 /**
- * 读取共享目录，只保留子目录及支持的字幕文件，并在切换目录时取消旧请求。
+ * 读取共享目录，只保留子目录及支持的字幕或音轨文件，并在切换目录时取消旧请求。
  *
  * @param browser 访问已配置局域网共享的仓库。
  */
@@ -88,7 +99,7 @@ class SubtitleBrowserViewModel
         /**
          * 按选择返回服务器列表或加载目标目录。
          *
-         * @param intent 字幕浏览器中的导航操作。
+         * @param intent 远端轨道浏览器中的导航操作。
          */
         override fun dispatch(intent: SubtitleBrowserIntent) {
             listing?.cancel()
@@ -96,8 +107,9 @@ class SubtitleBrowserViewModel
                 updateState { SubtitleBrowserState() }
                 return
             }
-            val route = (intent as SubtitleBrowserIntent.Enter).folder
-            updateState { SubtitleBrowserState(route, loading = true) }
+            val enter = intent as SubtitleBrowserIntent.Enter
+            val route = enter.folder
+            updateState { SubtitleBrowserState(route, kind = enter.kind, loading = true) }
             listing =
                 viewModelScope.launch {
                     withOperationFailure(
@@ -106,9 +118,12 @@ class SubtitleBrowserViewModel
                         },
                     ) {
                         val nodes =
-                            browser.list(route.serverId, route.remotePath).filter {
-                                it.directory ||
-                                    MatchExternalSubtitlesUseCase.supported(it.name)
+                            browser.list(route.serverId, route.remotePath).filter { node ->
+                                node.directory ||
+                                    when (enter.kind) {
+                                        RemoteTrackKind.SUBTITLE -> MatchExternalSubtitlesUseCase.supported(node.name)
+                                        RemoteTrackKind.AUDIO -> isAudioTrackFileName(node.name)
+                                    }
                             }
                         updateState { state ->
                             state.copy(
@@ -125,31 +140,44 @@ class SubtitleBrowserViewModel
     }
 
 /**
- * 供用户从已配置的共享中逐级选择外挂字幕。
+ * 供用户从已配置的共享中逐级选择外挂字幕或外挂音轨。
  *
- * @param onSelect 接收选中字幕的远程媒体键和显示文件名。
- * @param onClose 关闭远程选择并返回原字幕面板。
+ * @param onSelect 接收选中文件的远程媒体键和显示文件名。
+ * @param onClose 关闭远程选择并返回原轨道面板。
+ * @param kind 要浏览的轨道文件类型，默认为字幕。
+ * @param showRootBack 服务器根目录层级是否渲染内置返回按钮；当外层面板顶栏已提供返回键时传假。
  * @param model 管理当前目录和异步列举操作的视图模型。
  */
 @Composable
 fun RemoteSubtitlePicker(
     onSelect: (String, String) -> Unit,
     onClose: () -> Unit,
+    kind: RemoteTrackKind = RemoteTrackKind.SUBTITLE,
+    showRootBack: Boolean = true,
     model: SubtitleBrowserViewModel = hiltViewModel(),
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
-    val folder = state.folder
+    val folder = state.folder.takeIf { state.kind == kind }
+    val fileIcon = if (kind == RemoteTrackKind.AUDIO) R.drawable.ic_audiotrack else R.drawable.ic_subtitles
+    val loadingRes = if (kind == RemoteTrackKind.AUDIO) R.string.loading_media_folder else R.string.loading_subtitle_folder
     LanServersHost(
-        onOpen = { if (it is LanFolderRoute) model.dispatch(SubtitleBrowserIntent.Enter(it)) },
+        onOpen = { if (it is LanFolderRoute) model.dispatch(SubtitleBrowserIntent.Enter(it, kind)) },
         iconLoginActions = true,
     ) { servers, handle ->
-        AccessibleIconButton(R.drawable.ic_back, R.string.back) {
-            if (folder == null) {
-                onClose()
-            } else if (folder.remotePath.isEmpty()) {
-                model.dispatch(SubtitleBrowserIntent.Servers)
-            } else {
-                model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = folder.remotePath.substringBeforeLast('/', ""))))
+        if (folder != null || showRootBack) {
+            AccessibleIconButton(R.drawable.ic_back, R.string.back) {
+                if (folder == null) {
+                    onClose()
+                } else if (folder.remotePath.isEmpty()) {
+                    model.dispatch(SubtitleBrowserIntent.Servers)
+                } else {
+                    model.dispatch(
+                        SubtitleBrowserIntent.Enter(
+                            folder.copy(remotePath = folder.remotePath.substringBeforeLast('/', "")),
+                            kind,
+                        ),
+                    )
+                }
             }
         }
         when {
@@ -164,7 +192,6 @@ fun RemoteSubtitlePicker(
             }
 
             folder == null -> {
-                Text(stringResource(R.string.pick_lan_subtitle))
                 if (servers.servers.isEmpty()) Text(stringResource(R.string.no_servers))
                 servers.servers.forEach { server ->
                     SubtitleBrowserItem(server.config.displayName, R.drawable.ic_server, enabled = server.status is ProbeResult.Online) {
@@ -187,15 +214,15 @@ fun RemoteSubtitlePicker(
                             }
                         }
                         AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_lan) {
-                            model.dispatch(SubtitleBrowserIntent.Enter(folder))
+                            model.dispatch(SubtitleBrowserIntent.Enter(folder, kind))
                         }
                     }
                 }
-                if (state.loading) Text(stringResource(R.string.loading_subtitle_folder))
+                if (state.loading) Text(stringResource(loadingRes))
                 state.nodes.forEach { node ->
-                    SubtitleBrowserItem(node.name, if (node.directory) R.drawable.ic_folder else R.drawable.ic_subtitles) {
+                    SubtitleBrowserItem(node.name, if (node.directory) R.drawable.ic_folder else fileIcon) {
                         if (node.directory) {
-                            model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = node.relativePath)))
+                            model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = node.relativePath), kind))
                         } else {
                             onSelect(LanMediaKey(folder.serverId, node.relativePath).encode(), node.name)
                         }

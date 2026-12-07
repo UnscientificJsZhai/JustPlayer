@@ -5,12 +5,16 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.view.Gravity
 import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,10 +23,12 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -34,15 +40,21 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -61,19 +73,26 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
@@ -87,6 +106,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.SettingsActivity
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
@@ -98,17 +118,22 @@ import com.unscientificjszhai.justplayer.ui.lan.LanPermissionActions
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
+import com.unscientificjszhai.justplayer.ui.player.controls.AbLoopPanel
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 import com.unscientificjszhai.justplayer.ui.player.controls.DelayCalibration
 import com.unscientificjszhai.justplayer.ui.player.controls.DelayTrack
 import com.unscientificjszhai.justplayer.ui.player.controls.FrameControls
 import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackButtonBar
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackQuickActions
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackQuickControls
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerOptionsSheet
+import com.unscientificjszhai.justplayer.ui.player.controls.scaleLabel
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val MILLIS_PER_SECOND = 1_000L
@@ -120,6 +145,8 @@ private const val MENU_ENTER_DURATION_MS = 220
 private const val MENU_EXIT_DURATION_MS = 180
 internal const val DEFAULT_CONTROLS_AUTO_HIDE_MS = 4_000
 private const val SYSTEM_BARS_SHOW_DELAY_MS = 180L
+private const val LOADING_INDICATOR_DEBOUNCE_MS = 120L
+private const val PERCENT_SCALE = 100f
 private val MenuFadeEasing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 
 /** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
@@ -150,12 +177,32 @@ fun PlayerDestination(
                 }
                 model.dispatch(PlayerIntent.Subtitle(uri.toString()))
             }
-            model.dispatch(PlayerIntent.PickerReturned)
+            model.dispatch(PlayerIntent.SecondaryActivityReturned)
+        }
+    val localAudio =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                try {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: SecurityException) {
+                    // 单次授权的 provider 仍能为当前会话提供音轨。
+                }
+                model.dispatch(PlayerIntent.ExternalAudio(uri.toString()))
+            }
+            model.dispatch(PlayerIntent.SecondaryActivityReturned)
+        }
+    val allFilesAccess =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            model.dispatch(PlayerIntent.SecondaryActivityReturned)
         }
     val folder =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) model.dispatch(PlayerIntent.GrantDirectory(uri.toString()))
-            model.dispatch(PlayerIntent.PickerReturned)
+            model.dispatch(PlayerIntent.SecondaryActivityReturned)
+        }
+    val settings =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            model.dispatch(PlayerIntent.SecondaryActivityReturned)
         }
     val controls by model.controlState.collectAsStateWithLifecycle()
     val activity =
@@ -169,6 +216,11 @@ fun PlayerDestination(
                     back()
                 }
 
+                PlayerEffect.OpenSettings -> {
+                    window.clearPipParams()
+                    settings.launch(Intent(context, SettingsActivity::class.java))
+                }
+
                 is PlayerEffect.PlaylistChanged -> {
                     Toast.makeText(context, resources.getString(R.string.playlist_switched, effect.title), Toast.LENGTH_SHORT).show()
                 }
@@ -177,8 +229,26 @@ fun PlayerDestination(
                     Toast.makeText(context, effect.reason, Toast.LENGTH_SHORT).show()
                 }
 
+                is PlayerEffect.AudioFailed -> {
+                    Toast.makeText(context, effect.reason, Toast.LENGTH_SHORT).show()
+                }
+
+                is PlayerEffect.ShowToast -> {
+                    Toast.makeText(context, effect.message, Toast.LENGTH_SHORT).show()
+                }
+
                 PlayerEffect.PickFile -> {
                     localFile.launch(arrayOf("*/*"))
+                }
+
+                PlayerEffect.PickAudioFile -> {
+                    localAudio.launch(arrayOf("*/*"))
+                }
+
+                PlayerEffect.OpenAllFilesAccess -> {
+                    launchAllFilesAccess(context, allFilesAccess) {
+                        model.dispatch(PlayerIntent.SecondaryActivityReturned)
+                    }
                 }
 
                 is PlayerEffect.PickTree -> {
@@ -191,6 +261,30 @@ fun PlayerDestination(
     PlayerScreen(state, controls, window.pipAvailable, { if (!window.enterPip()) model.pauseAudio() }, model::dispatch) {
         VideoSurface(model::attach, model::detach)
     }
+}
+
+private fun launchAllFilesAccess(
+    context: Context,
+    launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
+    onFallbackComplete: () -> Unit,
+) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        onFallbackComplete()
+        return
+    }
+    val appIntent =
+        Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.fromParts("package", context.packageName, null),
+        )
+    runCatching { launcher.launch(appIntent) }
+        .onFailure {
+            runCatching {
+                launcher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }.onFailure {
+                onFallbackComplete()
+            }
+        }
 }
 
 @Composable
@@ -241,20 +335,22 @@ fun PlayerScreen(
 ) {
     var tracks by rememberSaveable { mutableStateOf(false) }
     var options by rememberSaveable { mutableStateOf(false) }
+    var abVisible by rememberSaveable(state.source?.mediaKey, control.itemId) { mutableStateOf(false) }
+    var speedPreview by remember(state.source?.mediaKey, control.itemId) { mutableStateOf<Float?>(null) }
     var calibration by remember(state.source?.mediaKey, control.itemId) { mutableStateOf<DelayTrack?>(null) }
     val canOpenDialogs = !control.inPip && !control.locked
-    val calibrating = calibration?.takeIf { canOpenDialogs && state.error == null && state.askResumeMs == null }
+    val calibrating = activeCalibration(calibration, state, canOpenDialogs)
     BackHandler(enabled = calibrating != null) { calibration = null }
     val playback = state.playback
     // 使用忽略系统栏当前可见性的安全区与挖孔边距，防止系统栏隐藏或展开时顶底控制栏位移跳动。
     val defaultSafeDrawing = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout)
     val safeDrawing = LocalPlayerSafeDrawingInsets.current ?: defaultSafeDrawing
-    val controlsShown = calibrating == null && canOpenDialogs && (control.visible || state.error != null)
+    val controlsShown = canShowControls(state, control, calibrating == null && canOpenDialogs)
     UpdatePlayerSystemBars(control, controlsShown, options, tracks, state.askResumeMs != null)
     var isDraggingSlider by remember { mutableStateOf(false) }
     var isPointerDown by remember { mutableStateOf(false) }
     var interactionNonce by remember { mutableIntStateOf(0) }
-    val hasScreenInteraction = options || tracks || isDraggingSlider || isPointerDown
+    val hasScreenInteraction = options || tracks || isDraggingSlider || isPointerDown || speedPreview != null
     val shouldAutoHideControls = controlsShown && !hasScreenInteraction && canAutoHideControls(state, control)
     HideIdlePlayerControls(shouldAutoHideControls, interactionNonce, state.source?.mediaKey, control, onIntent)
     Box(
@@ -267,14 +363,23 @@ fun PlayerScreen(
             },
     ) {
         Box(Modifier.fillMaxSize()) { video() }
-        if (playback.status == PlaybackStatus.ERROR || playback.status == PlaybackStatus.OPENING) {
+        if (playback.status in setOf(PlaybackStatus.ERROR, PlaybackStatus.OPENING)) {
             Box(Modifier.fillMaxSize().background(Color.Black))
         }
         if (!control.inPip) {
             if (calibrating == null) {
-                PlayerGestures(state.settings.control, control, playback.positionMs, playback.durationMs, playback.seekable, onIntent)
+                PlayerGestures(
+                    state.settings.control,
+                    control,
+                    playback.positionMs,
+                    playback.durationMs,
+                    playback.seekable,
+                    onIntent,
+                    playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.BUFFERING,
+                )
             }
-            PlayerFeedbackOverlay(calibrating, playback, control, safeDrawing, onIntent) { calibration = null }
+            PlayerCalibrationOverlay(calibrating, playback.status, control, safeDrawing, onIntent) { calibration = null }
+            PlayerFeedbackOverlay(calibrating != null, playback, control, speedPreview, safeDrawing, onIntent)
             PlayerControlsOverlay(
                 visible = controlsShown,
                 state = state,
@@ -286,6 +391,16 @@ fun PlayerScreen(
                     openOptions = { options = true },
                     openTracks = { tracks = true },
                     draggingChanged = { isDraggingSlider = it },
+                    quick = PlaybackQuickActions(
+                        abVisible = abVisible && playback.seekable,
+                        toggleAb = { abVisible = !abVisible },
+                        toggleFrame = {
+                            if (!abVisible || !control.frameStepEnabled) onIntent(PlayerIntent.Control(ControlAction.ToggleFrameStepMode))
+                            abVisible = false
+                        },
+                        speedPreview = { speedPreview = it },
+                        send = { onIntent(PlayerIntent.Control(it)) },
+                    ),
                     dispatch = onIntent,
                 ),
             )
@@ -295,8 +410,7 @@ fun PlayerScreen(
         if (options) {
             PlayerOptionsSheet(state, control, onIntent, {
                 options = false
-                tracks = true
-            }, { options = false }, { track ->
+            }, { track ->
                 options = false
                 calibration = track
             })
@@ -306,6 +420,12 @@ fun PlayerScreen(
     }
 }
 
+private fun activeCalibration(track: DelayTrack?, state: PlayerUiState, canOpen: Boolean): DelayTrack? =
+    track?.takeIf { canOpen && state.error == null && state.askResumeMs == null }
+
+private fun canShowControls(state: PlayerUiState, control: ControlState, allowed: Boolean): Boolean =
+    allowed && (control.visible || state.error != null)
+
 @Composable
 private fun UpdatePlayerSystemBars(
     control: ControlState,
@@ -314,10 +434,9 @@ private fun UpdatePlayerSystemBars(
     tracks: Boolean,
     asksToResume: Boolean,
 ) {
-    val systemBarsShown =
-        !control.inPip &&
-            (controlsShown || (!control.locked && (options || tracks || asksToResume)))
-    SyncPlayerSystemBars(visible = systemBarsShown)
+    val hasModalOverlay = !control.locked && (options || tracks || asksToResume)
+    val systemBarsShown = !control.inPip && (controlsShown || hasModalOverlay)
+    SyncPlayerSystemBars(visible = systemBarsShown, immediateShow = hasModalOverlay)
 }
 
 @Composable
@@ -351,7 +470,7 @@ private fun HideIdlePlayerControls(
 private fun canAutoHideControls(state: PlayerUiState, control: ControlState): Boolean {
     val playing = state.playback.status == PlaybackStatus.PLAYING
     val awaitingResponse = state.error != null || state.askResumeMs != null
-    val showingPreview = control.scrubPreviewMs != null || control.hud != null
+    val showingPreview = control.scrubPreviewMs != null || control.hud != null || control.scaleHudMode != null
     return playing && !awaitingResponse && !showingPreview
 }
 
@@ -371,9 +490,9 @@ private fun Modifier.observePlayerPointer(onPointerDown: (Boolean) -> Unit): Mod
     }
 
 @Composable
-private fun BoxScope.PlayerFeedbackOverlay(
+private fun BoxScope.PlayerCalibrationOverlay(
     calibrating: DelayTrack?,
-    playback: PlaybackSessionState,
+    status: PlaybackStatus,
     control: ControlState,
     safeDrawing: WindowInsets,
     onIntent: (PlayerIntent) -> Unit,
@@ -389,72 +508,163 @@ private fun BoxScope.PlayerFeedbackOverlay(
             DelayCalibration(
                 activeTrack,
                 control,
-                playback.status,
+                status,
                 onIntent,
                 closeCalibration,
             )
         }
     }
-    val activeHud: Pair<String, Boolean>? =
-        if (calibrating != null) {
-            null
-        } else {
-            val previewTarget = control.scrubPreviewMs
-            if (previewTarget != null) {
-                val sign = if (control.scrubDeltaMs >= 0L) "+" else "-"
-                val deltaText = sign + playbackTime(abs(control.scrubDeltaMs))
-                stringResource(
-                    R.string.scrub_preview,
-                    deltaText,
-                    playbackTime(previewTarget),
-                    playbackTime(playback.durationMs.coerceAtLeast(0)),
-                ) to false
-            } else {
-                control.hud?.let { label ->
-                    stringResource(
-                        label,
-                        if (label == R.string.brightness_value) {
-                            ((control.brightness ?: .5f) * 100).toInt()
-                        } else {
-                            control.volume
-                        },
-                    ) to (label == R.string.volume_boost_value)
-                }
-            }
+}
+
+@Composable
+private fun BoxScope.PlayerFeedbackOverlay(
+    calibrating: Boolean,
+    playback: PlaybackSessionState,
+    control: ControlState,
+    speedPreview: Float?,
+    safeDrawing: WindowInsets,
+    onIntent: (PlayerIntent) -> Unit,
+) {
+    val activeHud = if (calibrating) null else feedbackText(playback, control, speedPreview)
+    val scrubPreviewMs = control.scrubPreviewMs
+    val isScrubHud =
+        !calibrating &&
+            speedPreview == null &&
+            !(control.holdingDoubleSpeed && control.speed == 2f) &&
+            scrubPreviewMs != null
+    var lastHud by remember { mutableStateOf<String?>(null) }
+    var lastScrubHud by remember { mutableStateOf(false) }
+    var lastScrubHasHours by remember { mutableStateOf(false) }
+    if (activeHud != null) {
+        lastHud = activeHud
+        lastScrubHud = isScrubHud
+        if (isScrubHud) {
+            lastScrubHasHours =
+                maxOf(playback.durationMs, scrubPreviewMs, abs(control.scrubDeltaMs)) >=
+                    SECONDS_PER_HOUR * MILLIS_PER_SECOND
         }
-    var lastHud by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    if (activeHud != null) lastHud = activeHud
+    }
+    val hudStyle = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+    val scrubHudWidth = rememberScrubHudTextWidth(lastScrubHasHours, hudStyle)
+    val rawLoading =
+        !calibrating &&
+            (
+                playback.ioBuffering ||
+                    playback.status == PlaybackStatus.OPENING ||
+                    playback.status == PlaybackStatus.BUFFERING
+            )
+    var showLoading by remember { mutableStateOf(rawLoading && playback.status == PlaybackStatus.OPENING) }
+    LaunchedEffect(rawLoading, playback.status) {
+        if (!rawLoading) {
+            showLoading = false
+        } else if (playback.status == PlaybackStatus.OPENING) {
+            showLoading = true
+        } else {
+            delay(LOADING_INDICATOR_DEBOUNCE_MS.milliseconds)
+            showLoading = true
+        }
+    }
+    // HUD 固定在中央偏上位置，加载动画固定在正中央，双方显隐互不挤压位移。
     FadeOverlay(
         visible = activeHud != null,
-        modifier = Modifier.align(Alignment.Center),
+        modifier = Modifier.align(Alignment.Center).offset(y = (-64).dp).testTag("player-hud"),
         enterDurationMs = 150,
     ) {
-        lastHud?.let { (text, emphasized) ->
+        lastHud?.let { text ->
             Surface(shape = MaterialTheme.shapes.medium) {
                 Text(
-                    text,
-                    modifier = Modifier.padding(16.dp),
-                    color =
-                        if (emphasized) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
+                    text = text,
+                    modifier =
+                        Modifier
+                            .padding(16.dp)
+                            .then(if (lastScrubHud) Modifier.widthIn(min = scrubHudWidth) else Modifier),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = hudStyle,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center,
                 )
             }
         }
     }
+    if (showLoading) {
+        AndroidView(
+            factory = { ctx ->
+                ProgressBar(ctx).apply {
+                    isIndeterminate = true
+                }
+            },
+            modifier = Modifier.align(Alignment.Center).size(48.dp).testTag("player-loading-indicator"),
+        )
+    }
+    val unlockVisible = !calibrating && control.locked && control.visible
     FadeOverlay(
-        visible = calibrating == null && control.locked && control.visible,
-        modifier = Modifier.align(Alignment.Center),
+        visible = unlockVisible,
+        modifier =
+            Modifier
+                .align(Alignment.CenterStart)
+                .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Start))
+                .padding(start = 16.dp),
+    ) {
+        UnlockBackdropButton("player-unlock-left") { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
+    }
+    FadeOverlay(
+        visible = unlockVisible,
+        modifier =
+            Modifier
+                .align(Alignment.CenterEnd)
+                .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.End))
+                .padding(end = 16.dp),
+    ) {
+        UnlockBackdropButton("player-unlock-right") { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
+    }
+}
+
+@Composable
+private fun UnlockBackdropButton(
+    tag: String,
+    onUnlock: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.background(Color.Black.copy(alpha = 0.55f), CircleShape),
+        contentAlignment = Alignment.Center,
     ) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
             AccessibleIconButton(
                 R.drawable.ic_lock_open,
                 R.string.unlock_controls,
+                modifier = Modifier.testTag(tag),
                 stateLabel = stringResource(R.string.controls_locked),
-            ) { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
+                onClick = onUnlock,
+            )
         }
+    }
+}
+
+@Composable
+private fun feedbackText(playback: PlaybackSessionState, control: ControlState, speedPreview: Float?): String? {
+    val speed = speedPreview ?: control.speed.takeIf { control.holdingDoubleSpeed && it == 2f }
+    if (speed != null) return stringResource(R.string.speed_multiplier, speed)
+    control.scrubPreviewMs?.let { position ->
+        val sign = if (control.scrubDeltaMs >= 0L) "+" else "-"
+        return stringResource(
+            R.string.scrub_preview,
+            sign + playbackTime(abs(control.scrubDeltaMs)),
+            playbackTime(position),
+            playbackTime(playback.durationMs.coerceAtLeast(0)),
+        )
+    }
+    control.scaleHudMode?.let { mode ->
+        return stringResource(scaleLabel(mode))
+    }
+    return control.hud?.let { label ->
+        val value =
+            when (label) {
+                R.string.brightness_value -> ((control.brightness ?: .5f) * PERCENT_SCALE).toInt()
+                R.string.zoom_value -> (control.zoom * PERCENT_SCALE).roundToInt()
+                else -> control.volume
+            }
+        stringResource(label, value)
     }
 }
 
@@ -481,6 +691,7 @@ private fun ResumePlaybackDialog(saved: Long, onIntent: (PlayerIntent) -> Unit) 
  * @property openOptions 显示播放选项。
  * @property openTracks 显示轨道选择。
  * @property draggingChanged 接收进度条拖动状态。
+ * @property quick 快捷栏和上方循环面板的状态及操作。
  * @property dispatch 分发播放动作。
  */
 private data class PlayerOverlayActions(
@@ -488,6 +699,7 @@ private data class PlayerOverlayActions(
     val openOptions: () -> Unit,
     val openTracks: () -> Unit,
     val draggingChanged: (Boolean) -> Unit,
+    val quick: PlaybackQuickActions,
     val dispatch: (PlayerIntent) -> Unit,
 )
 
@@ -580,9 +792,10 @@ private fun PlayerControlsOverlay(
                     if (pipAvailable && playback.videoWidth > 0 && playback.videoHeight > 0) {
                         AccessibleIconButton(R.drawable.ic_pip, R.string.enter_pip, onClick = actions.enterPip)
                     }
+                    AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = actions.openTracks)
                     AccessibleIconButton(R.drawable.ic_more_horiz, R.string.more_player, onClick = actions.openOptions)
                 }
-                PlayerTopActionStrip(playback = playback, control = control, onIntent = actions.dispatch)
+                PlaybackQuickControls(playback, control, actions.quick)
             }
         }
         state.error?.let { error ->
@@ -598,63 +811,36 @@ private fun PlayerControlsOverlay(
             color = Color.Transparent,
             contentColor = Color.White,
         ) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("player-bottom-scrim")
-                    .background(bottomGradient)
-                    .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(top = 16.dp, start = 12.dp, end = 12.dp),
-            ) {
-                if (control.frameStepEnabled && playback.status == PlaybackStatus.PAUSED) {
-                    FrameControls(playback, control, actions.dispatch)
+            Column(Modifier.fillMaxWidth()) {
+                if (actions.quick.abVisible) {
+                    AbLoopPanel(
+                        control = control,
+                        modifier =
+                            Modifier
+                                .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Horizontal))
+                                .padding(start = 12.dp),
+                    ) { actions.dispatch(PlayerIntent.Control(it)) }
                 }
-                PlaybackProgressSection(state, control, actions.draggingChanged, actions.dispatch)
-                PlaybackButtonBar(state, control, actions.dispatch, onTracks = actions.openTracks)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .testTag("player-bottom-scrim")
+                        .background(bottomGradient)
+                        .windowInsetsPadding(safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                        .padding(top = 16.dp, start = 12.dp, end = 12.dp),
+                ) {
+                    if (!actions.quick.abVisible && control.frameStepEnabled && playback.status == PlaybackStatus.PAUSED) {
+                        FrameControls(playback, control, actions.dispatch)
+                    }
+                    PlaybackProgressSection(state, control, actions.draggingChanged, actions.dispatch)
+                    PlaybackButtonBar(state, control, actions.dispatch)
+                }
             }
         }
     }
 }
 
-@Composable
-private fun PlayerTopActionStrip(
-    playback: com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState,
-    control: ControlState,
-    onIntent: (PlayerIntent) -> Unit,
-) {
-    val readyForFrameStep =
-        playback.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING, PlaybackStatus.PAUSED)
-    val canEnableFrameStep = playback.seekable && readyForFrameStep
-    val frameStepStateLabel =
-        when {
-            !playback.seekable && readyForFrameStep -> stringResource(R.string.frame_not_seekable)
-            control.frameStepEnabled -> stringResource(R.string.setting_enabled)
-            else -> stringResource(R.string.setting_disabled)
-        }
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .testTag("player-top-action-strip")
-                .horizontalScroll(rememberScrollState()),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AccessibleIconButton(
-            icon = R.drawable.ic_frame_inspect,
-            label = R.string.frame_step_mode,
-            enabled = canEnableFrameStep || control.frameStepEnabled,
-            stateLabel = frameStepStateLabel,
-            colors =
-                IconButtonDefaults.iconButtonColors(
-                    containerColor = if (control.frameStepEnabled) Color.White.copy(alpha = 0.24f) else Color.Transparent,
-                    contentColor = Color.White,
-                    disabledContainerColor = Color.Transparent,
-                    disabledContentColor = Color.White.copy(alpha = 0.38f),
-                ),
-        ) { onIntent(PlayerIntent.Control(ControlAction.ToggleFrameStepMode)) }
-    }
-}
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaybackProgressSection(
     state: PlayerUiState,
@@ -671,6 +857,7 @@ private fun PlaybackProgressSection(
             PlaybackStatus.ERROR -> stringResource(R.string.player_network_or_file_error)
         }
     val message = state.notice ?: control.message
+    val statusLine = listOfNotNull(label, message?.let { stringResource(it) }).joinToString("   ")
     var drag by remember(state.source?.mediaKey) { mutableStateOf<Float?>(null) }
     val latestDraggingChanged by rememberUpdatedState(onDraggingChanged)
     DisposableEffect(state.source?.mediaKey) {
@@ -679,31 +866,161 @@ private fun PlaybackProgressSection(
     }
     val duration = playback.durationMs.coerceAtLeast(0)
     val shown = drag?.let { (it * duration).toLong() } ?: control.scrubPreviewMs ?: playback.positionMs
-    val prefix = if (label != null) "$label   " else ""
-    val suffix = message?.let { "   " + stringResource(it) }.orEmpty()
-    Text(
-        "$prefix${playbackTime(shown)} / ${playbackTime(duration)}$suffix",
-        style = MaterialTheme.typography.labelMedium,
-    )
+    val enabled = playback.seekable && duration > 0
+    val sliderValue = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val timeStyle = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+    val fixedTimeWidth =
+        rememberFixedClockWidth(
+            hasHours = maxOf(duration, shown) >= SECONDS_PER_HOUR * MILLIS_PER_SECOND,
+            style = timeStyle,
+        )
+    if (statusLine.isNotEmpty()) {
+        Text(
+            text = statusLine,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(bottom = 2.dp),
+        )
+    }
     val progress = stringResource(R.string.video_progress)
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("player-progress-row"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = playbackTime(shown),
+            style = timeStyle,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = TextAlign.Start,
+            modifier = Modifier.width(fixedTimeWidth).testTag("player-current-time"),
+        )
+        ClassicProgressSlider(
+            value = sliderValue,
+            enabled = enabled,
+            dragging = drag != null,
+            contentDescription = progress,
+            modifier = Modifier.weight(1f),
+            onValueChange = {
+                drag = it
+                latestDraggingChanged(true)
+            },
+            onValueChangeFinished = {
+                drag?.let { onIntent(PlayerIntent.Seek((it * duration).toLong())) }
+                drag = null
+                latestDraggingChanged(false)
+            },
+        )
+        Text(
+            text = playbackTime(duration),
+            style = timeStyle,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(fixedTimeWidth).testTag("player-total-time"),
+        )
+    }
+}
+
+@Composable
+private fun rememberFixedClockWidth(
+    hasHours: Boolean,
+    style: TextStyle,
+): Dp {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val template = if (hasHours) "88:88:88" else "88:88"
+    return remember(template, style, density) {
+        val widthPx = textMeasurer.measure(text = template, style = style).size.width
+        with(density) { widthPx.toDp() + 2.dp }
+    }
+}
+
+@Composable
+private fun rememberScrubHudTextWidth(
+    hasHours: Boolean,
+    style: TextStyle,
+): Dp {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val clockTemplate = if (hasHours) "88:88:88" else "88:88"
+    val scrubTemplate = stringResource(R.string.scrub_preview, "+$clockTemplate", clockTemplate, clockTemplate)
+    return remember(scrubTemplate, style, density) {
+        val widthPx = textMeasurer.measure(text = scrubTemplate, style = style).size.width
+        with(density) { widthPx.toDp() + 2.dp }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ClassicProgressSlider(
+    value: Float,
+    enabled: Boolean,
+    dragging: Boolean,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isDragged by interactionSource.collectIsDraggedAsState()
+    val activeColor = MaterialTheme.colorScheme.primary
+    val inactiveColor = Color.White.copy(alpha = 0.30f)
     Slider(
-        modifier = Modifier.semantics { contentDescription = progress },
-        value = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f,
-        onValueChange = {
-            drag = it
-            latestDraggingChanged(true)
+        modifier = modifier.testTag("player-progress-slider").semantics { this.contentDescription = contentDescription },
+        value = value,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+        enabled = enabled,
+        interactionSource = interactionSource,
+        thumb = {
+            val thumbSize = if (isDragged || dragging) 16.dp else 12.dp
+            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .size(thumbSize)
+                        .background(
+                            color = if (enabled) activeColor else activeColor.copy(alpha = 0.38f),
+                            shape = CircleShape,
+                        ),
+                )
+            }
         },
-        onValueChangeFinished = {
-            drag?.let { onIntent(PlayerIntent.Seek((it * duration).toLong())) }
-            drag = null
-            latestDraggingChanged(false)
+        track = { sliderState ->
+            val range = sliderState.valueRange.endInclusive - sliderState.valueRange.start
+            val fraction =
+                if (range > 0f) {
+                    ((sliderState.value - sliderState.valueRange.start) / range).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+            Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = inactiveColor,
+                    size = size,
+                    cornerRadius = radius,
+                )
+                val activeWidth = size.width * fraction
+                if (activeWidth > 0f) {
+                    drawRoundRect(
+                        color = if (enabled) activeColor else activeColor.copy(alpha = 0.38f),
+                        size = Size(activeWidth, size.height),
+                        cornerRadius = radius,
+                    )
+                }
+            }
         },
-        enabled = playback.seekable && duration > 0,
     )
 }
 
 @Composable
-private fun SyncPlayerSystemBars(visible: Boolean) {
+private fun SyncPlayerSystemBars(
+    visible: Boolean,
+    immediateShow: Boolean = false,
+) {
     val view = LocalView.current
     if (view.isInEditMode) return
     val context = LocalContext.current
@@ -727,8 +1044,8 @@ private fun SyncPlayerSystemBars(visible: Boolean) {
         }
     }
 
-    LaunchedEffect(visible) {
-        if (visible) {
+    LaunchedEffect(visible, immediateShow) {
+        if (visible && !immediateShow) {
             // 稍作延后以规避全屏沉浸态下双击手势首击引发的系统栏短暂抽动，并等待顶底栏深色衬底铺开。
             delay(SYSTEM_BARS_SHOW_DELAY_MS.milliseconds)
         }

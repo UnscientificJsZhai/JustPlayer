@@ -5,9 +5,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import android.system.Os
 import androidx.core.net.toUri
 import com.unscientificjszhai.justplayer.data.local.mediastore.MediaDeduplicator
 import com.unscientificjszhai.justplayer.di.IoDispatcher
@@ -121,25 +123,8 @@ class SubtitleLoader
 
         private fun localFileChildren(source: MediaSource.LocalVideo): List<ExternalSubtitle>? {
             val playback = source.playbackUri.toUri()
-            val dir =
-                when {
-                    playback.scheme == ContentResolver.SCHEME_FILE -> {
-                        playback.path?.let(::File)?.parentFile
-                    }
-
-                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
-                        source.canonicalIdentity?.normalizedVolumeId == "primary" -> {
-                        @Suppress("DEPRECATION")
-                        val root = Environment.getExternalStorageDirectory()
-                        val rel = source.canonicalIdentity.normalizedRelativeDir
-                        if (rel.isEmpty()) root else File(root, rel)
-                    }
-
-                    else -> {
-                        null
-                    }
-                } ?: return null
-            if (!dir.isDirectory) return null
+            val dir = resolveLocalParentDir(source, playback)?.takeIf { it.isDirectory && canListPhysicalDirectory(it, playback) }
+                ?: return null
             val files =
                 try {
                     dir.listFiles()
@@ -150,6 +135,84 @@ class SubtitleLoader
                 if (!file.isFile || !MatchExternalSubtitlesUseCase.supported(file.name)) return@mapNotNull null
                 ExternalSubtitle(Uri.fromFile(file).toString(), file.name)
             }
+        }
+
+        private fun canListPhysicalDirectory(
+            dir: File,
+            playback: Uri,
+        ): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+            if (Environment.isExternalStorageManager()) return true
+            if (playback.scheme == ContentResolver.SCHEME_FILE) return true
+            return isAppPrivateDirectory(dir)
+        }
+
+        private fun isAppPrivateDirectory(dir: File): Boolean {
+            val target = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            val privateRoots =
+                listOfNotNull(context.filesDir, context.cacheDir, context.externalCacheDir) +
+                    context.getExternalFilesDirs(null).filterNotNull()
+            return privateRoots.any { root ->
+                val rootPath = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+                target == rootPath || target.startsWith("$rootPath/")
+            }
+        }
+
+        private fun resolveLocalParentDir(
+            source: MediaSource.LocalVideo,
+            playback: Uri,
+        ): File? {
+            if (playback.scheme == ContentResolver.SCHEME_FILE) {
+                return playback.path?.let(::File)?.parentFile
+            }
+            val identity = source.canonicalIdentity
+            if (identity != null) {
+                val root = resolveVolumeRoot(identity.normalizedVolumeId)
+                if (root != null) {
+                    val rel = identity.normalizedRelativeDir
+                    return if (rel.isEmpty()) root else File(root, rel)
+                }
+            }
+            if (playback.scheme == ContentResolver.SCHEME_CONTENT) {
+                val link =
+                    runCatching {
+                        context.contentResolver.openFileDescriptor(playback, "r")?.use { pfd ->
+                            Os.readlink("/proc/self/fd/${pfd.fd}")
+                        }
+                    }.getOrNull()
+                if (!link.isNullOrBlank()) {
+                    val normalized =
+                        if (link.startsWith("/mnt/user/")) {
+                            "/storage/" + link.substringAfter("/mnt/user/").substringAfter('/', "")
+                        } else {
+                            link
+                        }
+                    return File(normalized).parentFile
+                }
+            }
+            return null
+        }
+
+        private fun resolveVolumeRoot(volumeId: String): File? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val manager = context.getSystemService(StorageManager::class.java)
+                val matched =
+                    manager?.storageVolumes?.firstOrNull { volume ->
+                        val id =
+                            if (volume.isPrimary) {
+                                "primary"
+                            } else {
+                                volume.mediaStoreVolumeName?.let(MediaDeduplicator::volumeId)
+                            }
+                        id == volumeId
+                    }?.directory
+                if (matched != null) return matched
+            }
+            if (volumeId == "primary") {
+                @Suppress("DEPRECATION") // API 29 或 StorageManager 不可用时回退主外部存储根目录。
+                return Environment.getExternalStorageDirectory()
+            }
+            return null
         }
 
         private suspend fun localChildren(

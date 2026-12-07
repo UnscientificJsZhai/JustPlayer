@@ -6,9 +6,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
@@ -23,21 +26,34 @@ import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
 import com.unscientificjszhai.justplayer.ui.settings.SettingsScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsState
+import com.unscientificjszhai.justplayer.ui.settings.SettingsViewModel
+import com.unscientificjszhai.justplayer.ui.theme.JustPlayerTheme
 
 private const val WIDE_SETTINGS_CATEGORY = "wideSettingsCategory"
 
 /**
- * 注册首页、媒体浏览和设置等目的地，管理页面间的返回栈与预测返回，并将播放路由拉起至独立播放窗口。
+ * 读取全局外观设置，并在宿主窗口内打开指定的导航根页面。
  *
- * @param navController 管理当前页面和返回栈的导航控制器。
- * @param settingsState 设置页面使用的全局状态。
- * @param onSettingsIntent 处理设置页面发出的修改请求。
+ * @param startDestination 从此窗口进入应用时显示的根页面。
+ * @param onExit 从根页面返回时关闭宿主窗口的操作。
  */
 @Composable
-fun AppNavHost(
+internal fun AppNavigation(startDestination: AppDestination = HomeRoute, onExit: () -> Unit) {
+    val model: SettingsViewModel = hiltViewModel()
+    val state by model.uiState.collectAsStateWithLifecycle()
+    val settings = state.settings ?: return
+    JustPlayerTheme(settings.appearance) {
+        AppNavHost(rememberNavController(), startDestination, state, model::dispatch, onExit)
+    }
+}
+
+@Composable
+private fun AppNavHost(
     navController: NavHostController,
+    startDestination: AppDestination,
     settingsState: SettingsState,
     onSettingsIntent: (SettingsIntent) -> Unit,
+    onExit: () -> Unit,
 ) {
     val context = LocalContext.current
     val currentSettings by rememberUpdatedState(settingsState)
@@ -50,7 +66,9 @@ fun AppNavHost(
             else -> navController.navigate(destination)
         }
     }
-    val back: () -> Unit = { navController.popBackStack() }
+    val back: () -> Unit = {
+        if (navController.previousBackStackEntry == null) onExit() else navController.popBackStack()
+    }
     LaunchedEffect(wide, currentEntry) {
         val entry = currentEntry ?: return@LaunchedEffect
         if (entry != navController.currentBackStackEntry) return@LaunchedEffect
@@ -71,7 +89,7 @@ fun AppNavHost(
     }
     PredictiveBackNavHost(
         navController = navController,
-        startDestination = HomeRoute,
+        startDestination = startDestination,
     ) {
         page<HomeRoute> { HomeDestination(open) }
         page<LocalFolderRoute> { LocalFolderDestination(open, back) }

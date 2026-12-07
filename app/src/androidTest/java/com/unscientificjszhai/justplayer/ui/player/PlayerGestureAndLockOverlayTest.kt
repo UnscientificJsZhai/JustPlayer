@@ -81,10 +81,13 @@ class PlayerGestureAndLockOverlayTest {
             .onNodeWithContentDescription("显示解锁按钮")
             .performSemanticsAction(SemanticsActions.RequestFocus)
             .performKeyInput { pressKey(Key.Enter) }
-        compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed()
+        val leftUnlock = compose.onNodeWithTag("player-unlock-left").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val rightUnlock = compose.onNodeWithTag("player-unlock-right").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        assertTrue("左解锁按钮应在右解锁按钮左侧", leftUnlock.right < rightUnlock.left)
+        assertEquals("左右解锁按钮应垂直居中对齐", leftUnlock.center.y, rightUnlock.center.y, 2f)
     }
 
-    /** 在紧凑与宽屏窗口增减队列和快进按钮，检查大号播放键始终居中且大于其他按钮、上一项/下一项位于中部并互不遮挡。 */
+    /** 在紧凑与宽屏窗口增减队列和快进按钮，检查大号播放键始终居中且大于其他按钮、右下角为画面比例与旋转按钮并互不遮挡。 */
     @Test
     fun bottomControlGroupsKeepPlaybackCenteredAsActionsChange() {
         val media = MediaSource.LanVideo("server", "video.mp4", "video.mp4", ContentSignature(1, 0))
@@ -99,7 +102,6 @@ class PlayerGestureAndLockOverlayTest {
                     PlayerUiState(
                         playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000, 60_000, true),
                         settings = AppSettings(control = ControlSettings(showSeekStepButtons = showSeek)),
-                        canRestart = showQueue,
                     ),
                     if (showQueue) ControlState(queue = queue, itemId = 2, queueId = 1) else ControlState(),
                     false,
@@ -123,7 +125,8 @@ class PlayerGestureAndLockOverlayTest {
                 showQueue = withQueue
                 showSeek = withSeek
             }
-            val viewport = bounds("播放进度")
+            compose.onNodeWithContentDescription("从头播放").assertDoesNotExist()
+            val viewport = compose.onNodeWithTag("player-progress-row").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val pause = bounds("暂停")
             val lock = bounds("锁定控制层")
             assertEquals("暂停键水平居中", viewport.center.x, pause.center.x, 1f)
@@ -142,10 +145,11 @@ class PlayerGestureAndLockOverlayTest {
             val prev = prevNode.fetchSemanticsNode().boundsInWindow
             val next = nextNode.fetchSemanticsNode().boundsInWindow
             val left = listOf(lock)
-            val right = (if (withQueue) listOf("音轨与字幕", "从头播放") else listOf("音轨与字幕")).map(::bounds)
+            val right = listOf(bounds("画面比例与缩放"), bounds("切换横竖屏"))
             assertTrue(left.first().center.x - viewport.left < touchTarget)
             assertTrue(viewport.right - right.last().center.x < touchTarget)
-            assertTrue(left.maxOf { it.right } <= right.minOf { it.left })
+            assertTrue(lock.right <= right.first().left)
+            assertTrue(bounds("音轨与字幕").bottom < viewport.top)
             assertEquals(pause.center.x, (prev.center.x + next.center.x) / 2, 1f)
             assertTrue(pause.width > prev.width && pause.height > prev.height)
 
@@ -180,9 +184,7 @@ class PlayerGestureAndLockOverlayTest {
         }
         val singleRowPause = bounds("暂停")
         val singleRowLock = bounds("锁定控制层")
-        val singleRowTracks = bounds("音轨与字幕")
         assertEquals(singleRowPause.center.y, singleRowLock.center.y, 1f)
-        assertEquals(singleRowPause.center.y, singleRowTracks.center.y, 1f)
         assertTrue(singleRowPause.height > singleRowLock.height)
     }
 
@@ -378,25 +380,29 @@ class PlayerGestureAndLockOverlayTest {
             compose.runOnIdle { control = ControlState(locked = true, visible = true) }
             compose.mainClock.advanceTimeBy(240)
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("解锁控制层").assertIsDisplayed()
+            compose.onNodeWithTag("player-unlock-left").assertIsDisplayed()
+            compose.onNodeWithTag("player-unlock-right").assertIsDisplayed()
 
             compose.runOnIdle { control = control.copy(visible = false) }
             compose.mainClock.advanceTimeBy(80)
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("解锁控制层").assertExists()
+            compose.onNodeWithTag("player-unlock-left").assertExists()
+            compose.onNodeWithTag("player-unlock-right").assertExists()
 
             compose.mainClock.advanceTimeBy(180)
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("解锁控制层").assertDoesNotExist()
+            compose.onNodeWithTag("player-unlock-left").assertDoesNotExist()
+            compose.onNodeWithTag("player-unlock-right").assertDoesNotExist()
         } finally {
             compose.mainClock.autoAdvance = true
         }
     }
 
-    /** 开启默认双击手势时单击屏幕，验证无需等待双击超时即可在首帧立即呼出控制层，且随后双击右侧快进可还原可见状态。 */
+    /** 验证解锁态下双击（含极短间隔快速双击与第二击滑出取消）绝不误触单击，单击则在双击超时后正常切换控制层。 */
     @Test
-    fun singleTapWithDoubleTapEnabled_respondsImmediatelyWithoutWaitingTimeout() {
+    fun doubleTap_neverTriggersSingleTapWhileSingleTapTogglesAfterTimeout() {
         val seeks = mutableListOf<Long>()
+        val toggleVisibleEvents = mutableListOf<Boolean>()
         val engineState =
             MutableStateFlow(
                 PlaybackSessionState(
@@ -497,9 +503,20 @@ class PlayerGestureAndLockOverlayTest {
                     {},
                     { intent ->
                         when (intent) {
-                            is PlayerIntent.Control -> holder.controls.dispatch(intent.action)
-                            is PlayerIntent.Seek -> stubEngine.seek(intent.position)
-                            else -> Unit
+                            is PlayerIntent.Control -> {
+                                if (intent.action == ControlAction.ToggleVisible) {
+                                    toggleVisibleEvents += !holder.controls.state.value.visible
+                                }
+                                holder.controls.dispatch(intent.action)
+                            }
+
+                            is PlayerIntent.Seek -> {
+                                stubEngine.seek(intent.position)
+                            }
+
+                            else -> {
+                                Unit
+                            }
                         }
                     },
                 ) {}
@@ -509,36 +526,54 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("player-top-scrim").assertDoesNotExist()
             compose.onNodeWithTag("player-bottom-scrim").assertDoesNotExist()
 
+            // 快速双击右侧（抬手到第二击按下仅间隔 20ms < doubleTapMinTimeMillis）：应直接触发快进且全程不闪出控制层。
             val canvas = compose.onNodeWithTag("player-gestures")
+            canvas.performTouchInput {
+                val point = Offset(width * 0.85f, centerY)
+                down(point)
+                advanceEventTime(10L)
+                up()
+                advanceEventTime(20L)
+                down(point)
+                advanceEventTime(10L)
+                up()
+            }
+            compose.mainClock.advanceTimeBy(120)
+            compose.waitForIdle()
+            assertEquals("快速双击右侧应触发快进", listOf(40_000L), seeks)
+            assertTrue("双击过程绝不应误触单击切换控制层", toggleVisibleEvents.isEmpty())
+            assertFalse(checkNotNull(fixture).controls.state.value.visible)
+            compose.onNodeWithTag("double-tap-seek-ripple-right").assertIsDisplayed()
+            compose.onNodeWithTag("player-top-scrim").assertDoesNotExist()
+
+            // 第二击按下后发生较大幅度滑动取消：同样不得回退误触发单击。
+            compose.mainClock.advanceTimeBy(650)
+            compose.waitForIdle()
+            canvas.performTouchInput {
+                val point = Offset(width * 0.85f, centerY)
+                down(point)
+                advanceEventTime(10L)
+                up()
+                advanceEventTime(60L)
+                down(point)
+                moveBy(Offset(0f, 120f))
+                up()
+            }
+            compose.mainClock.advanceTimeBy(400)
+            compose.waitForIdle()
+            assertTrue("第二击滑出取消后也不应误触发单击", toggleVisibleEvents.isEmpty())
+            assertFalse(checkNotNull(fixture).controls.state.value.visible)
+
+            // 单击屏幕：超时前不提前闪烁，超过双击窗口后正常呼出控制层。
             canvas.performTouchInput { click(Offset(centerX, centerY)) }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
-            assertTrue(
-                "开启双击手势时单击也应在首帧立刻切换可见状态",
-                checkNotNull(fixture)
-                    .controls.state.value.visible,
-            )
-            compose.onNodeWithTag("player-top-scrim").assertExists()
-            compose.onNodeWithTag("player-bottom-scrim").assertExists()
-
-            // 等待本次单击超时与入场渐变结束。
+            assertFalse("单击在双击超时前不应提前切出控制层", checkNotNull(fixture).controls.state.value.visible)
             compose.mainClock.advanceTimeBy(350)
             compose.waitForIdle()
+            assertTrue("单击满双击超时后应显示控制层", checkNotNull(fixture).controls.state.value.visible)
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
             compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed()
-
-            // 在控制层可见状态下双击右侧快进：应执行快进波纹并将控制层保持在双击前的可见状态。
-            canvas.performTouchInput { doubleClick(Offset(width * 0.85f, centerY)) }
-            compose.mainClock.advanceTimeBy(120)
-            compose.waitForIdle()
-            assertEquals(listOf(40_000L), seeks)
-            assertTrue(
-                "双击右侧快进后应保留双击前的控制层可见状态",
-                checkNotNull(fixture)
-                    .controls.state.value.visible,
-            )
-            compose.onNodeWithTag("double-tap-seek-ripple-right").assertIsDisplayed()
-            compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
         } finally {
             compose.mainClock.autoAdvance = true
             compose.runOnUiThread { fixture?.close() }

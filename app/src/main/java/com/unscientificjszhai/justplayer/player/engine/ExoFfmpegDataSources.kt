@@ -282,12 +282,14 @@ internal class ExoFfmpegRenderersFactory(
  * @property uri 外挂字幕来源 URI。
  * @property label 展示给用户的字幕文件名。
  * @property document 已解析的完整字幕文档。
+ * @property formatLabel 规范化的字幕格式标签（如 ASS、SRT、WebVTT）。
  */
 internal data class ExternalSubtitleEntry(
     val id: String,
     val uri: Uri,
     val label: String,
     val document: SubtitleDocument,
+    val formatLabel: String? = null,
 )
 
 /**
@@ -329,9 +331,28 @@ internal class ExternalSubtitleStore {
         val document = SubtitleParser.parse(text, extension = extension)
         if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) return null
         val id = "ext:${nextIndex++}"
-        return ExternalSubtitleEntry(id = id, uri = uri, label = displayName, document = document).also {
+        val formatLabel = TrackMetadataFormatter.formatSubtitleExtension(extension)
+        return ExternalSubtitleEntry(
+            id = id,
+            uri = uri,
+            label = displayName,
+            document = document,
+            formatLabel = formatLabel,
+        ).also {
             entries[uri] = it
         }
+    }
+
+    /**
+     * 按外挂轨道标识移除对应的已加载字幕条目。
+     *
+     * @param id 待移除的外挂字幕轨标识。
+     * @return 成功找到并移除时为真。
+     */
+    fun removeById(id: String): Boolean {
+        val target = entries.entries.firstOrNull { it.value.id == id } ?: return false
+        entries.remove(target.key)
+        return true
     }
 
     /** 清空全部已加载的外挂字幕条目（切换媒体时调用）。 */

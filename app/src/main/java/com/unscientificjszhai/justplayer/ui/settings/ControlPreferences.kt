@@ -26,7 +26,7 @@ import com.unscientificjszhai.justplayer.domain.model.SettingsValues
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 
 /**
- * 显示手势、快速跳转按钮及音量增益等全局控制偏好。
+ * 显示播放手势及快速跳转按钮的全局控制偏好。
  *
  * @param control 当前控制设置。
  * @param dispatch 保存用户更改的设置操作。
@@ -36,24 +36,32 @@ internal fun ControlPreferences(
     control: ControlSettings,
     dispatch: (SettingsIntent) -> Unit,
 ) {
-    ToggleSetting(stringResource(R.string.gesture_brightness), control.brightnessGestureEnabled) { value ->
-        dispatch(SettingsIntent.Controls { it.copy(brightnessGestureEnabled = value) })
-    }
-    ToggleSetting(stringResource(R.string.gesture_volume), control.volumeGestureEnabled) { value ->
-        dispatch(SettingsIntent.Controls { it.copy(volumeGestureEnabled = value) })
-    }
-    ToggleSetting(stringResource(R.string.gesture_scrub), control.seekDragGestureEnabled) { value ->
-        dispatch(SettingsIntent.Controls { it.copy(seekDragGestureEnabled = value) })
-    }
+    ControlSectionTitle(R.string.playback_gestures)
     ToggleSetting(stringResource(R.string.gesture_double_tap), control.doubleTapGestureEnabled) { value ->
         dispatch(SettingsIntent.Controls { it.copy(doubleTapGestureEnabled = value) })
     }
+    ToggleSetting(stringResource(R.string.gesture_hold_double_speed), control.holdForDoubleSpeed) { value ->
+        dispatch(SettingsIntent.Controls { it.copy(holdForDoubleSpeed = value) })
+    }
+    ToggleSetting(stringResource(R.string.gesture_tap_playback), control.tapPlaybackEnabled) { value ->
+        dispatch(SettingsIntent.Controls { it.copy(tapPlaybackEnabled = value) })
+    }
+    ToggleSetting(stringResource(R.string.gesture_pinch_zoom), control.pinchToZoomEnabled) { value ->
+        dispatch(SettingsIntent.Controls { it.copy(pinchToZoomEnabled = value) })
+    }
+    ControlSectionTitle(R.string.playback_widgets)
     ToggleSetting(stringResource(R.string.seek_step_buttons), control.showSeekStepButtons) { value ->
         dispatch(SettingsIntent.Controls { it.copy(showSeekStepButtons = value) })
     }
-    ToggleSetting(stringResource(R.string.enable_audio_boost), control.audioBoostEnabled) { value ->
-        dispatch(SettingsIntent.Controls { it.copy(audioBoostEnabled = value) })
-    }
+}
+
+@Composable
+private fun ControlSectionTitle(@androidx.annotation.StringRes title: Int) {
+    Text(
+        stringResource(title),
+        modifier = Modifier.padding(start = 16.dp, top = 12.dp),
+        style = MaterialTheme.typography.titleSmall,
+    )
 }
 
 /**

@@ -8,6 +8,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import androidx.core.app.ActivityCompat
 import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -31,6 +32,13 @@ interface MediaPermissionGateway {
      * @return 当前视频库的完整、部分或拒绝授权状态。
      */
     fun currentState(): MediaPermissionState
+
+    /**
+     * 判断当前应用是否持有可直接遍历所有本地文件（含同目录外挂字幕）的权限。
+     *
+     * @return Android 11+ 已授予所有文件访问权限或 Android 10 已授予完整存储权限时为真。
+     */
+    fun hasAllFilesAccess(): Boolean = false
 
     /**
      * 按设备版本选择需要申请的存储空间权限或媒体视频权限。
@@ -83,9 +91,27 @@ class MediaPermissionManager
          * @return 当前视频库的完整、部分或拒绝授权状态。
          */
         override fun currentState(): MediaPermissionState =
-            stateFor(Build.VERSION.SDK_INT) { permission ->
+            stateFor(
+                sdk = Build.VERSION.SDK_INT,
+                allFilesAccess = isAllFilesManagerGranted(),
+            ) { permission ->
                 context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
             }
+
+        /**
+         * 判断当前应用是否持有可直接遍历所有本地文件（含同目录外挂字幕）的权限。
+         *
+         * @return Android 11+ 已授予所有文件访问权限或 Android 10 已授予完整存储权限时为真。
+         */
+        override fun hasAllFilesAccess(): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                currentState() == MediaPermissionState.FULL
+            }
+
+        private fun isAllFilesManagerGranted(): Boolean =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
         /**
          * 按设备版本选择需要申请的存储空间权限或媒体视频权限。
@@ -163,13 +189,16 @@ class MediaPermissionManager
              * 根据系统版本和实际授权结果判断可访问范围。
              *
              * @param sdk Android API 级别。
+             * @param allFilesAccess 是否已获得 Android 11+ 所有文件访问权限。
              * @param granted 按权限名称检查是否已授予的函数。
              * @return 根据该版本权限模型得出的媒体访问状态。
              */
             internal fun stateFor(
                 sdk: Int,
+                allFilesAccess: Boolean = false,
                 granted: (String) -> Boolean,
             ): MediaPermissionState {
+                if (allFilesAccess) return MediaPermissionState.FULL
                 val requested = permissionsFor(sdk)
                 return when {
                     granted(requested.first()) -> MediaPermissionState.FULL

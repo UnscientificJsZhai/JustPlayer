@@ -88,6 +88,7 @@ internal class PausedVideoLayer(
      * @param height 计入旋转和像素宽高比后的视频高度。
      * @param mode 当前画面比例或缩放方式。
      * @param showPreparedCaption 是否在本次事务中显示已写入缓冲的字幕。
+     * @param zoom 额外画面缩放倍率，默认 `1f`。
      * @param onVisible 首次显示时，等图层事务进入显示周期后通知调用方。
      */
     @Suppress("DEPRECATION")
@@ -96,11 +97,14 @@ internal class PausedVideoLayer(
         height: Int,
         mode: VideoScaleMode,
         showPreparedCaption: Boolean = false,
+        zoom: Float = 1f,
         onVisible: (() -> Unit)? = null,
     ): Boolean {
         if (width <= 0 || height <= 0 || view.width <= 0 || view.height <= 0) return false
+        val clampedZoom = zoom.coerceIn(0.25f, 4.0f)
         val ratio =
             when (mode) {
+                VideoScaleMode.FIT_SCREEN -> view.width.toFloat() / view.height.toFloat()
                 VideoScaleMode.RATIO_16_9 -> 16f / 9
                 VideoScaleMode.RATIO_4_3 -> 4f / 3
                 else -> width.toFloat() / height
@@ -108,25 +112,30 @@ internal class PausedVideoLayer(
         val fitHeight = minOf(view.height.toFloat(), view.width / ratio)
         val displayHeight =
             when (mode) {
+                VideoScaleMode.FIT_SCREEN -> view.height.toFloat()
                 VideoScaleMode.ORIGINAL_CENTER -> height.toFloat()
                 VideoScaleMode.FILL_CROP -> maxOf(view.height.toFloat(), view.width / ratio)
                 else -> fitHeight
             }
         val viewport = view.holder.surfaceFrame
-        val targetWidth = (displayHeight * ratio * viewport.width() / view.width).roundToInt().coerceAtLeast(1)
-        val targetHeight = (displayHeight * viewport.height() / view.height).roundToInt().coerceAtLeast(1)
+        val targetWidth = (displayHeight * ratio * clampedZoom * viewport.width() / view.width).roundToInt().coerceAtLeast(1)
+        val targetHeight = (displayHeight * clampedZoom * viewport.height() / view.height).roundToInt().coerceAtLeast(1)
         val left = (viewport.width() - targetWidth) / 2
         val top = (viewport.height() - targetHeight) / 2
         val destination = Rect(left, top, left + targetWidth, top + targetHeight)
         targetBounds = destination
+        val (clippedFrameSrc, clippedFrameDst) =
+            GlVideoSurfaceManager.clipGeometryToViewport(frameBounds, destination, viewport.width(), viewport.height())
         SurfaceControl.Transaction().use {
             it
                 .setGeometry(backdrop, Rect(0, 0, 1, 1), viewport, Surface.ROTATION_0)
                 .setVisibility(backdrop, true)
                 .setVisibility(picture, true)
-                .setGeometry(picture, frameBounds, destination, Surface.ROTATION_0)
+                .setGeometry(picture, clippedFrameSrc, clippedFrameDst, Surface.ROTATION_0)
             captions?.let { overlay ->
-                it.setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
+                val (clippedCapSrc, clippedCapDst) =
+                    GlVideoSurfaceManager.clipGeometryToViewport(captionBounds, targetBounds, viewport.width(), viewport.height())
+                it.setGeometry(overlay, clippedCapSrc, clippedCapDst, Surface.ROTATION_0)
                 if (showPreparedCaption) it.setLayer(overlay, CAPTION_LAYER_Z).setVisibility(overlay, true)
             }
             if (onVisible != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -161,6 +170,7 @@ internal class PausedVideoLayer(
      * @param height 计入旋转和像素宽高比后的视频高度。
      * @param mode 当前画面比例或缩放方式。
      * @param preparedCaption 应与画面在同一显示事务提交的字幕图，可为空。
+     * @param zoom 额外画面缩放倍率，默认 `1f`。
      * @return 是否成功提交显示事务。等待合成最多 300 毫秒。
      */
     suspend fun reveal(
@@ -168,13 +178,14 @@ internal class PausedVideoLayer(
         height: Int,
         mode: VideoScaleMode,
         preparedCaption: Bitmap? = null,
+        zoom: Float = 1f,
     ): Boolean {
         preparedCaption?.let(::writeCaptions)
         var applied = true
         withTimeoutOrNull(300.milliseconds) {
             suspendCancellableCoroutine { pending ->
                 val submitted =
-                    layout(width, height, mode, showPreparedCaption = preparedCaption != null) {
+                    layout(width, height, mode, showPreparedCaption = preparedCaption != null, zoom = zoom) {
                         if (pending.isActive) pending.resume(true)
                     }
                 if (!submitted) {
@@ -198,9 +209,12 @@ internal class PausedVideoLayer(
             return
         }
         val overlay = writeCaptions(bitmap)
+        val viewport = view.holder.surfaceFrame
+        val (clippedCapSrc, clippedCapDst) =
+            GlVideoSurfaceManager.clipGeometryToViewport(captionBounds, targetBounds, viewport.width(), viewport.height())
         SurfaceControl.Transaction().use {
             it
-                .setGeometry(overlay, captionBounds, targetBounds, Surface.ROTATION_0)
+                .setGeometry(overlay, clippedCapSrc, clippedCapDst, Surface.ROTATION_0)
                 .setLayer(overlay, CAPTION_LAYER_Z)
                 .setVisibility(overlay, true)
                 .apply()

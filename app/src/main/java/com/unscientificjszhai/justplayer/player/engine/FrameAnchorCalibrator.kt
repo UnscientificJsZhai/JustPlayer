@@ -98,6 +98,7 @@ internal object FrameAnchorCalibrator {
      * @param surface 底层表面缓冲区尺寸。
      * @param video 计入旋转和像素宽高比后的视频显示尺寸。
      * @param mode 当前应用的画面比例或缩放模式。
+     * @param zoom 额外画面缩放倍率，默认 `1f`。
      * @return 完全位于表面内部的视频内容区域；铺满表面、越界或尺寸无效时返回空。
      */
     fun computeVideoCaptureBounds(
@@ -105,13 +106,16 @@ internal object FrameAnchorCalibrator {
         surface: PixelDimensions,
         video: PixelDimensions,
         mode: VideoScaleMode,
+        zoom: Float = 1f,
     ): PixelBounds? {
         if (!view.valid || !surface.valid || !video.valid) return null
         val (viewWidth, viewHeight) = view
         val (surfaceWidth, surfaceHeight) = surface
         val (videoWidth, videoHeight) = video
+        val clampedZoom = zoom.coerceIn(0.25f, 4.0f)
         val ratio =
             when (mode) {
+                VideoScaleMode.FIT_SCREEN -> viewWidth.toFloat() / viewHeight.toFloat()
                 VideoScaleMode.RATIO_16_9 -> WIDE_ASPECT_RATIO
                 VideoScaleMode.RATIO_4_3 -> CLASSIC_ASPECT_RATIO
                 else -> videoWidth.toFloat() / videoHeight.toFloat()
@@ -119,12 +123,13 @@ internal object FrameAnchorCalibrator {
         val fitHeight = minOf(viewHeight.toFloat(), viewWidth / ratio)
         val displayHeight =
             when (mode) {
+                VideoScaleMode.FIT_SCREEN -> viewHeight.toFloat()
                 VideoScaleMode.ORIGINAL_CENTER -> videoHeight.toFloat()
                 VideoScaleMode.FILL_CROP -> maxOf(viewHeight.toFloat(), viewWidth / ratio)
                 else -> fitHeight
             }
-        val targetWidth = (displayHeight * ratio * surfaceWidth / viewWidth).roundToInt().coerceAtLeast(1)
-        val targetHeight = (displayHeight * surfaceHeight / viewHeight).roundToInt().coerceAtLeast(1)
+        val targetWidth = (displayHeight * ratio * clampedZoom * surfaceWidth / viewWidth).roundToInt().coerceAtLeast(1)
+        val targetHeight = (displayHeight * clampedZoom * surfaceHeight / viewHeight).roundToInt().coerceAtLeast(1)
         val left = (surfaceWidth - targetWidth) / 2
         val top = (surfaceHeight - targetHeight) / 2
         val right = left + targetWidth

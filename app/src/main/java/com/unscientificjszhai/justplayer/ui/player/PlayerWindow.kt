@@ -17,7 +17,9 @@ import android.os.PowerManager
 import android.os.Process
 import android.util.Rational
 import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -41,11 +43,37 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.SessionOrientation
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val COMPACT_SCREEN_WIDTH_DP = 600
 private const val ROTATION_RECHECK_DELAY_MS = 300L
+private const val MODAL_FOCUS_CHECK_DELAY_MS = 48L
+
+/**
+ * 复制现有窗口属性后应用新的屏幕亮度覆写值，避免原地修改同一 [WindowManager.LayoutParams] 引用导致属性更新被忽略。
+ *
+ * @param window 要更新亮度属性的宿主窗口。
+ * @param brightness 目标窗口亮度，`[0.01f, 1f]` 或 [WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE]。
+ */
+internal fun applyWindowScreenBrightness(
+    window: Window,
+    brightness: Float,
+) {
+    val current = window.attributes
+    if (current.screenBrightness == brightness) return
+    val updated =
+        WindowManager.LayoutParams().apply {
+            copyFrom(current)
+            screenBrightness = brightness
+        }
+    window.attributes = updated
+}
+
+private fun hasAnyAppWindowFocus(activity: PlayerActivity): Boolean =
+    activity.hasWindowFocus() ||
+        runCatching { WindowInspector.getGlobalWindowViews().any { it.hasWindowFocus() } }.getOrDefault(false)
 
 /**
  * 根据多窗口状态、系统版本和显示屏最小宽度判断方向控制能力。
@@ -334,10 +362,15 @@ fun rememberPlayerWindow(
     controls: ControlState,
 ): PlayerWindow {
     val window = remember(activity, model) { PlayerWindow(activity, model) }
+    var appWindowFocused by remember(activity) { mutableStateOf(true) }
     DisposableEffect(activity, model) {
         val previousOrientation = activity.requestedOrientation
-        val brightness = activity.window.attributes.screenBrightness
-        val cleanupObservers = bindWindowObservers(activity, model, window)
+        val previousBrightness = activity.window.attributes.screenBrightness
+        val cleanupObservers =
+            bindWindowObservers(activity, model, window) { focused ->
+                appWindowFocused = focused
+                model.dispatch(PlayerIntent.Control(ControlAction.AppWindowFocusChanged(focused)))
+            }
         activity.playerWindow = window
         onDispose {
             cleanupObservers()
@@ -346,7 +379,7 @@ fun rememberPlayerWindow(
                 activity.playerWindow = null
             }
             activity.requestedOrientation = previousOrientation
-            activity.window.attributes = activity.window.attributes.apply { screenBrightness = brightness }
+            applyWindowScreenBrightness(activity.window, previousBrightness)
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
@@ -364,12 +397,27 @@ fun rememberPlayerWindow(
     ) {
         window.syncPipParams(state, controls)
     }
-    LaunchedEffect(controls.brightness) {
-        controls.brightness?.let { level -> activity.window.attributes = activity.window.attributes.apply { screenBrightness = level } }
-    }
     val desiredOrientation = resolvePlayerOrientation(state, controls)
+    LaunchedEffect(activity, controls.windowBrightness, appWindowFocused) {
+        if (!appWindowFocused && hasAnyAppWindowFocus(activity)) {
+            appWindowFocused = true
+            model.dispatch(PlayerIntent.Control(ControlAction.AppWindowFocusChanged(true)))
+        }
+        val target =
+            if (appWindowFocused) {
+                controls.windowBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
+        applyWindowScreenBrightness(activity.window, target)
+    }
     val windowSize = LocalWindowInfo.current.containerDpSize
-    var yieldsToDisplay by remember(activity, desiredOrientation, controls.currentMediaKey) { mutableStateOf(false) }
+    var yieldsToDisplay by remember(
+        activity,
+        desiredOrientation,
+        controls.currentMediaKey,
+        controls.sessionOrientation,
+    ) { mutableStateOf(false) }
     LaunchedEffect(
         activity,
         desiredOrientation,
@@ -408,6 +456,13 @@ private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlStat
                 ActivityInfo.SCREEN_ORIENTATION_LOCKED
             }
 
+            controls.sessionOrientation != null && allowLock -> {
+                when (controls.sessionOrientation) {
+                    SessionOrientation.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    SessionOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                }
+            }
+
             !allowOrientation && (!allowLock || orientation != DefaultScreenOrientation.SENSOR_AUTO) -> {
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
@@ -442,6 +497,7 @@ private fun bindWindowObservers(
     activity: PlayerActivity,
     model: PlayerViewModel,
     window: PlayerWindow,
+    onAppFocusChanged: (Boolean) -> Unit,
 ): () -> Unit {
     val observer =
         LifecycleEventObserver { _, event ->
@@ -475,19 +531,46 @@ private fun bindWindowObservers(
         },
         ContextCompat.RECEIVER_EXPORTED,
     )
+    val decorView = activity.window.decorView
+    var pendingFocusLoss: Runnable? = null
     val focusListener =
         ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                window.restoreInteractiveOutput()
+            pendingFocusLoss?.let(decorView::removeCallbacks)
+            pendingFocusLoss = null
+            if (hasFocus) {
+                onAppFocusChanged(true)
+                if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    window.restoreInteractiveOutput()
+                }
+                return@OnWindowFocusChangeListener
+            }
+            val windowCount = runCatching { WindowInspector.getGlobalWindowViews().size }.getOrDefault(1)
+            if (windowCount <= 1) {
+                // 焦点直接离开应用进程（如下拉系统通知栏），在主线程立即释放窗口亮度覆写，避免与通知栏亮度条冲突。
+                applyWindowScreenBrightness(activity.window, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                onAppFocusChanged(false)
+            } else {
+                val check =
+                    Runnable {
+                        pendingFocusLoss = null
+                        if (!hasAnyAppWindowFocus(activity)) {
+                            applyWindowScreenBrightness(activity.window, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                            onAppFocusChanged(false)
+                        }
+                    }
+                pendingFocusLoss = check
+                decorView.postDelayed(check, MODAL_FOCUS_CHECK_DELAY_MS)
             }
         }
-    activity.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+    decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
     activity.lifecycle.addObserver(observer)
     return {
+        pendingFocusLoss?.let(decorView::removeCallbacks)
+        pendingFocusLoss = null
         activity.lifecycle.removeObserver(observer)
         runCatching { activity.unregisterReceiver(pipReceiver) }
         runCatching { activity.unregisterReceiver(screenReceiver) }
-        val treeObserver = activity.window.decorView.viewTreeObserver
+        val treeObserver = decorView.viewTreeObserver
         if (treeObserver.isAlive) {
             treeObserver.removeOnWindowFocusChangeListener(focusListener)
         }

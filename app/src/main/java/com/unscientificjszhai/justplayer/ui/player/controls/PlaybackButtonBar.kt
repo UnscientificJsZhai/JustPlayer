@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -10,6 +11,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
@@ -26,13 +30,14 @@ internal fun PlaybackButtonBar(
     state: PlayerUiState,
     control: ControlState,
     onIntent: (PlayerIntent) -> Unit,
-    onTracks: () -> Unit,
 ) {
     val playback = state.playback
     val showSeek = playback.seekable && state.settings.control.showSeekStepButtons
     val isPlaying = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.BUFFERING
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Layout(
         modifier = Modifier.fillMaxWidth(),
+        measurePolicy = playbackButtonBarMeasurePolicy(),
         content = {
             FlowRow {
                 AccessibleIconButton(R.drawable.ic_lock, R.string.lock_controls, stateLabel = stringResource(R.string.controls_unlocked)) {
@@ -83,13 +88,29 @@ internal fun PlaybackButtonBar(
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.End) {
-                AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = onTracks)
-                if (state.canRestart) {
-                    AccessibleIconButton(R.drawable.ic_restart, R.string.restart_video) { onIntent(PlayerIntent.Resume(0)) }
+                AccessibleIconButton(
+                    icon = R.drawable.ic_aspect_ratio,
+                    label = R.string.picture_scale,
+                    stateLabel = stringResource(scaleLabel(control.scale)),
+                    modifier = Modifier.testTag("player-aspect-ratio"),
+                ) {
+                    onIntent(PlayerIntent.Control(ControlAction.CycleScale))
+                }
+                AccessibleIconButton(
+                    icon = R.drawable.ic_screen_rotation,
+                    label = R.string.rotate_screen,
+                    stateLabel = stringResource(if (isLandscape) R.string.orientation_landscape else R.string.orientation_portrait),
+                    modifier = Modifier.testTag("player-rotate-screen"),
+                ) {
+                    onIntent(PlayerIntent.Control(ControlAction.RotateScreen(currentlyLandscape = isLandscape)))
                 }
             }
         },
-    ) { groups, constraints ->
+    )
+}
+
+private fun playbackButtonBarMeasurePolicy(): MeasurePolicy =
+    MeasurePolicy { groups, constraints ->
         val wrapContent = constraints.copy(minWidth = 0, minHeight = 0)
         val (start, center, end) = groups.map { it.measure(wrapContent) }
         val width = constraints.maxWidth
@@ -119,4 +140,3 @@ internal fun PlaybackButtonBar(
             }
         }
     }
-}

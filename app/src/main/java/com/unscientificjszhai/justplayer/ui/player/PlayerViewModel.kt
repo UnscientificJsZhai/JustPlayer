@@ -74,9 +74,10 @@ import kotlin.time.Duration.Companion.seconds
  * @property error 阻止正常播放的错误提示资源，无错误时为空。
  * @property notice 不阻断视频播放的提示资源。
  * @property askResumeMs 等待用户确认的上次位置，单位为毫秒，无需询问时为空。
- * @property canRestart 是否提供从头播放入口。
  * @property matches 同目录下与当前视频名匹配的外挂字幕。
  * @property directorySubtitles 同目录下可手动选择的所有支持格式的字幕。
+ * @property customSubtitles 用户通过文件选择器或局域网手动加载的外挂字幕列表。
+ * @property loadedExternalSubtitles 已加载到播放引擎的外挂字幕键与引擎轨道 ID 映射。
  * @property needsDirectory 是否需要获取当前目录的读取权限才能扫描外挂字幕。
  * @property chosenSubtitle 已应用的字幕选择键，可表示关闭、内置轨或外挂来源。
  * @property chosenExternalTrackId 已确认选中的外挂字幕原生轨道 ID。
@@ -91,9 +92,10 @@ data class PlayerUiState(
     val error: Int? = null,
     val notice: Int? = null,
     val askResumeMs: Long? = null,
-    val canRestart: Boolean = false,
     val matches: List<ExternalSubtitle> = emptyList(),
     val directorySubtitles: List<ExternalSubtitle> = emptyList(),
+    val customSubtitles: List<ExternalSubtitle> = emptyList(),
+    val loadedExternalSubtitles: Map<String, String> = emptyMap(),
     val needsDirectory: Boolean = false,
     val chosenSubtitle: String? = null,
     val chosenExternalTrackId: String? = null,
@@ -131,14 +133,23 @@ sealed interface PlayerIntent : UiIntent {
         val action: ControlAction,
     ) : PlayerIntent
 
-    /** 标记播放器再次进入前台，处理尚未完成的选择器返回。 */
+    /** 标记播放器再次进入前台，处理尚未完成的窗口返回。 */
     data object Foreground : PlayerIntent
 
-    /** 通知播放器系统选择器已关闭，用于恢复打开前的播放意图。 */
-    data object PickerReturned : PlayerIntent
+    /** 通知播放器设置或系统选择器已关闭，用于恢复打开前的播放状态。 */
+    data object SecondaryActivityReturned : PlayerIntent
+
+    /** 打开应用的全局设置。 */
+    data object OpenSettings : PlayerIntent
 
     /** 请求使用系统文档选择器手动打开字幕文件。 */
     data object PickSubtitleFile : PlayerIntent
+
+    /** 请求使用系统文档选择器手动打开外挂音轨文件。 */
+    data object PickAudioFile : PlayerIntent
+
+    /** 请求打开系统所有文件访问权限设置页以解锁本地目录扫描。 */
+    data object OpenAllFilesAccess : PlayerIntent
 
     /** 请求用系统文档树选择器授予当前视频目录的读取权限。 */
     data object PickDirectory : PlayerIntent
@@ -165,9 +176,11 @@ sealed interface PlayerIntent : UiIntent {
      * 在可定位的当前视频中跳到指定时间。
      *
      * @property position 目标媒体时间，单位为毫秒。
+     * @property resumePlayback 定位后是否立即继续播放；暂停态拖动进度时为假以保持暂停。
      */
     data class Seek(
         val position: Long,
+        val resumePlayback: Boolean = false,
     ) : PlayerIntent
 
     /**
@@ -189,6 +202,26 @@ sealed interface PlayerIntent : UiIntent {
     ) : PlayerIntent
 
     /**
+     * 加载本地或局域网外挂音轨文件并在加载成功后自动切换至该音轨。
+     *
+     * @property key 本地内容 URI 或编码后的局域网文件键。
+     * @property name 已知的外挂音轨文件名，可为空。
+     */
+    data class ExternalAudio(
+        val key: String,
+        val name: String? = null,
+    ) : PlayerIntent
+
+    /**
+     * 卸载已加载的外挂音轨来源；若正在播放则切回默认音轨。
+     *
+     * @property sourceId 引擎分配的外挂音轨来源标识。
+     */
+    data class RemoveExternalAudio(
+        val sourceId: String,
+    ) : PlayerIntent
+
+    /**
      * 选择内置字幕、外挂文件或关闭字幕，并记住用户的显式选择。
      *
      * @property key 选择标识，可为关闭标记、原生轨道键或外挂字幕 URI。
@@ -198,12 +231,24 @@ sealed interface PlayerIntent : UiIntent {
         val key: String,
         val name: String? = null,
     ) : PlayerIntent
+
+    /**
+     * 卸载已加载的外挂字幕；若当前正选中该字幕则关闭字幕显示。
+     *
+     * @property key 外挂字幕键或引擎外挂轨道标识。
+     */
+    data class RemoveExternalSubtitle(
+        val key: String,
+    ) : PlayerIntent
 }
 
 /** 由播放页面执行的一次性导航或 Android 文档选择操作。 */
 sealed interface PlayerEffect : UiEffect {
     /** 在进度保存后退出播放器。 */
     data object Leave : PlayerEffect
+
+    /** 在保留当前播放会话的同时打开全局设置。 */
+    data object OpenSettings : PlayerEffect
 
     /**
      * 提示本次列表切换已成功打开目标视频。
@@ -223,8 +268,32 @@ sealed interface PlayerEffect : UiEffect {
         val reason: Int,
     ) : PlayerEffect
 
+    /**
+     * 向用户说明加载外挂音轨失败的原因。
+     *
+     * @property reason 本次失败的提示文字资源。
+     */
+    data class AudioFailed(
+        val reason: Int,
+    ) : PlayerEffect
+
+    /**
+     * 通过系统 Toast 向用户展示一次性控制反馈提示。
+     *
+     * @property message 要展示的字符串资源标识。
+     */
+    data class ShowToast(
+        @param:StringRes val message: Int,
+    ) : PlayerEffect
+
     /** 启动系统文件选择器以选择外挂字幕。 */
     data object PickFile : PlayerEffect
+
+    /** 启动系统文件选择器以选择外挂音轨。 */
+    data object PickAudioFile : PlayerEffect
+
+    /** 启动系统所有文件访问权限授权页。 */
+    data object OpenAllFilesAccess : PlayerEffect
 
     /**
      * 启动系统目录授权，并尽量定位到视频所在目录。
@@ -284,8 +353,8 @@ class PlayerViewModel
         private var completed = false
         private var leaving = false
         private var inBackground = false
-        private var pickerWasPlaying: Boolean? = null
-        private var pickerReturned = false
+        private var secondaryActivityWasPlaying: Boolean? = null
+        private var secondaryActivityReturned = false
         private var videoSurface: java.lang.ref.WeakReference<SurfaceView>? = null
         private var subtitleSurface: java.lang.ref.WeakReference<SurfaceView>? = null
         private var audioOnly = false
@@ -299,7 +368,9 @@ class PlayerViewModel
         private var lastScan: SubtitleScan? = null
         private var writeJob: Job? = null
         private var openJob: Job? = null
+        private var audioJob: Job? = null
         private var announceSwitch = false
+        private var hasObservedSettings = false
 
         private val commands =
             PlaybackControls(
@@ -334,10 +405,11 @@ class PlayerViewModel
                     rememberSpeed = { speed ->
                         record?.let { current -> enqueueWrite { history.remember(current) { it.copy(playbackSpeed = speed) } } }
                     },
-                    rememberBrightness = { brightness ->
-                        enqueueWrite {
-                            repository.update { it.copy(playback = it.playback.copy(rememberedScreenBrightness = brightness)) }
-                        }
+                    rememberBrightness = { recent ->
+                        enqueueWrite { repository.update { it.copy(playback = it.playback.copy(recentBrightness = recent)) } }
+                    },
+                    showToast = { message ->
+                        if (!inBackground) sendEffect(PlayerEffect.ShowToast(message))
                     },
                 ),
             )
@@ -431,7 +503,7 @@ class PlayerViewModel
             allowPip: Boolean,
             enter: () -> Boolean,
         ) {
-            if (pickerWasPlaying != null) return
+            if (secondaryActivityWasPlaying != null) return
             if (leaving) return
             val choice =
                 PipAndBackgroundCoordinator.leaving(
@@ -492,6 +564,7 @@ class PlayerViewModel
                 }
             }
             viewModelScope.launch { engine.state.collect(::onPlayback) }
+            viewModelScope.launch { repository.settings.collect(::onSettingsChanged) }
             viewModelScope.launch {
                 while (true) {
                     delay(3.seconds)
@@ -499,6 +572,21 @@ class PlayerViewModel
                 }
             }
             open()
+        }
+
+        private fun onSettingsChanged(updated: AppSettings) {
+            val previous = uiState.value.settings
+            if (hasObservedSettings && previous == updated) return
+            hasObservedSettings = true
+            updateState { it.copy(settings = updated) }
+            commands.dispatch(ControlAction.UpdateSettings(updated))
+            engine.updateSettings(updated)
+            val subtitlePrefsChanged =
+                previous.subtitle.autoLoadExternalSubtitles != updated.subtitle.autoLoadExternalSubtitles ||
+                    previous.subtitle.preferredLanguageTag != updated.subtitle.preferredLanguageTag
+            if (record != null && subtitlePrefsChanged) {
+                scanSubtitles()
+            }
         }
 
         private fun pauseForBackground(): Boolean = inBackground && backgroundAudio.actions !== this && !controlState.value.inPip
@@ -551,11 +639,10 @@ class PlayerViewModel
                         lastScan = null
                         updateState {
                             PlayerUiState(
-                                next.source,
-                                settings,
-                                PlaybackSessionState(status = PlaybackStatus.OPENING),
+                                source = next.source,
+                                settings = settings,
+                                playback = PlaybackSessionState(status = PlaybackStatus.OPENING, ioBuffering = true),
                                 askResumeMs = ask,
-                                canRestart = offset > 0,
                             )
                         }
                         engine.open(next.source, settings, offset, startPaused = ask != null || pauseForBackground())
@@ -658,13 +745,15 @@ class PlayerViewModel
 
                 PlayerIntent.TogglePlay -> togglePlayback()
 
-                is PlayerIntent.Seek -> seek(intent.position)
+                is PlayerIntent.Seek -> seek(intent.position, intent.resumePlayback)
 
                 is PlayerIntent.Resume -> resumeAt(intent.position)
 
                 PlayerIntent.Retry -> open(retry = true)
 
                 PlayerIntent.Background -> {
+                    commands.dispatch(ControlAction.HoldDoubleSpeed(false))
+                    commands.onWindowInactive()
                     inBackground = true
                     save()
                 }
@@ -677,14 +766,27 @@ class PlayerViewModel
 
                 is PlayerIntent.Audio -> engine.selectAudio(intent.id)
 
+                is PlayerIntent.ExternalAudio -> addExternalAudio(intent.key, intent.name)
+
+                is PlayerIntent.RemoveExternalAudio -> removeExternalAudio(intent.sourceId)
+
                 is PlayerIntent.Subtitle -> selectSubtitle(intent.key, intent.name, persist = true)
 
-                PlayerIntent.PickerReturned -> {
-                    pickerReturned = true
-                    finishPickerIfForeground()
+                is PlayerIntent.RemoveExternalSubtitle -> removeExternalSubtitle(intent.key)
+
+                PlayerIntent.SecondaryActivityReturned -> {
+                    secondaryActivityReturned = true
+                    finishSecondaryActivityIfForeground()
+                    if (record != null && uiState.value.needsDirectory) scanSubtitles()
                 }
 
-                PlayerIntent.PickSubtitleFile -> beginPicker(PlayerEffect.PickFile)
+                PlayerIntent.OpenSettings -> openSecondaryActivity(PlayerEffect.OpenSettings)
+
+                PlayerIntent.PickSubtitleFile -> openSecondaryActivity(PlayerEffect.PickFile)
+
+                PlayerIntent.PickAudioFile -> openSecondaryActivity(PlayerEffect.PickAudioFile)
+
+                PlayerIntent.OpenAllFilesAccess -> openSecondaryActivity(PlayerEffect.OpenAllFilesAccess)
 
                 PlayerIntent.PickDirectory -> pickSubtitleDirectory()
 
@@ -718,14 +820,18 @@ class PlayerViewModel
         }
 
         private fun onForeground() {
+            commands.onWindowActive()
             inBackground = false
-            finishPickerIfForeground()
+            finishSecondaryActivityIfForeground()
             backgroundAudio.stop(this)
             engine.setVideoOutputSuspended(false)
             if (audioOnly) {
                 audioOnly = false
                 engine.setAudioOnly(false)
                 videoSurface?.get()?.let { video -> subtitleSurface?.get()?.let { captions -> engine.attach(video, captions) } }
+            }
+            if (record != null && uiState.value.needsDirectory) {
+                scanSubtitles()
             }
         }
 
@@ -738,7 +844,7 @@ class PlayerViewModel
                         it.normalizedVolumeId + ":" + it.normalizedRelativeDir,
                     )
                 }
-            beginPicker(PlayerEffect.PickTree(initial))
+            openSecondaryActivity(PlayerEffect.PickTree(initial))
         }
 
         private fun grantSubtitleDirectory(intent: PlayerIntent.GrantDirectory) {
@@ -754,19 +860,20 @@ class PlayerViewModel
             }
         }
 
-        private fun beginPicker(effect: PlayerEffect) {
-            pickerWasPlaying = engine.state.value.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
-            pickerReturned = false
+        private fun openSecondaryActivity(effect: PlayerEffect) {
+            if (secondaryActivityWasPlaying != null) return
+            secondaryActivityWasPlaying = engine.state.value.status in setOf(PlaybackStatus.PLAYING, PlaybackStatus.BUFFERING)
+            secondaryActivityReturned = false
             engine.pause()
             save()
             sendEffect(effect)
         }
 
-        private fun finishPickerIfForeground() {
-            if (inBackground || !pickerReturned) return
-            val resume = pickerWasPlaying == true
-            pickerWasPlaying = null
-            pickerReturned = false
+        private fun finishSecondaryActivityIfForeground() {
+            if (inBackground || !secondaryActivityReturned) return
+            val resume = secondaryActivityWasPlaying == true
+            secondaryActivityWasPlaying = null
+            secondaryActivityReturned = false
             if (resume && !leaving && engine.state.value.status !in setOf(PlaybackStatus.ERROR, PlaybackStatus.COMPLETED)) {
                 engine.play()
             }
@@ -778,7 +885,7 @@ class PlayerViewModel
                 open(startPosition = position)
                 return
             }
-            updateState { it.copy(askResumeMs = null, canRestart = position > 0, error = null) }
+            updateState { it.copy(askResumeMs = null, error = null) }
             if (engine.state.value.seekable) {
                 seek(position)
                 engine.play()
@@ -799,7 +906,10 @@ class PlayerViewModel
             }
         }
 
-        private fun seek(target: Long) {
+        private fun seek(
+            target: Long,
+            resumePlayback: Boolean = false,
+        ) {
             if (engine.state.value.seekable) {
                 val position =
                     target.coerceIn(
@@ -807,13 +917,20 @@ class PlayerViewModel
                         engine.state.value.durationMs
                             .coerceAtLeast(0),
                     )
-                val keepFrameMode = controlState.value.frameStepEnabled && engine.state.value.status == PlaybackStatus.PAUSED
+                if (resumePlayback && controlState.value.frameStepEnabled) {
+                    commands.dispatch(ControlAction.ToggleFrameStepMode)
+                }
+                val keepFrameMode =
+                    !resumePlayback &&
+                        controlState.value.frameStepEnabled &&
+                        engine.state.value.status == PlaybackStatus.PAUSED
                 commands.resetFrame(keepMode = keepFrameMode)
                 if (completed || engine.state.value.status == PlaybackStatus.COMPLETED) {
                     open(startPosition = position)
                     return
                 }
                 engine.seek(position)
+                if (resumePlayback) engine.play()
                 updateState { it.copy(playback = engine.state.value) }
                 completed = false
             }
@@ -846,6 +963,7 @@ class PlayerViewModel
         private fun leave() {
             if (leaving) return
             leaving = true
+            commands.onWindowInactive()
             backgroundAudio.stop(this)
             openJob?.cancel()
             engine.pause()
@@ -989,16 +1107,96 @@ class PlayerViewModel
                             manualSubtitle = key
                             pendingManualSubtitle = null
                         }
-                        updateState {
-                            it.copy(
+                        updateState { state ->
+                            val nextLoaded =
+                                if (externalId != null) {
+                                    state.loadedExternalSubtitles + (key to externalId)
+                                } else {
+                                    state.loadedExternalSubtitles
+                                }
+                            val knownInDirectory = state.directorySubtitles.any { it.key == key }
+                            val alreadyInCustom = state.customSubtitles.any { it.key == key }
+                            val nextCustom =
+                                if (externalId != null && !knownInDirectory && !alreadyInCustom) {
+                                    val resolvedName =
+                                        name?.takeIf(String::isNotBlank)
+                                            ?: state.playback.subtitleTracks.firstOrNull { it.id == externalId }?.label
+                                            ?: key.substringAfterLast('/')
+                                    state.customSubtitles + ExternalSubtitle(key = key, displayName = resolvedName)
+                                } else {
+                                    state.customSubtitles
+                                }
+                            state.copy(
                                 chosenSubtitle = key,
                                 chosenExternalTrackId = externalId,
                                 chosenExternalName = name,
+                                customSubtitles = nextCustom,
+                                loadedExternalSubtitles = nextLoaded,
                                 notice = null,
                             )
                         }
                         if (persist) enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = key) } }
                     }
+                }
+        }
+
+        private fun removeExternalSubtitle(key: String) {
+            val current = record ?: return
+            val state = uiState.value
+            val mappedTrackId = state.loadedExternalSubtitles[key]
+            val trackId = mappedTrackId ?: key
+            engine.removeExternalSubtitle(trackId)
+            val wasSelected = state.chosenSubtitle == key || state.chosenExternalTrackId == trackId
+            if (wasSelected) {
+                userRequestedSubtitle = true
+                manualSubtitle = "OFF"
+                pendingManualSubtitle = null
+                pendingTrack = "OFF"
+                engine.selectSubtitle(null)
+                enqueueWrite { history.remember(current) { it.copy(explicitSubtitleChoice = "OFF") } }
+            }
+            updateState { currentUi ->
+                val remainingLoaded = currentUi.loadedExternalSubtitles.filterNot { (k, v) -> k == key || v == trackId }
+                val remainingCustom = currentUi.customSubtitles.filterNot { it.key == key }
+                currentUi.copy(
+                    customSubtitles = remainingCustom,
+                    loadedExternalSubtitles = remainingLoaded,
+                    chosenSubtitle = if (wasSelected) "OFF" else currentUi.chosenSubtitle,
+                    chosenExternalTrackId = if (wasSelected) null else currentUi.chosenExternalTrackId,
+                    chosenExternalName = if (wasSelected) null else currentUi.chosenExternalName,
+                    playback = engine.state.value,
+                )
+            }
+        }
+
+        private fun addExternalAudio(
+            key: String,
+            name: String?,
+        ) {
+            if (record == null) return
+            audioJob?.cancel()
+            audioJob =
+                viewModelScope.launch {
+                    val trackId =
+                        withOperationFailure(recover = { null }) {
+                            engine.addExternalAudio(key, name)
+                        }
+                    if (trackId == null) {
+                        updateState { it.copy(notice = R.string.audio_load_failed) }
+                        if (!inBackground) sendEffect(PlayerEffect.AudioFailed(R.string.audio_load_failed))
+                    } else {
+                        updateState { it.copy(notice = null, playback = engine.state.value) }
+                    }
+                }
+        }
+
+        private fun removeExternalAudio(sourceId: String) {
+            if (record == null) return
+            audioJob?.cancel()
+            audioJob =
+                viewModelScope.launch {
+                    engine.removeExternalAudio(sourceId)
+                    updateState { it.copy(playback = engine.state.value) }
                 }
         }
 

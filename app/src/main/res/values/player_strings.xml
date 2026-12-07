@@ -37,6 +37,17 @@
     <string name="grant_subtitle_directory">授权此文件夹</string>
     <string name="pick_local_subtitle">手动选择本地字幕</string>
     <string name="pick_lan_subtitle">从局域网共享选择字幕</string>
+    <string name="pick_local_audio">加载本地音轨</string>
+    <string name="pick_lan_audio">从局域网共享选择音轨</string>
+    <string name="remove_external_track">取消加载 %1$s</string>
+    <string name="audio_load_failed">无法加载所选音轨，请检查文件格式或访问权限。</string>
+    <string name="grant_all_files_access">授予所有文件访问权限</string>
+    <string name="all_files_access">所有文件访问权限</string>
+    <string name="all_files_access_granted">已授予，可直接扫描本地目录与同目录外挂字幕</string>
+    <string name="all_files_access_needed">未授予，开启后可自动扫描同目录外挂字幕</string>
+    <string name="external_track_tag">外挂</string>
+    <string name="same_dir_track_tag">同目录</string>
+    <string name="loading_media_folder">正在读取共享目录…</string>
     <string name="other_subtitles">同目录中的其他字幕</string>
     <string name="loading_subtitle_folder">正在读取共享目录…</string>
     <string name="resume_policy">续播策略</string>

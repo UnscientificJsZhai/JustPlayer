@@ -2,6 +2,9 @@ package com.unscientificjszhai.justplayer.domain.model
 
 import kotlinx.serialization.Serializable
 
+private const val RECENT_BRIGHTNESS_VALIDITY_MS = 30 * 60_000L
+private const val MINIMUM_PLAYBACK_BRIGHTNESS = .01f
+
 /** 应用主题使用系统明暗设置或固定浅色、深色的策略。 */
 enum class ThemeMode { FOLLOW_SYSTEM, LIGHT, DARK }
 
@@ -51,8 +54,7 @@ data class AppearanceSettings(
  * @property playlistTransitionToastEnabled 切换播放列表项目时是否显示提示。
  * @property rememberAudioDelayPerMedia 是否为单个视频记住音轨延迟。
  * @property rememberPlaybackSpeedPerMedia 是否为单个视频记住播放速度。
- * @property rememberBrightness 是否保留播放器窗口的亮度设置。
- * @property rememberedScreenBrightness 上次保存的播放器亮度比例，未设置时为空。
+ * @property recentBrightness 最近使用的应用内播放亮度。
  */
 @Serializable
 data class PlaybackSettings(
@@ -64,28 +66,45 @@ data class PlaybackSettings(
     val playlistTransitionToastEnabled: Boolean = true,
     val rememberAudioDelayPerMedia: Boolean = false,
     val rememberPlaybackSpeedPerMedia: Boolean = false,
-    val rememberBrightness: Boolean = false,
-    val rememberedScreenBrightness: Float? = null,
+    val recentBrightness: RecentPlaybackBrightness? = null,
 )
 
 /**
- * 播放器手势、定位按钮及音量增益的全局开关。
+ * 保存近 30 分钟内可恢复的应用内播放亮度。
  *
- * @property brightnessGestureEnabled 是否允许通过纵向手势调节亮度。
- * @property volumeGestureEnabled 是否允许通过纵向手势调节音量。
- * @property seekDragGestureEnabled 是否允许通过水平拖动定位。
- * @property doubleTapGestureEnabled 是否启用播放器双击手势。
+ * @property level 播放窗口的亮度覆盖值，范围为 0.01 至 1。
+ * @property usedAtMs 上次使用该亮度时的 Unix 时间戳，单位为毫秒。
+ */
+@Serializable
+data class RecentPlaybackBrightness(
+    val level: Float,
+    val usedAtMs: Long,
+) {
+    /**
+     * 返回仍在有效期内的亮度。
+     * @param nowMs 当前 Unix 时间戳，单位为毫秒。
+     * @return 可恢复的亮度，过期或数据无效时为空。
+     */
+    fun valueAt(nowMs: Long): Float? =
+        level.takeIf { it in MINIMUM_PLAYBACK_BRIGHTNESS..1f && usedAtMs in 1..nowMs && nowMs - usedAtMs < RECENT_BRIGHTNESS_VALIDITY_MS }
+}
+
+/**
+ * 播放器手势及定位按钮的全局开关。
+ *
+ * @property doubleTapGestureEnabled 是否启用左右两侧的双击快进和快退。
+ * @property holdForDoubleSpeed 是否在长按画面期间使用两倍速。
+ * @property tapPlaybackEnabled 是否单击暂停或继续、双击显示控制面板。
  * @property showSeekStepButtons 是否显示定长快进和快退按钮。
- * @property audioBoostEnabled 是否允许播放器音量超过正常上限。
+ * @property pinchToZoomEnabled 是否允许在播放时双指缩放视频画面。
  */
 @Serializable
 data class ControlSettings(
-    val brightnessGestureEnabled: Boolean = true,
-    val volumeGestureEnabled: Boolean = true,
-    val seekDragGestureEnabled: Boolean = true,
     val doubleTapGestureEnabled: Boolean = true,
+    val holdForDoubleSpeed: Boolean = false,
+    val tapPlaybackEnabled: Boolean = false,
     val showSeekStepButtons: Boolean = true,
-    val audioBoostEnabled: Boolean = false,
+    val pinchToZoomEnabled: Boolean = false,
 )
 
 /**

@@ -12,6 +12,7 @@ import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
+import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
@@ -54,17 +55,14 @@ class SettingsDataStoreTest {
                             playlistTransitionToastEnabled = false,
                             rememberAudioDelayPerMedia = true,
                             rememberPlaybackSpeedPerMedia = true,
-                            rememberBrightness = true,
-                            rememberedScreenBrightness = 0.7f,
+                            recentBrightness = RecentPlaybackBrightness(.7f, 1_800_000_000_000L),
                         ),
                     control =
                         ControlSettings(
-                            brightnessGestureEnabled = false,
-                            volumeGestureEnabled = false,
-                            seekDragGestureEnabled = false,
                             doubleTapGestureEnabled = false,
+                            holdForDoubleSpeed = true,
+                            tapPlaybackEnabled = true,
                             showSeekStepButtons = false,
-                            audioBoostEnabled = true,
                         ),
                     subtitle =
                         SubtitleSettings(
@@ -97,7 +95,18 @@ class SettingsDataStoreTest {
             assertEquals(expected, createStore(backgroundScope).settings.first())
         }
 
-    /** 并发更新主题和音量手势，等待两个更新完成，确认两项修改均被保留。 */
+    /** 用调整时间前后及过期边界查询记忆亮度，确认仅在 30 分钟有效期内恢复。 */
+    @Test
+    fun recentBrightness_isRestoredOnlyWithinItsInactivityWindow() {
+        val savedAt = 1_800_000_000_000L
+        val brightness = RecentPlaybackBrightness(.7f, savedAt)
+        val thirtyMinutes = 30 * 60_000L
+        assertEquals(.7f, brightness.valueAt(savedAt + thirtyMinutes - 1))
+        assertEquals(null, brightness.valueAt(savedAt + thirtyMinutes))
+        assertEquals(null, brightness.valueAt(savedAt - 1))
+    }
+
+    /** 并发更新主题和长按倍速手势，等待两个更新完成，确认两项修改均被保留。 */
     @Test
     fun concurrentUpdates_preserveBothChanges() =
         runTest {
@@ -105,14 +114,14 @@ class SettingsDataStoreTest {
             val changeTheme =
                 launch { store.update { it.copy(appearance = it.appearance.copy(themeMode = ThemeMode.LIGHT)) } }
             val changeGesture =
-                launch { store.update { it.copy(control = it.control.copy(volumeGestureEnabled = false)) } }
+                launch { store.update { it.copy(control = it.control.copy(holdForDoubleSpeed = true)) } }
 
             changeTheme.join()
             changeGesture.join()
 
             val saved = store.settings.first()
             assertEquals(ThemeMode.LIGHT, saved.appearance.themeMode)
-            assertEquals(false, saved.control.volumeGestureEnabled)
+            assertEquals(true, saved.control.holdForDoubleSpeed)
         }
 
     /** 读取含未知枚举、额外字段和缺失字段的配置，确认无效选项回退到默认值，已识别的动态颜色选项仍生效。 */

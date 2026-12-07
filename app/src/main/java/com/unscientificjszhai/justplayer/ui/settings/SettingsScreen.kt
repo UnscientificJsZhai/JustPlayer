@@ -1,6 +1,10 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.annotation.StringRes
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
@@ -25,11 +29,20 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
@@ -119,11 +132,6 @@ private fun SettingsPage(
         title = stringResource(if (wide) R.string.settings else detail?.title ?: R.string.settings),
         onBack = onBack,
     ) {
-        Text(
-            stringResource(R.string.global_scope),
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            style = MaterialTheme.typography.bodyMedium,
-        )
         if (state.writeFailed) {
             Text(stringResource(R.string.settings_write_error), color = MaterialTheme.colorScheme.error)
         }
@@ -215,8 +223,51 @@ private fun AppearanceControls(
         headlineContent = { Text(stringResource(R.string.manage_local)) },
         modifier = Modifier.clickable { onOpen(LocalDirectoriesManageRoute) },
     )
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        AllFilesAccessItem()
+    }
     ListItem(
         headlineContent = { Text(stringResource(R.string.manage_lan)) },
         modifier = Modifier.clickable { onOpen(LanServersManageRoute) },
+    )
+}
+
+@Composable
+private fun AllFilesAccessItem() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var granted by remember {
+        mutableStateOf(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    granted = Environment.isExternalStorageManager()
+                }
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.all_files_access)) },
+        supportingContent = {
+            Text(stringResource(if (granted) R.string.all_files_access_granted else R.string.all_files_access_needed))
+        },
+        modifier =
+            Modifier.clickable {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@clickable
+                val appIntent =
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.fromParts("package", context.packageName, null),
+                    )
+                runCatching { context.startActivity(appIntent) }
+                    .onFailure {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }
+                    }
+            },
     )
 }

@@ -22,6 +22,7 @@ import kotlin.math.max
 
 private const val EARLY_RENDER_THRESHOLD_US = 30_000L
 private const val LATE_DROP_THRESHOLD_US = -45_000L
+private const val SCRUB_PREROLL_TOLERANCE_US = 50_000L
 private const val MAX_PACKETS_PER_RENDER_LOOP = 8
 private const val META_FIELD_COUNT = 6
 private const val EAGAIN_STATUS = 1
@@ -75,6 +76,7 @@ internal class FfmpegVideoRenderer(
     private var hasBufferedPacket = false
     private var hasPendingFrame = false
     private var pendingFramePtsUs = C.TIME_UNSET
+    private var resetTargetPositionUs = C.TIME_UNSET
     private var renderedFirstFrame = false
     private var reportedWidth = 0
     private var reportedHeight = 0
@@ -141,12 +143,21 @@ internal class FfmpegVideoRenderer(
     ) {
         inputStreamEnded = false
         outputStreamEnded = false
-        hasBufferedPacket = false
-        hasPendingFrame = false
-        pendingFramePtsUs = C.TIME_UNSET
+        resetTargetPositionUs = positionUs
         renderedFirstFrame = false
-        if (nativeHandle != 0L) {
-            FfmpegLibrary.flushVideoDecoder(nativeHandle)
+        if (sampleStreamIsResetToKeyFrame) {
+            hasBufferedPacket = false
+            hasPendingFrame = false
+            pendingFramePtsUs = C.TIME_UNSET
+            if (nativeHandle != 0L) {
+                FfmpegLibrary.flushVideoDecoder(nativeHandle)
+            }
+        } else if (hasPendingFrame && pendingFramePtsUs + SCRUB_PREROLL_TOLERANCE_US < positionUs) {
+            if (nativeHandle != 0L) {
+                FfmpegLibrary.dropVideoFrame(nativeHandle)
+            }
+            hasPendingFrame = false
+            pendingFramePtsUs = C.TIME_UNSET
         }
     }
 
@@ -281,10 +292,15 @@ internal class FfmpegVideoRenderer(
         val handle = nativeHandle
         if (handle == 0L) return false
         val surface = outputSurface
+        val isPrerollFrame =
+            !renderedFirstFrame &&
+                resetTargetPositionUs != C.TIME_UNSET &&
+                pendingFramePtsUs != C.TIME_UNSET &&
+                pendingFramePtsUs + SCRUB_PREROLL_TOLERANCE_US < resetTargetPositionUs
         val earlyUs = pendingFramePtsUs - effectivePositionUs
-        val waitingForClock = renderedFirstFrame && (state != STATE_STARTED || earlyUs > EARLY_RENDER_THRESHOLD_US)
+        val waitingForClock = !isPrerollFrame && renderedFirstFrame && (state != STATE_STARTED || earlyUs > EARLY_RENDER_THRESHOLD_US)
         if (waitingForClock) return false
-        val shouldDrop = (renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US) || surface == null || !surface.isValid
+        val shouldDrop = isPrerollFrame || (renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US) || surface == null || !surface.isValid
         if (shouldDrop) {
             FfmpegLibrary.dropVideoFrame(handle)
             hasPendingFrame = false
@@ -297,6 +313,7 @@ internal class FfmpegVideoRenderer(
             counters.renderedOutputBufferCount++
             if (!renderedFirstFrame) {
                 renderedFirstFrame = true
+                resetTargetPositionUs = C.TIME_UNSET
                 val renderTimeMs = SystemClock.elapsedRealtime()
                 eventHandler?.post { eventListener?.onRenderedFirstFrame(surface, renderTimeMs) }
             }
@@ -348,6 +365,7 @@ internal class FfmpegVideoRenderer(
         nativeHandle = handle
         hasBufferedPacket = false
         hasPendingFrame = false
+        resetTargetPositionUs = C.TIME_UNSET
         inputStreamEnded = false
         outputStreamEnded = false
         renderedFirstFrame = false
@@ -358,6 +376,7 @@ internal class FfmpegVideoRenderer(
         nativeHandle = 0L
         hasBufferedPacket = false
         hasPendingFrame = false
+        resetTargetPositionUs = C.TIME_UNSET
         if (handle != 0L) {
             FfmpegLibrary.releaseVideoDecoder(handle)
         }

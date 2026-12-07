@@ -4,13 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.getValue
-import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation.compose.rememberNavController
-import com.unscientificjszhai.justplayer.ui.navigation.AppNavHost
-import com.unscientificjszhai.justplayer.ui.settings.SettingsViewModel
-import com.unscientificjszhai.justplayer.ui.theme.JustPlayerTheme
+import com.unscientificjszhai.justplayer.ui.navigation.AppNavigation
 import dagger.hilt.android.AndroidEntryPoint
 
 /** 承载媒体浏览与设置的 Compose 导航，并将持久化的外观设置应用于页面主题。 */
@@ -24,14 +18,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent {
-            val settingsModel: SettingsViewModel = hiltViewModel()
-            val state by settingsModel.uiState.collectAsStateWithLifecycle()
-            state.settings?.let { settings ->
-                JustPlayerTheme(settings.appearance) {
-                    AppNavHost(rememberNavController(), state, settingsModel::dispatch)
-                }
-            }
-        }
+        setContent { AppNavigation(onExit = ::finish) }
     }
 }

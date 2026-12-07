@@ -1,9 +1,15 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import android.content.ContentResolver
 import android.content.Context
+import android.database.ContentObserver
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
+import androidx.compose.runtime.Immutable
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
@@ -11,6 +17,7 @@ import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
+import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
@@ -25,14 +32,76 @@ import com.unscientificjszhai.justplayer.player.engine.UNITY_VOLUME_PERCENT
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
+
+private const val SCREEN_BRIGHTNESS_FLOAT_KEY = "screen_brightness_float"
+private const val MIN_WINDOW_BRIGHTNESS = 0.01f
+private const val EXTERNAL_BRIGHTNESS_EPSILON = 0.005f
+private const val UNFOCUSED_BRIGHTNESS_SETTLE_MS = 80L
+private const val DEFAULT_SYSTEM_BRIGHTNESS_INT = 128
+private const val MAX_SYSTEM_BRIGHTNESS_INT = 255
+private const val MAX_SYSTEM_BRIGHTNESS_FLOAT = 255f
+
+/**
+ * 读取系统当前的屏幕亮度值，优先使用线性浮点亮度，不可用时回退到整型系统亮度。
+ *
+ * @param resolver 用于查询系统设置的内容解析器。
+ * @return 归一化到 `[0.01f, 1f]` 范围内的系统屏幕亮度。
+ */
+internal fun readSystemScreenBrightness(resolver: ContentResolver): Float {
+    val floatValue = runCatching { Settings.System.getFloat(resolver, SCREEN_BRIGHTNESS_FLOAT_KEY) }.getOrNull()
+    if (floatValue != null && !floatValue.isNaN() && floatValue in 0f..1f) {
+        return floatValue.coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+    }
+    return (readSystemScreenBrightnessInt(resolver) / MAX_SYSTEM_BRIGHTNESS_FLOAT).coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+}
+
+private fun readSystemScreenBrightnessInt(resolver: ContentResolver): Int =
+    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, DEFAULT_SYSTEM_BRIGHTNESS_INT).coerceIn(
+        1,
+        MAX_SYSTEM_BRIGHTNESS_INT,
+    )
+
+/**
+ * 读取当前输出设备上的系统媒体音量。
+ * @param audio 设备音频服务。
+ * @return 音量在当前设备音量范围内的百分比。
+ */
+internal fun systemMediaVolume(audio: AudioManager): Int {
+    val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    return if (maximum > 0) {
+        (audio.getStreamVolume(AudioManager.STREAM_MUSIC) * UNITY_VOLUME_PERCENT.toFloat() / maximum).roundToInt()
+    } else {
+        0
+    }
+}
+
+/** 记录用户在当前播放会话中主动切换的屏幕方向。 */
+enum class SessionOrientation {
+    LANDSCAPE,
+    PORTRAIT,
+}
+
+private val CYCLE_SCALE_MODES =
+    listOf(
+        VideoScaleMode.BEST_FIT,
+        VideoScaleMode.RATIO_16_9,
+        VideoScaleMode.RATIO_4_3,
+        VideoScaleMode.FIT_SCREEN,
+    )
+
+private const val MIN_ZOOM_FACTOR = 0.25f
+private const val MAX_ZOOM_FACTOR = 4.0f
 
 /**
  * 保存当前播放会话的控制层、音画调节、循环及队列状态。
@@ -41,18 +110,25 @@ import kotlin.time.Duration.Companion.minutes
  * @property visible 当前是否显示控制层或解锁入口。
  * @property inPip 是否正在系统画中画中显示。
  * @property hud 控制手势临时反馈的文本资源，未显示时为空。
+ * @property scaleHudMode 切换画面比例时在中央 HUD 临时展示的比例模式，未展示时为空。
  * @property orientationLocked 当前是否锁定屏幕方向。
+ * @property sessionOrientation 当前会话通过旋转按钮手动指定的横竖屏方向，为空时遵循全局偏好。
  * @property scale 当前视频缩放或宽高比模式。
+ * @property zoom 当前视频画面的双指自由缩放倍率，默认 `1f`。
+ * @property pinchingZoom 是否正处于双指缩放手势过程中。
  * @property speed 当前媒体确认生效的播放倍率。
  * @property timeStretching 倍速时是否保持原音调。
  * @property audioDelayUs 音轨相对于画面的延迟，单位为微秒。
  * @property subtitleDelayUs 字幕相对于画面的延迟，单位为微秒。
- * @property brightness 窗口亮度，范围为零到一，尚未设置时为空。
- * @property volume 音量百分比，超过 100 表示软件增益。
+ * @property brightness 播放窗口显示的亮度，范围为零到一。
+ * @property windowBrightness 当前窗口的亮度覆盖值，为空时跟随系统。
+ * @property volume 系统媒体音量百分比。
  * @property loop 是否在当前媒体结束时重复播放。
  * @property a A–B 循环的起点毫秒位置，未标记时为空。
  * @property b A–B 循环的终点毫秒位置，未标记时为空。
- * @property sleepUntil 定时暂停的 Unix 时间戳，单位为毫秒，未设定时为空。
+ * @property sleepUntil 定时暂停的单调时钟截止时间，单位为毫秒，未设定时为空。
+ * @property sleepMinutes 定时开始时选定的总分钟数，零表示未启用。
+ * @property holdingDoubleSpeed 长按操作是否正在以两倍速播放。
  * @property stopAfterCurrent 当前视频自然结束后是否停止。
  * @property selectedPreset 当前选中的内置或自定义均衡器预设。
  * @property scrubPreviewMs 横向手势拖动预览的目标播放位置，未拖动时为空。
@@ -72,23 +148,31 @@ import kotlin.time.Duration.Companion.minutes
  * @property message 控制操作反馈的字符串资源，无消息时为空。
  * @property info 当前媒体的信息面板文本。
  */
+@Immutable
 data class ControlState(
     val locked: Boolean = false,
     val visible: Boolean = true,
     val inPip: Boolean = false,
     val hud: Int? = null,
+    val scaleHudMode: VideoScaleMode? = null,
     val orientationLocked: Boolean = false,
+    val sessionOrientation: SessionOrientation? = null,
     val scale: VideoScaleMode = VideoScaleMode.BEST_FIT,
+    val zoom: Float = 1f,
+    val pinchingZoom: Boolean = false,
     val speed: Float = 1f,
     val timeStretching: Boolean = true,
     val audioDelayUs: Long = 0,
     val subtitleDelayUs: Long = 0,
     val brightness: Float? = null,
+    val windowBrightness: Float? = null,
     val volume: Int = 100,
     val loop: Boolean = false,
     val a: Long? = null,
     val b: Long? = null,
     val sleepUntil: Long? = null,
+    val sleepMinutes: Int = 0,
+    val holdingDoubleSpeed: Boolean = false,
     val stopAfterCurrent: Boolean = false,
     val frame: FrameStepResult? = null,
     val frameStepEnabled: Boolean = false,
@@ -159,6 +243,29 @@ sealed interface ControlAction {
         val mode: VideoScaleMode,
     ) : ControlAction
 
+    /** 在原始比例、16:9、4:3 与拉伸到屏幕比例之间循环切换。 */
+    data object CycleScale : ControlAction
+
+    /**
+     * 更新视频画面的双指自由缩放倍率。
+     *
+     * @property factor 目标缩放倍率。
+     * @property pinching 是否仍处于双指缩放手势过程中。
+     */
+    data class Zoom(
+        val factor: Float,
+        val pinching: Boolean,
+    ) : ControlAction
+
+    /**
+     * 在横屏与竖屏之间切换当前播放会话的屏幕方向。
+     *
+     * @property currentlyLandscape 触发旋转时当前窗口是否处于横屏。
+     */
+    data class RotateScreen(
+        val currentlyLandscape: Boolean,
+    ) : ControlAction
+
     /**
      * 在暂停的媒体上向前或向后移动一帧。
      *
@@ -175,9 +282,20 @@ sealed interface ControlAction {
      * 改变当前媒体的播放速率。
      *
      * @property value 相对于原速的倍率。
+     * @property persist 是否按用户偏好记忆本次倍率。
      */
     data class Speed(
         val value: Float,
+        val persist: Boolean = true,
+    ) : ControlAction
+
+    /**
+     * 开始或结束按住画面时的临时两倍速播放。
+     *
+     * @property active 为真时开始，为假时恢复按住之前的播放速度。
+     */
+    data class HoldDoubleSpeed(
+        val active: Boolean,
     ) : ControlAction
 
     /**
@@ -199,23 +317,21 @@ sealed interface ControlAction {
     ) : ControlAction
 
     /**
-     * 调整系统音量及超过原始音量的软件增益。
+     * 调整系统媒体音量。
      *
-     * @property percent 目标音量百分比，超过 100 时需允许音量增益。
+     * @property percent 目标音量百分比，范围为零到一百。
      */
     data class Volume(
         val percent: Int,
     ) : ControlAction
 
     /**
-     * 调整当前窗口亮度，可在手势完成时记住该值。
+     * 调整当前播放窗口的亮度。
      *
      * @property value 目标相对亮度，零最暗，一最亮。
-     * @property persist 是否在允许记忆亮度时持久化本次调节。
      */
     data class Brightness(
         val value: Float,
-        val persist: Boolean,
     ) : ControlAction
 
     /**
@@ -233,11 +349,14 @@ sealed interface ControlAction {
     /** 切换当前视频的单片循环。 */
     data object ToggleLoop : ControlAction
 
-    /** 将当前进度标记为 A 点，已有 A 点时尝试标记 B 点。 */
-    data object LoopMarker : ControlAction
-
-    /** 移除已设置的 A–B 循环区间。 */
-    data object ClearMarkers : ControlAction
+    /**
+     * 用当前进度标记指定端点，已有标记时清除它。
+     *
+     * @property point 要操作的 A 点或 B 点。
+     */
+    data class LoopMarker(
+        val point: LoopPoint,
+    ) : ControlAction
 
     /**
      * 设置定时暂停或取消正在等待的定时器。
@@ -382,6 +501,24 @@ sealed interface ControlAction {
 
     /** 临时显示解锁入口以响应锁定状态下的操作。 */
     data object ShowLocked : ControlAction
+
+    /**
+     * 将最新的全局应用偏好同步到当前播放控制会话。
+     *
+     * @property preferences 最新的全局设置快照。
+     */
+    data class UpdateSettings(
+        val preferences: AppSettings,
+    ) : ControlAction
+
+    /**
+     * 同步当前应用进程是否持有窗口焦点，用于在下拉系统通知栏期间释放并检测系统亮度调整。
+     *
+     * @property focused 应用内任一窗口（含面板或对话框）持有焦点时为真，焦点让给系统通知栏等外部窗口时为假。
+     */
+    data class AppWindowFocusChanged(
+        val focused: Boolean,
+    ) : ControlAction
 }
 
 /**
@@ -392,7 +529,8 @@ sealed interface ControlAction {
  * @property pauseAndSave 定时结束时暂停并保存观看位置。
  * @property rememberAudio 保存当前媒体的音频延迟微秒值。
  * @property rememberSpeed 保存当前媒体的播放倍率。
- * @property rememberBrightness 保存用户选择的窗口亮度。
+ * @property rememberBrightness 保存或清除应用内最近使用的亮度，传入空值时清除记忆。
+ * @property showToast 请求以系统 Toast 展示一次性提示文案资源。
  */
 data class PlaybackControlCallbacks(
     val mediaChanged: (MediaSource, Boolean) -> Unit,
@@ -400,7 +538,8 @@ data class PlaybackControlCallbacks(
     val pauseAndSave: () -> Unit,
     val rememberAudio: (Long) -> Unit,
     val rememberSpeed: (Float) -> Unit,
-    val rememberBrightness: (Float) -> Unit,
+    val rememberBrightness: (RecentPlaybackBrightness?) -> Unit,
+    val showToast: (Int) -> Unit = {},
 )
 
 /**
@@ -413,6 +552,7 @@ data class PlaybackControlCallbacks(
  * @param scope 绑定当前播放会话的异步任务与定时器。
  * @param callbacks 交给播放会话处理的媒体切换、保存和记忆操作。
  */
+@Suppress("LargeClass") // 集中维护单次播放会话的手势、循环、睡眠定时与队列状态机。
 class PlaybackControls(
     context: Context,
     private val engine: PlayerEngine,
@@ -423,7 +563,7 @@ class PlaybackControls(
 ) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
-    private val systemBrightness = { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f }
+    private val resolver = context.contentResolver
     private val mutable = MutableStateFlow(ControlState())
     val state = mutable.asStateFlow()
     private var settings = AppSettings()
@@ -435,12 +575,34 @@ class PlaybackControls(
     private var selectedVideoTrackId: String? = null
     private var sleep: Job? = null
     private var speedChange: Job? = null
+    private var speedBeforeHold: Float? = null
     private var queue: Job? = null
     private var hideUnlock: Job? = null
     private val ab = AbLoopController()
     private var selectingQueueItem: Long? = null
+    private var brightnessRestored = false
+    private var inactiveBrightness: RecentPlaybackBrightness? = null
+    private var brightnessWrite: Job? = null
+    private var appWindowFocused = true
+    private var settlingUnfocusedBrightness = false
+    private var focusSettleJob: Job? = null
+    private var baselineSystemBrightness = readSystemScreenBrightness(resolver)
+    private var baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
 
     init {
+        refreshSystemLevels()
+        scope.launch {
+            callbackFlow {
+                val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                    override fun onChange(selfChange: Boolean) {
+                        trySend(Unit)
+                    }
+                }
+                resolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer)
+                trySend(Unit)
+                awaitClose { resolver.unregisterContentObserver(observer) }
+            }.collect { onSystemSettingsChanged() }
+        }
         scope.launch { library.playlists.collect { rows -> change { it.copy(playlists = rows) } } }
         scope.launch {
             equalizers.customPresets.collect { rows ->
@@ -467,9 +629,17 @@ class PlaybackControls(
         val previous = source
         source = record.source
         settings = preferences
+        if (!brightnessRestored) {
+            brightnessRestored = true
+            if (state.value.windowBrightness == null) {
+                val level = preferences.playback.recentBrightness?.valueAt(System.currentTimeMillis())
+                if (level != null) change { it.copy(brightness = level, windowBrightness = level) }
+            }
+        }
         if (previous?.mediaKey == record.source.mediaKey &&
             !ResolveResumeActionUseCase.replaced(previous.signature, record.source.signature)
         ) {
+            holdDoubleSpeed(false)
             change {
                 it.copy(
                     frame = null,
@@ -487,11 +657,11 @@ class PlaybackControls(
         val speed = memory.playbackSpeed.takeIf { settings.playback.rememberPlaybackSpeedPerMedia } ?: 1f
         val audioDelay = memory.audioDelayUs.takeIf { settings.playback.rememberAudioDelayPerMedia } ?: 0
         builtIns = equalizers.builtInPresets()
-        val brightness =
-            preferences.playback.rememberedScreenBrightness.takeIf { preferences.playback.rememberBrightness } ?: systemBrightness()
+        speedBeforeHold = null
         change {
             it.copy(
                 speed = 1f,
+                holdingDoubleSpeed = false,
                 timeStretching = preferences.advanced.timeStretchingAudio,
                 stopAfterCurrent = false,
                 selectedPreset = null,
@@ -500,9 +670,10 @@ class PlaybackControls(
                 audioDelayUs = audioDelay,
                 subtitleDelayUs = 0,
                 scale = VideoScaleMode.BEST_FIT,
-                brightness = brightness,
+                zoom = 1f,
+                pinchingZoom = false,
+                scaleHudMode = null,
                 orientationLocked = false,
-                volume = engine.softwareVolumePercent.takeIf { gain -> gain > UNITY_VOLUME_PERCENT } ?: systemVolume(),
                 frame = null,
                 frameStepEnabled = false,
                 stepping = false,
@@ -518,6 +689,15 @@ class PlaybackControls(
         }
         if (speed != 1f) applySpeed(speed, persist = false)
         engine.setAudioDelay(audioDelay)
+        engine.setZoom(1f)
+    }
+
+    private fun applyUpdatedSettings(preferences: AppSettings) {
+        val previous = settings
+        settings = preferences
+        if (previous.advanced.timeStretchingAudio != preferences.advanced.timeStretchingAudio) {
+            change { it.copy(timeStretching = preferences.advanced.timeStretchingAudio) }
+        }
     }
 
     /**
@@ -526,6 +706,8 @@ class PlaybackControls(
      * @param playback 最新播放状态及当前位置。
      */
     fun onPlayback(playback: PlaybackSessionState) {
+        if (expireSleepTimer()) return
+        if (playback.status == PlaybackStatus.COMPLETED || playback.status == PlaybackStatus.PAUSED) holdDoubleSpeed(false)
         val videoTrackId = playback.videoTracks.firstOrNull { it.selected }?.id
         val videoTrackChanged = videoTrackId != null && selectedVideoTrackId != null && videoTrackId != selectedVideoTrackId
         // 原生切换可能暂时没有选中轨道，保留上次确认的标识用于比较。
@@ -575,7 +757,121 @@ class PlaybackControls(
      */
     fun pip(active: Boolean) = change { it.copy(inPip = active) }
 
+    /** 记录本次窗口亮度，在离开播放页或进入后台时开始计算有效期。 */
+    fun onWindowInactive() {
+        if (inactiveBrightness != null) return
+        brightnessWrite?.cancel()
+        val level = state.value.windowBrightness ?: return
+        val recent = RecentPlaybackBrightness(level, System.currentTimeMillis())
+        inactiveBrightness = recent
+        callbacks.rememberBrightness(recent)
+    }
+
+    /** 恢复窗口交互，清除过期亮度，并补处理在后台到期的睡眠定时。 */
+    fun onWindowActive() {
+        val recent = inactiveBrightness
+        inactiveBrightness = null
+        if (recent != null && recent.valueAt(System.currentTimeMillis()) == null) change { it.copy(windowBrightness = null) }
+        refreshSystemLevels()
+        expireSleepTimer()
+    }
+
+    private fun refreshSystemLevels() {
+        val brightness = readSystemScreenBrightness(resolver)
+        val volume = systemMediaVolume(audio)
+        baselineSystemBrightness = brightness
+        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+        change { it.copy(brightness = it.windowBrightness ?: brightness, volume = volume) }
+    }
+
+    private fun onSystemSettingsChanged() {
+        val sysFloat = readSystemScreenBrightness(resolver)
+        val sysInt = readSystemScreenBrightnessInt(resolver)
+        val volume = systemMediaVolume(audio)
+        val changed = isSystemBrightnessChanged(sysFloat, sysInt)
+        val externalChange =
+            changed &&
+                (
+                    (appWindowFocused && state.value.windowBrightness != null) ||
+                        (!appWindowFocused && !settlingUnfocusedBrightness)
+                )
+        if (externalChange) {
+            baselineSystemBrightness = sysFloat
+            baselineSystemBrightnessInt = sysInt
+            clearWindowBrightnessOverride(sysFloat, volume)
+            return
+        }
+        if (!settlingUnfocusedBrightness) {
+            baselineSystemBrightness = sysFloat
+            baselineSystemBrightnessInt = sysInt
+        }
+        change { it.copy(brightness = it.windowBrightness ?: sysFloat, volume = volume) }
+    }
+
+    private fun handleAppWindowFocusChanged(focused: Boolean) {
+        if (!focused) {
+            appWindowFocused = false
+            settlingUnfocusedBrightness = true
+            focusSettleJob?.cancel()
+            focusSettleJob =
+                scope.launch {
+                    delay(UNFOCUSED_BRIGHTNESS_SETTLE_MS.milliseconds)
+                    if (!appWindowFocused) {
+                        baselineSystemBrightness = readSystemScreenBrightness(resolver)
+                        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+                        settlingUnfocusedBrightness = false
+                    }
+                }
+            return
+        }
+        val wasUnfocused = !appWindowFocused
+        val wasSettling = settlingUnfocusedBrightness
+        focusSettleJob?.cancel()
+        focusSettleJob = null
+        appWindowFocused = true
+        settlingUnfocusedBrightness = false
+        val sysFloat = readSystemScreenBrightness(resolver)
+        val sysInt = readSystemScreenBrightnessInt(resolver)
+        val changedWhileUnfocused = wasUnfocused && !wasSettling && isSystemBrightnessChanged(sysFloat, sysInt)
+        baselineSystemBrightness = sysFloat
+        baselineSystemBrightnessInt = sysInt
+        if (changedWhileUnfocused) {
+            clearWindowBrightnessOverride(sysFloat)
+        } else {
+            change { it.copy(brightness = it.windowBrightness ?: sysFloat, volume = systemMediaVolume(audio)) }
+        }
+    }
+
+    private fun isSystemBrightnessChanged(
+        sysFloat: Float,
+        sysInt: Int,
+    ): Boolean = abs(sysFloat - baselineSystemBrightness) > EXTERNAL_BRIGHTNESS_EPSILON || sysInt != baselineSystemBrightnessInt
+
+    private fun clearWindowBrightnessOverride(
+        systemBrightness: Float,
+        volume: Int = systemMediaVolume(audio),
+    ) {
+        brightnessWrite?.cancel()
+        inactiveBrightness = null
+        change { it.copy(brightness = systemBrightness, windowBrightness = null, volume = volume) }
+        callbacks.rememberBrightness(null)
+    }
+
     private fun change(block: (ControlState) -> ControlState) = mutable.update(block)
+
+    private fun allowedWhileLocked(action: ControlAction): Boolean =
+        when (action) {
+            ControlAction.ToggleLock,
+            ControlAction.ToggleVisible,
+            ControlAction.ShowLocked,
+            ControlAction.HoldDoubleSpeed(false),
+            is ControlAction.SetVisible,
+            is ControlAction.UpdateSettings,
+            is ControlAction.AppWindowFocusChanged,
+            -> true
+
+            else -> false
+        }
 
     /**
      * 根据屏幕锁定状态及用户偏好执行当前会话的控制命令。
@@ -583,10 +879,7 @@ class PlaybackControls(
      * @param action 要执行的面板或手势操作。
      */
     fun dispatch(action: ControlAction) {
-        if (state.value.locked &&
-            action !in listOf(ControlAction.ToggleLock, ControlAction.ToggleVisible, ControlAction.ShowLocked) &&
-            action !is ControlAction.SetVisible
-        ) {
+        if (state.value.locked && !allowedWhileLocked(action)) {
             return
         }
         when (action) {
@@ -595,6 +888,7 @@ class PlaybackControls(
             is ControlAction.SetVisible -> setVisibility(action)
 
             ControlAction.ToggleLock -> {
+                holdDoubleSpeed(false)
                 hideUnlock?.cancel()
                 change { it.copy(locked = !it.locked, visible = it.locked, message = null) }
             }
@@ -604,11 +898,27 @@ class PlaybackControls(
             ControlAction.ToggleOrientation -> change { it.copy(orientationLocked = !it.orientationLocked) }
 
             is ControlAction.Scale -> {
+                engine.setZoom(1f)
                 engine.setScale(action.mode)
-                change { it.copy(scale = action.mode) }
+                change { it.copy(scale = action.mode, zoom = 1f, pinchingZoom = false, scaleHudMode = null) }
             }
 
-            is ControlAction.Speed -> applySpeed(action.value, settings.playback.rememberPlaybackSpeedPerMedia)
+            ControlAction.CycleScale -> cycleScale()
+
+            is ControlAction.Zoom -> changeZoom(action)
+
+            is ControlAction.RotateScreen -> {
+                val next = if (action.currentlyLandscape) SessionOrientation.PORTRAIT else SessionOrientation.LANDSCAPE
+                change { it.copy(sessionOrientation = next, orientationLocked = false) }
+            }
+
+            is ControlAction.Speed -> {
+                speedBeforeHold = null
+                change { it.copy(holdingDoubleSpeed = false) }
+                applySpeed(action.value, action.persist && settings.playback.rememberPlaybackSpeedPerMedia)
+            }
+
+            is ControlAction.HoldDoubleSpeed -> holdDoubleSpeed(action.active)
 
             is ControlAction.TimeStretch -> changeTimeStretch(action)
 
@@ -625,19 +935,11 @@ class PlaybackControls(
 
             ControlAction.ToggleLoop -> change { it.copy(loop = !it.loop) }
 
-            ControlAction.ClearMarkers -> {
-                ab.clear()
-                change { it.copy(a = null, b = null, message = null) }
-            }
-
-            ControlAction.LoopMarker -> {
-                val marked = ab.mark(engine.state.value.positionMs)
-                change { it.copy(a = ab.start, b = ab.end, message = R.string.ab_order.takeUnless { marked }) }
-            }
+            is ControlAction.LoopMarker -> toggleLoopPoint(action.point)
 
             ControlAction.SleepAfterCurrent -> {
                 sleep?.cancel()
-                change { it.copy(stopAfterCurrent = true, sleepUntil = null) }
+                change { it.copy(stopAfterCurrent = true, sleepUntil = null, sleepMinutes = 0) }
             }
 
             is ControlAction.Sleep -> scheduleSleep(action)
@@ -651,7 +953,14 @@ class PlaybackControls(
 
             is ControlAction.DeletePreset -> deletePreset(action)
 
-            is ControlAction.ScrubPreview -> change { it.copy(scrubPreviewMs = action.targetMs, scrubDeltaMs = action.deltaMs) }
+            is ControlAction.ScrubPreview -> {
+                if (action.targetMs != null) {
+                    engine.previewScrub(action.targetMs)
+                } else {
+                    engine.endScrub()
+                }
+                change { it.copy(scrubPreviewMs = action.targetMs, scrubDeltaMs = action.deltaMs) }
+            }
 
             is ControlAction.NewPlaylist -> createPlaylist(action)
 
@@ -676,6 +985,10 @@ class PlaybackControls(
             is ControlAction.Step -> step(action.direction)
 
             ControlAction.ToggleFrameStepMode -> toggleFrameStepMode()
+
+            is ControlAction.UpdateSettings -> applyUpdatedSettings(action.preferences)
+
+            is ControlAction.AppWindowFocusChanged -> handleAppWindowFocusChanged(action.focused)
         }
     }
 
@@ -715,26 +1028,58 @@ class PlaybackControls(
     }
 
     private fun changeBrightness(action: ControlAction.Brightness) {
-        val level = action.value.coerceIn(0.01f, 1f)
-        change { it.copy(brightness = level) }
+        val level = action.value.coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+        baselineSystemBrightness = readSystemScreenBrightness(resolver)
+        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+        change { it.copy(brightness = level, windowBrightness = level) }
+        brightnessWrite?.cancel()
+        brightnessWrite = scope.launch {
+            delay(350.milliseconds)
+            callbacks.rememberBrightness(RecentPlaybackBrightness(level, System.currentTimeMillis()))
+        }
         feedback(R.string.brightness_value)
-        if (action.persist && settings.playback.rememberBrightness) callbacks.rememberBrightness(level)
+    }
+
+    private fun toggleLoopPoint(point: LoopPoint) {
+        val playback = engine.state.value
+        if (!playback.seekable) return
+        val position = (state.value.frame as? FrameStepResult.Success)?.presentedPtsUs?.div(1000) ?: playback.positionMs
+        val marked = ab.toggle(point, position)
+        change { current ->
+            current.copy(
+                a = ab.start,
+                b = ab.end,
+                message = current.message.takeUnless { it == R.string.ab_order },
+            )
+        }
+        if (!marked) {
+            callbacks.showToast(R.string.ab_order)
+        }
     }
 
     private fun scheduleSleep(action: ControlAction.Sleep) {
         sleep?.cancel()
-        val until = if (action.minutes > 0) System.currentTimeMillis() + action.minutes * 60_000L else null
-        change { it.copy(stopAfterCurrent = false, sleepUntil = until) }
-        if (action.minutes >
-            0
-        ) {
+        val until = if (action.minutes > 0) SystemClock.elapsedRealtime() + action.minutes * 60_000L else null
+        change { it.copy(stopAfterCurrent = false, sleepUntil = until, sleepMinutes = action.minutes.coerceAtLeast(0)) }
+        if (until != null) {
             sleep =
                 scope.launch {
                     delay(action.minutes.minutes)
-                    callbacks.pauseAndSave()
-                    change { it.copy(sleepUntil = null) }
+                    expireSleepTimer()
                 }
         }
+    }
+
+    private fun expireSleepTimer(): Boolean {
+        val deadline = state.value.sleepUntil ?: return false
+        if (SystemClock.elapsedRealtime() < deadline) return false
+        sleep?.cancel()
+        sleep = null
+        // 到期与片尾重合时，阻止同一回调继续循环或切换到下一个条目。
+        val atEnd = engine.state.value.status == PlaybackStatus.COMPLETED
+        change { it.copy(sleepUntil = null, sleepMinutes = 0, stopAfterCurrent = atEnd) }
+        callbacks.pauseAndSave()
+        return true
     }
 
     private fun savePreset(action: ControlAction.SavePreset) {
@@ -813,34 +1158,68 @@ class PlaybackControls(
             }
     }
 
-    private fun systemVolume(): Int {
-        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        return audio.getStreamVolume(AudioManager.STREAM_MUSIC) * UNITY_VOLUME_PERCENT / maximum
+    private fun holdDoubleSpeed(active: Boolean) {
+        if (active) {
+            if (speedBeforeHold != null || engine.state.value.status != PlaybackStatus.PLAYING) return
+            speedBeforeHold = state.value.speed
+            change { it.copy(holdingDoubleSpeed = true) }
+            applySpeed(2f, persist = false)
+        } else {
+            val original = speedBeforeHold ?: return
+            speedBeforeHold = null
+            change { it.copy(holdingDoubleSpeed = false) }
+            applySpeed(original, persist = false)
+        }
     }
 
     private fun volume(request: Int) {
-        val level = request.coerceIn(0, if (settings.control.audioBoostEnabled) 200 else 100)
+        val level = request.coerceIn(0, UNITY_VOLUME_PERCENT)
         val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         if (!audio.isVolumeFixed) {
             audio.setStreamVolume(
                 AudioManager.STREAM_MUSIC,
-                (level.coerceAtMost(UNITY_VOLUME_PERCENT) * maximum / UNITY_VOLUME_PERCENT.toFloat()).roundToInt(),
+                (level * maximum / UNITY_VOLUME_PERCENT.toFloat()).roundToInt(),
                 0,
             )
         }
-        engine.setVolume(level.coerceAtLeast(UNITY_VOLUME_PERCENT))
-        change { it.copy(volume = if (level > UNITY_VOLUME_PERCENT) level else systemVolume()) }
-        feedback(if (level > UNITY_VOLUME_PERCENT) R.string.volume_boost_value else R.string.volume_value)
+        change { it.copy(volume = systemMediaVolume(audio)) }
+        feedback(R.string.volume_value)
     }
 
     private fun feedback(label: Int) {
         hideHud?.cancel()
-        change { it.copy(hud = label) }
+        change { it.copy(hud = label, scaleHudMode = null) }
         hideHud =
             scope.launch {
                 delay(1200.milliseconds)
-                change { it.copy(hud = null) }
+                change { it.copy(hud = null, scaleHudMode = null) }
             }
+    }
+
+    private fun cycleScale() {
+        val index = CYCLE_SCALE_MODES.indexOf(state.value.scale)
+        val next = CYCLE_SCALE_MODES[(index + 1) % CYCLE_SCALE_MODES.size]
+        engine.setZoom(1f)
+        engine.setScale(next)
+        hideHud?.cancel()
+        change { it.copy(scale = next, zoom = 1f, pinchingZoom = false, hud = null, scaleHudMode = next) }
+        hideHud =
+            scope.launch {
+                delay(1200.milliseconds)
+                change { it.copy(scaleHudMode = null) }
+            }
+    }
+
+    private fun changeZoom(action: ControlAction.Zoom) {
+        val clamped = action.factor.coerceIn(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+        engine.setZoom(clamped)
+        if (action.pinching) {
+            hideHud?.cancel()
+            change { it.copy(zoom = clamped, pinchingZoom = true, hud = R.string.zoom_value, scaleHudMode = null) }
+        } else {
+            change { it.copy(zoom = clamped, pinchingZoom = false) }
+            feedback(R.string.zoom_value)
+        }
     }
 
     private fun showUnlock() {
@@ -974,12 +1353,7 @@ class PlaybackControls(
 
     private fun playItem(item: PlaylistItem) {
         selectingQueueItem = item.itemId
-        source = null
-        frameRequest++
-        speedChange?.cancel()
-        ab.clear()
-        hideHud?.cancel()
-        change {
+        resetForAdjacentSwitch(item.source) {
             ControlState(
                 visible = it.visible,
                 inPip = it.inPip,
@@ -989,19 +1363,17 @@ class PlaybackControls(
                 itemId = item.itemId,
                 currentMediaKey = item.source.mediaKey,
                 sleepUntil = it.sleepUntil,
+                sleepMinutes = it.sleepMinutes,
                 brightness = it.brightness,
+                windowBrightness = it.windowBrightness,
+                volume = it.volume,
+                sessionOrientation = it.sessionOrientation,
             )
         }
-        callbacks.mediaChanged(item.source, settings.playback.playlistTransitionToastEnabled)
     }
 
     private fun playSibling(media: MediaSource) {
-        source = null
-        frameRequest++
-        speedChange?.cancel()
-        ab.clear()
-        hideHud?.cancel()
-        change {
+        resetForAdjacentSwitch(media) {
             ControlState(
                 visible = it.visible,
                 inPip = it.inPip,
@@ -1009,9 +1381,26 @@ class PlaybackControls(
                 siblings = it.siblings,
                 currentMediaKey = media.mediaKey,
                 sleepUntil = it.sleepUntil,
+                sleepMinutes = it.sleepMinutes,
                 brightness = it.brightness,
+                windowBrightness = it.windowBrightness,
+                volume = it.volume,
+                sessionOrientation = it.sessionOrientation,
             )
         }
+    }
+
+    private fun resetForAdjacentSwitch(
+        media: MediaSource,
+        nextState: (ControlState) -> ControlState,
+    ) {
+        source = null
+        frameRequest++
+        speedChange?.cancel()
+        speedBeforeHold = null
+        ab.clear()
+        hideHud?.cancel()
+        change(nextState)
         callbacks.mediaChanged(media, settings.playback.playlistTransitionToastEnabled)
     }
 

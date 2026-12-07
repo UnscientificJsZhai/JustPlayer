@@ -102,8 +102,7 @@ class AndroidLocalMediaRepository
                     _scanning.value = true
                     try {
                         val permissionState = permissions.currentState()
-                        val legacyFullStorage =
-                            permissionState == MediaPermissionState.FULL && Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                        val fullFileAccess = permissions.hasAllFilesAccess()
                         val system =
                             if (permissionState == MediaPermissionState.DENIED) {
                                 emptyList()
@@ -111,10 +110,10 @@ class AndroidLocalMediaRepository
                                 MediaStoreScanner(context).scan()
                             }
                         val fileSystemScanner = FileSystemScanner()
-                        val scanVolumes = legacyFullStorage || (permissionState == MediaPermissionState.FULL && showAllFolders)
+                        val scanVolumes = fullFileAccess || (permissionState == MediaPermissionState.FULL && showAllFolders)
                         val fsResult =
                             if (scanVolumes) {
-                                fileSystemScanner.scanMountedVolumes(context, collectVideos = legacyFullStorage)
+                                fileSystemScanner.scanMountedVolumes(context, collectVideos = fullFileAccess)
                             } else {
                                 FileSystemScanner.Result()
                             }
@@ -312,26 +311,57 @@ class AndroidLocalMediaRepository
                         }
                 }.getOrNull()
             }
+            return resolveIdentityFromFd(resolver, uri)
+        }
+
+        private fun resolveIdentityFromFd(
+            resolver: ContentResolver,
+            uri: Uri,
+        ): CanonicalFileIdentity? =
+            runCatching {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    val link = Os.readlink("/proc/self/fd/${pfd.fd}")
+                    identityFromFilePath(link)
+                }
+            }.getOrNull()
+
+        private fun identityFromFileUri(uri: Uri): CanonicalFileIdentity? =
+            uri.path?.let(::identityFromFilePath)
+
+        private fun identityFromFilePath(rawPath: String): CanonicalFileIdentity? {
+            val path = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
+            val roots = mountedVolumeRoots()
+            for ((volumeId, rootDir) in roots) {
+                val prefix = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.path).trimEnd('/') + "/"
+                if (!path.startsWith(prefix)) continue
+                val relative = path.removePrefix(prefix).trim('/')
+                val fileName = relative.substringAfterLast('/')
+                if (fileName.isEmpty()) return null
+                val dir = relative.substringBeforeLast('/', "")
+                return CanonicalFileIdentity(volumeId, dir, fileName)
+            }
             return null
         }
 
-        private fun identityFromFileUri(uri: Uri): CanonicalFileIdentity? {
-            val rawPath = uri.path ?: return null
-            val storageRoot =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    context.getSystemService(StorageManager::class.java)?.primaryStorageVolume?.directory
-                } else {
-                    @Suppress("DEPRECATION") // API 29 没有 StorageVolume.directory。
-                    Environment.getExternalStorageDirectory()
-                } ?: return null
-            val prefix = runCatching { storageRoot.canonicalPath }.getOrDefault(storageRoot.path) + "/"
-            val path = runCatching { File(rawPath).canonicalPath }.getOrDefault(rawPath)
-            if (!path.startsWith(prefix)) return null
-            val relative = path.removePrefix(prefix).trim('/')
-            val fileName = relative.substringAfterLast('/')
-            if (fileName.isEmpty()) return null
-            val dir = relative.substringBeforeLast('/', "")
-            return CanonicalFileIdentity("primary", dir, fileName)
+        private fun mountedVolumeRoots(): List<Pair<String, File>> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val manager = context.getSystemService(StorageManager::class.java)
+                if (manager != null) {
+                    return manager.storageVolumes.mapNotNull { volume ->
+                        val dir = volume.directory ?: return@mapNotNull null
+                        val id =
+                            if (volume.isPrimary) {
+                                "primary"
+                            } else {
+                                volume.mediaStoreVolumeName?.let(MediaDeduplicator::volumeId) ?: return@mapNotNull null
+                            }
+                        id to dir
+                    }
+                }
+            }
+            @Suppress("DEPRECATION") // API 29 没有 StorageVolume.directory。
+            val primary = Environment.getExternalStorageDirectory()
+            return if (primary != null && primary.isDirectory) listOf("primary" to primary) else emptyList()
         }
 
         private fun fileNode(uri: String): FileNode? =

@@ -28,7 +28,7 @@ class MediaPermissionManagerTest {
     fun permissionChanges_reflectCurrentSelectedVideoScope() {
         val granted = mutableSetOf<String>()
 
-        fun state() = MediaPermissionManager.stateFor(35, granted::contains)
+        fun state() = MediaPermissionManager.stateFor(35, granted = granted::contains)
         assertFalse(MediaPermissionManager.usesLegacyStoragePermissionFor(35))
         assertArrayEquals(arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED), MediaPermissionManager.permissionsFor(35))
         assertEquals(MediaPermissionState.DENIED, state())
@@ -46,5 +46,16 @@ class MediaPermissionManagerTest {
         assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = false, shouldShowRationale = false))
         assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = true))
         assertFalse(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = false))
+    }
+
+    /** 在 Android 11+ 上仅持有所有文件访问权限而未授予媒体权限时，确认权限状态仍判定为完整可用。 */
+    @Test
+    fun allFilesAccess_grantsFullStateWithoutMediaPermissions() {
+        for (sdk in listOf(30, 33, 35)) {
+            assertEquals(
+                MediaPermissionState.FULL,
+                MediaPermissionManager.stateFor(sdk = sdk, allFilesAccess = true) { false },
+            )
+        }
     }
 }

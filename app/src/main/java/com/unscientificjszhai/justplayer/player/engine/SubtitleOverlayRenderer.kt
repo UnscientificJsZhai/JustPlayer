@@ -84,6 +84,7 @@ internal class SubtitleOverlayRenderer {
      * @param videoWidth 视频显示宽度，单位为像素。
      * @param videoHeight 视频显示高度，单位为像素。
      * @param scaleMode 当前画面缩放模式。
+     * @param zoom 额外画面缩放倍率，默认 `1f`。
      * @return 视频内容占据的矩形区域。
      */
     fun computeVideoContentRect(
@@ -92,11 +93,20 @@ internal class SubtitleOverlayRenderer {
         videoWidth: Int,
         videoHeight: Int,
         scaleMode: VideoScaleMode,
+        zoom: Float = 1f,
     ): RectF {
         if (viewportWidth <= 0 || viewportHeight <= 0) return RectF()
-        if (videoWidth <= 0 || videoHeight <= 0) return RectF(0f, 0f, viewportWidth.toFloat(), viewportHeight.toFloat())
+        val clampedZoom = zoom.coerceIn(0.25f, 4.0f)
+        if (videoWidth <= 0 || videoHeight <= 0) {
+            val targetW = (viewportWidth * clampedZoom).coerceAtLeast(1f)
+            val targetH = (viewportHeight * clampedZoom).coerceAtLeast(1f)
+            val left = (viewportWidth - targetW) / 2f
+            val top = (viewportHeight - targetH) / 2f
+            return RectF(left, top, left + targetW, top + targetH)
+        }
         val ratio =
             when (scaleMode) {
+                VideoScaleMode.FIT_SCREEN -> viewportWidth.toFloat() / viewportHeight.toFloat()
                 VideoScaleMode.RATIO_16_9 -> 16f / 9f
                 VideoScaleMode.RATIO_4_3 -> 4f / 3f
                 else -> videoWidth.toFloat() / videoHeight.toFloat()
@@ -104,12 +114,13 @@ internal class SubtitleOverlayRenderer {
         val fitHeight = minOf(viewportHeight.toFloat(), viewportWidth.toFloat() / ratio)
         val displayHeight =
             when (scaleMode) {
+                VideoScaleMode.FIT_SCREEN -> viewportHeight.toFloat()
                 VideoScaleMode.ORIGINAL_CENTER -> videoHeight.toFloat()
                 VideoScaleMode.FILL_CROP -> maxOf(viewportHeight.toFloat(), viewportWidth.toFloat() / ratio)
                 else -> fitHeight
             }
-        val targetWidth = (displayHeight * ratio).coerceAtLeast(1f)
-        val targetHeight = displayHeight.coerceAtLeast(1f)
+        val targetWidth = (displayHeight * ratio * clampedZoom).coerceAtLeast(1f)
+        val targetHeight = (displayHeight * clampedZoom).coerceAtLeast(1f)
         val left = (viewportWidth - targetWidth) / 2f
         val top = (viewportHeight - targetHeight) / 2f
         return RectF(left, top, left + targetWidth, top + targetHeight)
@@ -127,6 +138,7 @@ internal class SubtitleOverlayRenderer {
      * @param videoHeight 视频显示高度。
      * @param scaleMode 当前视频缩放模式。
      * @param settings 全局字幕样式设置。
+     * @param zoom 额外画面缩放倍率，默认 `1f`。
      */
     @Suppress("LongParameterList") // 渲染单帧字幕需要完整的画幅、时间、文档与样式上下文。
     fun renderToSurface(
@@ -139,6 +151,7 @@ internal class SubtitleOverlayRenderer {
         videoHeight: Int,
         scaleMode: VideoScaleMode,
         settings: SubtitleSettings,
+        zoom: Float = 1f,
     ) {
         val view = surfaceView ?: return
         val holder = view.holder
@@ -152,7 +165,7 @@ internal class SubtitleOverlayRenderer {
         try {
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             if (activeCues.isNotEmpty() || bitmapCues.isNotEmpty()) {
-                val contentRect = computeVideoContentRect(canvas.width, canvas.height, videoWidth, videoHeight, scaleMode)
+                val contentRect = computeVideoContentRect(canvas.width, canvas.height, videoWidth, videoHeight, scaleMode, zoom)
                 drawAll(canvas, contentRect, SubtitleRenderPayload(document, activeCues, bitmapCues, sampleTimeUs, settings))
             }
         } finally {
@@ -260,7 +273,12 @@ internal class SubtitleOverlayRenderer {
     ) {
         val fullText = cue.spans.joinToString("") { it.text }.trim()
         if (fullText.isEmpty()) return
-        val scale = contentRect.height() / PLAIN_TEXT_BASE_REF_HEIGHT
+        val visibleRect = RectF(contentRect)
+        if (canvas.width > 0 && canvas.height > 0) {
+            val intersected = visibleRect.intersect(0f, 0f, canvas.width.toFloat(), canvas.height.toFloat())
+            if (!intersected) visibleRect.set(0f, 0f, canvas.width.toFloat(), canvas.height.toFloat())
+        }
+        val scale = visibleRect.height() / PLAIN_TEXT_BASE_REF_HEIGHT
         val textSize = (settings.fontSizeSp * scale).coerceAtLeast(MIN_PLAIN_TEXT_PX)
         fillPaint.apply {
             color = settings.textColorArgb.toInt()
@@ -283,8 +301,8 @@ internal class SubtitleOverlayRenderer {
         val lineHeight = (fm.descent - fm.ascent) * LINE_SPACING_MULTIPLIER
         val totalHeight = lineHeight * lines.size
         val maxWidth = lines.maxOfOrNull { fillPaint.measureText(it) } ?: 0f
-        val centerX = contentRect.centerX()
-        val bottomY = contentRect.bottom - contentRect.height() * PLAIN_TEXT_BOTTOM_MARGIN_RATIO
+        val centerX = visibleRect.centerX()
+        val bottomY = visibleRect.bottom - visibleRect.height() * PLAIN_TEXT_BOTTOM_MARGIN_RATIO
         val topY = bottomY - totalHeight
 
         val boxAlpha =

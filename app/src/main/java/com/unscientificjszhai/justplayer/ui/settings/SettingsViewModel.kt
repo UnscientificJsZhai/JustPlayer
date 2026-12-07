@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.ui.settings
 
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
+import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
@@ -15,6 +16,7 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -104,6 +106,7 @@ sealed interface SettingsIntent : UiIntent {
  *
  * @param repository 提供当前偏好并保存修改的仓库。
  * @param history 负责清除观看进度并保留其他按媒体设置的仓库。
+ * @param appScope 用于持久化设置修改的应用级作用域，防止退出设置页时取消写入。
  */
 @HiltViewModel
 class SettingsViewModel
@@ -111,6 +114,7 @@ class SettingsViewModel
     constructor(
         private val repository: SettingsRepository,
         private val history: WatchHistoryRepository,
+        @param:ApplicationScope private val appScope: CoroutineScope,
     ) : MviViewModel<SettingsState, SettingsIntent, UiEffect>(SettingsState()) {
         init {
             viewModelScope.launch {
@@ -124,7 +128,7 @@ class SettingsViewModel
          * @param intent 用户选择的设置操作。
          */
         override fun dispatch(intent: SettingsIntent) {
-            viewModelScope.launch {
+            appScope.launch {
                 try {
                     if (intent == SettingsIntent.ClearHistory) {
                         history.clearProgress()

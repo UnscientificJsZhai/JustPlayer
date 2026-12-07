@@ -9,18 +9,21 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -31,25 +34,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
-import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
+import com.unscientificjszhai.justplayer.ui.player.PlayerModalBottomSheet
 import com.unscientificjszhai.justplayer.ui.player.PlayerSheetEasing
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
@@ -59,9 +67,6 @@ import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
-import kotlin.time.Duration.Companion.seconds
-
-private val PlaybackSpeedPresets = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 private const val MICROS_PER_MILLISECOND = 1_000L
 private const val MILLIS_PER_SECOND = 1_000L
 private const val SECONDS_PER_MINUTE = 60L
@@ -69,6 +74,7 @@ private const val DELAY_LIMIT_US = 3_600_000_000L
 private const val DELAY_STEP_US = 50_000L
 private const val MAX_SPLIT_TIME_PARTS = 3
 private const val MAX_TIME_COMPONENT = 359_999L
+private val TwoColumnOptionsMinWidth = 480.dp
 
 /**
  * 标识更多操作面板中可切换的子页面。
@@ -87,6 +93,21 @@ private enum class Panel(
     LISTS(R.string.playlists, R.drawable.ic_playlist),
     MEDIA(R.string.media_info, R.drawable.ic_info),
 }
+
+/**
+ * 更多菜单中的页面入口。
+ *
+ * @property label 入口名称的字符串资源。
+ * @property icon 入口图标资源。
+ * @property enabled 是否可以打开对应页面。
+ * @property open 打开页面时执行的操作。
+ */
+private data class OptionEntry(
+    @get:StringRes val label: Int,
+    @get:DrawableRes val icon: Int,
+    val enabled: Boolean,
+    val open: () -> Unit,
+)
 
 /** 区分待校准轨道及其参照事件，延迟为正时会推迟该轨道。 */
 internal enum class DelayTrack(
@@ -110,7 +131,6 @@ private data class DelayMark(
  * @param state 当前媒体信息及可用轨道和全局设置。
  * @param control 控制面板显示的播放参数和队列。
  * @param dispatch 处理用户选择或调节产生的播放操作。
- * @param tracks 从更多操作切换至轨道选择面板。
  * @param close 关闭当前操作面板。
  * @param calibrate 在播放画面上打开所选轨道的打点控件。
  */
@@ -120,58 +140,68 @@ internal fun PlayerOptionsSheet(
     state: PlayerUiState,
     control: ControlState,
     dispatch: (PlayerIntent) -> Unit,
-    tracks: () -> Unit,
     close: () -> Unit,
     calibrate: (DelayTrack) -> Unit,
 ) {
     var panel by rememberSaveable { mutableStateOf(Panel.OPTIONS) }
-    val send: (ControlAction) -> Unit = { dispatch(PlayerIntent.Control(it)) }
+    val latestDispatch by rememberUpdatedState(dispatch)
+    val latestClose by rememberUpdatedState(close)
+    val send = remember { { action: ControlAction -> latestDispatch(PlayerIntent.Control(action)) } }
     LaunchedEffect(panel) {
         if (panel == Panel.MEDIA) send(ControlAction.MediaInfo)
     }
     val hasAudio = state.playback.audioTracks.any { it.id != "-1" }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
-    val dismissWithAnimation: (() -> Unit) -> Unit = { afterHide ->
-        scope.launch { sheetState.hide() }.invokeOnCompletion {
-            if (!sheetState.isVisible) afterHide()
+    val dismissWithAnimation: (() -> Unit) -> Unit =
+        remember(sheetState, scope) {
+            {
+                afterHide ->
+                scope.launch { sheetState.hide() }.invokeOnCompletion {
+                    if (!sheetState.isVisible) afterHide()
+                }
+            }
         }
-    }
-    ModalBottomSheet(close, sheetState = sheetState, sheetMaxWidth = 640.dp) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            val memory = state.settings.playback
-            AnimatedContent(
-                targetState = panel,
-                transitionSpec = {
-                    fadeIn(
-                        animationSpec =
-                            tween(
-                                durationMillis = 180,
-                                easing = PlayerSheetEasing,
-                            ),
-                    ) togetherWith
-                        fadeOut(animationSpec = tween(durationMillis = 120, easing = LinearEasing))
-                },
-                label = "player-options-panel",
-            ) { currentPanel ->
-                Column(Modifier.fillMaxWidth()) {
-                    val scopeLabel = panelScopeLabel(currentPanel, memory)
-                    if (scopeLabel != null) Text(stringResource(scopeLabel), style = MaterialTheme.typography.labelMedium)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (currentPanel != Panel.OPTIONS) AccessibleIconButton(R.drawable.ic_back, R.string.back) { panel = Panel.OPTIONS }
-                        Text(stringResource(currentPanel.label), style = MaterialTheme.typography.titleLarge)
-                    }
+    val openPanel = remember { { target: Panel -> panel = target } }
+    val openSettings =
+        remember(dismissWithAnimation) {
+            {
+                dismissWithAnimation {
+                    latestClose()
+                    latestDispatch(PlayerIntent.OpenSettings)
+                }
+            }
+        }
+    PlayerModalBottomSheet(onDismissRequest = close, sheetState = sheetState) {
+        AnimatedContent(
+            targetState = panel,
+            transitionSpec = {
+                fadeIn(
+                    animationSpec =
+                        tween(
+                            durationMillis = 180,
+                            easing = PlayerSheetEasing,
+                        ),
+                ) togetherWith
+                    fadeOut(animationSpec = tween(durationMillis = 120, easing = LinearEasing))
+            },
+            label = "player-options-panel",
+        ) { currentPanel ->
+            val title = stringResource(currentPanel.label)
+            Column(Modifier.fillMaxWidth().semantics { paneTitle = title }) {
+                OptionsHeader(title, showBack = currentPanel != Panel.OPTIONS) { panel = Panel.OPTIONS }
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
                     when (currentPanel) {
                         Panel.OPTIONS -> PlaybackOptions(
-                                state,
-                            control,
-                            hasAudio,
-                            tracks,
-                            { panel = it },
-                            send,
+                            loop = control.loop,
+                            stopAfterCurrent = control.stopAfterCurrent,
+                            hasAudio = hasAudio,
+                            openPanel = openPanel,
+                            send = send,
+                            openSettings = openSettings,
                         )
 
-                        Panel.PICTURE -> PictureOptions(state, control, send)
+                        Panel.PICTURE -> PictureOptions(control, send)
 
                         Panel.TIMING -> {
                             TimingOptions(state, control, hasAudio, { position ->
@@ -194,93 +224,88 @@ internal fun PlayerOptionsSheet(
                             Text(stringResource(R.string.duration_info, playbackTime(state.playback.durationMs)))
                         }
                     }
+                    control.message?.let { Text(stringResource(it)) }
                 }
             }
-            control.message?.let { Text(stringResource(it)) }
         }
+    }
+}
+
+@Composable
+private fun OptionsHeader(title: String, showBack: Boolean, back: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showBack) {
+            AccessibleIconButton(R.drawable.ic_back, R.string.back, onClick = back)
+        }
+        Text(
+            title,
+            modifier = Modifier.padding(vertical = 8.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleLarge,
+        )
     }
 }
 
 @Composable
 private fun PlaybackOptions(
-    state: PlayerUiState,
-    control: ControlState,
+    loop: Boolean,
+    stopAfterCurrent: Boolean,
     hasAudio: Boolean,
-    tracks: () -> Unit,
     openPanel: (Panel) -> Unit,
     send: (ControlAction) -> Unit,
+    openSettings: () -> Unit,
 ) {
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        AccessibleIconButton(R.drawable.ic_subtitles, state.trackSelectionLabel, onClick = tracks)
-        Panel.entries.filter { it != Panel.OPTIONS }.forEach { target ->
-            AccessibleIconButton(target.icon, target.label, enabled = target != Panel.EQUALIZER || hasAudio) {
-                openPanel(target)
-            }
-        }
-    }
-    if (!hasAudio) Text(stringResource(R.string.no_audio))
-    ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
-    if (state.playback.seekable) {
-        val a = control.a
-        val b = control.b
-        when {
-            b != null && a != null -> Text(stringResource(R.string.ab_range, playbackTime(a), playbackTime(b)))
-            a != null -> Text(stringResource(R.string.ab_start, playbackTime(a)))
-        }
-        Row {
-            if (b == null) {
-                AccessibleIconButton(
-                    if (a == null) R.drawable.ic_outlined_flag else R.drawable.ic_flag,
-                    if (a == null) R.string.set_a else R.string.set_b,
-                ) { send(ControlAction.LoopMarker) }
-            }
-            if (a != null) {
-                AccessibleIconButton(R.drawable.ic_close, R.string.clear_ab) {
-                    send(ControlAction.ClearMarkers)
-                }
-            }
-        }
-    }
-    var sleep by rememberSaveable { mutableStateOf("30") }
-    NumberInput(sleep, { sleep = it }, R.string.sleep_minutes)
-    Row {
-        AccessibleIconButton(
-            R.drawable.ic_add_alarm,
-            R.string.set_timer,
-            enabled = sleep.toIntOrNull() in 1..1440,
-        ) {
-            send(ControlAction.Sleep(sleep.toInt()))
-        }
-        if (control.sleepUntil != null || control.stopAfterCurrent) {
-            AccessibleIconButton(R.drawable.ic_alarm_off, R.string.cancel_timer) { send(ControlAction.Sleep(0)) }
-        }
-    }
-    ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
+    val panels = listOf(Panel.PICTURE, Panel.EQUALIZER, Panel.TIMING, Panel.LISTS, Panel.MEDIA)
+    val entries = panels.map { panel -> OptionEntry(panel.label, panel.icon, panel != Panel.EQUALIZER || hasAudio) { openPanel(panel) } }
+    OptionsEntries(entries + OptionEntry(R.string.settings, R.drawable.ic_settings, true, openSettings))
+    ToggleSetting(stringResource(R.string.single_loop), loop) { send(ControlAction.ToggleLoop) }
+    ToggleSetting(stringResource(R.string.sleep_after_current), stopAfterCurrent) {
         send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
     }
-    control.sleepUntil?.let { until ->
-        val now by produceState(System.currentTimeMillis(), until) {
-            while (true) {
-                value = System.currentTimeMillis()
-                kotlinx.coroutines.delay(1.seconds)
+}
+
+@Composable
+private fun OptionsEntries(entries: List<OptionEntry>) {
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            entries.forEach { entry ->
+                ListItem(
+                    headlineContent = { Text(stringResource(entry.label)) },
+                    leadingContent = { Icon(painterResource(entry.icon), null) },
+                    trailingContent = { Icon(painterResource(R.drawable.ic_arrow_forward), null) },
+                    supportingContent = if (entry.enabled) null else ({ Text(stringResource(R.string.no_audio)) }),
+                    modifier = Modifier.clickable(enabled = entry.enabled, onClick = entry.open),
+                )
+            }
+        },
+    ) { measurables, constraints ->
+        val columns = if (constraints.maxWidth >= TwoColumnOptionsMinWidth.roundToPx()) 2 else 1
+        val itemWidth = constraints.maxWidth / columns
+        val itemConstraints = Constraints.fixedWidth(itemWidth)
+        val placeables = measurables.map { it.measure(itemConstraints) }
+        val rows = placeables.chunked(columns)
+        val rowHeights = rows.map { row -> row.maxOf { it.height } }
+        val totalHeight = rowHeights.sum()
+        layout(constraints.maxWidth, totalHeight) {
+            var y = 0
+            rows.forEachIndexed { rowIndex, row ->
+                row.forEachIndexed { colIndex, placeable ->
+                    placeable.placeRelative(colIndex * itemWidth, y)
+                }
+                y += rowHeights[rowIndex]
             }
         }
-        val remainingMs = (until - now).coerceAtLeast(0L)
-        val targetTime =
-            java.text.DateFormat
-                .getTimeInstance(java.text.DateFormat.SHORT)
-                .format(java.util.Date(until))
-        Text(stringResource(R.string.sleep_remaining, playbackTime(remainingMs), targetTime))
     }
 }
 
 @Composable
 private fun PictureOptions(
-    state: PlayerUiState,
     control: ControlState,
     send: (ControlAction) -> Unit,
 ) {
-    if (state.settings.playback.rememberBrightness) Text(stringResource(R.string.brightness_memory_scope))
     ChoiceSetting(
         stringResource(R.string.picture_scale),
         control.scale,
@@ -298,39 +323,22 @@ private fun PictureOptions(
     } else {
         Text(stringResource(R.string.orientation_lock_multi_window))
     }
-    var draggedBrightness by remember { mutableStateOf<Float?>(null) }
-    val brightness = draggedBrightness ?: control.brightness ?: .5f
+    val brightness = control.brightness ?: .5f
     val brightnessLabel = stringResource(R.string.brightness_value, (brightness * 100).roundToInt())
     Text(brightnessLabel)
     Slider(
         brightness,
-        {
-            draggedBrightness = it
-            send(ControlAction.Brightness(it, false))
-        },
+        { send(ControlAction.Brightness(it)) },
         modifier = Modifier.semantics { contentDescription = brightnessLabel },
         valueRange = .01f..1f,
-        onValueChangeFinished = {
-            draggedBrightness?.let { send(ControlAction.Brightness(it, true)) }
-            draggedBrightness = null
-        },
     )
-    val volumeLabel =
-        stringResource(
-            if (control.volume > 100) {
-                R.string.volume_boost_value
-            } else {
-                R.string.volume_value
-            },
-            control.volume,
-        )
+    val volumeLabel = stringResource(R.string.volume_value, control.volume)
     Text(volumeLabel)
     Slider(
         control.volume.toFloat(),
         { send(ControlAction.Volume(it.roundToInt())) },
         modifier = Modifier.semantics { contentDescription = volumeLabel },
-        valueRange =
-            0f..if (state.settings.control.audioBoostEnabled) 200f else 100f,
+        valueRange = 0f..100f,
     )
 }
 
@@ -343,33 +351,6 @@ private fun TimingOptions(
     calibrate: (DelayTrack) -> Unit,
     send: (ControlAction) -> Unit,
 ) {
-    ChoiceSetting(
-        stringResource(
-            R.string.speed,
-        ),
-        control.speed,
-        PlaybackSpeedPresets,
-        label = {
-            "$it×"
-        },
-        dismissIcon = R.drawable.ic_close,
-    ) {
-        send(ControlAction.Speed(it))
-    }
-    var draggedRate by remember { mutableStateOf<Float?>(null) }
-    val rate = draggedRate ?: control.speed
-    val rateLabel = stringResource(R.string.rate_value, rate)
-    Text(rateLabel)
-    Slider(
-        value = rate,
-        onValueChange = { draggedRate = (it * 100).roundToInt() / 100f },
-        onValueChangeFinished = {
-            draggedRate?.let { send(ControlAction.Speed(it)) }
-            draggedRate = null
-        },
-        valueRange = .25f..4f,
-        modifier = Modifier.semantics { contentDescription = rateLabel },
-    )
     if (hasAudio) {
         ToggleSetting(
             stringResource(R.string.preserve_audio_pitch),
@@ -401,18 +382,6 @@ private fun TimingOptions(
         calibrate(DelayTrack.SUBTITLE)
     }
 }
-
-private fun panelScopeLabel(panel: Panel, memory: PlaybackSettings): Int? =
-    when (panel) {
-        Panel.PICTURE -> R.string.picture_scope
-        Panel.TIMING if memory.rememberPlaybackSpeedPerMedia && memory.rememberAudioDelayPerMedia -> R.string.speed_delay_memory_scope
-        Panel.TIMING if memory.rememberPlaybackSpeedPerMedia -> R.string.speed_memory_scope
-        Panel.TIMING if memory.rememberAudioDelayPerMedia -> R.string.delay_memory_scope
-        Panel.EQUALIZER -> R.string.equalizer_scope
-        Panel.LISTS -> R.string.playlist_scope
-        Panel.MEDIA, Panel.OPTIONS -> null
-        else -> R.string.current_video_scope
-    }
 
 /** 在视频上沿打点，让画面和字幕在对时期间保持可见。 */
 @Composable
@@ -711,7 +680,13 @@ internal fun parsePlaybackTime(raw: String): Long? {
     return seconds * MILLIS_PER_SECOND
 }
 
-private fun scaleLabel(mode: VideoScaleMode): Int =
+/**
+ * 返回视频画面比例或缩放模式对应的界面展示名称资源。
+ *
+ * @param mode 视频画面缩放模式。
+ * @return 字符串资源标识。
+ */
+internal fun scaleLabel(mode: VideoScaleMode): Int =
     when (mode) {
         VideoScaleMode.BEST_FIT -> R.string.scale_best
         VideoScaleMode.FIT_SCREEN -> R.string.scale_fit

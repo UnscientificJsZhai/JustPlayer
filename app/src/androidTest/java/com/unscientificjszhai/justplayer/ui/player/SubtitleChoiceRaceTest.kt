@@ -151,7 +151,6 @@ class SubtitleChoiceRaceTest {
                 player.uiState.first { it.matches.isNotEmpty() }
                 releaseLoad.complete(Unit)
                 selectingTrack.await()
-                check(player.uiState.value.canRestart)
                 withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Resume(0)) }
                 val selected = player.uiState.first { it.chosenSubtitle == manualKey }
                 assertEquals("manual-track", selected.chosenExternalTrackId)
@@ -295,7 +294,7 @@ class SubtitleChoiceRaceTest {
             val playback = MutableStateFlow(PlaybackSessionState())
             val history = CompletableDeferred<WatchProgressRepository>()
             withPlayer(videoDirectory(), historyOut = history, playback = playback, seekable = true) { player, _ ->
-                player.uiState.first { it.canRestart && it.playback.status == PlaybackStatus.PLAYING }
+                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
                 playback.value = playback.value.copy(status = PlaybackStatus.COMPLETED, confirmedPositionMs = 15_000)
                 player.uiState.first { it.playback.status == PlaybackStatus.COMPLETED }
                 withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Resume(0)) }
@@ -370,6 +369,35 @@ class SubtitleChoiceRaceTest {
             }
         }
 
+    /** 播放期间修改全局设置后，PlayerViewModel 状态与播放引擎应立即收到最新设置而无需重新打开播放器。 */
+    @Test fun liveSettingsUpdate_propagatesToUiStateAndEngineWithoutReopening() =
+        runBlocking {
+            val engineSettings = MutableStateFlow<AppSettings?>(null)
+            val storeRef = CompletableDeferred<SettingsDataStore>()
+            withPlayer(
+                remote = videoDirectory(),
+                settingsOut = storeRef,
+                onUpdateSettings = { updated -> engineSettings.value = updated },
+            ) { player, _ ->
+                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
+                val store = storeRef.await()
+                store.update { current ->
+                    current.copy(
+                        control = current.control.copy(doubleTapGestureEnabled = false, pinchToZoomEnabled = true),
+                        playback = current.playback.copy(fastSeekEnabled = true),
+                    )
+                }
+                val updatedUi =
+                    player.uiState.first {
+                        !it.settings.control.doubleTapGestureEnabled &&
+                            it.settings.control.pinchToZoomEnabled &&
+                            it.settings.playback.fastSeekEnabled
+                    }
+                val updatedEngine = engineSettings.first { it?.control?.pinchToZoomEnabled == true }
+                assertEquals(updatedUi.settings, updatedEngine)
+            }
+        }
+
     private val videoNode = LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000)
 
     private fun videoDirectory(beforeList: () -> Unit = {}): LanFileBrowserRepository =
@@ -392,9 +420,11 @@ class SubtitleChoiceRaceTest {
         remote: LanFileBrowserRepository,
         initialSubtitleChoice: String = "OFF",
         historyOut: CompletableDeferred<WatchProgressRepository>? = null,
+        settingsOut: CompletableDeferred<SettingsDataStore>? = null,
         playback: MutableStateFlow<PlaybackSessionState> = MutableStateFlow(PlaybackSessionState()),
         seekable: Boolean = false,
         onSelect: suspend () -> String = { "manual-track" },
+        onUpdateSettings: (AppSettings) -> Unit = {},
         scenario: suspend (PlayerViewModel, PlaylistRepositoryImpl) -> Unit,
     ) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -432,6 +462,10 @@ class SubtitleChoiceRaceTest {
                 }
 
                 override suspend fun addSubtitle(uri: Uri): String = onSelect()
+
+                override fun updateSettings(settings: AppSettings) {
+                    onUpdateSettings(settings)
+                }
             }
         var model: PlayerViewModel? = null
         try {
@@ -439,6 +473,8 @@ class SubtitleChoiceRaceTest {
             history.save(saved, 5_000, 30_000)
             history.remember(saved) { it.copy(explicitSubtitleChoice = initialSubtitleChoice) }
             historyOut?.complete(history)
+            val settingsStore = SettingsDataStore(prefs)
+            settingsOut?.complete(settingsStore)
             val player =
                 withContext(Dispatchers.Main) {
                     PlayerViewModel(
@@ -450,7 +486,7 @@ class SubtitleChoiceRaceTest {
                         engine,
                         MediaResolver(local, remote),
                         history,
-                        SettingsDataStore(prefs),
+                        settingsStore,
                         SubtitleLoader(context, remote, Dispatchers.IO),
                         PersistedDirectoryRepository(context, db.authorizedDirectories(), Dispatchers.IO),
                         scope,

@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import android.net.Uri
 import android.view.SurfaceView
+import androidx.compose.runtime.Immutable
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
@@ -21,13 +22,18 @@ enum class PlaybackStatus { IDLE, OPENING, BUFFERING, PLAYING, PAUSED, COMPLETED
  * @property selected 当前会话是否选中此轨。
  * @property language 轨道声明的语言，未知时为空。
  * @property external 是否为从外部文件加载的轨道。
+ * @property supportingText 展示语言、编码格式、声道数、采样率等元数据的辅助说明，未知时为空。
+ * @property externalSourceId 外挂轨道对应的独立来源标识，用于卸载整个外挂文件，内置轨道为空。
  */
+@Immutable
 data class EngineTrack(
     val id: String,
     val label: String,
     val selected: Boolean,
     val language: String? = null,
     val external: Boolean = false,
+    val supportingText: String? = null,
+    val externalSourceId: String? = null,
 )
 
 /**
@@ -47,7 +53,9 @@ data class EngineTrack(
  * @property confirmedPositionMs 可供保存进度的已确认播放位置，单位为毫秒；尚未确认时为空。
  * @property lanAccessIssue 当前共享读取失败时可用的授权或登录操作。
  * @property preparingPausedFrame 正在定位并合成暂停帧，播放可以立即恢复，逐帧按钮需等待画面就绪。
+ * @property ioBuffering 底层解复用或网络读取正在缓冲等待数据，滑动预览或播放卡顿时用于提示加载。
  */
+@Immutable
 data class PlaybackSessionState(
     val status: PlaybackStatus = PlaybackStatus.IDLE,
     val positionMs: Long = 0,
@@ -63,6 +71,7 @@ data class PlaybackSessionState(
     val confirmedPositionMs: Long? = null,
     val lanAccessIssue: LanAccessIssue? = null,
     val preparingPausedFrame: Boolean = false,
+    val ioBuffering: Boolean = false,
 )
 
 /** 管理媒体会话、播放时钟、定位与逐帧操作。 */
@@ -107,6 +116,16 @@ interface PlaybackTransport {
         positionMs: Long,
         precise: Boolean = false,
     )
+
+    /**
+     * 横向手势滑动快进快退期间请求实时预览指定位置的视频画面。
+     *
+     * @param positionMs 待预览的目标时间，单位为毫秒。
+     */
+    fun previewScrub(positionMs: Long) = Unit
+
+    /** 结束横向滑动实时画面预览模式，准备按最终位置恢复播放或保持暂停。 */
+    fun endScrub() = Unit
 
     /**
      * 暂停播放并呈现相邻帧；播放、定位或解绑视图可取消进行中的逐帧请求。
@@ -190,6 +209,13 @@ interface PlaybackPresentation {
     fun setScale(mode: VideoScaleMode)
 
     /**
+     * 设置双指手势调整的画面附加缩放倍率，1 表示原始适配大小。
+     *
+     * @param zoom 相对当前画面比例模式的缩放倍率。
+     */
+    fun setZoom(zoom: Float) = Unit
+
+    /**
      * 加载外挂字幕并选择对应的轨道。
      *
      * @param uri 字幕文件可供引擎读取的 URI。
@@ -198,10 +224,46 @@ interface PlaybackPresentation {
     suspend fun addSubtitle(uri: Uri): String?
 }
 
+/** 管理会话内外挂音轨与外挂字幕的动态加载与卸载。 */
+interface ExternalTrackPresentation {
+    /**
+     * 卸载已加载的外挂字幕轨；若该轨当前处于选中状态则同步关闭字幕。
+     *
+     * @param id 待卸载的外挂字幕轨标识。
+     */
+    fun removeExternalSubtitle(id: String) = Unit
+
+    /**
+     * 从本地 URI 或局域网媒体键加载外挂音轨并自动切换至该轨道。
+     *
+     * @param key 本地内容/文件 URI 或编码后的局域网文件键。
+     * @param displayName 界面展示的文件名提示，为空时自动推断。
+     * @return 加载成功后选中的音轨标识；读取或解码失败时为空。
+     */
+    suspend fun addExternalAudio(
+        key: String,
+        displayName: String? = null,
+    ): String? = null
+
+    /**
+     * 卸载已加载的外挂音轨来源；若当前正播放该外挂音轨则回退默认内置音轨或关闭音轨。
+     *
+     * @param sourceId 外挂音轨来源标识。
+     */
+    fun removeExternalAudio(sourceId: String) = Unit
+}
+
 /** 聚合播放会话、输出和媒体选项，由播放器统一拥有原生资源的生命周期。 */
-interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation {
+interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation, ExternalTrackPresentation {
     /** 当前媒体的软件音量百分比，100 表示使用系统音量而不增加增益。 */
     val softwareVolumePercent: Int
+
+    /**
+     * 将用户在设置中修改的最新全局偏好立即应用到当前活跃播放会话。
+     *
+     * @param settings 最新的全局设置快照。
+     */
+    fun updateSettings(settings: AppSettings) = Unit
 
     /**
      * 调整播放速率。

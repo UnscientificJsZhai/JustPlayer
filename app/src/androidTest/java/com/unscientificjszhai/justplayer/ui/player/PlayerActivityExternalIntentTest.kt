@@ -12,6 +12,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -19,10 +20,12 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
@@ -178,6 +181,62 @@ class PlayerActivityExternalIntentTest {
         }
     }
 
+    /** 从外部视频的更多菜单进入设置，验证两种返回方式都保留原视频、进度和进入前的播放状态。 */
+    @Test
+    fun playbackSettings_returnsToSameVideoWithPreviousPlaybackState() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sample = createTestMp4(context.cacheDir, "settings-return.mp4", totalFrames = 360)
+        val intent =
+            Intent(Intent.ACTION_VIEW)
+                .setClass(context, PlayerActivity::class.java)
+                .setDataAndType(Uri.fromFile(sample), "video/mp4")
+        val settings = context.getString(R.string.settings)
+        val appearance = context.getString(R.string.appearance)
+        val play = context.getString(R.string.play_video)
+        val pause = context.getString(R.string.pause_video)
+        val progress = compose.onNodeWithContentDescription(context.getString(R.string.video_progress))
+
+        fun openSettings() {
+            compose.onNodeWithContentDescription(context.getString(R.string.more_player)).performClick()
+            compose.onNodeWithText(settings).performScrollTo().performClick()
+            compose.waitUntil(timeoutMillis = 8_000) { compose.onAllNodes(hasText(appearance)).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(settings).assertIsDisplayed()
+        }
+
+        fun isPlaying() = compose.onAllNodes(hasContentDescription(pause)).fetchSemanticsNodes().isNotEmpty()
+
+        fun position() = progress.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+
+        try {
+            ActivityScenario.launch<PlayerActivity>(intent).use { scenario ->
+                compose.waitUntil(timeoutMillis = 15_000, condition = ::isPlaying)
+                compose.waitUntil(timeoutMillis = 4_000) { position() > .1f }
+                val initialPosition = position()
+                openSettings()
+                compose.onNodeWithText(context.getString(R.string.licenses)).performScrollTo().performClick()
+                compose.onNodeWithText(settings).assertDoesNotExist()
+                pressBack()
+                compose.onNodeWithText(settings).assertIsDisplayed()
+                compose.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
+                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED && isPlaying() }
+                compose.onNodeWithText(sample.name).assertIsDisplayed()
+                assertTrue(position() >= initialPosition)
+
+                compose.onNodeWithContentDescription(pause).performClick()
+                compose.onNodeWithContentDescription(play).assertIsDisplayed()
+                val pausedPosition = position()
+                openSettings()
+                pressBack()
+                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
+                compose.onNodeWithText(sample.name).assertIsDisplayed()
+                compose.onNodeWithContentDescription(play).assertIsDisplayed()
+                assertEquals(pausedPosition, position(), .01f)
+            }
+        } finally {
+            sample.delete()
+        }
+    }
+
     /** 缺少媒体键与有效 URI 时直接启动独立播放窗口，验证窗口安全结束而不发生异常。 */
     @Test
     fun launchWithoutMediaTarget_finishesSafelyWithoutCrash() {
@@ -193,11 +252,11 @@ class PlayerActivityExternalIntentTest {
     private fun createTestMp4(
         cacheDir: File,
         fileName: String,
+        totalFrames: Int = 120,
     ): File {
         val width = 320
         val height = 192
         val fps = 30
-        val totalFrames = 120
         val output = File(cacheDir, fileName).apply { delete() }
         val format =
             MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {

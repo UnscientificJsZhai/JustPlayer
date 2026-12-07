@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
+import android.media.AudioManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -7,8 +8,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -43,8 +44,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -68,6 +72,9 @@ private const val SEEK_FORWARD_TAP_LIMIT = 0.7f
 private const val DEFAULT_SCREEN_BRIGHTNESS = 0.5f
 private const val MIN_SCREEN_BRIGHTNESS = 0.01f
 private const val MAX_SCRUB_RANGE_MS = 120_000L
+private const val MIN_PINCH_ZOOM = 0.25f
+private const val MAX_PINCH_ZOOM = 4.0f
+private const val PINCH_ZOOM_SLOP = 0.02f
 
 /**
  * 记录一次双击快进或快退波纹动画的触发位置、方向和累计秒数。
@@ -93,6 +100,7 @@ private data class DoubleTapSeekRipple(
  * @param durationMs 视频时长，单位为毫秒，用于限制拖动定位。
  * @param seekable 当前媒体是否支持定位。
  * @param send 接收识别出的播放操作。
+ * @param playing 当前视频是否正在播放，可在播放期间进入临时两倍速。
  */
 @Composable
 fun PlayerGestures(
@@ -102,11 +110,17 @@ fun PlayerGestures(
     durationMs: Long,
     seekable: Boolean,
     send: (PlayerIntent) -> Unit,
+    playing: Boolean = false,
 ) {
     val dispatch by rememberUpdatedState(send)
     val current by rememberUpdatedState(control)
     val currentPosition by rememberUpdatedState(positionMs)
     val duration by rememberUpdatedState(durationMs)
+    val isPlaying by rememberUpdatedState(playing)
+    val context = LocalContext.current
+    val audio = remember(context) { context.getSystemService(AudioManager::class.java) }
+    var holding by remember { mutableStateOf(false) }
+    var pinching by remember { mutableStateOf(false) }
     var ripple by remember { mutableStateOf<DoubleTapSeekRipple?>(null) }
     var rippleSeq by remember { mutableLongStateOf(0L) }
     LaunchedEffect(control.locked, preferences.doubleTapGestureEnabled, seekable) {
@@ -122,64 +136,47 @@ fun PlayerGestures(
                 .fillMaxSize()
                 .testTag("player-gestures")
                 .then(reveal)
-                .pointerInput(control.locked, preferences.doubleTapGestureEnabled, seekable) {
-                    val doubleTapSlopPx = 100.dp.toPx()
-                    awaitEachGesture {
-                        awaitFirstDown()
-                        val firstUp = waitForUpOrCancellation() ?: return@awaitEachGesture
-                        firstUp.consume()
-
-                        val canDoubleTap = !control.locked && preferences.doubleTapGestureEnabled
-                        if (!canDoubleTap) {
-                            dispatch(PlayerIntent.Control(ControlAction.ToggleVisible))
-                            return@awaitEachGesture
+                .observePinchZoom(
+                    enabled = preferences.pinchToZoomEnabled && !control.locked,
+                    currentZoom = { current.zoom },
+                    onPinchingChanged = { active ->
+                        pinching = active
+                        if (active && holding) {
+                            holding = false
+                            dispatch(PlayerIntent.Control(ControlAction.HoldDoubleSpeed(false)))
                         }
-
-                        val initialVisible = current.visible
-                        val suppressImmediateToggle = ripple != null
-                        if (!suppressImmediateToggle) {
-                            dispatch(PlayerIntent.Control(ControlAction.ToggleVisible))
-                        }
-
-                        val secondDown = awaitSecondTapDown(firstUp.uptimeMillis)
-
-                        if (secondDown == null) {
-                            if (suppressImmediateToggle) {
-                                dispatch(PlayerIntent.Control(ControlAction.ToggleVisible))
+                    },
+                    dispatch = { dispatch(it) },
+                ).pointerInput(control.locked, preferences, seekable) {
+                    detectPlaybackTaps(
+                        preferences = preferences,
+                        locked = control.locked,
+                        read = { PlaybackTapState(isPlaying, pinching) },
+                        dispatch = { dispatch(it) },
+                        hold = { active ->
+                            holding = active
+                            dispatch(PlayerIntent.Control(ControlAction.HoldDoubleSpeed(active)))
+                        },
+                        onDoubleTap = { position, fraction ->
+                            val forward = seekDirection(fraction, seekable && preferences.doubleTapGestureEnabled)
+                            if (forward != null) {
+                                val delta = if (forward) QUICK_SEEK_STEP_MS else -QUICK_SEEK_STEP_MS
+                                dispatch(PlayerIntent.Seek(currentPosition + delta))
+                                val previousSeconds = ripple?.takeIf { it.isForward == forward }?.seconds ?: 0
+                                val stepSeconds = (QUICK_SEEK_STEP_MS / MILLIS_PER_SECOND).toInt()
+                                ripple = DoubleTapSeekRipple(++rippleSeq, forward, position, previousSeconds + stepSeconds)
+                            } else if (preferences.tapPlaybackEnabled) {
+                                dispatch(PlayerIntent.Control(ControlAction.SetVisible(true)))
+                            } else if (!preferences.doubleTapGestureEnabled || fraction in SEEK_BACK_TAP_LIMIT..SEEK_FORWARD_TAP_LIMIT) {
+                                dispatch(PlayerIntent.TogglePlay)
                             }
-                            return@awaitEachGesture
-                        }
-
-                        if ((secondDown.position - firstUp.position).getDistance() > doubleTapSlopPx) {
-                            val distantUp = waitForUpOrCancellation() ?: return@awaitEachGesture
-                            distantUp.consume()
-                            dispatch(PlayerIntent.Control(ControlAction.ToggleVisible))
-                            return@awaitEachGesture
-                        }
-
-                        val secondUp = waitForUpOrCancellation() ?: return@awaitEachGesture
-                        secondUp.consume()
-
-                        if (!suppressImmediateToggle) {
-                            dispatch(PlayerIntent.Control(ControlAction.SetVisible(initialVisible)))
-                        }
-                        val fraction = secondUp.position.x / size.width.coerceAtLeast(1)
-                        val forward = seekDirection(fraction, seekable)
-                        if (forward != null) {
-                            val delta = if (forward) QUICK_SEEK_STEP_MS else -QUICK_SEEK_STEP_MS
-                            dispatch(PlayerIntent.Seek(currentPosition + delta))
-                            val previousSeconds = ripple?.takeIf { it.isForward == forward }?.seconds ?: 0
-                            val stepSeconds = (QUICK_SEEK_STEP_MS / MILLIS_PER_SECOND).toInt()
-                            ripple = DoubleTapSeekRipple(++rippleSeq, forward, secondUp.position, previousSeconds + stepSeconds)
-                        } else if (fraction in SEEK_BACK_TAP_LIMIT..SEEK_FORWARD_TAP_LIMIT) {
-                            dispatch(PlayerIntent.TogglePlay)
-                        }
-                    }
+                        },
+                    )
                 }.observePlaybackDrag(
                     locked = control.locked,
-                    preferences = preferences,
                     seekable = seekable,
-                    playback = { DragStart(current, currentPosition) },
+                    holding = { holding || pinching },
+                    playback = { DragStart(current.brightness, systemMediaVolume(audio), currentPosition, isPlaying) },
                     targetForDrag = { origin, dx, width -> scrubTargetMs(origin, dx, width, duration) },
                     dispatch = { dispatch(it) },
                 ),
@@ -192,14 +189,158 @@ fun PlayerGestures(
     }
 }
 
-private suspend fun AwaitPointerEventScope.awaitSecondTapDown(firstUpTimeMs: Long): PointerInputChange? =
-    withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
-        val minUptime = firstUpTimeMs + viewConfiguration.doubleTapMinTimeMillis
-        var candidate: PointerInputChange
+/**
+ * 点按判定期间需要读取的播放浮层状态。
+ * @property playing 媒体是否正在播放。
+ * @property pinching 当前是否正在执行双指缩放手势。
+ */
+private data class PlaybackTapState(
+    val playing: Boolean,
+    val pinching: Boolean,
+)
+
+private fun Modifier.observePinchZoom(
+    enabled: Boolean,
+    currentZoom: () -> Float,
+    onPinchingChanged: (Boolean) -> Unit,
+    dispatch: (PlayerIntent) -> Unit,
+): Modifier =
+    pointerInput(enabled) {
+        if (!enabled) {
+            onPinchingChanged(false)
+            return@pointerInput
+        }
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            var activeZoom = currentZoom()
+            var zoomed = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val pressedCount = event.changes.count { it.pressed }
+                    if (pressedCount == 0) break
+                    if (pressedCount >= 2) {
+                        val zoomDelta = event.calculateZoom()
+                        if (zoomed || abs(zoomDelta - 1f) > PINCH_ZOOM_SLOP) {
+                            if (!zoomed) {
+                                zoomed = true
+                                activeZoom = currentZoom()
+                                onPinchingChanged(true)
+                            }
+                            activeZoom = (activeZoom * zoomDelta).coerceIn(MIN_PINCH_ZOOM, MAX_PINCH_ZOOM)
+                            dispatch(PlayerIntent.Control(ControlAction.Zoom(activeZoom, pinching = true)))
+                        }
+                        event.changes.forEach { it.consume() }
+                    } else if (zoomed) {
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            } finally {
+                if (zoomed) {
+                    onPinchingChanged(false)
+                    dispatch(PlayerIntent.Control(ControlAction.Zoom(activeZoom, pinching = false)))
+                }
+            }
+        }
+    }
+
+private suspend fun PointerInputScope.detectPlaybackTaps(
+    preferences: ControlSettings,
+    locked: Boolean,
+    read: () -> PlaybackTapState,
+    dispatch: (PlayerIntent) -> Unit,
+    hold: (Boolean) -> Unit,
+    onDoubleTap: (Offset, Float) -> Unit,
+) {
+    val doubleTapSlopPx = 132.dp.toPx()
+    val tapPlayback = preferences.tapPlaybackEnabled && !locked
+    val toggle = PlayerIntent.Control(ControlAction.ToggleVisible)
+    val singleTap = if (tapPlayback) PlayerIntent.TogglePlay else toggle
+    awaitEachGesture {
+        val firstDown = awaitFirstDown()
+        val startState = read()
+        if (startState.pinching) return@awaitEachGesture
+        val allowHold = preferences.holdForDoubleSpeed && !locked && startState.playing
+        val firstUp = awaitTapOrHold(firstDown, allowHold, { read().pinching }, hold) ?: return@awaitEachGesture
+        if (read().pinching) return@awaitEachGesture
+        firstUp.consume()
+        if (locked) {
+            dispatch(toggle)
+            return@awaitEachGesture
+        }
+        val secondUp =
+            awaitSecondTapRelease(firstUp.position, doubleTapSlopPx, allowHold, read, hold) {
+                dispatch(singleTap)
+            } ?: return@awaitEachGesture
+        onDoubleTap(secondUp.position, secondUp.position.x / size.width.coerceAtLeast(1))
+    }
+}
+
+private suspend fun AwaitPointerEventScope.awaitSecondTapRelease(
+    firstUpPosition: Offset,
+    doubleTapSlopPx: Float,
+    allowHold: Boolean,
+    read: () -> PlaybackTapState,
+    hold: (Boolean) -> Unit,
+    onSingleTapFallback: () -> Unit,
+): PointerInputChange? {
+    val secondDown = awaitSecondTapDown()
+    if (secondDown == null) {
+        if (!read().pinching) onSingleTapFallback()
+        return null
+    }
+    // 一旦在双击超时窗口内检测到第二次按下，不再回退触发单击，避免双击时误触单击动作。
+    val validSecondDown = !read().pinching && (secondDown.position - firstUpPosition).getDistance() <= doubleTapSlopPx
+    val secondUp = if (validSecondDown) awaitTapOrHold(secondDown, allowHold, { read().pinching }, hold) else null
+    return secondUp?.takeUnless { read().pinching }?.also { it.consume() }
+}
+
+private suspend fun AwaitPointerEventScope.awaitTapOrHold(
+    down: PointerInputChange,
+    holdEnabled: Boolean,
+    isPinching: () -> Boolean,
+    hold: (Boolean) -> Unit,
+): PointerInputChange? {
+    if (!holdEnabled) return waitForTapUpWithinSlop(down)
+    var timedOut = true
+    val up =
+        withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+            waitForTapUpWithinSlop(down).also { timedOut = false }
+        }
+    if (!timedOut) return up
+    if (isPinching()) return null
+    hold(true)
+    try {
         do {
-            candidate = awaitFirstDown()
-        } while (candidate.uptimeMillis < minUptime)
-        candidate
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            if (isPinching() || event.changes.count { it.pressed } >= 2) break
+        } while (event.changes.any { it.id == down.id && it.pressed })
+    } finally {
+        hold(false)
+    }
+    return null
+}
+
+private suspend fun AwaitPointerEventScope.waitForTapUpWithinSlop(down: PointerInputChange): PointerInputChange? {
+    val touchSlop = viewConfiguration.touchSlop
+    var result: PointerInputChange? = null
+    while (true) {
+        val event = awaitPointerEvent(PointerEventPass.Main)
+        val change = event.changes.firstOrNull { it.id == down.id }
+        val withinSlop = change != null && (change.position - down.position).getDistance() <= touchSlop
+        val cancelled = event.changes.count { it.pressed } >= 2 || change == null || change.isConsumed || !withinSlop
+        if (cancelled) break
+        if (!change.pressed) {
+            result = change
+            break
+        }
+    }
+    return result
+}
+
+private suspend fun AwaitPointerEventScope.awaitSecondTapDown(): PointerInputChange? =
+    withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+        awaitFirstDown()
     }
 
 private fun resolveDragAxis(distance: Offset, touchSlop: Float): Boolean? {
@@ -266,27 +407,30 @@ private fun Modifier.revealPlayerControls(visible: Boolean, locked: Boolean, tog
 /**
  * 保存一次拖动开始时的播放状态。
  *
- * @property controls 用于计算亮度和音量变化的初始控制状态。
+ * @property brightness 拖动开始时的窗口亮度。
+ * @property volume 拖动开始时直接读取的系统媒体音量。
  * @property positionMs 拖动开始时的媒体位置，单位毫秒。
+ * @property wasPlaying 拖动开始前媒体是否正在播放，松手时用于决定是否恢复播放。
  */
-private data class DragStart(val controls: ControlState, val positionMs: Long)
+private data class DragStart(
+    val brightness: Float?,
+    val volume: Int,
+    val positionMs: Long,
+    val wasPlaying: Boolean,
+)
 
 private fun Modifier.observePlaybackDrag(
     locked: Boolean,
-    preferences: ControlSettings,
     seekable: Boolean,
+    holding: () -> Boolean,
     playback: () -> DragStart,
     targetForDrag: (Long, Float, Int) -> Long,
     dispatch: (PlayerIntent) -> Unit,
-): Modifier = pointerInput(locked, preferences, seekable) {
+): Modifier = pointerInput(locked, seekable) {
     var start = Offset.Zero
     var distance = Offset.Zero
     var axis: Boolean? = null
     var initial = playback()
-    var brightness = 0.5f
-    val canScrub = seekable && preferences.seekDragGestureEnabled
-    fun adjustsBrightness(): Boolean = start.x < size.width / 2 && preferences.brightnessGestureEnabled
-    fun adjustsVolume(): Boolean = start.x >= size.width / 2 && preferences.volumeGestureEnabled
     detectDragGestures(
         onDragStart = { point ->
             start = point
@@ -295,13 +439,14 @@ private fun Modifier.observePlaybackDrag(
             initial = playback()
         },
         onDragEnd = {
-            if (locked) return@detectDragGestures
-            if (axis == true && canScrub) {
+            if (locked || holding()) {
+                if (axis == true) dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
+                return@detectDragGestures
+            }
+            if (axis == true && seekable) {
                 val target = targetForDrag(initial.positionMs, distance.x, size.width)
-                dispatch(PlayerIntent.Seek(target))
                 dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(null)))
-            } else if (axis == false && adjustsBrightness()) {
-                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, true)))
+                dispatch(PlayerIntent.Seek(target, resumePlayback = initial.wasPlaying))
             }
         },
         onDragCancel = {
@@ -309,21 +454,21 @@ private fun Modifier.observePlaybackDrag(
         },
     ) { change, delta ->
         change.consume()
-        if (locked) return@detectDragGestures
+        if (locked || holding()) return@detectDragGestures
         distance += delta
         if (axis == null) axis = resolveDragAxis(distance, viewConfiguration.touchSlop)
-        if (axis == true && canScrub) {
+        if (axis == true && seekable) {
             val target = targetForDrag(initial.positionMs, distance.x, size.width)
             dispatch(PlayerIntent.Control(ControlAction.ScrubPreview(target, target - initial.positionMs)))
         } else if (axis == false) {
             val fraction = -distance.y / size.height.coerceAtLeast(1)
-            if (adjustsBrightness()) {
-                brightness = ((initial.controls.brightness ?: DEFAULT_SCREEN_BRIGHTNESS) + fraction).coerceIn(MIN_SCREEN_BRIGHTNESS, 1f)
-                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness, false)))
-            } else if (adjustsVolume()) {
+            if (start.x < size.width / 2) {
+                val brightness = ((initial.brightness ?: DEFAULT_SCREEN_BRIGHTNESS) + fraction).coerceIn(MIN_SCREEN_BRIGHTNESS, 1f)
+                dispatch(PlayerIntent.Control(ControlAction.Brightness(brightness)))
+            } else {
                 dispatch(
                     PlayerIntent.Control(
-                        ControlAction.Volume(initial.controls.volume + (fraction * UNITY_VOLUME_PERCENT).roundToInt()),
+                        ControlAction.Volume(initial.volume + (fraction * UNITY_VOLUME_PERCENT).roundToInt()),
                     ),
                 )
             }
