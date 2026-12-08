@@ -154,29 +154,25 @@ internal class PausedFrameRenderer(
      * @param defaultAnchorUs 依据时钟截断补偿算出的默认锚点时间戳，单位为微秒。
      * @param windowPtsUs 当前窗口内已排序去重的视频样本时间戳，单位为微秒。
      * @param screenThumb 进入逐帧查看前截取的屏幕视频区域缩略图，不可用时为空。
-     * @param requirePixelMatch 无法校准时是否拒绝回退到时钟锚点。
-     * @return 经校准后的帧呈现时间戳，单位为微秒。要求像素匹配却无法确认时为空。
+     * @return 经校准后的帧呈现时间戳，单位为微秒；无法校准时回退到 [defaultAnchorUs]。
      */
     suspend fun resolveInitialAnchor(
         candidatesUs: List<Long>,
         defaultAnchorUs: Long,
         windowPtsUs: List<Long>,
         screenThumb: Bitmap?,
-        requirePixelMatch: Boolean,
-    ): Long? {
-        val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
-        if (closed || screenThumb == null) return fallback
+    ): Long {
+        if (closed || screenThumb == null) return defaultAnchorUs
         val orderedCandidates = candidatesUs.distinct().sorted()
-        if (orderedCandidates.size <= 1) return fallback
+        if (orderedCandidates.size <= 1) return defaultAnchorUs
         val dimensions = PixelDimensions(screenThumb.width, screenThumb.height)
-        val screenPixels = copyCalibrationPixels(screenThumb, dimensions) ?: return fallback
+        val screenPixels = copyCalibrationPixels(screenThumb, dimensions) ?: return defaultAnchorUs
         return matchCachedAnchor(
             orderedCandidates,
             defaultAnchorUs,
             windowPtsUs,
             screenPixels,
             dimensions,
-            requirePixelMatch,
         )
     }
 
@@ -195,14 +191,12 @@ internal class PausedFrameRenderer(
         windowPtsUs: List<Long>,
         screenPixels: IntArray,
         dimensions: PixelDimensions,
-        requirePixelMatch: Boolean,
-    ): Long? {
-        val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
+    ): Long {
         val (thumbWidth, thumbHeight) = dimensions
         val lastCandidate = orderedCandidates.last()
         val waiter: CompletableDeferred<Boolean>?
         synchronized(cacheLock) {
-            if (closed) return fallback
+            if (closed) return defaultAnchorUs
             mergeKnownPtsLocked(windowPtsUs, defaultAnchorUs)
             anchorPtsUs = defaultAnchorUs
             val allCached = orderedCandidates.all { pts -> frameCache[pts]?.isRecycled == false }
@@ -220,15 +214,13 @@ internal class PausedFrameRenderer(
         if (waiter != null) {
             withTimeoutOrNull(INITIAL_CALIBRATION_TIMEOUT_MS.milliseconds) { waiter.await() }
         }
-        val candidatePixels = copyCachedAnchorPixels(orderedCandidates, thumbWidth, thumbHeight) ?: return fallback
-        if (requirePixelMatch && candidatePixels.size != orderedCandidates.size) return null
+        val candidatePixels = copyCachedAnchorPixels(orderedCandidates, thumbWidth, thumbHeight) ?: return defaultAnchorUs
         return FrameAnchorCalibrator.selectBestAnchorPtsUs(
             screenPixels = screenPixels,
             width = thumbWidth,
             height = thumbHeight,
             candidates = candidatePixels,
             defaultAnchorUs = defaultAnchorUs,
-            requirePixelMatch = requirePixelMatch,
         )
     }
 

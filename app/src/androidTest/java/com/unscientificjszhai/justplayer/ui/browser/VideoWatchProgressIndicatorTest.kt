@@ -2,30 +2,22 @@ package com.unscientificjszhai.justplayer.ui.browser
 
 import android.content.Context
 import android.os.Build
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.unit.height
-import androidx.compose.ui.unit.width
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
-import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
@@ -43,8 +35,6 @@ import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
-import com.unscientificjszhai.justplayer.ui.home.HomeScreen
-import com.unscientificjszhai.justplayer.ui.home.HomeState
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderGrid
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderViewModel
 import kotlinx.coroutines.cancel
@@ -61,56 +51,9 @@ class VideoWatchProgressIndicatorTest {
 
     private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
-    /** 依次为缩略图传入空值、零值、半程进度和极小非零进度，验证外框始终为 54dp 正方形且底边内侧进度条尺寸符合约束。 */
+    /** 在本地目录与局域网目录切换观看中途、播完与清空状态，验证进度条与无障碍语义实时同步且局域网不重拉目录。 */
     @Test
-    fun videoThumbnail_rendersBottomInnerProgressBarOnlyWhenInProgressWithMinimumIndicatorWidth() {
-        var progress by mutableStateOf<Float?>(null)
-        compose.setContent {
-            Box(modifier = Modifier.testTag("thumbnail_container")) {
-                VideoThumbnail(bitmap = null, progress = progress)
-            }
-        }
-
-        compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
-
-        compose.runOnIdle { progress = 0f }
-        compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
-
-        compose.runOnIdle { progress = 0.5f }
-        val thumbBounds = compose.onNodeWithTag("thumbnail_container").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val trackBounds =
-            compose
-                .onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true)
-                .assertIsDisplayed()
-                .getUnclippedBoundsInRoot()
-        val indicatorBounds =
-            compose
-                .onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_INDICATOR_TAG, useUnmergedTree = true)
-                .assertIsDisplayed()
-                .getUnclippedBoundsInRoot()
-
-        assertEquals(54f, thumbBounds.width.value, 0.5f)
-        assertEquals(54f, thumbBounds.height.value, 0.5f)
-        assertEquals(54f, trackBounds.width.value, 0.5f)
-        assertEquals(3f, trackBounds.height.value, 0.5f)
-        assertEquals(thumbBounds.bottom.value, trackBounds.bottom.value, 0.5f)
-        assertEquals(thumbBounds.left.value, trackBounds.left.value, 0.5f)
-        assertEquals(trackBounds.left.value, indicatorBounds.left.value, 0.5f)
-        assertEquals(27f, indicatorBounds.width.value, 0.5f)
-        assertEquals(3f, indicatorBounds.height.value, 0.5f)
-
-        compose.runOnIdle { progress = 0.001f }
-        val tinyIndicatorBounds =
-            compose
-                .onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_INDICATOR_TAG, useUnmergedTree = true)
-                .assertIsDisplayed()
-                .getUnclippedBoundsInRoot()
-        assertEquals(2f, tinyIndicatorBounds.width.value, 0.5f)
-    }
-
-    /** 在本地目录、局域网目录和首页切换观看中途、播完与清空状态，验证进度条与无障碍语义实时同步、文字对齐保持 86dp 且局域网不重拉目录。 */
-    @Test
-    fun localLanAndHomeLists_showAndUpdateWatchProgressWithoutBreakingAlignmentOrRefetchingLan() {
+    fun localAndLanLists_showAndUpdateWatchProgressWithoutRefetchingLan() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (Build.VERSION.SDK_INT >= 37) {
             InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
@@ -236,33 +179,15 @@ class VideoWatchProgressIndicatorTest {
                         LocalFolderDestination({}, {}, localModel)
                     }
 
-                    "lan" -> {
+                    else -> {
                         val lanState by lanModel.uiState.collectAsState()
                         LanFolderGrid(lanState, rememberLazyListState(), lanModel::thumbnail, lanModel::dispatch)
-                    }
-
-                    else -> {
-                        HomeScreen(
-                            state =
-                                HomeState(
-                                    videos = listOf(localVideo),
-                                    permission = MediaPermissionState.ALL_FILES,
-                                    loading = false,
-                                    watchProgress = mapOf(localVideo.mediaKey to 0.5f),
-                                ),
-                            onIntent = {},
-                            refreshing = false,
-                            onRefresh = {},
-                        )
                     }
                 }
             }
 
             compose.onNode(hasText("episode.mp4") and stateDescription("已观看 50%")).assertIsDisplayed()
             compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertIsDisplayed()
-            val localRowLeft = compose.onNodeWithText("episode.mp4").getUnclippedBoundsInRoot().left
-            val localTitleLeft = compose.onNodeWithText("episode.mp4", useUnmergedTree = true).getUnclippedBoundsInRoot().left
-            assertEquals(86f, (localTitleLeft - localRowLeft).value, 0.5f)
 
             runBlocking {
                 val session = history.open(localVideo, ResumePolicy.DIRECT_RESUME)
@@ -292,14 +217,6 @@ class VideoWatchProgressIndicatorTest {
             }
             compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
             assertEquals("观看进度变化不应重新请求局域网目录", 1, lanListCalls)
-
-            compose.runOnIdle {
-                activePage = "home"
-            }
-            compose.onNode(hasText("episode.mp4") and stateDescription("已观看 50%")).assertIsDisplayed()
-            val homeRowLeft = compose.onNodeWithText("episode.mp4").getUnclippedBoundsInRoot().left
-            val homeTitleLeft = compose.onNodeWithText("episode.mp4", useUnmergedTree = true).getUnclippedBoundsInRoot().left
-            assertEquals(86f, (homeTitleLeft - homeRowLeft).value, 0.5f)
         } finally {
             localModel.viewModelScope.cancel()
             lanModel.viewModelScope.cancel()

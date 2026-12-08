@@ -89,7 +89,6 @@ private const val FORWARD_SAMPLE_WINDOW_US = 1_000_000L
 private const val SAMPLE_PROBE_RADIUS_US = 500_000L
 private const val MIN_PLAYBACK_SPEED = 0.25f
 private const val MAX_PLAYBACK_SPEED = 4f
-private const val MAX_SOFTWARE_VOLUME_PERCENT = 200
 private const val NATIVE_POSITION_TOLERANCE_MS = 250L
 private const val MIN_BUFFER_FLOOR_MS = 1_500
 private const val MAX_BUFFER_FLOOR_MS = 30_000
@@ -100,7 +99,6 @@ private const val BUFFER_MAX_REBUFFER_MS = 20_000
 private const val PROGRESS_POLL_INTERVAL_MS = 50L
 private const val BUFFERING_FULL_PERCENT = 100f
 private const val SAR_SCALE_DENOMINATOR = 1_000
-private const val VOLUME_PERCENT_DIVISOR = 100f
 private const val MIN_VIDEO_ZOOM = 0.25f
 private const val MAX_VIDEO_ZOOM = 4.0f
 private const val SCRUB_SEEK_THROTTLE_MS = 50L
@@ -273,8 +271,6 @@ class ExoFfmpegPlayerEngine
 
         private var speed = 1f
         private var timeStretchOverride: Boolean? = null
-        override var softwareVolumePercent = UNITY_VOLUME_PERCENT
-            private set
         private var audioDelay = 0L
         private var subtitleDelay = 0L
         private var videoScale = VideoScaleMode.BEST_FIT
@@ -492,7 +488,6 @@ class ExoFfmpegPlayerEngine
             selectedVideoId = null
             selectedSubtitleId = null
             explicitSubtitle = false
-            softwareVolumePercent = UNITY_VOLUME_PERCENT
             speed = 1f
             timeStretchOverride = null
             audioDelay = 0L
@@ -523,7 +518,6 @@ class ExoFfmpegPlayerEngine
                     settings = settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = desiredStretch)),
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
-                    precise = false,
                     hdrContent = sourceInput.hdrSource || (!sourceInput.exact && sourceInput.videoMime == null),
                     automaticHardwareAvailable = automaticDecoder,
                 )
@@ -531,9 +525,7 @@ class ExoFfmpegPlayerEngine
             releaseExoPlayer()
             audioEffectsProcessor.resetPlayedBufferCount()
             audioEffectsProcessor.setEqualizer(equalizer)
-            audioEffectsProcessor.setSoftwareVolumePercent(
-                if (softwareVolumePercent > UNITY_VOLUME_PERCENT) softwareVolumePercent else UNITY_VOLUME_PERCENT,
-            )
+            audioEffectsProcessor.setSoftwareVolumePercent(UNITY_VOLUME_PERCENT)
 
             val selector = DefaultTrackSelector(context)
             trackSelector = selector
@@ -560,7 +552,6 @@ class ExoFfmpegPlayerEngine
             session.addAnalyticsListener(analyticsListener)
             session.setSeekParameters(if (options.fastSeek) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
             session.playbackParameters = PlaybackParameters(speed, if (desiredStretch) 1f else speed)
-            session.volume = (softwareVolumePercent.coerceAtMost(UNITY_VOLUME_PERCENT)) / VOLUME_PERCENT_DIVISOR
             if (audioOnly) {
                 selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
             }
@@ -2464,10 +2455,6 @@ class ExoFfmpegPlayerEngine
             captionCapture?.join()
         }
 
-        /** 读取当前音频管线累计输出的音频缓冲块数，仅供设备验收测试核对切轨恢复耗时。 */
-        internal fun playedAudioBuffersForTest(): Long? =
-            exoPlayer?.let { audioEffectsProcessor.playedAudioBuffers }
-
         override suspend fun enterFrameStepMode(): FrameStepResult =
             coroutineScope {
                 cancelPreviewTransitions()
@@ -2648,7 +2635,6 @@ class ExoFfmpegPlayerEngine
             baseMs: Long,
             exactTimeUs: Long?,
             screenThumb: Bitmap?,
-            requirePixelMatch: Boolean = false,
         ): Long? {
             val duration = durationUs
             if (duration <= 0L) return null
@@ -2660,11 +2646,10 @@ class ExoFfmpegPlayerEngine
                 } else {
                     resolvePauseAnchorPtsUs(localSamples, baseMs, duration)
                 } ?: return null
-            val fallback = defaultAnchor.takeUnless { requirePixelMatch }
             return if (screenThumb == null || exactTimeUs != null) {
-                fallback
+                defaultAnchor
             } else {
-                refineAnchorWithThumbnail(defaultAnchor, windowPts.ifEmpty { localSamples }, screenThumb, requirePixelMatch, fallback)
+                refineAnchorWithThumbnail(defaultAnchor, windowPts.ifEmpty { localSamples }, screenThumb)
             }
         }
 
@@ -2688,13 +2673,11 @@ class ExoFfmpegPlayerEngine
             defaultAnchor: Long,
             fullList: List<Long>,
             screenThumb: Bitmap,
-            requirePixelMatch: Boolean,
-            fallback: Long?,
-        ): Long? {
+        ): Long {
             val candidates = frameAnchorCandidates(defaultAnchor, fullList)
-            if (candidates.size <= 1) return fallback
-            val renderer = ensurePausedRenderer() ?: return fallback
-            return renderer.resolveInitialAnchor(candidates, defaultAnchor, fullList, screenThumb, requirePixelMatch)
+            if (candidates.size <= 1) return defaultAnchor
+            val renderer = ensurePausedRenderer() ?: return defaultAnchor
+            return renderer.resolveInitialAnchor(candidates, defaultAnchor, fullList, screenThumb)
         }
 
         private fun frameAnchorCandidates(
@@ -2844,15 +2827,6 @@ class ExoFfmpegPlayerEngine
             return true
         }
 
-        override fun setVolume(percent: Int) {
-            softwareVolumePercent = percent.coerceIn(0, MAX_SOFTWARE_VOLUME_PERCENT)
-            val playerVolume = softwareVolumePercent.coerceAtMost(UNITY_VOLUME_PERCENT) / 100f
-            exoPlayer?.volume = playerVolume
-            audioEffectsProcessor.setSoftwareVolumePercent(
-                if (softwareVolumePercent > UNITY_VOLUME_PERCENT) softwareVolumePercent else UNITY_VOLUME_PERCENT,
-            )
-        }
-
         override fun setAudioDelay(delayUs: Long) {
             audioDelay = delayUs
         }
@@ -2997,7 +2971,6 @@ class ExoFfmpegPlayerEngine
                     settings = settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = desiredStretch)),
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
-                    precise = false,
                     hdrContent = sourceInput.hdrSource || (!sourceInput.exact && sourceInput.videoMime == null),
                     automaticHardwareAvailable = automaticDecoder,
                 )

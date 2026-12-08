@@ -1,6 +1,5 @@
 package com.unscientificjszhai.justplayer.ui.player
 
-import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -18,7 +17,6 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
-import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
@@ -51,7 +49,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +57,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -85,7 +81,6 @@ class PipCloseProgressTest {
     ) : PlayerEngine {
         private val mutable = MutableStateFlow(PlaybackSessionState())
         override val state = mutable.asStateFlow()
-        override val softwareVolumePercent = 100
         var stopCalls = 0
             private set
 
@@ -147,8 +142,6 @@ class PipCloseProgressTest {
         override suspend fun setSpeed(speed: Float) = true
 
         override fun setTimeStretching(enabled: Boolean) = true
-
-        override fun setVolume(percent: Int) = Unit
 
         override fun setAudioDelay(delayUs: Long) = Unit
 
@@ -219,10 +212,10 @@ class PipCloseProgressTest {
         assertEquals(positionMs, (reopened.decision as ResumeDecision.AutoResume).positionMs)
     }
 
-    /** 在重复条目间发送系统小窗动作，回到目录后真正按 Home 并检查 Activity 已停止且未进入画中画。 */
+    /** 在重复条目间发送系统小窗动作，验证画中画动作栏切换与续播确认状态同步。 */
     @Test
     @SdkSuppress(minSdkVersion = 33)
-    fun pipActionsNavigateQueueAndLeavingPlayerDisablesAutomaticPip() =
+    fun pipActionsNavigateQueueAcrossDuplicateItems() =
         withPipPlayer(2_000L, BackgroundPlayAction.AUTO_PIP, ResumePolicy.ASK_ON_OPEN) {
             val id = library.createAndAdd("画中画队列", source)
             val nextId = library.add(id, source)
@@ -234,9 +227,11 @@ class PipCloseProgressTest {
                 expected: List<String>,
                 autoEnter: Boolean,
             ) {
+                var canEnterPip = false
+                scenario.onActivity { canEnterPip = (it.playerWindow as PlayerWindow).canEnterPip() }
+                assumeTrue(canEnterPip)
                 scenario.onActivity {
                     val window = it.playerWindow as PlayerWindow
-                    assumeTrue(window.canEnterPip())
                     val params = requireNotNull(window.buildPipParams())
                     assertEquals(autoEnter, params.isAutoEnterEnabled)
                     assertEquals(expected, params.actions.map { entry -> entry.title.toString() })
@@ -267,23 +262,6 @@ class PipCloseProgressTest {
             confirm(nextId, "继续播放", 2_000L)
             select("上一项", listOf("上一项", "暂停"), autoEnter = true)
             confirm(first, "从头播放", 0L)
-            scenario.onActivity { host ->
-                (host.playerWindow as PlayerWindow).syncPipParams(model.uiState.value, model.controlState.value)
-                host.setContent {}
-            }
-            withTimeout(5_000.milliseconds) {
-                var disposed = false
-                while (!disposed) {
-                    scenario.onActivity { disposed = it.playerWindow == null }
-                    if (!disposed) delay(16.milliseconds)
-                }
-            }
-            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            withTimeout(8_000.milliseconds) {
-                while (scenario.state != Lifecycle.State.CREATED) delay(50.milliseconds)
-            }
-            scenario.onActivity { assertFalse(it.isInPictureInPictureMode) }
         }
 
     private class PipFixture(

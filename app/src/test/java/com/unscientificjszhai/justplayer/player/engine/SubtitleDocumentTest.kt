@@ -34,6 +34,8 @@ class SubtitleDocumentTest {
         assertEquals(180f, cue.posX)
         assertEquals(170f, cue.posY)
         val span = cue.spans.single()
+        assertEquals(0xFFAF23F1.toInt(), SubtitleParser.parseAssColor("&H00F123AF", 0))
+        assertEquals(0xFFAF23F1.toInt(), span.primaryColor)
         assertEquals(1, span.drawingScale)
         assertEquals("m 0 0 l 180 0 180 40 0 40", span.text)
         assertTrue(doc.activeCues(490_000L).isEmpty())
@@ -62,7 +64,10 @@ class SubtitleDocumentTest {
         assertEquals(1, doc.cues.size)
         val cue = doc.cues.single()
         assertEquals(8, cue.alignment)
-        assertEquals("Legacy v4 Line", cue.spans.single().text)
+        val span = cue.spans.single()
+        assertEquals(0xFFFFFF00.toInt(), SubtitleParser.parseAssColor("65535", 0))
+        assertEquals(0xFFFFFF00.toInt(), span.primaryColor)
+        assertEquals("Legacy v4 Line", span.text)
     }
 
     /** 解析标准 SRT 文本，验证时间轴区间和简单 HTML 标签清理逻辑。 */

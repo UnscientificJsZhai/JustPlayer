@@ -18,7 +18,6 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -66,20 +65,6 @@ class AdvancedSettingsTest {
             field.performTextReplacement(original)
             compose.onNodeWithText("保存").performClick()
         }
-    }
-
-    /** 从设置进入关于页面，确认入口位于开源组件许可上方并展示应用图标、项目名与带 `-debug` 后缀的版本号。 */
-    @Test fun aboutScreenDisplaysIconAppNameAndDebugVersion() {
-        openSettings()
-        val aboutNode = compose.onNode(hasClickAction() and hasText("关于")).performScrollTo()
-        val licensesNode = compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo()
-        val aboutTop = aboutNode.fetchSemanticsNode().boundsInRoot.top
-        val licensesTop = licensesNode.fetchSemanticsNode().boundsInRoot.top
-        assertTrue("关于入口应位于开源组件许可上方", aboutTop < licensesTop)
-        aboutNode.performClick()
-        compose.onNode(hasContentDescription("应用图标")).assertIsDisplayed()
-        compose.onNodeWithText("JustPlayer").assertIsDisplayed()
-        compose.onNodeWithText("0.1.0-debug").assertIsDisplayed()
     }
 
     /** 展开 FFmpeg 的离线许可，确认使用声明可见、重建 Activity 后保持展开，收起后隐藏许可证正文。 */

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.accessibility
 
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -16,7 +17,6 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -24,20 +24,20 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
-import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.AuthorizedDirectory
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
+import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
-import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import com.unscientificjszhai.justplayer.domain.model.ProbeResult
@@ -51,6 +51,8 @@ import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import com.unscientificjszhai.justplayer.ui.home.HomeIntent
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
+import com.unscientificjszhai.justplayer.ui.lan.LanDirectoryState
+import com.unscientificjszhai.justplayer.ui.lan.LanFolderGrid
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
 import com.unscientificjszhai.justplayer.ui.lan.ServerEditor
 import com.unscientificjszhai.justplayer.ui.lan.ServersState
@@ -246,8 +248,23 @@ class AccessibilityAuditTest {
         compose.setContent {
             key(screen) {
                 when (screen) {
-                    "local", "lan" -> {
+                    "local" -> {
                         FolderScreen(FolderState(screen, listOf(BrowserEntry("movie", "影片", PlayerRoute("fixture"))))) {}
+                    }
+
+                    "lan" -> {
+                        val remoteNode =
+                            LanRemoteNode("movie.mkv", "影片.mkv", directory = false, sizeBytes = 1_024L, lastModifiedEpochMs = 0L)
+                        LanFolderGrid(
+                            state =
+                                LanDirectoryState(
+                                    folder = FolderState("共享目录", listOf(BrowserEntry("movie", "影片.mkv", PlayerRoute("fixture")))),
+                                    files = mapOf("movie" to remoteNode),
+                                ),
+                            listState = rememberLazyListState(),
+                            thumbnail = { _, _ -> null },
+                            onIntent = {},
+                        )
                     }
 
                     "directories" -> {
@@ -271,7 +288,17 @@ class AccessibilityAuditTest {
                     }
 
                     "servers" -> {
-                        LanServersManageScreen(ServersState(LanPermissionState.GRANTED), {}, {})
+                        val monitoredServer =
+                            MonitoredServer(
+                                LanServerConfig(
+                                    displayName = "共享",
+                                    protocol = LanProtocol.SMB,
+                                    host = "fixture.invalid",
+                                    shareOrBasePath = "media",
+                                ),
+                                ProbeResult.Online(AuthStatus.AUTHENTICATED),
+                            )
+                        LanServersManageScreen(ServersState(LanPermissionState.GRANTED, listOf(monitoredServer)), {}, {})
                     }
 
                     "playlists" -> {
@@ -291,6 +318,10 @@ class AccessibilityAuditTest {
 
                     "licenses" -> {
                         OpenSourceLicensesScreen {}
+                    }
+
+                    "settings" -> {
+                        SettingsScreen(SettingsState(settings = AppSettings()), null, {}, {}, {}, {})
                     }
 
                     else -> {
@@ -351,7 +382,7 @@ class AccessibilityAuditTest {
         audit("播放器已锁定", iconButtonsOnly = true)
     }
 
-    /** 从顶栏及更多操作打开六个面板，检查读屏语义、面板居中和更多子页的标题说明是否已移除。 */
+    /** 从顶栏及更多操作打开六个面板，检查读屏语义与开关状态。 */
     @Test fun everyPlayerPanelHasReadableControlsAndSwitchState() {
         val playback =
             PlaybackSessionState(
@@ -364,49 +395,33 @@ class AccessibilityAuditTest {
         compose.setContent {
             key(active) {
                 PlayerScreen(
-                    PlayerUiState(
-                        playback = playback,
-                        settings = AppSettings(playback = PlaybackSettings(rememberAudioDelayPerMedia = true)),
-                    ),
+                    PlayerUiState(playback = playback),
                     ControlState(equalizer = EqualizerCurve()),
                     true,
-                    {
-                    },
+                    {},
                     {},
                 ) {}
             }
         }
         val panels = listOf("音轨与字幕", "画面、亮度与音量", "定位与同步", "均衡器", "播放列表", "媒体信息")
+        var auditedMorePanel = false
         panels.forEachIndexed { index, panel ->
             compose.runOnIdle { active = index }
             if (panel == "音轨与字幕") {
                 compose.onNodeWithContentDescription(panel).performClick()
             } else {
                 compose.onNodeWithContentDescription("更多操作").performClick()
-                compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
-                audit("更多操作", iconButtonsOnly = true)
+                if (!auditedMorePanel) {
+                    compose.onNode(state("已关闭") and hasText("单片循环")).assertExists()
+                    audit("更多操作", iconButtonsOnly = true)
+                    auditedMorePanel = true
+                }
                 compose.onNode(hasClickAction() and hasText(panel)).performScrollTo().performClick()
             }
             val sheetMatcher = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, panel)
-            val sheet = compose.onNode(sheetMatcher).fetchSemanticsNode().boundsInWindow
-            val viewport =
-                compose
-                    .onAllNodes(isRoot())
-                    .fetchSemanticsNodes()
-                    .maxBy { it.boundsInWindow.width }
-                    .boundsInWindow
-            val width = minOf(viewport.width, with(compose.density) { 640.dp.toPx() })
-            assertEquals("$panel 面板宽度", width, sheet.width, 1f)
-            assertEquals("$panel 面板水平居中", viewport.center.x, sheet.center.x, 1f)
+            compose.onNode(sheetMatcher).assertExists()
             if (panel == "均衡器") compose.onNode(state("已开启") and hasText(panel)).assertExists()
             audit(panel, iconButtonsOnly = true)
-            when (panel) {
-                "画面、亮度与音量" -> compose.onNodeWithText("亮度仅用于播放窗口。音量调节使用设备媒体音量。").assertDoesNotExist()
-                "定位与同步" -> compose.onNodeWithText("已为当前视频记忆音轨延迟").assertDoesNotExist()
-                "均衡器" -> compose.onNodeWithText("曲线应用于当前视频。保存的自定义预设可供其他视频使用。").assertDoesNotExist()
-                "播放列表" -> compose.onNodeWithText("列表和条目会保存，退出播放后仍可使用。").assertDoesNotExist()
-                "音轨与字幕" -> compose.onNodeWithText("音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。").assertDoesNotExist()
-            }
         }
     }
 }

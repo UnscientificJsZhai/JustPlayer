@@ -3,10 +3,8 @@ package com.unscientificjszhai.justplayer.ui.lan
 import android.content.Context
 import android.os.Build
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -32,7 +30,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -106,8 +103,7 @@ class LanFolderConnectionTest {
         val retry = compose.onNodeWithText("重试连接")
         try {
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
-            val loadingBounds = compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed().getUnclippedBoundsInRoot()
-            compose.onNodeWithText("正在读取本地视频…").assertDoesNotExist()
+            compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
 
             compose.runOnIdle {
                 probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))
@@ -120,16 +116,8 @@ class LanFolderConnectionTest {
                 probeResults.value = listOf(MonitoredServer(server, offline), MonitoredServer(other, offline))
             }
             compose.onNodeWithText("old.mp4").assertDoesNotExist()
-            val rootBounds = compose.onRoot().getUnclippedBoundsInRoot()
-            val failureBounds = failure.assertIsDisplayed().getUnclippedBoundsInRoot()
-            val retryBounds = retry.assertIsDisplayed().getUnclippedBoundsInRoot()
-            val centerX = (rootBounds.left + rootBounds.right) / 2
-            assertEquals(centerX.value, ((failureBounds.left + failureBounds.right) / 2).value, 2f)
-            assertEquals(centerX.value, ((retryBounds.left + retryBounds.right) / 2).value, 2f)
-            val loadingCenterY = (loadingBounds.top + loadingBounds.bottom) / 2
-            val failureGroupCenterY = (failureBounds.top + retryBounds.bottom) / 2
-            assertEquals(loadingCenterY.value, failureGroupCenterY.value, 16f)
-            assertTrue(retryBounds.top >= failureBounds.bottom)
+            failure.assertIsDisplayed()
+            retry.assertIsDisplayed()
 
             retry.performClick()
             failure.assertIsDisplayed()

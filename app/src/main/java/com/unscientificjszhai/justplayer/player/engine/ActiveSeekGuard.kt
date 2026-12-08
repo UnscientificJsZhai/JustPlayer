@@ -20,10 +20,6 @@ internal class ActiveSeekGuard {
     var targetMs: Long = 0L
         private set
 
-    /** 本次定位请求是否已收到引擎 `Buffering(100%)` 确认输入缓冲重置完成。 */
-    val isBufferingCompleted: Boolean
-        get() = sawBufferingComplete
-
     /** 本次定位保护对应的起跳前原始播放位置，单位为毫秒；供连续快进快退期间保留真实起跳点。 */
     val currentOriginMs: Long
         get() = originMs

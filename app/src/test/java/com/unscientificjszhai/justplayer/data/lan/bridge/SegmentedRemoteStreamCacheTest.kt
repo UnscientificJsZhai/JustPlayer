@@ -4,6 +4,7 @@ import com.unscientificjszhai.justplayer.domain.model.AuthenticationRequired
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -13,12 +14,14 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** 验证分块双层缓存的首尾常驻、后台超前预读、单飞合并、匿名磁盘落盘淘汰与错误恢复。 */
 class SegmentedRemoteStreamCacheTest {
@@ -95,12 +98,11 @@ class SegmentedRemoteStreamCacheTest {
         }
     }
 
-    /** 触发首部读取后等待后台预读器自动拉取前向窗口，再发起远距跳转验证预读立即转向新锚点且命中缓存。 */
+    /** 触发首部读取后等待后台预读器拉取完整前向窗口，再发起远距跳转验证预读立即转向新锚点且零额外远端请求命中缓存。 */
     @Test fun backgroundPrefetcher_warmsForwardWindowAndRedirectsOnFarSeek() {
         val sample = buildFixture(12 * 1024 * 1024)
-        val fetchedMaxOffset =
-            java.util.concurrent.atomic
-                .AtomicLong(0L)
+        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
+        val fetchedBlocks = ConcurrentHashMap.newKeySet<Int>()
         val rangeCalls = AtomicInteger()
         val upstream =
             object : RandomAccessRemoteStream {
@@ -115,7 +117,11 @@ class SegmentedRemoteStreamCacheTest {
                     count: Int,
                 ): ByteArray {
                     rangeCalls.incrementAndGet()
-                    fetchedMaxOffset.accumulateAndGet(byteOffset + count, ::maxOf)
+                    val firstBlock = (byteOffset / blockSize).toInt()
+                    val lastBlock = ((byteOffset + count - 1) / blockSize).toInt()
+                    for (block in firstBlock..lastBlock) {
+                        fetchedBlocks += block
+                    }
                     return sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
                 }
             }
@@ -129,32 +135,34 @@ class SegmentedRemoteStreamCacheTest {
         ).use { cache ->
             assertArrayEquals(sample.copyOfRange(0, 4096), readFullyAt(cache, 0L, 4096))
 
+            val initialWindow = (0..15).toList()
             val forwardDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (fetchedMaxOffset.get() < 3L * 1024 * 1024 && System.nanoTime() < forwardDeadline) {
+            while (!fetchedBlocks.containsAll(initialWindow) && System.nanoTime() < forwardDeadline) {
                 Thread.sleep(15L)
             }
-            assertTrue("后台预读应推进至 3MB 以上，实际 ${fetchedMaxOffset.get()}", fetchedMaxOffset.get() >= 3L * 1024 * 1024)
+            assertTrue("后台预读应完成初始窗口块 0..15，实际已拉取 $fetchedBlocks", fetchedBlocks.containsAll(initialWindow))
 
             val callsBeforeForwardHit = rangeCalls.get()
             val forwardPos = 2L * 1024 * 1024
             assertArrayEquals(
                 sample.copyOfRange(forwardPos.toInt(), forwardPos.toInt() + 64 * 1024),
-                readFullyAt(cache, forwardPos, 64 * 1024),
+                cache.readRange(forwardPos, 64 * 1024),
             )
-            // 快进落入已预读区间，不应触发额外同步等待。
-            assertTrue(rangeCalls.get() <= callsBeforeForwardHit + 4)
+            // 落入已预读区间且不推进锚点的 readRange 应零额外远端请求直接命中。
+            assertEquals(callsBeforeForwardHit, rangeCalls.get())
 
-            // 远距跳转至 8MB，验证后台预读重定向并覆盖 10MB 附近数据。
+            // 远距跳转至 8MB，验证后台预读重定向并拉取完整的 [8MB, 12MB) 窗口（块 32..47）。
             val farPos = 8L * 1024 * 1024
             assertArrayEquals(
                 sample.copyOfRange(farPos.toInt(), farPos.toInt() + 4096),
                 readFullyAt(cache, farPos, 4096),
             )
+            val farWindow = (32..47).toList()
             val farDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (fetchedMaxOffset.get() < 11L * 1024 * 1024 && System.nanoTime() < farDeadline) {
+            while (!fetchedBlocks.containsAll(farWindow) && System.nanoTime() < farDeadline) {
                 Thread.sleep(15L)
             }
-            assertTrue("远距跳转后预读应覆盖至 11MB 以上，实际 ${fetchedMaxOffset.get()}", fetchedMaxOffset.get() >= 11L * 1024 * 1024)
+            assertTrue("远距跳转后预读应完成块 32..47，实际已拉取 $fetchedBlocks", fetchedBlocks.containsAll(farWindow))
             val callsAtFarWarm = rangeCalls.get()
             val checkPos = 10L * 1024 * 1024
             assertArrayEquals(
@@ -262,7 +270,7 @@ class SegmentedRemoteStreamCacheTest {
             assertEquals("命中二级磁盘槽位不应触发新的远端请求", callsAfterFill, calls.get())
         }
 
-        // 验证无磁盘配额时自动退化为纯内存缓存正常工作。
+        // 验证无磁盘配额时内存超出上限仍能安全淘汰旧块并正常工作。
         SegmentedRemoteStreamCache(
             upstream = upstream,
             cacheDirectory = cacheDir,
@@ -270,11 +278,20 @@ class SegmentedRemoteStreamCacheTest {
             maxDiskBytes = 0L,
             prefetchAheadBytes = 0L,
         ).use { ramOnly ->
-            val offset = 9L * blockSize
+            for (block in 8..27) {
+                val offset = block.toLong() * blockSize
+                assertArrayEquals(
+                    sample.copyOfRange(offset.toInt(), offset.toInt() + 4096),
+                    ramOnly.readRange(offset, 4096),
+                )
+            }
+            val evictedOffset = 8L * blockSize
+            val callsBeforeReload = calls.get()
             assertArrayEquals(
-                sample.copyOfRange(offset.toInt(), offset.toInt() + 4096),
-                ramOnly.readRange(offset, 4096),
+                sample.copyOfRange(evictedOffset.toInt(), evictedOffset.toInt() + 4096),
+                ramOnly.readRange(evictedOffset, 4096),
             )
+            assertTrue("无磁盘配额被淘汰的块重新读取应回源而非损坏", calls.get() > callsBeforeReload)
         }
     }
 
@@ -327,13 +344,27 @@ class SegmentedRemoteStreamCacheTest {
             try {
                 val first = pool.submit(Callable { cache.readRange(targetOffset, 4096) })
                 assertTrue(enteredStall.await(3, TimeUnit.SECONDS))
+                val secondThread = AtomicReference<Thread>()
                 val second =
                     pool.submit(
                         Callable {
+                            secondThread.set(Thread.currentThread())
                             runCatching { cache.readRange(targetOffset + 1024, 4096) }.exceptionOrNull()
                         },
                     )
-                Thread.sleep(60L)
+                val waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (
+                    !second.isDone &&
+                    secondThread.get()?.state !in setOf(Thread.State.WAITING, Thread.State.TIMED_WAITING) &&
+                    System.nanoTime() < waitDeadline
+                ) {
+                    Thread.sleep(5L)
+                }
+                assertFalse("并发等待者在取消前不应提前结束", second.isDone)
+                assertTrue(
+                    "并发等待者应先阻塞在 inFlight future 上，实际状态 ${secondThread.get()?.state}",
+                    secondThread.get()?.state in setOf(Thread.State.WAITING, Thread.State.TIMED_WAITING),
+                )
                 cache.cancelActiveReads()
                 val secondError = second.get(2, TimeUnit.SECONDS)
                 assertTrue("取消后等待者应立即以 IOException 退出，实际 $secondError", secondError is IOException)

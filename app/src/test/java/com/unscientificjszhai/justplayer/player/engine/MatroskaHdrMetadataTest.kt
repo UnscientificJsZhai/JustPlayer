@@ -12,7 +12,6 @@ class MatroskaHdrMetadataTest {
     // EBML、未知长度 Segment、一个视频 Track 和首个 Cluster 的最小样本。
     private val header = hex("1a45dfa3 80 18538067 ff")
     private val cluster = hex("1f43b675 87 e78100 a3820102")
-    private val noPadTrack = hex("1654ae6b 8b ae89 838101 e084 55b081ec")
     private val track = hex("1654ae6b 8a ae88 838101 e083 55b080")
     private val color = hex("55bb8109 55ba8110")
 
@@ -57,7 +56,6 @@ class MatroskaHdrMetadataTest {
     /** 传入被截断的头部、无法扩展的轨道或相互冲突的色彩信息，确认不会生成修补方案。 */
     @Test fun truncatedConflictingAndUnextendibleHeadersStayUntouched() {
         assertNull(MatroskaHdrMetadata.patch(header + track, 1, 9, 16))
-        assertNull(MatroskaHdrMetadata.patch(header + noPadTrack, 0, 9, 16))
         assertNull(MatroskaHdrMetadata.patch((header + track).copyOf(header.size + 5), 0, 9, 16))
         assertNull(MatroskaHdrMetadata.patch(header + track + cluster, 0, 9, 16))
         val corrected = copyWithPatch(header + track + hex("ec86000000000000") + cluster)

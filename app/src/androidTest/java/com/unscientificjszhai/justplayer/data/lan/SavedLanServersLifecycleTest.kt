@@ -80,8 +80,8 @@ class SavedLanServersLifecycleTest {
                 }
             val clients = LanClientRegistry(mapOf(LanProtocol.SMB to client))
             val servers = SavedLanServers(database.lanServers(), vault, clients, permissions, Dispatchers.IO)
-            val files = RemoteFiles(servers, clients, permissions, Dispatchers.IO)
             val config = LanServerConfig(displayName = "nas.local", host = "nas.local", protocol = LanProtocol.SMB, shareOrBasePath = "")
+            var savedId: String? = null
             try {
                 assertThrows(AuthenticationRequired::class.java) { runBlocking { servers.add(config, null) } }
                 assertEquals(emptyList<LanServerConfig>(), servers.servers.first())
@@ -93,14 +93,16 @@ class SavedLanServersLifecycleTest {
                 }
                 assertEquals(emptyList<LanServerConfig>(), servers.servers.first())
                 val saved = servers.add(account, "fixture")
+                savedId = saved.serverId
                 assertEquals(listOf(saved), servers.servers.first())
-                val shares = files.list(saved.serverId, "")
-                assertEquals(listOf("媒体库", "BTDownload"), shares.map { it.relativePath })
-                for ((relativePath) in shares) {
-                    assertEquals("$relativePath/movie.mp4", files.list(saved.serverId, relativePath).single().relativePath)
-                }
+                assertNull(vault.get(saved))
+                val remote = RemoteFiles(servers, clients, permissions, Dispatchers.IO)
+                assertEquals(listOf("媒体库", "BTDownload"), remote.list(saved.serverId, "").map { it.name })
+                assertEquals(listOf("movie.mp4"), remote.list(saved.serverId, "媒体库").map { it.name })
+                assertEquals(listOf("movie.mp4"), remote.list(saved.serverId, "BTDownload").map { it.name })
                 assertNull(vault.get(saved))
             } finally {
+                savedId?.let(vault::delete)
                 database.close()
             }
         }
@@ -152,17 +154,23 @@ class SavedLanServersLifecycleTest {
                     anonymousAccess = false,
                     savePasswordEnabled = true,
                 )
+            var changedId: String? = null
             try {
                 repo.save(original)
                 repo.save(original, "fixture", verificationPath = "private", requireExisting = true)
-                val renamed = repo.save(original.copy(displayName = "新名称"), requireExisting = true)
-                assertEquals(original.serverId, renamed.serverId)
                 val media = MediaSource.LanVideo(original.serverId, "video.mp4", "video.mp4", ContentSignature(128, 1000))
                 val history = WatchProgressRepository(database)
                 history.save(history.open(media, ResumePolicy.DIRECT_RESUME), 6_000, 12_000)
                 val lists = PlaylistRepositoryImpl(database)
                 val list = lists.createAndAdd("播放列表", media)
+
+                val renamed = repo.save(original.copy(displayName = "新名称"), requireExisting = true)
+                assertEquals(original.serverId, renamed.serverId)
+                assertEquals("fixture", vault.get(renamed))
+                assertEquals(ResumeDecision.AutoResume(6_000), history.open(media, ResumePolicy.DIRECT_RESUME).decision)
+
                 val changed = repo.save(renamed.copy(shareOrBasePath = "second"), requireExisting = true)
+                changedId = changed.serverId
                 assertNotEquals(original.serverId, changed.serverId)
                 assertEquals(listOf(changed), repo.servers.first())
                 assertNull(vault.get(original))
@@ -179,9 +187,9 @@ class SavedLanServersLifecycleTest {
                 )
                 val newMedia = media.copy(serverId = changed.serverId)
                 assertEquals(ResumeDecision.StartFromZero, history.open(newMedia, ResumePolicy.DIRECT_RESUME).decision)
-                assertEquals(ResumeDecision.AutoResume(6_000), history.open(media, ResumePolicy.DIRECT_RESUME).decision)
             } finally {
                 vault.delete(original.serverId)
+                changedId?.let(vault::delete)
                 database.close()
             }
         }

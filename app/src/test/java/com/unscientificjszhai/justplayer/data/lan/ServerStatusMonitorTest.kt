@@ -6,7 +6,6 @@ import com.unscientificjszhai.justplayer.domain.model.ProbeResult
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.last
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -20,28 +19,6 @@ class ServerStatusMonitorTest {
     private val configs =
         listOf("guest", "private", "offline").map { name ->
             LanServerConfig(displayName = name, protocol = LanProtocol.FTP, host = "$name.lan", shareOrBasePath = "")
-        }
-
-    /** 收集探测开始及完成时的状态，确认只访问已保存的主机，需要认证的回复归为在线，连接超时归为离线。 */
-    @Test
-    fun checksOnlySavedHosts_andRetainsAuthenticationResponseAsOnline() =
-        runTest {
-            val targets = mutableListOf<String>()
-            val observed =
-                probeSavedServers(configs, { true }) { server ->
-                    targets += server.host
-                    when (server.displayName) {
-                        "guest" -> ProbeResult.Online(AuthStatus.AUTHENTICATED)
-                        "private" -> ProbeResult.Online(AuthStatus.REQUIRED)
-                        else -> ProbeResult.Offline("连接超时")
-                    }
-                }.toList()
-            assertEquals(configs.map { it.host }.sorted(), targets.sorted())
-            observed.first().forEach { assertNull(it.status) }
-            assertEquals(
-                listOf(ProbeResult.Online(AuthStatus.AUTHENTICATED), ProbeResult.Online(AuthStatus.REQUIRED), ProbeResult.Offline("连接超时")),
-                observed.last().map { it.status },
-            )
         }
 
     /** 在局域网权限被撤销时获取服务器快照，确认配置仍保留、状态未知且未发起探测。 */

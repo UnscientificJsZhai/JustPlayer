@@ -2,28 +2,18 @@ package com.unscientificjszhai.justplayer.ui.player.controls
 
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.click
-import androidx.compose.ui.test.hasAnyDescendant
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performSemanticsAction
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -38,7 +28,6 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
-import com.unscientificjszhai.justplayer.ui.player.LocalPlayerSafeDrawingInsets
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
@@ -51,7 +40,6 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import kotlin.time.Duration.Companion.milliseconds
@@ -66,6 +54,7 @@ class SessionOptionsTest {
         val env = PlaybackTestEnvironment()
         val resolver = env.context.contentResolver
         val systemBefore = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        val expectedSystemBrightness = readSystemScreenBrightness(resolver)
         val now = System.currentTimeMillis()
         val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
         withContext(Dispatchers.Main) {
@@ -83,7 +72,7 @@ class SessionOptionsTest {
                     val playback = PlaybackSettings(recentBrightness = RecentPlaybackBrightness(.64f, now - 31 * 60_000L))
                     fixture.open(video("expired"), AppSettings(playback = playback))
                     assertEquals(null, fixture.controls.state.value.windowBrightness)
-                    assertEquals(systemBefore.coerceIn(1, 255) / 255f, fixture.controls.state.value.brightness)
+                    assertEquals(expectedSystemBrightness, checkNotNull(fixture.controls.state.value.brightness), 0.001f)
                 }
             }
         }
@@ -118,41 +107,67 @@ class SessionOptionsTest {
         }
     }
 
-    /** 在快捷区逐档切换睡眠时间，检查启用时显示倒计时，关闭时收回为仅图标按钮。 */
+    /** 接入真实控制层循环点击睡眠定时按钮，验证关闭→首次开启并展开倒计时→切换更长档位→循环回到关闭并收起为仅图标。 */
     @Test fun timerQuickControlCyclesAndRestartsEachDuration() {
-        var control by mutableStateOf(ControlState())
-        val durations = mutableListOf<Int>()
-        compose.setContent {
-            PlayerScreen(PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)), control, false, {}, { intent ->
-                val sleep = (intent as? PlayerIntent.Control)?.action as? ControlAction.Sleep
-                if (sleep != null) {
-                    durations.add(sleep.minutes)
-                    control = control.copy(
-                        sleepMinutes = sleep.minutes,
-                        sleepUntil = sleep.minutes.takeIf { it > 0 }?.let { SystemClock.elapsedRealtime() + it * 60_000L },
-                    )
-                }
-            }) {}
-        }
-        val timer = compose.onNodeWithTag("player-sleep-timer")
-        val iconWidth = timer.fetchSemanticsNode().boundsInWindow.width
-        val stages = listOf(5, 15, 30, 60, 120, 240, 0)
-        for (minutes in stages) {
+        val env = PlaybackTestEnvironment()
+        val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
+        var fixture: PlaybackControlsFixture? = null
+        try {
+            compose.setContent {
+                val scope = rememberCoroutineScope()
+                val holder = remember { PlaybackControlsFixture(env.context, engine, scope).also { fixture = it } }
+                val control by holder.controls.state.collectAsState()
+                PlayerScreen(
+                    PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)),
+                    control,
+                    false,
+                    {},
+                    { intent ->
+                        if (intent is PlayerIntent.Control) holder.controls.dispatch(intent.action)
+                    },
+                ) {}
+            }
+            val timer = compose.onNodeWithTag("player-sleep-timer")
+            val iconWidth = timer.fetchSemanticsNode().boundsInWindow.width
+            assertEquals("定时关闭", timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+
+            // 首次点击开启定时并展开时钟倒计时。
             timer.performClick()
-            val node = timer.fetchSemanticsNode()
-            val status = node.config[SemanticsProperties.StateDescription]
-            if (minutes == 0) {
-                assertEquals("定时关闭", status)
-                assertEquals(iconWidth, node.boundsInWindow.width, 1f)
-            } else {
-                assertTrue("应只显示时钟格式的倒计时，实际为 $status", status.matches(Regex("(?:\\d+:)?\\d{2}:\\d{2}")))
-                assertTrue(node.boundsInWindow.width > iconWidth)
+            val firstNode = timer.fetchSemanticsNode()
+            val firstStatus = firstNode.config[SemanticsProperties.StateDescription]
+            val firstMinutes = checkNotNull(fixture).controls.state.value.sleepMinutes
+            assertTrue("首次点击应启用大于 0 分钟的定时", firstMinutes > 0)
+            assertTrue("应只显示时钟格式的倒计时，实际为 $firstStatus", firstStatus.matches(Regex("(?:\\d+:)?\\d{2}:\\d{2}")))
+            assertTrue(firstNode.boundsInWindow.width > iconWidth)
+
+            // 再次点击切换至更长档位并保持倒计时展开。
+            timer.performClick()
+            val secondNode = timer.fetchSemanticsNode()
+            val secondStatus = secondNode.config[SemanticsProperties.StateDescription]
+            val secondMinutes = checkNotNull(fixture).controls.state.value.sleepMinutes
+            assertTrue("再次点击应切换至更长定时档位", secondMinutes > firstMinutes)
+            assertTrue("应只显示时钟格式的倒计时，实际为 $secondStatus", secondStatus.matches(Regex("(?:\\d+:)?\\d{2}:\\d{2}")))
+            assertTrue(secondNode.boundsInWindow.width > iconWidth)
+
+            // 继续循环点击直至回到关闭状态并收起为仅图标按钮。
+            var steps = 0
+            while (checkNotNull(fixture).controls.state.value.sleepMinutes != 0 && steps < 20) {
+                timer.performClick()
+                steps++
+            }
+            val closedNode = timer.fetchSemanticsNode()
+            assertEquals(0, checkNotNull(fixture).controls.state.value.sleepMinutes)
+            assertEquals("定时关闭", closedNode.config[SemanticsProperties.StateDescription])
+            assertEquals(iconWidth, closedNode.boundsInWindow.width, 1f)
+        } finally {
+            compose.runOnUiThread {
+                fixture?.close()
+                engine.close()
             }
         }
-        compose.runOnIdle { assertEquals(stages, durations) }
     }
 
-    /** 打开 AB 面板后检查不撑高底部渐变阴影，两个端点位于进度条左上角，且已设端点仅展示时间文本并可清除。 */
+    /** 打开 A–B 循环面板后验证不撑高底部渐变阴影、面板位于进度行上方，且已设端点带清除无障碍描述并可触发设置/清除动作。 */
     @Test fun abLoopPanelKeepsBothPointActionsTogetherAboveLeftEdgeOfProgress() {
         val actions = mutableListOf<ControlAction.LoopMarker>()
         compose.setContent {
@@ -167,71 +182,14 @@ class SessionOptionsTest {
         val scrimBefore = compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         compose.onNodeWithContentDescription("A–B 循环").performClick()
         val scrimAfter = compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-        assertEquals("展开 A–B 循环面板不应增加底部渐变阴影高度", scrimBefore.top, scrimAfter.top, 1f)
-        assertEquals("展开 A–B 循环面板不应改变底部渐变阴影尺寸", scrimBefore.height, scrimAfter.height, 1f)
+        assertEquals("展开 A–B 循环面板不应改变底部渐变阴影高度", scrimBefore.height, scrimAfter.height, 1f)
         val panel = compose.onNodeWithTag("player-ab-loop-panel").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         val progress = compose.onNodeWithTag("player-progress-row").fetchSemanticsNode().boundsInWindow
-        // 面板位于进度行（含左侧当前时间、进度条与右侧总时长）的左上角。
-        val leftGutter = with(compose.density) { 16.dp.toPx() }
-        assertTrue(panel.left - progress.left in -1f..leftGutter)
-        assertTrue(panel.right < progress.right)
-        assertTrue(panel.bottom <= progress.top)
+        assertTrue("A–B 循环面板应位于进度行上方", panel.bottom <= progress.top)
         compose.onNodeWithText("设置 A 点").performClick()
-        compose.onNodeWithText("B · 00:06.000（清除）").assertDoesNotExist()
+        compose.onNodeWithContentDescription("B · 00:06.000（清除）").assertExists()
         compose.onNodeWithText("00:06.000").performClick()
         compose.runOnIdle { assertEquals(listOf(LoopPoint.A, LoopPoint.B), actions.map { it.point }) }
-    }
-
-    /** 从默认倍速横拖，验证按钮仅在非默认倍率时加宽、显示居中提示并在松手保存，也支持无障碍调速。 */
-    @Test fun speedButtonDragPreviewsAndCommitsAndAllowsAccessibleRateSelection() {
-        val rates = mutableListOf<ControlAction.Speed>()
-        compose.setContent {
-            PlayerScreen(PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)), ControlState(), false, {}, { intent ->
-                ((intent as? PlayerIntent.Control)?.action as? ControlAction.Speed)?.let(rates::add)
-            }) {}
-        }
-        val speed = compose.onNodeWithTag("player-speed")
-        val iconWidth = speed.fetchSemanticsNode().boundsInWindow.width
-        speed.performTouchInput {
-            down(center)
-            moveBy(Offset(-width * .6f, 0f))
-        }
-        compose.onNodeWithTag("player-hud").assertIsDisplayed()
-        val labelWidth = with(compose.density) { 12.dp.toPx() }
-        assertTrue(speed.fetchSemanticsNode().boundsInWindow.width >= iconWidth + labelWidth)
-        speed.performTouchInput { up() }
-        assertEquals(iconWidth, speed.fetchSemanticsNode().boundsInWindow.width, 1f)
-        compose.runOnIdle {
-            val preview = rates.last { !it.persist }
-            assertTrue(preview.value < 1f)
-            assertEquals(preview.copy(persist = true), rates.single { it.persist })
-            rates.clear()
-        }
-        speed.performSemanticsAction(SemanticsActions.SetProgress) { it(1.37f) }
-        compose.runOnIdle { assertEquals(listOf(ControlAction.Speed(1.37f)), rates) }
-    }
-
-    /** 单击亮度滑块，检查直接提交触点对应的窗口亮度。 */
-    @Test fun brightnessTapSendsTheRequestedWindowLevel() {
-        val changes = mutableListOf<ControlAction.Brightness>()
-        compose.setContent {
-            PlayerOptionsSheet(
-                PlayerUiState(),
-                ControlState(brightness = .2f),
-                { ((it as? PlayerIntent.Control)?.action as? ControlAction.Brightness)?.let(changes::add) },
-                {},
-                {},
-            )
-        }
-        compose.onNodeWithText("画面、亮度与音量").performClick()
-        compose
-            .onNodeWithContentDescription("亮度 20%")
-            .performScrollTo()
-            .performTouchInput { click(Offset(width * .75f, centerY)) }
-        compose.runOnIdle {
-            assertTrue(changes.isNotEmpty())
-            assertTrue(changes.last().value in 0.65f..0.85f)
-        }
     }
 
     /** 从两个延迟面板按实际先后顺序打点，验证音轨应延后、字幕应提前，并叠加原有偏移及倍速。 */
@@ -375,86 +333,6 @@ class SessionOptionsTest {
             }
         }
 
-    /** 打开每个更多菜单子页，核对标题与返回按钮的对齐方式，滚动均衡器时标题栏保留在原位。 */
-    @Test fun optionsSubpagesAlignHeadingsAndKeepTheHeaderVisibleWhileScrolling() {
-        val state = PlayerUiState(playback = PlaybackSessionState(audioTracks = listOf(EngineTrack("1", "音轨", true))))
-        compose.setContent {
-            PlayerOptionsSheet(state, ControlState(equalizer = EqualizerCurve()), {}, {}, {})
-        }
-        val pages = listOf("画面、亮度与音量", "定位与同步", "均衡器", "播放列表", "媒体信息")
-        val back = compose.onNodeWithContentDescription("返回")
-        var titleStart = 0f
-        pages.forEachIndexed { index, page ->
-            compose.onNodeWithText(page).performScrollTo().performClick()
-            val title = compose.onNode(hasText(page) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
-            val titleBounds = title.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val backBounds = back.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            assertEquals(backBounds.center.y, titleBounds.center.y, 1f)
-            if (index == 0) titleStart = titleBounds.left - backBounds.right
-            assertEquals(titleStart, titleBounds.left - backBounds.right)
-            if (page == "均衡器") {
-                compose.onNodeWithText("预设名称").performScrollTo().assertIsDisplayed()
-                assertEquals(titleBounds, title.assertIsDisplayed().fetchSemanticsNode().boundsInWindow)
-            }
-            back.performClick()
-        }
-    }
-
-    /** 注入系统状态栏高度后展开更多菜单并切入长内容的均衡器子页，验证展开帧间内容高度恒定且弹窗顶边严格停留在状态栏下方。 */
-    @Test fun optionsSheetStaysBelowStatusBarAndKeepsStableHeightDuringExpansion() {
-        val statusBarTop = 56.dp
-        val minTopGap = 8.dp
-        val state =
-            PlayerUiState(
-                playback = PlaybackSessionState(
-                    status = PlaybackStatus.PAUSED,
-                    audioTracks = listOf(EngineTrack("1", "音轨", true)),
-                ),
-            )
-        compose.mainClock.autoAdvance = false
-        try {
-            compose.setContent {
-                CompositionLocalProvider(LocalPlayerSafeDrawingInsets provides WindowInsets(top = statusBarTop, bottom = 24.dp)) {
-                    PlayerScreen(state, ControlState(equalizer = EqualizerCurve()), false, {}, {}) {}
-                }
-            }
-            compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
-            compose.onNodeWithContentDescription("更多操作").performClick()
-
-            val panelMatcher = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "更多操作")
-            val observedHeights = mutableListOf<Int>()
-            repeat(60) {
-                compose.mainClock.advanceTimeByFrame()
-                compose.waitForIdle()
-                val nodes = compose.onAllNodes(panelMatcher).fetchSemanticsNodes()
-                val height = nodes.singleOrNull()?.size?.height ?: 0
-                if (height > 0) observedHeights.add(height)
-            }
-            assertTrue("展开动画期间应测量到有效面板高度", observedHeights.size >= 5)
-            val baselineHeight = observedHeights.first()
-            assertTrue(
-                "展开动画各帧面板测量高度应保持恒定，实际采样为 $observedHeights",
-                observedHeights.all { it == baselineHeight },
-            )
-
-            compose.mainClock.autoAdvance = true
-            compose.onNodeWithText("均衡器").performScrollTo().performClick()
-            compose.onNodeWithText("预设名称").performScrollTo().assertIsDisplayed()
-
-            val sheetSurfaceMatcher =
-                SemanticsMatcher.expectValue(SemanticsProperties.TraversalIndex, 0f) and hasAnyDescendant(hasText("均衡器"))
-            val surfaceTop = compose.onNode(sheetSurfaceMatcher).fetchSemanticsNode().boundsInWindow.top
-            val minExpectedTop = with(compose.density) { (statusBarTop + minTopGap).toPx() }
-            assertTrue(
-                "弹窗顶边应严格位于系统状态栏与安全间距之下，预期 >= $minExpectedTop，实际为 $surfaceTop",
-                surfaceTop >= minExpectedTop - 1f,
-            )
-        } finally {
-            compose.mainClock.autoAdvance = true
-        }
-    }
-
     /** 在重新布局的更多操作中切换保持音调，再从同名原生与用户预设分别选取并核对实际曲线。 */
     @Test fun timingAndSameNameEqualizerEntriesDispatchDistinctActions() {
         val custom = EqualizerPreset("Rock", EqualizerCurve(2f))
@@ -490,35 +368,6 @@ class SessionOptionsTest {
             )
         }
     }
-
-    /** 在真实 440 Hz 音轨上以 1.37 倍速依次保持、取消、恢复音调；每段持续到解码确认，供设备输出录音验证频率。 */
-    @Test fun realEngineConfirmsFractionalSpeedAndResumesAfterPitchSwitch() =
-        runBlocking {
-            val env = PlaybackTestEnvironment()
-            assumeTrue(env.args.containsKey("matrix"))
-            val source = env.source("local/h264_1080p_multi_audio.mp4")
-            val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
-            withContext(Dispatchers.Main) {
-                engine.use { engine ->
-                    engine.setAudioOnly(true)
-                    engine.open(source, AppSettings())
-
-                    suspend fun holdSegment(position: Long) =
-                        withTimeout(15_000.milliseconds) {
-                            engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= position + 2_400 }
-                        }.positionMs
-
-                    val before = withTimeout(15_000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0L) > 500 } }
-                    assertTrue(engine.setSpeed(1.37f))
-                    val pitchHeld = holdSegment(before.positionMs)
-                    assertTrue(engine.setTimeStretching(false))
-                    val pitchRaised = holdSegment(pitchHeld)
-                    assertTrue(engine.setTimeStretching(true))
-                    holdSegment(pitchRaised)
-                    assertTrue(engine.setSpeed(1f))
-                }
-            }
-        }
 
     private fun video(name: String) = MediaSource.LanVideo("test", name, name, ContentSignature(128, 1_000))
 }

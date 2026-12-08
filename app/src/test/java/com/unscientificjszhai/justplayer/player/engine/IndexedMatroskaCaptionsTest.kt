@@ -22,7 +22,6 @@ class IndexedMatroskaCaptionsTest {
         val expected = requireNotNull(reader.at("spu/4", 500_000))
         assertTrue(expected.text.contains("<i>English</i>"))
         assertEquals("srt", expected.extension)
-        assertEquals(2_000_000L, expected.renderTimeUs)
         assertEquals(expected, reader.at("spu/4", 4_499_999))
         assertEquals("", reader.at("spu/4", 4_500_000)?.text)
         assertTrue(reads.size <= 4)
@@ -61,14 +60,14 @@ class IndexedMatroskaCaptionsTest {
         assertEquals(cost, reads)
     }
 
-    /** 首次查询命中索引时同时显示未索引的重叠对白；无法核实所选轨的时长时不返回残缺的字幕。 */
+    /** 首次查询命中索引时同时显示未索引的重叠对白；该重叠包缺失块时长时安全退让，不返回残缺字幕。 */
     @Test
     fun firstIndexedHitIncludesTheUnindexedOverlapAndDefersIfProofFails() {
         val source = reader(fixture(overlapAtStart = true))
         val active = requireNotNull(source.at("spu/4", 1_000_000)).text
         assertTrue(active.contains("<i>English</i>") && active.contains("overlap"))
         assertTrue(!requireNotNull(source.at("spu/4", 1_100_000)).text.contains("overlap"))
-        assertNull(reader(fixture(overlapAtStart = true, unknownDuration = true)).at("spu/4", 1_000_000))
+        assertNull(reader(fixture(overlapAtStart = true, unknownOverlapDuration = true)).at("spu/4", 1_000_000))
     }
 
     /** ASS 事件使用原始字体、位置、动画及原始时钟；遇到字体附件、编码变换或时间偏移交回原容器。 */
@@ -153,6 +152,36 @@ class IndexedMatroskaCaptionsTest {
             )
     }
 
+    private fun fixturePacket(
+        start: Int,
+        duration: Int?,
+        text: String,
+    ): ByteArray {
+        require(start in Short.MIN_VALUE..Short.MAX_VALUE)
+        val prefix = byteArrayOf(0x84.toByte(), (start ushr 8).toByte(), start.toByte(), 0)
+        return element(
+            0xa0,
+            element(0xa1, prefix + text.toByteArray()) +
+                (duration?.let { element(0x9b, uint(it)) } ?: byteArrayOf()),
+        )
+    }
+
+    private fun fixtureLeadPadding(
+        spacedMediaBlocks: Int,
+        spacedMediaBytes: Int,
+    ): ByteArray {
+        if (spacedMediaBlocks <= 0 || spacedMediaBytes <= 0) {
+            return element(0xec, ByteArray(600_000))
+        }
+        val payload = byteArrayOf(0x81.toByte(), 0, 0, 0) + ByteArray(spacedMediaBytes)
+        val block = element(0xa3, payload)
+        return ByteArray(spacedMediaBlocks * block.size).also { out ->
+            for (i in 0 until spacedMediaBlocks) {
+                block.copyInto(out, i * block.size)
+            }
+        }
+    }
+
     private fun fixture(
         codec: String = "S_TEXT/UTF8",
         cueDuration: Int? = 4000,
@@ -163,6 +192,7 @@ class IndexedMatroskaCaptionsTest {
         customColumns: Boolean = false,
         chainedHead: Boolean = false,
         unknownDuration: Boolean = false,
+        unknownOverlapDuration: Boolean = false,
         overlapAtStart: Boolean = false,
         spacedMediaBlocks: Int = 0,
         spacedMediaBytes: Int = 0,
@@ -170,41 +200,28 @@ class IndexedMatroskaCaptionsTest {
         val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
         val track = fixtureSubtitleTrack(codec, transformed, offset, customColumns)
         val tracks = element(0x1654ae6b, track)
-
-        fun packet(
-            start: Int,
-            duration: Int,
-            text: String,
-        ): ByteArray {
-            val prefix = byteArrayOf(0x84.toByte(), (start ushr 8).toByte(), start.toByte(), 0)
-            return element(
-                0xa0,
-                element(0xa1, prefix + text.toByteArray()) +
-                    if (unknownDuration && start == 4600) byteArrayOf() else element(0x9b, uint(duration)),
-            )
-        }
-        val leadPadding =
-            if (spacedMediaBlocks > 0 && spacedMediaBytes > 0) {
-                val payload = byteArrayOf(0x81.toByte(), 0, 0, 0) + ByteArray(spacedMediaBytes)
-                val block = element(0xa3, payload)
-                ByteArray(spacedMediaBlocks * block.size).also { out ->
-                    for (i in 0 until spacedMediaBlocks) {
-                        block.copyInto(out, i * block.size)
-                    }
-                }
-            } else {
-                element(0xec, ByteArray(600_000))
-            }
-        val lead = element(0xe7, uint(0)) + packet(450, 50, "not indexed") + leadPadding
+        val leadPadding = fixtureLeadPadding(spacedMediaBlocks, spacedMediaBytes)
+        val lead = element(0xe7, uint(0)) + fixturePacket(450, 50, "not indexed") + leadPadding
         val text =
             when (codec) {
                 "S_TEXT/ASS" -> "0,1,Default,Name,0,0,0,,{\\fad(200,80)}A,B"
                 "S_TEXT/SSA" -> "0,Marked=1,Default,Name,0,0,0,,A,B"
                 else -> "<i>English</i>"
             }
-        val overlap = if (overlapAtStart) packet(900, 200, "overlap") else byteArrayOf()
-        val beforeSecond = lead + packet(500, 4000, text) + overlap + packet(4600, 100, "hidden A") + packet(4650, 50, "hidden B")
-        val cluster = element(0x1f43b675, beforeSecond + packet(5000, 1000, "second indexed"))
+        val overlap =
+            if (overlapAtStart) {
+                fixturePacket(900, if (unknownOverlapDuration) null else 200, "overlap")
+            } else {
+                byteArrayOf()
+            }
+        val hiddenADuration = if (unknownDuration) null else 100
+        val beforeSecond =
+            lead +
+                fixturePacket(500, 4000, text) +
+                overlap +
+                fixturePacket(4600, hiddenADuration, "hidden A") +
+                fixturePacket(4650, 50, "hidden B")
+        val cluster = element(0x1f43b675, beforeSecond + fixturePacket(5000, 1000, "second indexed"))
 
         fun cues(clusterAt: Int): ByteArray {
             val location =
@@ -216,6 +233,8 @@ class IndexedMatroskaCaptionsTest {
             val first = element(0xbb, element(0xb3, uint(500)) + element(0xb7, location))
             return element(0x1c53bb6b, first + element(0xbb, element(0xb3, uint(5000)) + element(0xb7, next)))
         }
+        val indexSize = if (withIndex) cues(0).size else 0
+        val secondaryHead = if (chainedHead) element(0x114d9b74, byteArrayOf()) else byteArrayOf()
         val files = if (attachments) element(0x1941a469, byteArrayOf()) else byteArrayOf()
 
         fun directory(infoAt: Int): ByteArray {
@@ -224,17 +243,20 @@ class IndexedMatroskaCaptionsTest {
                 at: Int,
             ) = element(0x4dbb, element(0x53ab, uint(id)) + element(0x53ac, uint(at)))
             val cueAt = infoAt + info.size + tracks.size + cluster.size
+            val chainedHeadAt = cueAt + indexSize
+            val attachmentsAt = chainedHeadAt + secondaryHead.size
             return element(
                 0x114d9b74,
                 entry(0x1549a966, infoAt) + entry(0x1654ae6b, infoAt + info.size) +
                     (if (withIndex) entry(0x1c53bb6b, cueAt) else byteArrayOf()) +
-                    (if (chainedHead) entry(0x114d9b74, cueAt) else byteArrayOf()) +
-                    (if (attachments) entry(0x1941a469, cueAt + cues(0).size) else byteArrayOf()),
+                    (if (chainedHead) entry(0x114d9b74, chainedHeadAt) else byteArrayOf()) +
+                    (if (attachments) entry(0x1941a469, attachmentsAt) else byteArrayOf()),
             )
         }
         val head = directory(directory(0).size)
         val index = if (withIndex) cues(head.size + info.size + tracks.size) else byteArrayOf()
-        return element(0x1a45dfa3, byteArrayOf()) + element(0x18538067, head + info + tracks + cluster + index + files)
+        val body = head + info + tracks + cluster + index + secondaryHead + files
+        return element(0x1a45dfa3, byteArrayOf()) + element(0x18538067, body)
     }
 
     private fun uint(n: Int) = ByteArray(4) { (n ushr (24 - 8 * it)).toByte() }

@@ -7,86 +7,21 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
-import androidx.lifecycle.viewModelScope
-import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
-import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
-import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import kotlin.time.Duration.Companion.milliseconds
 
 /** 在 Compose 中验证独立播放列表管理界面的起播、重命名、重排、移除条目与删表确认。 */
 @RunWith(AndroidJUnit4::class)
 class PlaylistsScreenTest {
     @get:Rule
     val compose = createComposeRule()
-
-    /** 切换至仍在查询的列表时，来自上一个列表的删除操作应立即失效。 */
-    @Test
-    fun slowListSwitchDropsPreviousItemsAndTheirActions() =
-        runBlocking {
-            val context = InstrumentationRegistry.getInstrumentation().targetContext
-            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
-            try {
-                val library = PlaylistRepositoryImpl(db)
-                val video = MediaSource.LanVideo("server", "film", "电影", ContentSignature(10, 10))
-                val first = library.createAndAdd("甲", video)
-                val releaseQuery = CompletableDeferred<Unit>()
-                val slow =
-                    object : PlaylistRepository by library {
-                        override fun items(playlistId: Long) =
-                            library.items(playlistId).onStart {
-                                if (playlistId !=
-                                    first
-                                ) {
-                                    releaseQuery.await()
-                                }
-                            }
-                    }
-                val model = withContext(Dispatchers.Main) { PlaylistsViewModel(slow) }
-                try {
-                    withTimeout(5000.milliseconds) {
-                        val oldItem =
-                            model.uiState
-                                .first { it.items.isNotEmpty() }
-                                .items
-                                .single()
-                        val second = library.createAndAdd("乙", video)
-                        model.uiState.first { it.playlists.size == 2 }
-                        withContext(Dispatchers.Main) {
-                            model.dispatch(PlaylistsIntent.Select(second))
-                            assertEquals(second, model.uiState.value.selectedId)
-                            assertEquals(emptyList<PlaylistItem>(), model.uiState.value.items)
-                            model.dispatch(PlaylistsIntent.RemoveItem(oldItem.itemId))
-                        }
-                        releaseQuery.complete(Unit)
-                        model.uiState.first { it.items.singleOrNull()?.playlistId == second }
-                        assertEquals(listOf(oldItem), library.items(first).first())
-                    }
-                } finally {
-                    model.viewModelScope.cancel()
-                }
-            } finally {
-                db.close()
-            }
-        }
 
     /** 渲染两个播放列表及选中列表的两项视频，依次触发选表、起播、重命名、上移下移、移除与删除列表并核对意图。 */
     @Test

@@ -255,9 +255,6 @@ interface ExternalTrackPresentation {
 
 /** 聚合播放会话、输出和媒体选项，由播放器统一拥有原生资源的生命周期。 */
 interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation, ExternalTrackPresentation {
-    /** 当前媒体的软件音量百分比，100 表示使用系统音量而不增加增益。 */
-    val softwareVolumePercent: Int
-
     /**
      * 将用户在设置中修改的最新全局偏好立即应用到当前活跃播放会话。
      *
@@ -280,13 +277,6 @@ interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation, Ext
      * @return 已应用设置或已为暂停帧保留设置时为真。
      */
     fun setTimeStretching(enabled: Boolean): Boolean
-
-    /**
-     * 调整播放器输出音量。
-     *
-     * @param percent 音量百分比，100 表示原始音量。
-     */
-    fun setVolume(percent: Int)
 
     /**
      * 设置音频相对于画面的时间偏移。

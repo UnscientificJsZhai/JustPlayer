@@ -22,9 +22,12 @@ import org.junit.Test
 import java.net.InetAddress
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLHandshakeException
 
-/** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析和 TLS 信任校验。 */
+/** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析及 FTP 时间戳解析。 */
 class WebDavTest {
     private val xml = """<D:multistatus xmlns:D="DAV:">
         <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
@@ -64,28 +67,41 @@ class WebDavTest {
 
     /** 严格校验目录、身份重验与分段读取共享的 nonce 计数和摘要，服务端换发 nonce 后从一重新计数。 */
     @Test fun digestCountAdvancesAcrossRequestsAndRestartsOnNewNonce() {
-        fun md5(input: String) = MessageDigest.getInstance("MD5").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
+        fun md5(input: String) =
+            MessageDigest
+                .getInstance("MD5")
+                .digest(input.toByteArray(Charsets.ISO_8859_1))
+                .joinToString("") { "%02x".format(it) }
 
+        val digestParamRegex = """(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))""".toRegex()
         MockWebServer().use { server ->
-            val counts = mutableMapOf<String, MutableList<String>>()
-            var nonce = "first"
+            val counts = ConcurrentHashMap<String, CopyOnWriteArrayList<String>>()
+            val nonce = AtomicReference("first")
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
+                        val currentNonce = nonce.get()
+                        val authHeader = request.getHeader("Authorization")
+                        if (authHeader == null || !authHeader.startsWith("Digest ")) {
+                            return MockResponse()
+                                .setResponseCode(401)
+                                .addHeader("WWW-Authenticate", """Digest realm="media", nonce="$currentNonce", qop="auth"""")
+                        }
                         val fields =
-                            request.getHeader("Authorization").orEmpty().removePrefix("Digest ").split(", ").associate {
-                                it.substringBefore('=') to it.substringAfter('=').trim('"')
-                            }
+                            digestParamRegex
+                                .findAll(authHeader.removePrefix("Digest "))
+                                .associate { match ->
+                                    match.groupValues[1] to (match.groups[2]?.value ?: match.groupValues[3])
+                                }
                         val nc = fields["nc"]
-                        val seen = counts.getOrPut(nonce) { mutableListOf() }
+                        val seen = counts.computeIfAbsent(currentNonce) { CopyOnWriteArrayList() }
                         val ha1 = md5("reader:media:secret")
                         val ha2 = md5("${request.method}:${request.path}")
-                        val digest = md5("$ha1:$nonce:$nc:${fields["cnonce"]}:auth:$ha2")
-                        if (fields["nonce"] != nonce || nc == null || nc in seen || fields["response"] != digest) {
+                        val digest = md5("$ha1:$currentNonce:$nc:${fields["cnonce"]}:auth:$ha2")
+                        if (fields["nonce"] != currentNonce || nc == null || nc in seen || fields["response"] != digest) {
                             return MockResponse()
-                                .setResponseCode(
-                                    401,
-                                ).addHeader("WWW-Authenticate", """Digest realm="media", nonce="$nonce", qop="auth"""")
+                                .setResponseCode(401)
+                                .addHeader("WWW-Authenticate", """Digest realm="media", nonce="$currentNonce", qop="auth"""")
                         }
                         seen += nc
                         return if (request.method == "PROPFIND") {
@@ -102,44 +118,21 @@ class WebDavTest {
             val file = client.list(endpoint, credentials, "").single()
             client.verify(endpoint, credentials)
             client.open(endpoint, credentials, file).use { assertEquals("x", it.readRange(0, 1).decodeToString()) }
-            nonce = "second"
+            nonce.set("second")
             client.list(endpoint, credentials, "")
             assertEquals(listOf("00000001", "00000002", "00000003", "00000004"), counts["first"])
             assertEquals(listOf("00000001"), counts["second"])
         }
     }
 
-    /** 向同一 HTTPS 服务分别使用默认信任配置和显式测试证书发起枚举，确认前者握手失败、后者能读到目标文件。 */
-    @Test fun untrustedCertificateFailsAndExplicitTestRootAcceptsSameServer() {
+    /** 分别在 HTTP 和 HTTPS Basic 认证已建立热缓存后用同账号错误密码探测与列目录，确认拒绝旧缓存并能再次以正确密码恢复。 */
+    @Test fun basicAuthCache_rejectsWrongPasswordForSameUserOverHttpAndHttps() {
         val host = "127.0.0.1"
         val cert =
             HeldCertificate
                 .Builder()
                 .commonName(host)
                 .addSubjectAlternativeName(host)
-                .build()
-        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
-        MockWebServer().use { server ->
-            server.useHttps(serverCertificates.sslSocketFactory(), false)
-            server.start(InetAddress.getByName(host), 0)
-            val endpoint = config(server, true).copy(host = host)
-            assertThrows(SSLHandshakeException::class.java) {
-                WebDavProtocolClient().list(endpoint, null, "")
-            }
-            val root = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
-            val client = OkHttpClient.Builder().sslSocketFactory(root.sslSocketFactory(), root.trustManager).build()
-            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            assertEquals("影片.mkv", WebDavProtocolClient(client).list(endpoint, null, "").single().name)
-        }
-    }
-
-    /** 分别在 HTTP 和 HTTPS Basic 认证已建立热缓存后用同账号错误密码探测与列目录，确认拒绝旧缓存并能再次以正确密码恢复。 */
-    @Test fun basicAuthCache_rejectsWrongPasswordForSameUserOverHttpAndHttps() {
-        val cert =
-            HeldCertificate
-                .Builder()
-                .commonName("localhost")
-                .addSubjectAlternativeName("localhost")
                 .build()
         val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
         val expectedHeader = Credentials.basic("reader", "secret", Charsets.UTF_8)
@@ -166,11 +159,16 @@ class WebDavTest {
                                     .addHeader("WWW-Authenticate", """Basic realm="media"""")
                             }
                     }
-                server.start()
-                val endpoint = config(server, tls)
+                server.start(InetAddress.getByName(host), 0)
+                val endpoint = config(server, tls).copy(host = host)
                 val valid = LanCredentials("reader", "secret")
                 val invalid = LanCredentials("reader", "wrong")
 
+                if (tls) {
+                    assertThrows(SSLHandshakeException::class.java) {
+                        WebDavProtocolClient().list(endpoint, valid, "")
+                    }
+                }
                 assertEquals("影片.mkv", davClient.list(endpoint, valid, "").single().name)
                 assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), davClient.probe(endpoint, valid))
                 assertEquals(ProbeResult.Online(AuthStatus.REJECTED), davClient.probe(endpoint, invalid))

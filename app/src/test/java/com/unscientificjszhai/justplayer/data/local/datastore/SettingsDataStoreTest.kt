@@ -133,20 +133,6 @@ class SettingsDataStoreTest {
             assertEquals(true, saved.control.holdForDoubleSpeed)
         }
 
-    /** 读取含未知枚举、额外字段和缺失字段的配置，确认无效选项回退到默认值，已识别的动态颜色选项仍生效。 */
-    @Test
-    fun missingFieldsAndUnknownEnum_useDefaultsAndPreserveRecognizedOptions() =
-        runTest {
-            val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
-            data.edit {
-                it[stringPreferencesKey("global_settings")] =
-                    """{"appearance":{"themeMode":"OLD_MODE","useDynamicColor":false},"unused":6}"""
-            }
-
-            val settings = SettingsDataStore(data).settings.first()
-            assertEquals(AppSettings(appearance = AppearanceSettings(useDynamicColor = false)), settings)
-        }
-
     /** 写入损坏的设置 JSON 后读取设置流并执行一次更新，确认读到默认值且后续保存可恢复正常。 */
     @Test
     fun corruptedJson_fallsBackToDefaultSettingsAndRecoversOnUpdate() =

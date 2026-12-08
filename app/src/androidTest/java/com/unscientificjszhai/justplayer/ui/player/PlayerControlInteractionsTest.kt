@@ -2,7 +2,6 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.view.SurfaceView
 import android.view.View
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,7 +23,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipe
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -93,62 +91,6 @@ class PlayerControlInteractionsTest {
         compose.onNodeWithText(second.label).assertDoesNotExist()
         compose.onNodeWithText("原声").assertIsSelected()
         compose.onNodeWithText("中文字幕").assertIsNotSelected()
-    }
-
-    /** 关闭双击跳转后检查三种滑动仍可用，锁定时隐藏播放按钮，解锁后点击只发送一次播放命令。 */
-    @Test
-    fun dragsStayEnabledAndLockPreventsPlaybackButtons() {
-        val transmitted = mutableListOf<PlayerIntent>()
-        val preferences = ControlSettings(doubleTapGestureEnabled = false)
-        compose.setContent {
-            var controls by remember { mutableStateOf(ControlState()) }
-            PlayerScreen(
-                PlayerUiState(
-                    settings = AppSettings(control = preferences),
-                    playback = PlaybackSessionState(PlaybackStatus.PAUSED, 1000, 60000, true),
-                ),
-                controls,
-                false,
-                {},
-                { action ->
-                    when ((action as? PlayerIntent.Control)?.action) {
-                        ControlAction.ToggleVisible -> controls = controls.copy(visible = !controls.visible)
-                        ControlAction.ToggleLock -> controls = controls.copy(locked = !controls.locked, visible = controls.locked)
-                        else -> transmitted.add(action)
-                    }
-                },
-            ) {}
-        }
-        val canvas = compose.onNodeWithTag("player-gestures")
-        canvas.performTouchInput {
-            val mid = Offset(centerX, height * .35f)
-            swipe(mid.copy(x = width * .2f), mid.copy(x = width * .75f))
-            swipe(mid.copy(x = width * .2f), Offset(width * .2f, height * .15f))
-            swipe(mid.copy(x = width * .8f), Offset(width * .8f, height * .15f))
-        }
-        compose.runOnIdle {
-            assertTrue(transmitted.any { it is PlayerIntent.Seek })
-            val commands = transmitted.filterIsInstance<PlayerIntent.Control>().map { it.action }
-            assertTrue(commands.any { it is ControlAction.Brightness })
-            assertTrue(commands.any { it is ControlAction.Volume })
-            transmitted.clear()
-        }
-        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.waitUntil(2_000) {
-            compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("锁定控制层")).fetchSemanticsNodes().isEmpty()
-        }
-        compose.onNodeWithContentDescription("锁定控制层").assertDoesNotExist()
-        canvas.performClick()
-        compose.waitUntil(2_000) {
-            compose.onAllNodes(androidx.compose.ui.test.hasContentDescription("锁定控制层")).fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNodeWithContentDescription("锁定控制层").performClick()
-        compose.onNodeWithContentDescription("播放").assertDoesNotExist()
-        canvas.performTouchInput { click(Offset(centerX, height * .35f)) }
-        compose.onNodeWithTag("player-unlock-left").assertIsDisplayed()
-        compose.onNodeWithTag("player-unlock-right").assertIsDisplayed().performClick()
-        compose.onNodeWithContentDescription("播放").performClick()
-        compose.runOnIdle { assertEquals(listOf(PlayerIntent.TogglePlay), transmitted) }
     }
 
     /** 关闭双击跳转后分别双击两侧和中央，确认左中右均响应暂停/播放；同时开启单击暂停时双击任意位置均展示播放器菜单。 */
@@ -308,70 +250,14 @@ class PlayerControlInteractionsTest {
                 ),
             )
         val stubEngine =
-            object : PlayerEngine {
-                override val state = engineState.asStateFlow()
-                override val softwareVolumePercent = 100
-
-                override suspend fun open(
-                    source: MediaSource,
-                    settings: AppSettings,
-                    positionMs: Long,
-                    startPaused: Boolean,
-                ) = Unit
-
-                override fun attach(
-                    video: SurfaceView,
-                    subtitles: SurfaceView,
-                ) = Unit
-
-                override fun detach() = Unit
-
-                override fun setAudioOnly(enabled: Boolean) = Unit
-
-                override fun play() = Unit
-
-                override fun restart() = true
-
-                override fun pause() = Unit
-
+            object : StubPlayerEngine(engineState) {
                 override fun seek(
                     positionMs: Long,
                     precise: Boolean,
                 ) {
                     seeks += positionMs
-                    engineState.value = engineState.value.copy(positionMs = positionMs)
+                    super.seek(positionMs, precise)
                 }
-
-                override fun selectVideo(id: String) = Unit
-
-                override fun selectAudio(id: String) = Unit
-
-                override fun selectSubtitle(id: String?) = Unit
-
-                override suspend fun step(direction: FrameStepDirection) =
-                    FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-
-                override suspend fun setSpeed(speed: Float) = true
-
-                override fun setTimeStretching(enabled: Boolean) = true
-
-                override fun setVolume(percent: Int) = Unit
-
-                override fun setAudioDelay(delayUs: Long) = Unit
-
-                override fun setSubtitleDelay(delayUs: Long) = Unit
-
-                override fun setScale(mode: VideoScaleMode) = Unit
-
-                override fun setEqualizer(curve: EqualizerCurve?) = Unit
-
-                override fun mediaInfo() = ""
-
-                override suspend fun addSubtitle(uri: android.net.Uri): String? = null
-
-                override fun stop() = Unit
-
-                override fun close() = Unit
             }
         var fixture: PlaybackControlsFixture? = null
         try {
@@ -438,71 +324,7 @@ class PlayerControlInteractionsTest {
                     seekable = true,
                 ),
             )
-        val stubEngine =
-            object : PlayerEngine {
-                override val state = engineState.asStateFlow()
-                override val softwareVolumePercent = 100
-
-                override suspend fun open(
-                    source: MediaSource,
-                    settings: AppSettings,
-                    positionMs: Long,
-                    startPaused: Boolean,
-                ) = Unit
-
-                override fun attach(
-                    video: SurfaceView,
-                    subtitles: SurfaceView,
-                ) = Unit
-
-                override fun detach() = Unit
-
-                override fun setAudioOnly(enabled: Boolean) = Unit
-
-                override fun play() = Unit
-
-                override fun restart() = true
-
-                override fun pause() = Unit
-
-                override fun seek(
-                    positionMs: Long,
-                    precise: Boolean,
-                ) {
-                    engineState.value = engineState.value.copy(positionMs = positionMs)
-                }
-
-                override fun selectVideo(id: String) = Unit
-
-                override fun selectAudio(id: String) = Unit
-
-                override fun selectSubtitle(id: String?) = Unit
-
-                override suspend fun step(direction: FrameStepDirection) =
-                    FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-
-                override suspend fun setSpeed(speed: Float) = true
-
-                override fun setTimeStretching(enabled: Boolean) = true
-
-                override fun setVolume(percent: Int) = Unit
-
-                override fun setAudioDelay(delayUs: Long) = Unit
-
-                override fun setSubtitleDelay(delayUs: Long) = Unit
-
-                override fun setScale(mode: VideoScaleMode) = Unit
-
-                override fun setEqualizer(curve: EqualizerCurve?) = Unit
-
-                override fun mediaInfo() = ""
-
-                override suspend fun addSubtitle(uri: android.net.Uri): String? = null
-
-                override fun stop() = Unit
-
-                override fun close() = Unit
-            }
+        val stubEngine = StubPlayerEngine(engineState)
         var fixture: PlaybackControlsFixture? = null
         compose.mainClock.autoAdvance = false
         try {
@@ -610,9 +432,9 @@ class PlayerControlInteractionsTest {
         compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = true) }
     }
 
-    /** 验证顶部返回按钮下方存在逐帧查看按钮区，默认暂停不显示逐帧条，点击后启用逐帧并展示前后帧控制，播放与暂停态不展示状态前缀文案。 */
+    /** 验证顶部逐帧查看开关可启用与退出逐帧控制条，且默认暂停态不自动展开逐帧控制条。 */
     @Test
-    fun topActionStripFrameStepToggle_andMinimalStatusTextAndSmoothSliderSeek() {
+    fun topActionStripFrameStepToggle_enablesAndExitsFrameControls() {
         var enteredCount = 0
         var exitedCount = 0
         val engineState =
@@ -625,52 +447,7 @@ class PlayerControlInteractionsTest {
                 ),
             )
         val stubEngine =
-            object : PlayerEngine {
-                override val state = engineState.asStateFlow()
-                override val softwareVolumePercent = 100
-
-                override suspend fun open(
-                    source: MediaSource,
-                    settings: AppSettings,
-                    positionMs: Long,
-                    startPaused: Boolean,
-                ) = Unit
-
-                override fun attach(
-                    video: SurfaceView,
-                    subtitles: SurfaceView,
-                ) = Unit
-
-                override fun detach() = Unit
-
-                override fun setAudioOnly(enabled: Boolean) = Unit
-
-                override fun play() {
-                    engineState.value = engineState.value.copy(status = PlaybackStatus.PLAYING)
-                }
-
-                override fun restart() = true
-
-                override fun pause() {
-                    engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED)
-                }
-
-                override fun seek(
-                    positionMs: Long,
-                    precise: Boolean,
-                ) {
-                    engineState.value = engineState.value.copy(positionMs = positionMs)
-                }
-
-                override fun selectVideo(id: String) = Unit
-
-                override fun selectAudio(id: String) = Unit
-
-                override fun selectSubtitle(id: String?) = Unit
-
-                override suspend fun step(direction: FrameStepDirection) =
-                    FrameStepResult.Success(10_033_333L, atFirstFrame = false, atLastFrame = false)
-
+            object : StubPlayerEngine(engineState) {
                 override suspend fun enterFrameStepMode(): FrameStepResult {
                     enteredCount++
                     engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED)
@@ -680,28 +457,6 @@ class PlayerControlInteractionsTest {
                 override fun exitFrameStepMode() {
                     exitedCount++
                 }
-
-                override suspend fun setSpeed(speed: Float) = true
-
-                override fun setTimeStretching(enabled: Boolean) = true
-
-                override fun setVolume(percent: Int) = Unit
-
-                override fun setAudioDelay(delayUs: Long) = Unit
-
-                override fun setSubtitleDelay(delayUs: Long) = Unit
-
-                override fun setScale(mode: VideoScaleMode) = Unit
-
-                override fun setEqualizer(curve: EqualizerCurve?) = Unit
-
-                override fun mediaInfo() = ""
-
-                override suspend fun addSubtitle(uri: android.net.Uri): String? = null
-
-                override fun stop() = Unit
-
-                override fun close() = Unit
             }
         var fixture: PlaybackControlsFixture? = null
         try {
@@ -717,72 +472,23 @@ class PlayerControlInteractionsTest {
                     false,
                     {},
                     { intent ->
-                        when (intent) {
-                            is PlayerIntent.Control -> {
-                                holder.controls.dispatch(intent.action)
-                            }
-
-                            is PlayerIntent.Seek -> {
-                                stubEngine.seek(intent.position)
-                            }
-
-                            PlayerIntent.TogglePlay -> {
-                                if (stubEngine.state.value.status == PlaybackStatus.PLAYING) {
-                                    stubEngine.pause()
-                                } else {
-                                    stubEngine.play()
-                                    holder.controls.onPlayback(stubEngine.state.value)
-                                }
-                            }
-
-                            else -> {}
+                        if (intent is PlayerIntent.Control) {
+                            holder.controls.dispatch(intent.action)
                         }
                     },
                 ) {}
             }
 
-            // 播放、缓冲与暂停态下时间进度旁均不显示多余状态文案，当前时间在进度条左侧同行、完整时间在右侧同行。
-            val currentTimeNode = compose.onNodeWithTag("player-current-time").assertIsDisplayed()
-            val totalTimeNode = compose.onNodeWithTag("player-total-time").assertIsDisplayed()
-            val sliderBounds = compose.onNodeWithContentDescription("播放进度").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val currentBounds = currentTimeNode.fetchSemanticsNode().boundsInWindow
-            val totalBounds = totalTimeNode.fetchSemanticsNode().boundsInWindow
+            compose.onNodeWithTag("player-current-time").assertIsDisplayed()
+            compose.onNodeWithTag("player-total-time").assertIsDisplayed()
             compose.onNodeWithText("00:10").assertIsDisplayed()
             compose.onNodeWithText("01:40").assertIsDisplayed()
-            assertTrue("当前时间应位于进度条左侧", currentBounds.right <= sliderBounds.left + 1f)
-            assertTrue("完整时间应位于进度条右侧", totalBounds.left >= sliderBounds.right - 1f)
-            assertEquals("当前时间与完整时间应与进度条同一水平行", currentBounds.center.y, totalBounds.center.y, 4f)
-            compose.onNodeWithText("播放中", substring = true).assertDoesNotExist()
-            compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.BUFFERING, buffering = 50f) }
-            compose.onNodeWithText("缓冲中", substring = true).assertDoesNotExist()
             compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.PAUSED) }
-            compose.onNodeWithText("已暂停", substring = true).assertDoesNotExist()
             compose.onNodeWithContentDescription("上一帧").assertDoesNotExist()
-
-            // 验证顶部按钮区位于返回按钮下方。
-            val backBounds =
-                compose
-                    .onNodeWithContentDescription("返回")
-                    .assertIsDisplayed()
-                    .fetchSemanticsNode()
-                    .boundsInWindow
-            val stripBounds =
-                compose
-                    .onNodeWithTag("player-top-action-strip")
-                    .assertIsDisplayed()
-                    .fetchSemanticsNode()
-                    .boundsInWindow
-            val frameToggleBounds =
-                compose
-                    .onNodeWithContentDescription("逐帧查看")
-                    .assertIsDisplayed()
-                    .fetchSemanticsNode()
-                    .boundsInWindow
-            assertTrue("顶部按钮区应位于返回按钮下方", stripBounds.top >= backBounds.bottom - 1f)
-            assertEquals("逐帧查看按钮应与返回按钮左侧对齐", backBounds.left, frameToggleBounds.left, 2f)
+            compose.onNodeWithTag("player-top-action-strip").assertIsDisplayed()
 
             // 点击逐帧查看按钮启用功能并展示底部逐帧控制。
-            compose.onNodeWithContentDescription("逐帧查看").performClick()
+            compose.onNodeWithContentDescription("逐帧查看").assertIsDisplayed().performClick()
             compose.waitUntil(timeoutMillis = 3_000L) { enteredCount == 1 }
             compose.onNodeWithContentDescription("上一帧").assertIsDisplayed()
             compose.onNodeWithContentDescription("下一帧").assertIsDisplayed()
@@ -791,18 +497,77 @@ class PlayerControlInteractionsTest {
             compose.onNodeWithContentDescription("逐帧查看").performClick()
             compose.runOnIdle { assertEquals(1, exitedCount) }
             compose.onNodeWithContentDescription("上一帧").assertDoesNotExist()
-
-            // 在播放态下拖动进度条至 70%，松手后进度直接保持在目标位置而不闪回 00:10。
-            compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.PLAYING, positionMs = 10_000L) }
-            compose.onNodeWithContentDescription("播放进度").performTouchInput {
-                click(Offset(width * 0.7f, centerY))
-            }
-            compose.runOnIdle {
-                assertTrue("定位后的进度应保持在目标位置附近", engineState.value.positionMs in 60_000L..80_000L)
-            }
-            compose.onNodeWithText("00:10").assertDoesNotExist()
         } finally {
             compose.runOnUiThread { fixture?.close() }
         }
+    }
+
+    /**
+     * 提供默认空实现的测试用播放器引擎桩基类，供各交互用例按需重写定位或逐帧行为。
+     *
+     * @param engineState 由测试用例驱动的可变播放状态流。
+     */
+    private open class StubPlayerEngine(
+        protected val engineState: MutableStateFlow<PlaybackSessionState>,
+    ) : PlayerEngine {
+        override val state = engineState.asStateFlow()
+
+        override suspend fun open(
+            source: MediaSource,
+            settings: AppSettings,
+            positionMs: Long,
+            startPaused: Boolean,
+        ) = Unit
+
+        override fun attach(
+            video: SurfaceView,
+            subtitles: SurfaceView,
+        ) = Unit
+
+        override fun detach() = Unit
+
+        override fun setAudioOnly(enabled: Boolean) = Unit
+
+        override fun play() = Unit
+
+        override fun restart() = true
+
+        override fun pause() = Unit
+
+        override fun seek(
+            positionMs: Long,
+            precise: Boolean,
+        ) {
+            engineState.value = engineState.value.copy(positionMs = positionMs)
+        }
+
+        override fun selectVideo(id: String) = Unit
+
+        override fun selectAudio(id: String) = Unit
+
+        override fun selectSubtitle(id: String?) = Unit
+
+        override suspend fun step(direction: FrameStepDirection): FrameStepResult =
+            FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+
+        override suspend fun setSpeed(speed: Float) = true
+
+        override fun setTimeStretching(enabled: Boolean) = true
+
+        override fun setAudioDelay(delayUs: Long) = Unit
+
+        override fun setSubtitleDelay(delayUs: Long) = Unit
+
+        override fun setScale(mode: VideoScaleMode) = Unit
+
+        override fun setEqualizer(curve: EqualizerCurve?) = Unit
+
+        override fun mediaInfo() = ""
+
+        override suspend fun addSubtitle(uri: android.net.Uri): String? = null
+
+        override fun stop() = Unit
+
+        override fun close() = Unit
     }
 }

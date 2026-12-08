@@ -59,7 +59,7 @@ class AndroidLocalFileManagementRepositoryTest {
                 repo.renameVideo(videoOf("Movies", "alpha.mp4", alpha), parentId, "Alpha.MP4"),
             )
             val renamedCase = File(movies, "Alpha.MP4")
-            assertTrue(renamedCase.isFile)
+            assertTrue(movies.list().orEmpty().contains("Alpha.MP4"))
             assertEquals("alpha-data", renamedCase.readText())
 
             assertEquals(
@@ -97,9 +97,9 @@ class AndroidLocalFileManagementRepositoryTest {
             assertEquals(2, refreshes)
         }
 
-    /** 在移动和复制视频时验证同目录移动拒绝、同名冲突不覆盖、跨目录复制保留原文件以及跨卷移动完整搬迁。 */
+    /** 在移动和复制视频时验证同目录移动拒绝、同名冲突不覆盖、跨目录复制保留原文件以及不同存储卷根目录间的移动。 */
     @Test
-    fun transferVideo_handlesMoveCopySameDirConflictAndCrossVolume() =
+    fun transferVideo_handlesMoveCopySameDirConflictAndVolumeMove() =
         runTest {
             val primary = tempFolder.newFolder("primary")
             val sdcard = tempFolder.newFolder("sdcard")

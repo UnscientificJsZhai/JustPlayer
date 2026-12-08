@@ -43,7 +43,7 @@ class JustPlayerSubtitleRendererTest {
             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
             Style: Top,sans-serif,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,8,0,0,0,1
             [Events]
-            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             """.trimIndent()
         val format =
             Format
@@ -51,13 +51,13 @@ class JustPlayerSubtitleRendererTest {
                 .setSampleMimeType(MimeTypes.TEXT_SSA)
                 .setInitializationData(
                     listOf(
-                        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
+                        "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
                         header.toByteArray(),
                     ),
                 ).build()
-        val sampleLine = "Dialogue: 0,0:00:03.25,0:00:04.25,Top,,0,0,0,,{\\an8}TOP-SUBTITLE"
-        val stream = FakeSubtitleSampleStream(format, listOf(3_250_000L to sampleLine.toByteArray()))
         val streamOffsetUs = 1_000_000_000_000L
+        val sampleLine = "Dialogue: 0:00:00.00,0:00:01.00,0,0,Top,,0,0,0,,{\\an8}TOP-SUBTITLE"
+        val stream = FakeSubtitleSampleStream(format, listOf(3_250_000L to sampleLine.toByteArray()))
         val mediaPeriodId = MediaSource.MediaPeriodId(Any())
 
         renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
@@ -89,6 +89,8 @@ class JustPlayerSubtitleRendererTest {
         renderer.refreshAt(3_800_000L)
         assertEquals(1, updates.size)
         assertEquals("TOP-SUBTITLE", updates.single().second.single().spans.single().text)
+        assertEquals(1, renderer.snapshotAt(4_200_000L).second.size)
+        assertTrue(renderer.snapshotAt(4_250_000L).second.isEmpty())
         assertTrue(renderer.snapshotAt(4_300_000L).second.isEmpty())
     }
 

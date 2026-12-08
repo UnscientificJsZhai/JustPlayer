@@ -25,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -78,18 +79,8 @@ class MxfPlaybackTest {
                         override val isExactSeekSupported: Boolean = false
 
                         override fun openAt(byteOffset: Long): InputStream {
-                            val stream = sample.inputStream()
-                            var remaining = byteOffset
-                            while (remaining > 0) {
-                                val skipped = stream.skip(remaining)
-                                if (skipped <= 0) {
-                                    if (stream.read() < 0) break
-                                    remaining--
-                                } else {
-                                    remaining -= skipped
-                                }
-                            }
-                            return stream
+                            check(byteOffset == 0L) { "顺序流不允许非零偏移: $byteOffset" }
+                            return sample.inputStream()
                         }
                     }
             }
@@ -101,7 +92,8 @@ class MxfPlaybackTest {
                 signature = ContentSignature(sample.length(), sample.lastModified()),
             )
         try {
-            verifyMxfPlayback(context, remote, source, expectedInfo = "MXF (application/mxf)")
+            val playing = verifyMxfPlayback(context, remote, source, expectedInfo = "MXF (application/mxf)")
+            assertFalse("不可定位顺序流不应标记为 seekable", playing.seekable)
         } finally {
             sample.delete()
         }
@@ -112,9 +104,9 @@ class MxfPlaybackTest {
         remote: LanFileBrowserRepository,
         source: MediaSource,
         expectedInfo: String,
-    ) {
+    ): PlaybackSessionState {
         val hostIntent = Intent(context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
-        ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
+        return ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
@@ -145,17 +137,22 @@ class MxfPlaybackTest {
                     val info = withContext(Dispatchers.Main) { engine.mediaInfo() }
                     assertTrue("媒体信息应包含标准 MXF 容器格式，实际：\n$info", info.contains(expectedInfo))
 
-                    var rgb = Triple(0, 0, 0)
+                    var rgb: Triple<Int, Int, Int>? = null
                     val deadline = SystemClock.elapsedRealtime() + 6_000L
                     while (SystemClock.elapsedRealtime() < deadline) {
-                        rgb = sampleCenterRgb(video)
-                        if (rgb.second > 120 && rgb.second > rgb.first + 50 && rgb.second > rgb.third + 40) break
+                        val current = sampleCenterRgb(video)
+                        if (current != null) {
+                            rgb = current
+                            if (current.second > 120 && current.second > current.first + 50 && current.second > current.third + 40) break
+                        }
                         delay(60.milliseconds)
                     }
+                    val finalRgb = rgb ?: Triple(0, 0, 0)
                     assertTrue(
                         "MXF 样片播放画面应呈现亮绿色而非黑屏，实际 rgb=$rgb",
-                        rgb.second > 120 && rgb.second > rgb.first + 50 && rgb.second > rgb.third + 40,
+                        finalRgb.second > 120 && finalRgb.second > finalRgb.first + 50 && finalRgb.second > finalRgb.third + 40,
                     )
+                    playing
                 }
             } finally {
                 activity.onActivity { engine.close() }
@@ -163,7 +160,7 @@ class MxfPlaybackTest {
         }
     }
 
-    private suspend fun sampleCenterRgb(video: SurfaceView): Triple<Int, Int, Int> {
+    private suspend fun sampleCenterRgb(video: SurfaceView): Triple<Int, Int, Int>? {
         val point = IntArray(2)
         val size = IntArray(2)
         withContext(Dispatchers.Main) {
@@ -171,7 +168,7 @@ class MxfPlaybackTest {
             size[0] = video.width
             size[1] = video.height
         }
-        val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return null
         return try {
             val cx = (point[0] + size[0] / 2).coerceIn(0, screenshot.width - 1)
             val cy = (point[1] + size[1] / 2).coerceIn(0, screenshot.height - 1)

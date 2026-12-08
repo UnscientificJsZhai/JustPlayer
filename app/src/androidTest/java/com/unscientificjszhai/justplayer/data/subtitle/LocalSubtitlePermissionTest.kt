@@ -3,7 +3,9 @@ package com.unscientificjszhai.justplayer.data.subtitle
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.data.local.mediastore.MediaDeduplicator
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -16,6 +18,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 
@@ -68,6 +71,20 @@ class LocalSubtitlePermissionTest {
             assumeFalse(Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager())
             val context = InstrumentationRegistry.getInstrumentation().targetContext
             val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+            assumeTrue(moviesDir.isDirectory)
+            assumeTrue(
+                context.contentResolver.persistedUriPermissions.none { permission ->
+                    if (!permission.isReadPermission || !DocumentsContract.isTreeUri(permission.uri)) {
+                        return@none false
+                    }
+                    val rootId = DocumentsContract.getTreeDocumentId(permission.uri)
+                    val folder =
+                        MediaDeduplicator.externalFolder(permission.uri.authority, rootId)
+                            ?: return@none false
+                    folder.bucketKey == "primary" &&
+                        (folder.relativePath.isEmpty() || folder.relativePath == "Movies")
+                },
+            )
             val videoFile = File(moviesDir, "no-all-files-sample.mkv")
             val source =
                 MediaSource.LocalVideo(

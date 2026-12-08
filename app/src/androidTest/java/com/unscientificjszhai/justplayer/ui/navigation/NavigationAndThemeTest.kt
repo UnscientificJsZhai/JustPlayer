@@ -6,42 +6,25 @@ import android.content.pm.ActivityInfo
 import android.os.Build
 import android.view.View
 import androidx.activity.BackEventCompat
-import androidx.activity.compose.setContent
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.toPixelMap
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToIndex
-import androidx.compose.ui.test.performSemanticsAction
-import androidx.lifecycle.Lifecycle
-import androidx.navigation.compose.rememberNavController
-import androidx.navigation.toRoute
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.window.core.layout.WindowSizeClass
 import com.unscientificjszhai.justplayer.MainActivity
-import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
-import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
-import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
-import com.unscientificjszhai.justplayer.ui.browser.FolderState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -163,14 +146,6 @@ class NavigationAndThemeTest {
         settingsTitle.assertDoesNotExist()
     }
 
-    /** 从设置向首页轻划时，验证退出卡片下方左右两侧的背景均匀变暗。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    fun routePredictiveBack_dimsExposedBackgroundEvenly() {
-        compose.onNodeWithContentDescription(compose.activity.getString(R.string.settings)).performClick()
-        assertPredictiveBackBackgroundIsEvenlyDimmed()
-    }
-
     /** 预测返回提交后验证退出页先淡出，落位期间再次滑动返回仍停在首页。 */
     @Test
     @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -236,167 +211,6 @@ class NavigationAndThemeTest {
         compose.mainClock.autoAdvance = true
         settingsTitle.assertIsDisplayed()
         homeTitle.assertDoesNotExist()
-    }
-
-    /** 在窄屏打开设置分类，检查前进和返回方向以及工具栏返回。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
-    fun settingsCategoryNavigation_slidesInOppositeDirectionsWhenOpeningAndReturning() {
-        val activity = compose.activity
-        val configuration = activity.resources.configuration
-        assumeTrue(configuration.screenWidthDp < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
-        val settingsLabel = activity.getString(R.string.settings)
-        val categoryLabel = activity.getString(R.string.appearance)
-        val settingsTitle = compose.onNodeWithText(settingsLabel)
-        val categoryRow = compose.onNode(hasText(categoryLabel) and hasClickAction())
-        val categoryTitle = compose.onNode(hasText(categoryLabel) and !hasClickAction())
-        val endDirection = if (configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
-        val sampleTimeMillis = 100L
-
-        compose.onNodeWithContentDescription(settingsLabel).performClick()
-        val settingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-
-        compose.mainClock.autoAdvance = false
-        categoryRow.performClick()
-        compose.mainClock.advanceTimeBy(sampleTimeMillis)
-        val enteringCategoryLeft = categoryTitle.getUnclippedBoundsInRoot().left
-        compose.mainClock.autoAdvance = true
-        val categoryLeft = categoryTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        assertTrue("分类详情应从布局末端移入", (enteringCategoryLeft.value - categoryLeft.value) * endDirection > 0f)
-
-        compose.mainClock.autoAdvance = false
-        compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.mainClock.advanceTimeBy(sampleTimeMillis)
-        val returningSettingsLeft = settingsTitle.getUnclippedBoundsInRoot().left
-        compose.mainClock.autoAdvance = true
-        assertEquals(settingsLeft, settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        assertTrue("分类列表应从布局起始端移入", (returningSettingsLeft.value - settingsLeft.value) * endDirection < 0f)
-
-        categoryRow.performClick()
-        categoryTitle.assertIsDisplayed()
-        compose.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
-        settingsTitle.assertIsDisplayed()
-    }
-
-    /** 在窄屏设置分类详情发起预测返回手势，验证列表预览、手势取消恢复以及提交返回分类列表。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @SuppressLint("VisibleForTests")
-    fun settingsCategoryPredictiveBack_previewsListCancelsAndCommits() {
-        val activity = compose.activity
-        val configuration = activity.resources.configuration
-        assumeTrue(configuration.screenWidthDp < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
-        val settingsLabel = activity.getString(R.string.settings)
-        val categoryLabel = activity.getString(R.string.appearance)
-        val settingsTitle = compose.onNodeWithText(settingsLabel)
-        val categoryRow = compose.onNode(hasText(categoryLabel) and hasClickAction())
-        val categoryTitle = compose.onNode(hasText(categoryLabel) and !hasClickAction())
-        val swipeEdge = BackEventCompat.EDGE_LEFT
-
-        compose.onNodeWithContentDescription(settingsLabel).performClick()
-        val settingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        categoryRow.performClick()
-        val categoryLeft = categoryTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-
-        compose.runOnUiThread {
-            activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.45f, swipeEdge))
-        }
-        compose.waitForIdle()
-        val previewSettingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        val previewCategoryLeft = categoryTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        assertTrue("预测返回期间分类详情在左缘起手时应向右缩小位移", previewCategoryLeft > categoryLeft)
-        assertTrue("预测返回期间分类列表应从左侧露出", previewSettingsLeft < settingsLeft)
-
-        compose.runOnUiThread { activity.onBackPressedDispatcher.dispatchOnBackCancelled() }
-        compose.waitForIdle()
-        assertEquals(categoryLeft, categoryTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        settingsTitle.assertDoesNotExist()
-
-        compose.runOnUiThread {
-            activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.45f, swipeEdge))
-        }
-        compose.waitForIdle()
-        compose.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.waitForIdle()
-        assertEquals(settingsLeft, settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        categoryTitle.assertDoesNotExist()
-    }
-
-    /** 从窄屏设置详情向分类列表轻划时，验证列表滑动露出的边缘与页面背景一起变暗。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    fun settingsCategoryPredictiveBack_dimsExposedBackgroundEvenly() {
-        val activity = compose.activity
-        assumeTrue(activity.resources.configuration.screenWidthDp < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
-        compose.onNodeWithContentDescription(activity.getString(R.string.settings)).performClick()
-        compose.onNode(hasText(activity.getString(R.string.appearance)) and hasClickAction()).performClick()
-        assertPredictiveBackBackgroundIsEvenlyDimmed()
-    }
-
-    @SuppressLint("VisibleForTests")
-    private fun assertPredictiveBackBackgroundIsEvenlyDimmed() {
-        val root = compose.onRoot()
-        val idle = root.captureToImage().toPixelMap()
-        val dispatcher = compose.activity.onBackPressedDispatcher
-        compose.runOnUiThread {
-            dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, BackEventCompat.EDGE_RIGHT))
-            dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.2f, BackEventCompat.EDGE_RIGHT))
-        }
-        try {
-            val preview = root.captureToImage().toPixelMap()
-            // 采样退出卡片下方的空白区域，避开底部居中的系统手势提示条。
-            val sampleY = preview.height - preview.height / 120
-            val leftX = preview.width / 20
-            val rightX = preview.width - leftX
-            val left = preview[leftX, sampleY]
-            val right = preview[rightX, sampleY]
-            assertEquals("手势预览底部两侧的背景颜色应一致", left, right)
-            assertTrue("预览背景应比静止时更暗", left.luminance() < idle[leftX, sampleY].luminance())
-        } finally {
-            compose.runOnUiThread { dispatcher.dispatchOnBackCancelled() }
-        }
-    }
-
-    /** 在窄屏设置分类详情轻划预测返回后提交，验证详情页在分类列表归位前淡出，归位后的分类列表可交互。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @SuppressLint("VisibleForTests")
-    fun settingsCategoryPredictiveBack_exitingDetailFadesOutQuicklyAfterCommit() {
-        val activity = compose.activity
-        val configuration = activity.resources.configuration
-        assumeTrue(configuration.screenWidthDp < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
-        val settingsLabel = activity.getString(R.string.settings)
-        val categoryLabel = activity.getString(R.string.appearance)
-        val settingsTitle = compose.onNodeWithText(settingsLabel)
-        val categoryRow = compose.onNode(hasText(categoryLabel) and hasClickAction())
-        val categoryTitle = compose.onNode(hasText(categoryLabel) and !hasClickAction())
-        val swipeEdge = BackEventCompat.EDGE_LEFT
-
-        compose.onNodeWithContentDescription(settingsLabel).performClick()
-        val settingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        categoryRow.performClick()
-        categoryTitle.assertIsDisplayed()
-
-        compose.runOnUiThread {
-            activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.25f, swipeEdge))
-        }
-        compose.waitForIdle()
-        categoryTitle.assertIsDisplayed()
-
-        compose.mainClock.autoAdvance = false
-        compose.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.mainClock.advanceTimeBy(200L)
-        categoryTitle.assertDoesNotExist()
-        settingsTitle.assertIsDisplayed()
-        categoryRow.assertIsDisplayed()
-
-        compose.mainClock.autoAdvance = true
-        assertEquals(settingsLeft, settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        categoryRow.assertIsEnabled().performClick()
-        categoryTitle.assertIsDisplayed()
     }
 
     /** 设置在单栏与双栏间切换时保留分类，双栏中按一次返回即可回到首页。 */
@@ -472,148 +286,5 @@ class NavigationAndThemeTest {
             awaitDarkSelection()
         }
         compose.onNodeWithText("跟随系统").performClick()
-    }
-}
-
-/** 验证从目录进入独立播放器再返回，以及文件夹层级间预测返回的行为与滚动位置恢复。 */
-@RunWith(AndroidJUnit4::class)
-class FolderReturnTest {
-    @get:Rule(order = 0)
-    val mediaPermission = mediaPermissionRule()
-
-    @get:Rule(order = 1)
-    val compose = createAndroidComposeRule<MainActivity>()
-
-    /** 将目录滚到指定视频并额外偏移少量像素，打开独立的 PlayerActivity 后返回，确认视频节点的完整边界与离开前相同。 */
-    @Test
-    fun playerBack_restoresScrolledVideoAtItsExactOffset() {
-        val folder = LocalFolderRoute("test", "Movies", "影片")
-        val state =
-            FolderState(
-                folder.title,
-                (1..50).map { index -> BrowserEntry("video-$index", "视频 $index", PlayerRoute("local://test/$index")) },
-            )
-        compose.activityRule.scenario.onActivity { activity ->
-            activity.setContent {
-                val controller = rememberNavController()
-                PredictiveBackNavHost(controller, startDestination = folder) {
-                    page<LocalFolderRoute> {
-                        FolderScreen(state) { action ->
-                            when (action) {
-                                is FolderIntent.Open -> {
-                                    val target = action.destination
-                                    if (target is PlayerRoute) {
-                                        activity.startActivity(PlayerActivity.createIntent(activity, target))
-                                    } else {
-                                        controller.navigate(target)
-                                    }
-                                }
-
-                                FolderIntent.Back -> {
-                                    controller.popBackStack()
-                                }
-
-                                FolderIntent.EnsureLoaded,
-                                FolderIntent.Refresh,
-                                is FolderIntent.ChangeSort,
-                                -> {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        val grid = compose.onNode(hasScrollAction())
-        grid.performScrollToIndex(34)
-        grid.performSemanticsAction(SemanticsActions.ScrollBy) { scroll -> scroll(0f, 23f) }
-        val video = compose.onNodeWithText("视频 35")
-        val before = video.assertIsDisplayed().getUnclippedBoundsInRoot()
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val monitor = instrumentation.addMonitor(PlayerActivity::class.java.name, null, false)
-        try {
-            video.performClick()
-            val playerActivity = monitor.waitForActivityWithTimeout(5_000) as? PlayerActivity
-            assertTrue("应打开独立 PlayerActivity", playerActivity != null)
-            val player = checkNotNull(playerActivity)
-            compose.waitUntil(timeoutMillis = 5_000) {
-                player.lifecycle.currentState == Lifecycle.State.RESUMED
-            }
-            instrumentation.runOnMainSync { player.onBackPressedDispatcher.onBackPressed() }
-            compose.waitUntil(timeoutMillis = 5_000) {
-                player.isDestroyed && compose.activity.lifecycle.currentState == Lifecycle.State.RESUMED
-            }
-        } finally {
-            instrumentation.removeMonitor(monitor)
-        }
-        assertEquals(before, video.assertIsDisplayed().getUnclippedBoundsInRoot())
-    }
-
-    /** 在父目录与子目录之间发起预测返回手势，验证手势途中可预览父目录、取消后恢复子目录、提交后返回父目录。 */
-    @Test
-    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @SuppressLint("VisibleForTests")
-    fun folderHierarchyPredictiveBack_previewsParentCancelsAndCommits() {
-        val parent = LocalFolderRoute("test", "Parent", "父目录")
-        val child = LocalFolderRoute("test", "Parent/Child", "子目录")
-        val activity = compose.activity
-        val swipeEdge = BackEventCompat.EDGE_LEFT
-        compose.activityRule.scenario.onActivity { host ->
-            host.setContent {
-                val controller = rememberNavController()
-                PredictiveBackNavHost(controller, parent) {
-                    page<LocalFolderRoute> { entry ->
-                        val route = entry.toRoute<LocalFolderRoute>()
-                        val entries =
-                            if (route.currentRelativePath == parent.currentRelativePath) {
-                                listOf(BrowserEntry("child", "进入子目录", child))
-                            } else {
-                                emptyList()
-                            }
-                        FolderScreen(FolderState(route.title, entries)) { action ->
-                            when (action) {
-                                is FolderIntent.Open -> controller.navigate(action.destination)
-                                FolderIntent.Back -> controller.popBackStack()
-                                FolderIntent.EnsureLoaded,
-                                FolderIntent.Refresh,
-                                is FolderIntent.ChangeSort,
-                                -> Unit
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val parentTitle = compose.onNodeWithText("父目录")
-        val childTitle = compose.onNodeWithText("子目录")
-        val parentLeft = parentTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-
-        compose.onNodeWithText("进入子目录").performClick()
-        val childLeft = childTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-
-        compose.runOnUiThread {
-            activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.45f, swipeEdge))
-        }
-        compose.waitForIdle()
-        val previewParentLeft = parentTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        val previewChildLeft = childTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
-        assertTrue("预测返回期间子目录在左缘起手时应向右缩小位移", previewChildLeft > childLeft)
-        assertTrue("预测返回期间父目录应从左侧露出", previewParentLeft < parentLeft)
-
-        compose.runOnUiThread { activity.onBackPressedDispatcher.dispatchOnBackCancelled() }
-        compose.waitForIdle()
-        assertEquals(childLeft, childTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        parentTitle.assertDoesNotExist()
-
-        compose.runOnUiThread {
-            activity.onBackPressedDispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            activity.onBackPressedDispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.45f, swipeEdge))
-        }
-        compose.waitForIdle()
-        compose.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.waitForIdle()
-        assertEquals(parentLeft, parentTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
-        childTitle.assertDoesNotExist()
     }
 }

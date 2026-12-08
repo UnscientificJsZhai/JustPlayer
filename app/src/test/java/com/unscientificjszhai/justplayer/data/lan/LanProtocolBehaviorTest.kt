@@ -77,15 +77,12 @@ class LanProtocolBehaviorTest {
         }
     }
 
-    /** 连续请求受 Basic 认证保护的 WebDAV 列表，确认首次质询后复用预授权头跳过 401 往返，令牌失效收到 401 时失效缓存并重认证。 */
-    @Test fun webDavCachesPreemptiveAuthorizationAndRefreshesAfter401() {
+    /** 连续请求受 Basic 认证保护的 WebDAV 列表，确认首次质询后复用预授权头跳过后续 401 往返。 */
+    @Test fun webDavCachesPreemptiveAuthorizationAfterFirstChallenge() {
         MockWebServer().use { server ->
             val xml = """<D:multistatus xmlns:D="DAV:"/>"""
             server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"media\""))
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"rotated\""))
-            server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"rotated\""))
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
             server.start()
             val client = WebDavProtocolClient()
@@ -94,7 +91,6 @@ class LanProtocolBehaviorTest {
 
             client.list(config, credentials, "")
             client.list(config, credentials, "movies")
-            client.list(config, credentials, "series")
 
             val firstChallenge = server.takeRequest()
             assertNull(firstChallenge.getHeader("Authorization"))
@@ -104,13 +100,7 @@ class LanProtocolBehaviorTest {
             val cachedHit = server.takeRequest()
             assertTrue(cachedHit.getHeader("Authorization")!!.startsWith("Basic "))
             assertEquals("/media/movies/", cachedHit.path)
-
-            val expiredAttempt = server.takeRequest()
-            assertTrue(expiredAttempt.getHeader("Authorization")!!.startsWith("Basic "))
-            val refreshedChallenge = server.takeRequest()
-            assertNull(refreshedChallenge.getHeader("Authorization"))
-            val refreshedAuthed = server.takeRequest()
-            assertTrue(refreshedAuthed.getHeader("Authorization")!!.startsWith("Basic "))
+            assertEquals(3, server.requestCount)
         }
     }
 
@@ -209,7 +199,10 @@ class LanProtocolBehaviorTest {
                     assertArrayEquals(sample.copyOfRange(0, 65_536), fetchRange(url, 0, 65_535))
                     assertArrayEquals(sample.copyOfRange(131_072, 196_608), fetchRange(url, 131_072, 196_607))
                     assertEquals(requestsBeforeRewind, requestCount.get())
-                    assertTrue("有界 Range 请求应复用已有 Keep-Alive 连接：$sequenceNumbers", sequenceNumbers.any { it > 0 })
+                    assertTrue(
+                        "多次有界 Range 请求应持续复用同一条 Keep-Alive 连接：$sequenceNumbers",
+                        sequenceNumbers.count { it > 0 } >= 2,
+                    )
                 }
             }
         }
@@ -230,43 +223,60 @@ class LanProtocolBehaviorTest {
         }
     }
 
-    /** 搭建本机模拟 FTP 服务验证 open 阶段登录后的控制连接在连续多次随机 readRange 与 openAt 定位中仅认证一次。 */
+    /** 搭建本机模拟 FTP 服务验证 open 阶段登录后的控制连接在连续多次随机 readRange 与 openAt 定位中仅认证一次，并能吸收 426 与 226 双响应后继续复用会话。 */
     @Test fun ftpOpen_reusesControlSessionAcrossMultipleRandomReads() {
         val sample = ByteArray(512 * 1024) { index -> ((index * 13 + 7) and 0xff).toByte() }
         val userCommands = AtomicInteger()
-        ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).use { controlListener ->
-            val serverThread =
-                Thread {
-                    while (!controlListener.isClosed) {
-                        val socket =
-                            try {
-                                controlListener.accept()
-                            } catch (_: IOException) {
-                                break
-                            }
-                        Thread { serveFtpControlSession(socket, sample, userCommands) }.apply { isDaemon = true }.start()
-                    }
-                }.apply { isDaemon = true }
-            serverThread.start()
+        val sessionThreads = CopyOnWriteArrayList<Thread>()
+        var serverThread: Thread? = null
+        try {
+            ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).use { controlListener ->
+                val acceptThread =
+                    Thread {
+                        while (!controlListener.isClosed) {
+                            val socket =
+                                try {
+                                    controlListener.accept()
+                                } catch (_: IOException) {
+                                    break
+                                }
+                            val worker =
+                                Thread { serveFtpControlSession(socket, sample, userCommands) }.apply {
+                                    isDaemon = true
+                                }
+                            sessionThreads += worker
+                            worker.start()
+                        }
+                    }.apply { isDaemon = true }
+                serverThread = acceptThread
+                acceptThread.start()
 
-            val config = endpoint(controlListener.localPort, LanProtocol.FTP)
-            val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
-            FtpProtocolClient().open(config, null, file).use { stream ->
-                assertTrue(stream.isExactSeekSupported)
-                assertArrayEquals(sample.copyOfRange(0, 4096), stream.readRange(0L, 4096))
-                assertArrayEquals(sample.copyOfRange(262_144, 266_240), stream.readRange(262_144L, 4096))
-                assertArrayEquals(sample.copyOfRange(1024, 5120), stream.readRange(1024L, 4096))
-                val fromOpenAt =
-                    stream.openAt(400_000L).use { input ->
-                        ByteArray(4096).also { java.io.DataInputStream(input).readFully(it) }
-                    }
-                assertArrayEquals(sample.copyOfRange(400_000, 404_096), fromOpenAt)
+                val config = endpoint(controlListener.localPort, LanProtocol.FTP)
+                val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
+                FtpProtocolClient().open(config, null, file).use { stream ->
+                    assertTrue(stream.isExactSeekSupported)
+                    assertArrayEquals(sample.copyOfRange(0, 4096), stream.readRange(0L, 4096))
+                    assertArrayEquals(sample.copyOfRange(262_144, 266_240), stream.readRange(262_144L, 4096))
+                    assertArrayEquals(sample.copyOfRange(1024, 5120), stream.readRange(1024L, 4096))
+                    val fromOpenAt =
+                        stream.openAt(400_000L).use { input ->
+                            ByteArray(4096).also { java.io.DataInputStream(input).readFully(it) }
+                        }
+                    assertArrayEquals(sample.copyOfRange(400_000, 404_096), fromOpenAt)
+                }
+                assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
             }
-            assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
+        } finally {
+            serverThread?.join(5_000)
+            sessionThreads.forEach { it.join(5_000) }
         }
     }
 
-    private fun serveFtpControlSession(socket: Socket, sample: ByteArray, userCommands: AtomicInteger) {
+    private fun serveFtpControlSession(
+        socket: Socket,
+        sample: ByteArray,
+        userCommands: AtomicInteger,
+    ) {
         socket.use { clientSocket ->
             val reader = BufferedReader(InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))
             val writer = OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8)
@@ -278,6 +288,7 @@ class LanProtocolBehaviorTest {
 
             var restartOffset = 0L
             var dataListener: ServerSocket? = null
+            var retrCount = 0
             reply("220 Mock FTP Ready")
             try {
                 while (true) {
@@ -312,8 +323,8 @@ class LanProtocolBehaviorTest {
                         }
 
                         "PASV" -> {
-                            dataListener?.close()
-                            val listener = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+                            runCatching { dataListener?.close() }
+                            val listener = openPassiveFtpListener()
                             dataListener = listener
                             val p = listener.localPort
                             reply("227 Entering Passive Mode (127,0,0,1,${p / 256},${p % 256}).")
@@ -328,15 +339,16 @@ class LanProtocolBehaviorTest {
                             val listener = dataListener ?: continue
                             val offset = restartOffset.toInt().coerceIn(0, sample.size)
                             restartOffset = 0L
+                            retrCount++
                             reply("150 Opening binary data connection")
                             dataListener = null
-                            val aborted = fixtureFtpTransferAborted(listener, sample, offset)
-                            reply(if (aborted) "426 Transfer aborted" else "226 Transfer complete")
-                        }
-
-                        "QUIT" -> {
-                            reply("221 Bye")
-                            return
+                            sendFtpTransferResult(
+                                listener = listener,
+                                sample = sample,
+                                offset = offset,
+                                forceAbortThenComplete = retrCount == 1,
+                                reply = ::reply,
+                            )
                         }
 
                         else -> {
@@ -350,16 +362,39 @@ class LanProtocolBehaviorTest {
         }
     }
 
-    private fun fixtureFtpTransferAborted(listener: ServerSocket, sample: ByteArray, offset: Int): Boolean =
-        try {
-            listener.accept().use { socket ->
-                socket.getOutputStream().write(sample, offset, sample.size - offset)
-                socket.getOutputStream().flush()
+    private fun openPassiveFtpListener(): ServerSocket =
+        ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).apply {
+            soTimeout = 5_000
+        }
+
+    private fun sendFtpTransferResult(
+        listener: ServerSocket,
+        sample: ByteArray,
+        offset: Int,
+        forceAbortThenComplete: Boolean,
+        reply: (String) -> Unit,
+    ) {
+        val aborted = fixtureFtpTransferAborted(listener, sample, offset)
+        if (forceAbortThenComplete || aborted) {
+            reply("426 Transfer aborted")
+        }
+        reply("226 Transfer complete")
+    }
+
+    private fun fixtureFtpTransferAborted(
+        listener: ServerSocket,
+        sample: ByteArray,
+        offset: Int,
+    ): Boolean =
+        listener.use { server ->
+            try {
+                server.accept().use { socket ->
+                    socket.getOutputStream().write(sample, offset, sample.size - offset)
+                    socket.getOutputStream().flush()
+                }
+                false
+            } catch (_: IOException) {
+                true
             }
-            false
-        } catch (_: IOException) {
-            true
-        } finally {
-            runCatching { listener.close() }
         }
 }

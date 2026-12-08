@@ -82,7 +82,7 @@ private const val DARK_CONTENT_LUMINANCE_THRESHOLD = 0.5f
  * @param windowHeight 当前宿主窗口的总高度。
  * @return 紧凑横屏或小窗下返回较小留白以兼顾可视列表空间，常规竖屏与大屏下返回标准留白。
  */
-internal fun playerSheetTopMargin(windowHeight: Dp): Dp =
+private fun playerSheetTopMargin(windowHeight: Dp): Dp =
     if (windowHeight < CompactSheetWindowHeight) CompactSheetTopMargin else RegularSheetTopMargin
 
 /**

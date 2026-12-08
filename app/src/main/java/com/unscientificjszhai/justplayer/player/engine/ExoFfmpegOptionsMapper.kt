@@ -4,12 +4,11 @@ import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
-import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import kotlin.math.roundToInt
 
 /**
- * 表示视频画面的旋转与镜像方向，用于将编码尺寸换算为展示宽高。
+ * 表示视频画面的旋转方向，用于将编码尺寸换算为展示宽高。
  *
  * @property swapsAxes 该方向是否将原始宽高互换（即 90° 或 270° 旋转）。
  */
@@ -19,23 +18,11 @@ enum class VideoOrientation(
     /** 0° 无旋转，原点位于左上。 */
     TOP_LEFT(false),
 
-    /** 水平镜像。 */
-    TOP_RIGHT(false),
-
     /** 180° 旋转。 */
     BOTTOM_RIGHT(false),
 
-    /** 垂直镜像。 */
-    BOTTOM_LEFT(false),
-
-    /** 顺时针 90° 并镜像。 */
-    LEFT_TOP(true),
-
     /** 顺时针 90° 旋转。 */
     RIGHT_TOP(true),
-
-    /** 逆时针 90° 并镜像。 */
-    RIGHT_BOTTOM(true),
 
     /** 逆时针 90°（270°）旋转。 */
     LEFT_BOTTOM(true),
@@ -100,30 +87,22 @@ internal fun displaySize(
 /**
  * 汇总创建 ExoPlayer 与 FFmpeg 软解会话时需要的全部结构化参数。
  *
- * @property hardwareAcceleration 解析后的硬件加速策略；精确模式下强制为 [HardwareAccelerationMode.DISABLED]。
  * @property hardwareEnabled 是否允许使用硬件 MediaCodec 解码器。
  * @property forceHardware 是否优先强制使用硬件解码器（对应 FULL / DECODING_ONLY）。
  * @property useOpenGlRenderer 是否使用 OpenGL ES 2 渲染管线；为假时直出 Android Surface。
  * @property deblockingMode FFmpeg 软解去块滤波级别。
  * @property frameSkipEnabled 是否允许软解跳帧以缓解高负载掉帧。
- * @property timeStretchingAudio 倍速播放时是否保持原始音调。
  * @property cachingMs 本次会话使用的缓冲目标时长，单位为毫秒。
- * @property isLanCaching 当前缓冲参数是否来自局域网配置。
- * @property subtitleSettings 归一化后的字幕样式与编码配置。
  * @property fastSeek 时间定位时是否启用基于关键帧的快速搜索。
  * @property toneMapHdrToSdr 是否需要将 HDR 内容色调映射为 SDR 输出。
  */
 data class ExoFfmpegOptions(
-    val hardwareAcceleration: HardwareAccelerationMode,
     val hardwareEnabled: Boolean,
     val forceHardware: Boolean,
     val useOpenGlRenderer: Boolean,
     val deblockingMode: DeblockingMode,
     val frameSkipEnabled: Boolean,
-    val timeStretchingAudio: Boolean,
     val cachingMs: Int,
-    val isLanCaching: Boolean,
-    val subtitleSettings: SubtitleSettings,
     val fastSeek: Boolean,
     val toneMapHdrToSdr: Boolean,
 )
@@ -137,12 +116,11 @@ object ExoFfmpegOptionsMapper {
     internal const val LOCAL_FILE_CACHING_MS = 120
 
     /**
-     * 按本次播放条件选择解码、渲染、缓冲与字幕参数。
+     * 按本次播放条件选择解码、渲染与缓冲参数。
      *
      * @param settings 持久化的播放、字幕及高级设置。
      * @param isLan 媒体是否来自局域网共享。
      * @param hdrDisplay 当前显示设备是否支持 HDR10 输出。
-     * @param precise 是否要求精确解码与定位。
      * @param hdrContent 是否识别为 HDR 视频。
      * @param automaticHardwareAvailable 自动模式下设备是否有合适的硬件解码器。
      * @return 本次会话应使用的结构化解码与渲染选项。
@@ -151,13 +129,12 @@ object ExoFfmpegOptionsMapper {
         settings: AppSettings,
         isLan: Boolean,
         hdrDisplay: Boolean,
-        precise: Boolean,
         hdrContent: Boolean = false,
         automaticHardwareAvailable: Boolean = true,
     ): ExoFfmpegOptions {
         val normalized = SettingsValues.normalize(settings)
         val advanced = normalized.advanced
-        val hw = if (precise) HardwareAccelerationMode.DISABLED else normalized.playback.hardwareAcceleration
+        val hw = normalized.playback.hardwareAcceleration
         val hardwareEnabled =
             hw != HardwareAccelerationMode.DISABLED &&
                 (hw != HardwareAccelerationMode.AUTOMATIC || automaticHardwareAvailable)
@@ -175,17 +152,13 @@ object ExoFfmpegOptionsMapper {
                 LOCAL_FILE_CACHING_MS
             }
         return ExoFfmpegOptions(
-            hardwareAcceleration = hw,
             hardwareEnabled = hardwareEnabled,
             forceHardware = forceHardware,
             useOpenGlRenderer = useOpenGlRenderer,
             deblockingMode = advanced.deblockingMode,
-            frameSkipEnabled = advanced.frameSkipEnabled && !precise,
-            timeStretchingAudio = advanced.timeStretchingAudio,
+            frameSkipEnabled = advanced.frameSkipEnabled,
             cachingMs = cachingMs,
-            isLanCaching = isLan,
-            subtitleSettings = normalized.subtitle,
-            fastSeek = normalized.playback.fastSeekEnabled && !precise,
+            fastSeek = normalized.playback.fastSeekEnabled,
             toneMapHdrToSdr = hdrContent && !hdrDisplay,
         )
     }

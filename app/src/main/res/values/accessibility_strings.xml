@@ -10,6 +10,4 @@
     <string name="frame_seeking">正在定位相邻帧</string>
     <string name="setting_enabled">已开启</string>
     <string name="setting_disabled">已关闭</string>
-    <string name="track_selection_scope">音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。</string>
-    <string name="video_track_selection_scope">视频轨和音轨选择用于本次播放。手动选择或关闭的字幕会为此视频保存。</string>
 </resources>

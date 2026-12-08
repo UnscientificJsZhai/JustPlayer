@@ -1,7 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
 import android.app.Activity
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.semantics.SemanticsActions
@@ -28,7 +27,6 @@ import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.FileOperationResult
 import com.unscientificjszhai.justplayer.domain.model.FileTransferMode
-import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LocalDirectoryNode
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
@@ -41,9 +39,6 @@ import com.unscientificjszhai.justplayer.domain.repository.MediaInfoRepository
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
-import com.unscientificjszhai.justplayer.ui.lan.LanDirectoryState
-import com.unscientificjszhai.justplayer.ui.lan.LanFolderGrid
-import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import kotlinx.coroutines.cancel
@@ -129,9 +124,9 @@ class FileBrowserLongPressActionsTest {
         }
     }
 
-    /** 验证重命名、查看媒体信息、添加到播放列表以及弹出目录选择面板完成复制的全流程交互与可读语义。 */
+    /** 验证重命名、查看媒体信息、添加到播放列表以及弹出目录选择面板完成移动的全流程交互。 */
     @Test
-    fun localVideo_renameMediaInfoPlaylistAndCopyFolderPickerFlow() {
+    fun localVideo_renameMediaInfoPlaylistAndMoveFolderPickerFlow() {
         val rootId = LocalFolderId("primary", "")
         val moviesId = LocalFolderId("primary", "Movies")
         val targetDirId = LocalFolderId("primary", "Backup")
@@ -204,60 +199,6 @@ class FileBrowserLongPressActionsTest {
             compose.waitUntil(5_000) {
                 fileManager.transferredVideos == listOf(Triple("demo.mkv", targetDirId, FileTransferMode.MOVE))
             }
-        } finally {
-            model.viewModelScope.cancel()
-        }
-    }
-
-    /** 在局域网目录页长按远程视频仅展示媒体信息和添加到播放列表，长按远程子目录不展开任何菜单。 */
-    @Test
-    fun lanFolder_longPressShowsReadOnlyActionsForVideosOnly() {
-        val node = LanRemoteNode("Share/remote.mp4", "remote.mp4", directory = false, sizeBytes = 4_096L, lastModifiedEpochMs = 5_000L)
-        val lanVideo = MediaSource.LanVideo("srv-1", node.relativePath, node.name, ContentSignature(4_096L, 5_000L))
-        val model = createViewModel()
-        val lanState =
-            LanDirectoryState(
-                folder =
-                    FolderState(
-                        title = "共享目录",
-                        entries =
-                            listOf(
-                                BrowserEntry("dir", "RemoteSub", LanFolderRoute("srv-1", "RemoteSub", "RemoteSub"), actionTarget = null),
-                                BrowserEntry(
-                                    key = lanVideo.mediaKey,
-                                    title = lanVideo.displayName,
-                                    destination = PlayerRoute(lanVideo.mediaKey),
-                                    actionTarget = BrowserActionTarget.LanVideoItem(lanVideo, node),
-                                ),
-                            ),
-                    ),
-                files = mapOf(lanVideo.mediaKey to node),
-            )
-        try {
-            compose.setContent {
-                val actionsState by model.uiState.collectAsState()
-                FileBrowserActionsRenderer(actionsState, model::dispatch) { openMenu ->
-                    LanFolderGrid(
-                        state = lanState,
-                        listState = rememberLazyListState(),
-                        thumbnail = { _, _ -> null },
-                        onIntent = {},
-                        onLongPressEntry = openMenu,
-                    )
-                }
-            }
-
-            compose.onNodeWithText("RemoteSub").performTouchInput { longClick() }
-            compose.onNodeWithText("媒体信息").assertDoesNotExist()
-            compose.onNodeWithText("重命名").assertDoesNotExist()
-
-            compose.onNodeWithText("remote.mp4").performTouchInput { longClick() }
-            compose.onNodeWithText("媒体信息").assertIsDisplayed()
-            compose.onNodeWithText("添加到播放列表").assertIsDisplayed()
-            compose.onNodeWithText("重命名").assertDoesNotExist()
-            compose.onNodeWithText("删除文件").assertDoesNotExist()
-            compose.onNodeWithText("移动").assertDoesNotExist()
-            compose.onNodeWithText("复制").assertDoesNotExist()
         } finally {
             model.viewModelScope.cancel()
         }

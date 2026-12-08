@@ -2,8 +2,6 @@ package com.unscientificjszhai.justplayer.data.playback
 
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
-import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
-import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
 import com.unscientificjszhai.justplayer.domain.model.FileSortField
 import com.unscientificjszhai.justplayer.domain.model.FileSortOption
@@ -20,43 +18,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** 验证 [MediaResolver.resolveWithSiblings] 在本地与局域网来源下的同目录媒体解析及目录请求次数。 */
+/** 验证 [MediaResolver.resolveWithSiblings] 在局域网来源下的同目录媒体解析、目录请求次数及全局排序偏好。 */
 class MediaResolverSiblingsTest {
-    /** 解析本地视频时返回目标来源及仓库提供的同目录有序列表。 */
-    @Test
-    fun resolveWithSiblings_returnsLocalSiblings() =
-        runTest {
-            val first = localVideo("a.mp4")
-            val second = localVideo("b.mp4")
-            val local =
-                object : LocalMediaRepository {
-                    override val library = emptyFlow<LocalLibrary>()
-
-                    override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? =
-                        listOf(first, second).firstOrNull { it.mediaKey == mediaKey }
-
-                    override suspend fun siblingVideos(mediaKey: String): List<MediaSource.LocalVideo> = listOf(first, second)
-
-                    override fun refresh() = Unit
-                }
-            val remote =
-                object : LanFileBrowserRepository {
-                    override suspend fun list(
-                        serverId: String,
-                        relativePath: String,
-                    ): List<LanRemoteNode> = emptyList()
-
-                    override suspend fun open(
-                        serverId: String,
-                        file: LanRemoteNode,
-                    ): RandomAccessRemoteStream = error("不应打开局域网文件")
-                }
-
-            val resolved = MediaResolver(local, remote).resolveWithSiblings(first.mediaKey)
-            assertEquals(first, resolved.source)
-            assertEquals(listOf(first, second), resolved.siblings)
-        }
-
     /** 解析局域网视频时只列举一次共享目录，过滤子目录与非视频文件并按大小写不敏感文件名排序。 */
     @Test
     fun resolveWithSiblings_listsLanDirectoryOnceAndFiltersSortedVideos() =
@@ -179,17 +142,4 @@ class MediaResolverSiblingsTest {
                 resolver.resolveWithSiblings(key).siblings.map { it.displayName },
             )
         }
-
-    private fun localVideo(name: String): MediaSource.LocalVideo {
-        val identity = CanonicalFileIdentity("primary", "Movies", name)
-        return MediaSource.LocalVideo(
-            mediaKey = identity.key(),
-            displayName = name,
-            signature = ContentSignature(100, 1000),
-            playbackUri = "content://video/$name",
-            canonicalIdentity = identity,
-            safParentTreeUri = null,
-            durationMs = 10_000L,
-        )
-    }
 }

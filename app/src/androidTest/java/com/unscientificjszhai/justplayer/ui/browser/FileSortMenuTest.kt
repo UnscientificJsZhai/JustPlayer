@@ -26,7 +26,6 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
-import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
@@ -43,9 +42,6 @@ import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepositor
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
-import com.unscientificjszhai.justplayer.ui.home.HomeIntent
-import com.unscientificjszhai.justplayer.ui.home.HomeScreen
-import com.unscientificjszhai.justplayer.ui.home.HomeState
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderGrid
 import com.unscientificjszhai.justplayer.ui.lan.LanFolderViewModel
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
@@ -56,7 +52,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
-/** 验证顶栏排序菜单在本地目录、局域网目录和首页中的展示、选中态、跨页面同步与滚动归顶行为。 */
+/** 验证顶栏排序菜单在本地目录和局域网目录中的展示、选中态、跨页面同步与滚动归顶行为。 */
 class FileSortMenuTest {
     @get:Rule
     val compose = createComposeRule()
@@ -221,46 +217,6 @@ class FileSortMenuTest {
             localModel.viewModelScope.cancel()
             lanModel.viewModelScope.cancel()
         }
-    }
-
-    /** 在首页顶栏点击排序菜单切换创建时间与倒序，验证发出正确的 [HomeIntent.ChangeSort] 且排序状态随之更新。 */
-    @Test
-    fun homeScreen_exposesSortMenuAndDispatchesChangeSortIntent() {
-        var sortOption by mutableStateOf(FileSortOption())
-        val received = mutableListOf<HomeIntent>()
-        compose.setContent {
-            HomeScreen(
-                state =
-                    HomeState(
-                        folders = listOf(LocalFolderSummary(LocalFolderId("primary", "Movies"), "电影", "1 个视频")),
-                        permission = MediaPermissionState.ALL_FILES,
-                        loading = false,
-                        sortOption = sortOption,
-                    ),
-                onIntent = { intent ->
-                    received += intent
-                    if (intent is HomeIntent.ChangeSort) {
-                        sortOption = intent.sort
-                    }
-                },
-                refreshing = false,
-                onRefresh = {},
-            )
-        }
-
-        compose.onNode(hasContentDescription("排序方式") and stateDescription("名称，正序")).assertIsDisplayed().performClick()
-        compose.onNodeWithText("创建时间").performClick()
-        compose.onNode(hasContentDescription("排序方式") and stateDescription("创建时间，正序")).assertIsDisplayed().performClick()
-        compose.onNodeWithText("倒序").performClick()
-        compose.onNode(hasContentDescription("排序方式") and stateDescription("创建时间，倒序")).assertIsDisplayed()
-
-        assertEquals(
-            listOf(
-                HomeIntent.ChangeSort(FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.ASCENDING)),
-                HomeIntent.ChangeSort(FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING)),
-            ),
-            received,
-        )
     }
 
     /** 在长目录中滚动到中段后切换为倒序，验证列表自动滚回顶部展示倒序后的首项而非跟随旧首项跳至末尾。 */

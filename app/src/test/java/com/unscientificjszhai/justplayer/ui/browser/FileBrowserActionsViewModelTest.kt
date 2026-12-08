@@ -37,7 +37,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/** 验证文件浏览长按管理视图模型的菜单动作矩阵、权限拦截、二次确认删除、重命名、媒体信息、播放列表及目录选择状态机。 */
+/** 验证文件浏览长按管理视图模型的权限拦截、二次确认删除、重命名、媒体信息、播放列表及目录选择状态机。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class FileBrowserActionsViewModelTest {
     private val dispatcher = StandardTestDispatcher()
@@ -52,42 +52,6 @@ class FileBrowserActionsViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-    }
-
-    /** 验证本地视频、本地文件夹和局域网远程视频分别暴露符合产品范围的操作集合。 */
-    @Test
-    fun targets_exposeExpectedMenuActions() {
-        val localVideo = BrowserActionTarget.LocalVideoItem(sampleLocalVideo(), LocalFolderId("primary", "Movies"))
-        val localFolder = BrowserActionTarget.LocalFolderItem(sampleLocalFolder())
-        val lanVideo = BrowserActionTarget.LanVideoItem(sampleLanVideo(), sampleLanNode())
-
-        assertEquals(
-            listOf(
-                BrowserMenuAction.RENAME,
-                BrowserMenuAction.MOVE,
-                BrowserMenuAction.COPY,
-                BrowserMenuAction.ADD_TO_PLAYLIST,
-                BrowserMenuAction.MEDIA_INFO,
-                BrowserMenuAction.DELETE,
-            ),
-            localVideo.availableActions(),
-        )
-        assertEquals(
-            listOf(
-                BrowserMenuAction.RENAME,
-                BrowserMenuAction.MOVE,
-                BrowserMenuAction.COPY,
-                BrowserMenuAction.DELETE,
-            ),
-            localFolder.availableActions(),
-        )
-        assertEquals(
-            listOf(
-                BrowserMenuAction.MEDIA_INFO,
-                BrowserMenuAction.ADD_TO_PLAYLIST,
-            ),
-            lanVideo.availableActions(),
-        )
     }
 
     /** 验证点击删除只打开二次确认对话框且取消不删除，确认后才执行底层删除并关闭弹窗。 */

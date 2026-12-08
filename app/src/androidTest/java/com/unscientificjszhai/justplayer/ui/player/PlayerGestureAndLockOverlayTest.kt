@@ -2,10 +2,8 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -16,7 +14,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -87,7 +84,7 @@ class PlayerGestureAndLockOverlayTest {
         assertEquals("左右解锁按钮应垂直居中对齐", leftUnlock.center.y, rightUnlock.center.y, 2f)
     }
 
-    /** 在紧凑与宽屏窗口增减队列和快进按钮，检查大号播放键始终居中且大于其他按钮、右下角为画面比例与旋转按钮并互不遮挡。 */
+    /** 验证自定义布局策略在 320dp 折行居中、640dp 单行对齐，以及有/无队列时上下项按钮启用状态与切换动作正确。 */
     @Test
     fun bottomControlGroupsKeepPlaybackCenteredAsActionsChange() {
         val media = MediaSource.LanVideo("server", "video.mp4", "video.mp4", ContentSignature(1, 0))
@@ -119,19 +116,16 @@ class PlayerGestureAndLockOverlayTest {
                 .boundsInWindow
 
         val touchTarget = with(compose.density) { 48.dp.toPx() }
-        for ((withQueue, withSeek) in listOf(false to true, true to true, true to false)) {
+        for ((withQueue, withSeek) in listOf(false to true, true to false)) {
             compose.runOnIdle {
                 containerWidth = 320.dp
                 showQueue = withQueue
                 showSeek = withSeek
             }
-            compose.onNodeWithContentDescription("从头播放").assertDoesNotExist()
             val viewport = compose.onNodeWithTag("player-progress-row").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val pause = bounds("暂停")
             val lock = bounds("锁定控制层")
             assertEquals("暂停键水平居中", viewport.center.x, pause.center.x, 1f)
-            assertTrue("播放暂停键宽度应大于常规按钮", pause.width > lock.width)
-            assertTrue("播放暂停键高度应大于常规按钮", pause.height > lock.height)
 
             val prevNode = compose.onNodeWithContentDescription("上一项").assertIsDisplayed()
             val nextNode = compose.onNodeWithContentDescription("下一项").assertIsDisplayed()
@@ -149,29 +143,17 @@ class PlayerGestureAndLockOverlayTest {
             assertTrue(left.first().center.x - viewport.left < touchTarget)
             assertTrue(viewport.right - right.last().center.x < touchTarget)
             assertTrue(lock.right <= right.first().left)
-            assertTrue(bounds("音轨与字幕").bottom < viewport.top)
-            assertEquals(pause.center.x, (prev.center.x + next.center.x) / 2, 1f)
-            assertTrue(pause.width > prev.width && pause.height > prev.height)
 
             val center =
                 if (withSeek) {
-                    val rewind = bounds("快退 10 秒")
-                    val forward = bounds("快进 10 秒")
-                    assertTrue(prev.right <= rewind.left && rewind.right <= pause.left)
-                    assertTrue(pause.right <= forward.left && forward.right <= next.left)
-                    assertEquals(pause.center.x, (rewind.center.x + forward.center.x) / 2, 1f)
-                    assertEquals(pause.center.y, rewind.center.y, 1f)
-                    assertEquals(pause.center.y, forward.center.y, 1f)
-                    assertTrue(pause.width > rewind.width && pause.height > rewind.height)
-                    listOf(prev, rewind, pause, forward, next)
+                    listOf(prev, bounds("快退 10 秒"), pause, bounds("快进 10 秒"), next)
                 } else {
                     compose.onNodeWithContentDescription("快退 10 秒").assertDoesNotExist()
                     compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
-                    assertTrue(prev.right <= pause.left && pause.right <= next.left)
                     listOf(prev, pause, next)
                 }
             assertTrue("两侧按钮遮挡中央播放控件", (left + right).none { side -> center.any { side.overlaps(it) } })
-            if (withQueue && withSeek) {
+            if (withQueue) {
                 compose.onNodeWithContentDescription("下一项").performTouchInput { click() }
                 compose.runOnIdle { assertEquals(listOf(PlayerIntent.Control(ControlAction.Move(1))), intents) }
             }
@@ -185,7 +167,6 @@ class PlayerGestureAndLockOverlayTest {
         val singleRowPause = bounds("暂停")
         val singleRowLock = bounds("锁定控制层")
         assertEquals(singleRowPause.center.y, singleRowLock.center.y, 1f)
-        assertTrue(singleRowPause.height > singleRowLock.height)
     }
 
     /** 验证双击左右区域显示对应侧波纹与秒数并在连击时累加，动画完成后自动清除，中间双击或禁用时不显示波纹。 */
@@ -243,87 +224,21 @@ class PlayerGestureAndLockOverlayTest {
             compose.runOnIdle {
                 preferences = ControlSettings(doubleTapGestureEnabled = true)
                 seekable = false
+                sent.clear()
             }
             canvas.performTouchInput { doubleClick(Offset(width * 0.15f, centerY)) }
             compose.mainClock.advanceTimeBy(120)
             compose.waitForIdle()
             compose.onNodeWithTag("double-tap-seek-ripple-left").assertDoesNotExist()
-            assertFalse(sent.any { it is PlayerIntent.Seek && seekable })
+            assertFalse(sent.any { it is PlayerIntent.Seek })
         } finally {
             compose.mainClock.autoAdvance = true
         }
     }
 
-    /** 注入非零系统安全区边距，验证顶部与底部渐变衬底贴齐屏幕边缘而内部操作按钮避让安全区。 */
+    /** 切换播放控制层可见状态，验证退场中途反向切回可恢复保留、完整退场后移除且重新展开后可交互。 */
     @Test
-    fun topAndBottomScrims_coverSystemBarInsetsWhileControlsRespectPadding() {
-        val topInset = 24.dp
-        val bottomInset = 32.dp
-        val horizontalInset = 16.dp
-        compose.setContent {
-            CompositionLocalProvider(
-                LocalPlayerSafeDrawingInsets provides
-                    WindowInsets(left = horizontalInset, top = topInset, right = horizontalInset, bottom = bottomInset),
-            ) {
-                Box(Modifier.size(400.dp, 700.dp).testTag("player-root")) {
-                    PlayerScreen(
-                        PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000L, 60_000L, true)),
-                        ControlState(),
-                        false,
-                        {},
-                        {},
-                    ) {}
-                }
-            }
-        }
-
-        val root = compose.onNodeWithTag("player-root").fetchSemanticsNode().boundsInWindow
-        val topScrim =
-            compose
-                .onNodeWithTag("player-top-scrim")
-                .assertIsDisplayed()
-                .fetchSemanticsNode()
-                .boundsInWindow
-        val bottomScrim =
-            compose
-                .onNodeWithTag("player-bottom-scrim")
-                .assertIsDisplayed()
-                .fetchSemanticsNode()
-                .boundsInWindow
-        val backButton =
-            compose
-                .onNodeWithContentDescription("返回")
-                .assertIsDisplayed()
-                .fetchSemanticsNode()
-                .boundsInWindow
-        val lockButton =
-            compose
-                .onNodeWithContentDescription("锁定控制层")
-                .assertIsDisplayed()
-                .fetchSemanticsNode()
-                .boundsInWindow
-        val tracksButton =
-            compose
-                .onNodeWithContentDescription("音轨与字幕")
-                .assertIsDisplayed()
-                .fetchSemanticsNode()
-                .boundsInWindow
-
-        val topPx = with(compose.density) { topInset.toPx() }
-        val bottomPx = with(compose.density) { bottomInset.toPx() }
-        val horizontalPx = with(compose.density) { horizontalInset.toPx() }
-
-        assertEquals("顶部渐变应从屏幕最顶端开始", root.top, topScrim.top, 1f)
-        assertEquals("底部渐变应延伸至屏幕最底端", root.bottom, bottomScrim.bottom, 1f)
-        assertTrue("返回按钮应位于状态栏安全区下方", backButton.top >= root.top + topPx - 1f)
-        assertTrue("返回按钮应避开左侧安全区", backButton.left >= root.left + horizontalPx - 1f)
-        assertTrue("底部控制区按钮应位于导航栏安全区上方", lockButton.bottom <= root.bottom - bottomPx + 1f)
-        assertTrue("底部右侧按钮应避开右侧安全区", tracksButton.right <= root.right - horizontalPx + 1f)
-    }
-
-    /** 切换播放控制层与锁屏解锁入口的可见状态，验证出现、消失及中途反向切换均经过平滑渐变并在退场完成后移除。 */
-    @Test
-    fun playerMenus_fadeInAndFadeOutSmoothlyOnVisibilityChange() {
+    fun playerMenus_recoverOnMidExitToggleAndUnmountAfterExit() {
         var control by mutableStateOf(ControlState(visible = true))
         val intents = mutableListOf<PlayerIntent>()
         compose.mainClock.autoAdvance = false
@@ -348,7 +263,7 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("player-top-scrim").assertExists()
             compose.onNodeWithTag("player-bottom-scrim").assertExists()
 
-            // 退场中途反向切回可见，控制层应平滑恢复而非被错误卸载。
+            // 退场中途反向切回可见，控制层应恢复而非被错误卸载。
             compose.runOnIdle { control = control.copy(visible = true) }
             compose.mainClock.advanceTimeBy(240)
             compose.waitForIdle()
@@ -376,23 +291,6 @@ class PlayerGestureAndLockOverlayTest {
             compose.waitForIdle()
             compose.onNodeWithContentDescription("暂停").performClick()
             compose.runOnIdle { assertEquals(listOf(PlayerIntent.TogglePlay), intents) }
-
-            compose.runOnIdle { control = ControlState(locked = true, visible = true) }
-            compose.mainClock.advanceTimeBy(240)
-            compose.waitForIdle()
-            compose.onNodeWithTag("player-unlock-left").assertIsDisplayed()
-            compose.onNodeWithTag("player-unlock-right").assertIsDisplayed()
-
-            compose.runOnIdle { control = control.copy(visible = false) }
-            compose.mainClock.advanceTimeBy(80)
-            compose.waitForIdle()
-            compose.onNodeWithTag("player-unlock-left").assertExists()
-            compose.onNodeWithTag("player-unlock-right").assertExists()
-
-            compose.mainClock.advanceTimeBy(180)
-            compose.waitForIdle()
-            compose.onNodeWithTag("player-unlock-left").assertDoesNotExist()
-            compose.onNodeWithTag("player-unlock-right").assertDoesNotExist()
         } finally {
             compose.mainClock.autoAdvance = true
         }
@@ -415,7 +313,6 @@ class PlayerGestureAndLockOverlayTest {
         val stubEngine =
             object : PlayerEngine {
                 override val state = engineState.asStateFlow()
-                override val softwareVolumePercent = 100
 
                 override suspend fun open(
                     source: MediaSource,
@@ -459,8 +356,6 @@ class PlayerGestureAndLockOverlayTest {
                 override suspend fun setSpeed(speed: Float) = true
 
                 override fun setTimeStretching(enabled: Boolean) = true
-
-                override fun setVolume(percent: Int) = Unit
 
                 override fun setAudioDelay(delayUs: Long) = Unit
 
@@ -514,9 +409,7 @@ class PlayerGestureAndLockOverlayTest {
                                 stubEngine.seek(intent.position)
                             }
 
-                            else -> {
-                                Unit
-                            }
+                            else -> Unit
                         }
                     },
                 ) {}

@@ -17,12 +17,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 用片尾 moov 的实际音视频检查顺序共享首播、索引识别及续播。 */
 class SequentialMp4PlaybackTest {
-    /** 总长未知的共享只接受从零读。首播及续播各顺读一次，原生输出确认时间且能区分 SDR 与可选的 HDR10 样片。 */
+    /**
+     * 总长未知的共享仅允许从零偏移读取。验证默认 SDR 样片（以及通过 `tailMp4` 参数可选传入的 HDR10 片尾索引样片）
+     * 在首播与 4 秒续播时均仅顺序打开一次，原生输出确认时间且准确区分 HDR10 与静态元数据。
+     */
     @Test fun trailingIndexPlaysFromUnknownLengthStreamAndRestoresSavedPosition() =
         runBlocking {
             val env = PlaybackTestEnvironment()
@@ -38,14 +42,14 @@ class SequentialMp4PlaybackTest {
                         override val totalLengthBytes = -1L
                         override val isExactSeekSupported = false
 
-                        override fun openAt(byteOffset: Long) =
-                            File(directory, file.name).inputStream().also {
-                                assertEquals(0L, byteOffset)
-                                opens.incrementAndGet()
-                            }
+                        override fun openAt(byteOffset: Long): InputStream {
+                            check(byteOffset == 0L) { "顺序流不允许非零偏移读取: $byteOffset" }
+                            opens.incrementAndGet()
+                            return File(directory, file.name).inputStream()
+                        }
                     }
                 }
-            val hdrFile = env.args.getString("tailMp4")
+            val hdrFile = env.args.getString("tailMp4")?.takeIf { it.isNotBlank() }
             val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
             withContext(Dispatchers.Main) {
                 engine.use { engine ->
@@ -66,36 +70,16 @@ class SequentialMp4PlaybackTest {
                             )
                             assertFalse(state.seekable)
                             val details = engine.mediaInfo()
-                            assertEquals(details, name == hdrFile, details.contains("HDR10"))
-                            if (name == hdrFile) {
+                            if (hdrFile != null && name == hdrFile) {
+                                assertTrue(details, details.contains("HDR10"))
                                 assertTrue(details, details.contains("MaxCLL 1000 cd/m²"))
                                 assertTrue(details, details.contains("MaxFALL 400 cd/m²"))
+                            } else {
+                                assertFalse(details, details.contains("HDR10"))
                             }
                             assertEquals(1, opens.get())
                         }
                     }
-                }
-            }
-        }
-
-    /** 从实际 HEVC 的传递函数和静态信息区分 HDR10、仅 PQ 和 HLG。 */
-    @Test fun colorTransferWithoutStaticMetadataIsNotLabelledHdr10() =
-        runBlocking {
-            val env = PlaybackTestEnvironment()
-            assumeTrue(env.args.containsKey("colorMatrix"))
-            val cases =
-                listOf(
-                    "local/4k_hdr10_tail.mp4" to "HDR10",
-                    "local/hdr_pq_only.mp4" to "PQ / ST 2084",
-                    "local/hdr_hlg.mp4" to "HLG",
-                )
-            for ((path, transfer) in cases) {
-                PlaybackInput().use { input ->
-                    input.prepare(env.context, env.source(path), env.remote, false) {}
-                    val description = input.colorDescription.orEmpty()
-                    assertTrue("$path：$description", description.contains(transfer))
-                    assertEquals(description, transfer == "HDR10", description.contains("HDR10"))
-                    assertEquals(description, transfer == "HDR10", description.contains("MaxCLL"))
                 }
             }
         }

@@ -13,7 +13,6 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -79,8 +78,8 @@ class LanManagementPermissionTest {
         compose.runOnIdle { assertEquals(listOf(ServersIntent.Authorize, ServersIntent.OpenSettings), intents) }
     }
 
-    /** 首页在无局域网权限时点击添加按钮先请求授权；已保存服务器遇撤权时在顶部服务器行提示权限并支持长按编辑。 */
-    @Test fun homeLanSection_promptsPermissionOnRevokedServersAndRequestsOnAdd() {
+    /** 已保存服务器遇局域网撤权时在首页服务器行提示权限、点击授权并支持长按编辑。 */
+    @Test fun homeLanSection_promptsPermissionOnRevokedServers() {
         val server = LanServerConfig(displayName = "卧室 NAS", protocol = LanProtocol.SMB, host = "nas.local", shareOrBasePath = "video")
         val intents = mutableListOf<ServersIntent>()
         compose.setContent {
@@ -89,7 +88,6 @@ class LanManagementPermissionTest {
                 onIntent = {},
                 refreshing = false,
                 onRefresh = {},
-                onAddServer = { intents.add(ServersIntent.RequestAdd) },
                 hasServers = true,
                 serverItems = { expanded, toggle ->
                     lanServerItems(
@@ -103,13 +101,11 @@ class LanManagementPermissionTest {
         }
         compose.onNodeWithText("卧室 NAS").assertIsDisplayed()
         compose.onNodeWithText("需要局域网访问权限 · 点击授权").assertIsDisplayed()
-        compose.onNodeWithContentDescription("添加服务器").performClick()
         compose.onNodeWithText("卧室 NAS").performClick()
         compose.onNodeWithText("卧室 NAS").performTouchInput { longClick() }
         compose.runOnIdle {
             assertEquals(
                 listOf(
-                    ServersIntent.RequestAdd,
                     ServersIntent.Authorize,
                     ServersIntent.Edit(server),
                 ),
@@ -187,16 +183,11 @@ class LanManagementPermissionTest {
             compose.waitUntil(5_000) { folder != null }
 
             val route = compose.runOnIdle { requireNotNull(folder) }
-            val files = RemoteFiles(saved, registry, permissions, Dispatchers.IO)
             val config = runBlocking { saved.servers.first().single() }
             assertEquals(config.serverId, route.serverId)
             assertEquals(false, config.savePasswordEnabled)
             assertEquals("fixture.lan", route.title)
             assertEquals("", route.remotePath)
-            assertEquals(shares, runBlocking { files.list(route.serverId, "").map { it.name } })
-            shares.forEach { share ->
-                assertEquals("$share/video.mp4", runBlocking { files.list(route.serverId, share).single().relativePath })
-            }
         } finally {
             model.viewModelScope.cancel()
             scope.cancel()
@@ -260,93 +251,52 @@ class LanManagementPermissionTest {
 
         val scopeOne = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val scopeTwo = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val createdModels = mutableListOf<androidx.lifecycle.ViewModel>()
         try {
             val savedOne = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
             runBlocking { savedOne.save(serverConfig) }
             val monitorOne = ServerStatusMonitor(context, savedOne, registry, permissions, Dispatchers.IO, scopeOne)
+            val serversModelOne = LanServersViewModel(monitorOne, savedOne, permissions).also { createdModels += it }
 
-            var sessionGeneration by mutableStateOf(1)
+            var activeSaved by mutableStateOf(savedOne)
+            var activeServersModel by mutableStateOf(serversModelOne)
             var currentFolder by mutableStateOf<LanFolderRoute?>(null)
 
             compose.setContent {
-                if (sessionGeneration == 1) {
-                    val serversModel = remember { LanServersViewModel(monitorOne, savedOne, permissions) }
-                    val route = currentFolder
-                    if (route == null) {
-                        LanServersHost(
-                            onOpen = { dest: AppDestination ->
-                                if (dest is LanFolderRoute) currentFolder = dest
-                            },
-                            model = serversModel,
-                        ) { state, dispatch ->
-                            LanServersSection(state, dispatch)
-                        }
-                    } else {
-                        val folderModel =
-                            remember(route) {
-                                LanFolderViewModel(
-                                    SavedStateHandle(
-                                        mapOf(
-                                            "serverId" to route.serverId,
-                                            "remotePath" to route.remotePath,
-                                            "title" to route.title,
-                                        ),
-                                    ),
-                                    RemoteFiles(savedOne, registry, permissions, Dispatchers.IO),
-                                    permissions,
-                                    thumbnails,
-                                )
-                            }
-                        LanFolderDestination(
-                            onOpen = {},
-                            onBack = { currentFolder = null },
-                            model = folderModel,
-                            serversModel = serversModel,
-                        )
+                val route = currentFolder
+                val serversModel = activeServersModel
+                val saved = activeSaved
+                if (route == null) {
+                    LanServersHost(
+                        onOpen = { dest: AppDestination ->
+                            if (dest is LanFolderRoute) currentFolder = dest
+                        },
+                        model = serversModel,
+                    ) { state, dispatch ->
+                        LanServersSection(state, dispatch)
                     }
                 } else {
-                    val savedTwo =
-                        remember {
-                            SavedLanServers(database.lanServers(), CredentialStore(context), registry, permissions, Dispatchers.IO)
-                        }
-                    val monitorTwo =
-                        remember {
-                            ServerStatusMonitor(context, savedTwo, registry, permissions, Dispatchers.IO, scopeTwo)
-                        }
-                    val serversModelTwo = remember { LanServersViewModel(monitorTwo, savedTwo, permissions) }
-                    val route = currentFolder
-                    if (route == null) {
-                        LanServersHost(
-                            onOpen = { dest: AppDestination ->
-                                if (dest is LanFolderRoute) currentFolder = dest
-                            },
-                            model = serversModelTwo,
-                        ) { state, dispatch ->
-                            LanServersSection(state, dispatch)
-                        }
-                    } else {
-                        val folderModelTwo =
-                            remember(route) {
-                                LanFolderViewModel(
-                                    SavedStateHandle(
-                                        mapOf(
-                                            "serverId" to route.serverId,
-                                            "remotePath" to route.remotePath,
-                                            "title" to route.title,
-                                        ),
+                    val folderModel =
+                        remember(route, saved) {
+                            LanFolderViewModel(
+                                SavedStateHandle(
+                                    mapOf(
+                                        "serverId" to route.serverId,
+                                        "remotePath" to route.remotePath,
+                                        "title" to route.title,
                                     ),
-                                    RemoteFiles(savedTwo, registry, permissions, Dispatchers.IO),
-                                    permissions,
-                                    thumbnails,
-                                )
-                            }
-                        LanFolderDestination(
-                            onOpen = {},
-                            onBack = { currentFolder = null },
-                            model = folderModelTwo,
-                            serversModel = serversModelTwo,
-                        )
-                    }
+                                ),
+                                RemoteFiles(saved, registry, permissions, Dispatchers.IO),
+                                permissions,
+                                thumbnails,
+                            ).also { createdModels += it }
+                        }
+                    LanFolderDestination(
+                        onOpen = {},
+                        onBack = { currentFolder = null },
+                        model = folderModel,
+                        serversModel = serversModel,
+                    )
                 }
             }
 
@@ -367,22 +317,27 @@ class LanManagementPermissionTest {
                 compose.onAllNodes(hasText("movie.mp4")).fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("movie.mp4").assertIsDisplayed()
+            assertEquals(validPassword, vault.get(serverConfig))
 
+            // 模拟应用冷启动：重建全新的仓库与 ViewModel（不含内存会话密码），验证可直接从持久化凭据打开共享目录。
+            val savedTwo = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
+            val monitorTwo = ServerStatusMonitor(context, savedTwo, registry, permissions, Dispatchers.IO, scopeTwo)
+            val serversModelTwo = LanServersViewModel(monitorTwo, savedTwo, permissions).also { createdModels += it }
             compose.runOnIdle {
                 currentFolder = null
-                sessionGeneration = 2
+                activeSaved = savedTwo
+                activeServersModel = serversModelTwo
             }
-
             compose.waitUntil(5_000) {
-                compose.onAllNodes(hasText("在线 · 可访问")).fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodes(hasText("认证测试共享")).fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("认证测试共享").performClick()
             compose.waitUntil(5_000) {
                 compose.onAllNodes(hasText("movie.mp4")).fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("movie.mp4").assertIsDisplayed()
-            compose.onNodeWithText("密码").assertDoesNotExist()
         } finally {
+            createdModels.forEach { it.viewModelScope.cancel() }
             scopeOne.cancel()
             scopeTwo.cancel()
             vault.delete(serverConfig.serverId)

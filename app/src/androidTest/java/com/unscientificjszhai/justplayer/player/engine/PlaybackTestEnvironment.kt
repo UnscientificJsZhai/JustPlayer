@@ -77,7 +77,8 @@ internal class PlaybackTestEnvironment {
                 null,
             )
         } else {
-            val node = remote.list(config.serverId, path.substringBeforeLast('/')).single { it.relativePath == path }
+            val node =
+                remote.list(config.serverId, path.substringBeforeLast('/', "")).single { it.relativePath == path }
             MediaSource.LanVideo(
                 config.serverId,
                 path,

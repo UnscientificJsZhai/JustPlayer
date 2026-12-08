@@ -39,10 +39,11 @@ class FramePresentationTest {
         val source = runBlocking { env.source("local/frame_step_cfr_gop30.mp4") }
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
+            lateinit var video: SurfaceView
             activity.onActivity { host ->
                 host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val root = FrameLayout(host)
-                val video = SurfaceView(host)
+                video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
                 root.addView(video)
                 root.addView(subtitles)
@@ -59,8 +60,13 @@ class FramePresentationTest {
                                 it.status == PlaybackStatus.PAUSED
                         }
                     }
+                    withTimeout(3_000.milliseconds) {
+                        while (!withContext(Dispatchers.Main) { video.holder.surface.isValid }) {
+                            delay(16.milliseconds)
+                        }
+                    }
                     withContext(Dispatchers.Main) {
-                        // 首次步进需切到 IO 读取 PTS；在主线程交还给该请求之前发出恢复播放。
+                        // 首次步进会切到后台初始化逐帧会话与参考帧缓存；在主线程交还给该请求之前发出恢复播放。
                         val pending = launch(start = CoroutineStart.UNDISPATCHED) { engine.step(FrameStepDirection.FORWARD) }
                         engine.play()
                         pending.join()
@@ -284,13 +290,53 @@ class FramePresentationTest {
         reference: ByteArray,
     ): Int {
         val point = IntArray(2)
-        withContext(Dispatchers.Main) { video.getLocationOnScreen(point) }
-        val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-        val crop = Bitmap.createBitmap(screen, point[0], point[1], video.width, video.height)
-        val view = Bitmap.createScaledBitmap(crop, 96, 54, true)
+        val size = IntArray(2)
+        withContext(Dispatchers.Main) {
+            video.getLocationOnScreen(point)
+            size[0] = video.width
+            size[1] = video.height
+        }
+        val videoWidth = size[0]
+        val videoHeight = size[1]
+        if (videoWidth <= 0 || videoHeight <= 0) return -1
+        val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return -1
+        var crop: Bitmap? = null
+        var view: Bitmap? = null
+        return try {
+            val left = point[0].coerceIn(0, screen.width - 1)
+            val top = point[1].coerceIn(0, screen.height - 1)
+            val cropWidth = videoWidth.coerceAtMost(screen.width - left)
+            val cropHeight = videoHeight.coerceAtMost(screen.height - top)
+            if (cropWidth <= 0 || cropHeight <= 0) return -1
+            crop = Bitmap.createBitmap(screen, left, top, cropWidth, cropHeight)
+            view = Bitmap.createScaledBitmap(crop, 96, 54, true)
+            findBestMatchingFrameIndex(view, reference)
+        } finally {
+            if (view != null && view !== crop) view.recycle()
+            if (crop != null && crop !== screen) crop.recycle()
+            screen.recycle()
+        }
+    }
+
+    private fun findBestMatchingFrameIndex(
+        view: Bitmap,
+        reference: ByteArray,
+    ): Int {
         val width = 96
         val stride = width * 54 * 3
-        return (0 until reference.size / stride).minBy { n ->
+        val frameCount = reference.size / stride
+        if (frameCount <= 0) return -1
+        var maxChannel = 0
+        for (y in 2..51) {
+            for (x in 2..93) {
+                val pix = view.getPixel(x, y)
+                maxChannel = maxOf(maxChannel, Color.red(pix), Color.green(pix), Color.blue(pix))
+            }
+        }
+        if (maxChannel < 20) return -1
+        var bestIndex = -1
+        var bestDistance = Long.MAX_VALUE
+        for (n in 0 until frameCount) {
             var distance = 0L
             for (y in 2..51) {
                 for (x in 2..93) {
@@ -301,7 +347,12 @@ class FramePresentationTest {
                         abs((reference[offset + 2].toInt() and 255) - Color.blue(pix))
                 }
             }
-            distance
+            if (distance < bestDistance) {
+                bestDistance = distance
+                bestIndex = n
+            }
         }
+        val sampledChannels = 50L * 92L * 3L
+        return if (bestDistance <= sampledChannels * 45L) bestIndex else -1
     }
 }

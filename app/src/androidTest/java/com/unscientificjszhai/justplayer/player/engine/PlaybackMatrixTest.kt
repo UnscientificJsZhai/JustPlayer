@@ -2,17 +2,13 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
-import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
-import com.unscientificjszhai.justplayer.domain.model.ContentSignature
-import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,77 +17,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
-import java.io.File
-import java.io.InputStream
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 用设备上的 ExoPlayer + FFmpeg 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
 class PlaybackMatrixTest {
-    /** 用只允许从零读取的共享打开已知长度 MP4 和漏报长度的 HDR MKV，验证首次确认的播放位置、HDR 元数据及逐帧降级。 */
-    @Test fun sequentialFilesResumeAtSavedTime_andDetectHdrWithoutDeclaredLength() {
-        val env = PlaybackTestEnvironment()
-        assumeTrue(env.args.containsKey("matrix") && !env.args.containsKey("lanProtocol"))
-        val directory = File(env.context.filesDir, "acceptance/local")
-        val remote =
-            object : LanFileBrowserRepository by env.remote {
-                override suspend fun open(
-                    serverId: String,
-                    file: LanRemoteNode,
-                ): RandomAccessRemoteStream {
-                    val fixture = File(directory, file.name)
-                    return object : RandomAccessRemoteStream {
-                        override val totalLengthBytes = file.sizeBytes
-                        override val isExactSeekSupported = false
-
-                        override fun openAt(byteOffset: Long): InputStream {
-                            check(byteOffset == 0L)
-                            return fixture.inputStream()
-                        }
-                    }
-                }
-            }
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
-            lateinit var engine: ExoFfmpegPlayerEngine
-            activity.onActivity { host ->
-                val frame = FrameLayout(host)
-                val video = SurfaceView(host)
-                val captions = SurfaceView(host)
-                frame.addView(video)
-                frame.addView(captions)
-                host.setContentView(frame)
-                engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
-                engine.attach(video, captions)
-            }
-            try {
-                runBlocking {
-                    for (name in listOf("h264_1080p_multi_audio.mp4", "4k_hdr10_hevc_10bit.mkv")) {
-                        val fixture = File(directory, name)
-                        assertTrue("缺少顺序源样片 $name", fixture.isFile)
-                        val hdr = name.endsWith(".mkv")
-                        val source = MediaSource.LanVideo("sequential", name, name, ContentSignature(if (hdr) -1 else fixture.length(), 0))
-                        withContext(Dispatchers.Main) { engine.open(source, AppSettings(), positionMs = 4000) }
-                        val first =
-                            withTimeout(20_000.milliseconds) {
-                                engine.state.first {
-                                    it.confirmedPositionMs != null ||
-                                        it.status == PlaybackStatus.ERROR
-                                }
-                            }
-                        assertTrue("$name 首个确认位置错误：$first", (first.confirmedPositionMs ?: -1L) in 3750..6500)
-                        assertTrue(!first.seekable)
-                        if (hdr) withContext(Dispatchers.Main) { assertTrue(engine.mediaInfo().contains("HDR")) }
-                    }
-                }
-            } finally {
-                activity.onActivity { engine.close() }
-            }
-        }
-    }
-
     /** 准备期间暂停并等待起播，再于暂停状态定位到中点。检查界面先显示目标位置，解码输出确认后回报实际落点，恢复播放时进度继续推进。 */
     @Test fun pauseDuringPreparation_isRetainedAndSeekWaitsForDecoderOutput() {
         val env = PlaybackTestEnvironment()
@@ -198,15 +132,15 @@ class PlaybackMatrixTest {
                         val target = started.durationMs / 2
                         withContext(Dispatchers.Main) { engine.seek(target) }
                         val reached =
-                            kotlinx.coroutines.withTimeoutOrNull(20_000.milliseconds) {
-                                engine.state.first { it.positionMs in target - 300..target + 2000 }
+                            withTimeoutOrNull(20_000.milliseconds) {
+                                engine.state.first { (it.confirmedPositionMs ?: -1L) in target - 300..target + 2000 }
                             }
                         assertTrue("$path 定位 $target 毫秒失败，当前为 ${engine.state.value}", reached != null)
                         delay(300.milliseconds)
                         val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
                         if (diagnosticHold > 0) delay(diagnosticHold.milliseconds)
 
-                        assertRenderedLuminance(path)
+                        assertRenderedLuminance(path, video)
                         val hold = args.getString("holdMs")?.toLong() ?: 0
                         if (hold > 0) delay(hold.milliseconds)
                     }
@@ -218,34 +152,53 @@ class PlaybackMatrixTest {
     }
 }
 
-private suspend fun assertRenderedLuminance(path: String) {
-    // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面核对实际显示。
-    val observedLevels = mutableSetOf<Int>()
-    observedLevels += sampleLuminanceLevels()
-    val initialRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
-    val multiColorCard = observedLevels.size >= 4 && initialRange > 45
-    if (!multiColorCard) {
-        val deadline = android.os.SystemClock.elapsedRealtime() + 1_500L
-        while (android.os.SystemClock.elapsedRealtime() < deadline) {
-            val range = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
-            if ((observedLevels.size >= 4 && range > 45) || (observedLevels.size >= 2 && range > 180)) {
-                break
-            }
-            delay(80.milliseconds)
-            observedLevels += sampleLuminanceLevels()
+private suspend fun assertRenderedLuminance(
+    path: String,
+    video: SurfaceView,
+) {
+    // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面按视频视口裁剪核对实际显示。
+    var levels = emptySet<Int>()
+    var range = 0
+    val deadline = SystemClock.elapsedRealtime() + 1_500L
+    while (true) {
+        levels = sampleLuminanceLevels(video)
+        range = if (levels.isEmpty()) 0 else levels.max() - levels.min()
+        if ((levels.size >= 4 && range > 45) || (levels.size >= 2 && range > 180)) {
+            return
         }
+        if (SystemClock.elapsedRealtime() >= deadline) break
+        delay(80.milliseconds)
     }
-    val finalRange = if (observedLevels.isEmpty()) 0 else observedLevels.max() - observedLevels.min()
     assertTrue(
-        "$path 渲染区域无有效明暗范围，亮度等级个数 ${observedLevels.size}，极差 $finalRange",
-        (observedLevels.size >= 4 && finalRange > 45) || (observedLevels.size >= 2 && finalRange > 180),
+        "$path 渲染区域无有效明暗范围，亮度等级个数 ${levels.size}，极差 $range",
+        (levels.size >= 4 && range > 45) || (levels.size >= 2 && range > 180),
     )
 }
 
-private fun sampleLuminanceLevels(): Set<Int> {
-    val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-    val bitmap = Bitmap.createScaledBitmap(capture, 120, 100, true)
+private suspend fun sampleLuminanceLevels(video: SurfaceView): Set<Int> {
+    val point = IntArray(2)
+    val size = IntArray(2)
+    var ready = false
+    withContext(Dispatchers.Main) {
+        ready = video.holder.surface.isValid && video.width > 0 && video.height > 0
+        if (ready) {
+            video.getLocationOnScreen(point)
+            size[0] = video.width
+            size[1] = video.height
+        }
+    }
+    if (!ready) return emptySet()
+    val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return emptySet()
+    var crop: Bitmap? = null
+    var bitmap: Bitmap? = null
     return try {
+        val left = point[0].coerceIn(0, capture.width - 1)
+        val top = point[1].coerceIn(0, capture.height - 1)
+        val cropWidth = size[0].coerceAtMost(capture.width - left)
+        val cropHeight = size[1].coerceAtMost(capture.height - top)
+        if (cropWidth <= 0 || cropHeight <= 0) return emptySet()
+        crop = Bitmap.createBitmap(capture, left, top, cropWidth, cropHeight)
+        bitmap = Bitmap.createScaledBitmap(crop, 120, 100, true)
         buildSet {
             for (y in 30..70) {
                 for (x in 10..110) {
@@ -255,7 +208,8 @@ private fun sampleLuminanceLevels(): Set<Int> {
             }
         }
     } finally {
-        if (bitmap !== capture) bitmap.recycle()
+        if (bitmap != null && bitmap !== crop) bitmap.recycle()
+        if (crop != null && crop !== capture) crop.recycle()
         capture.recycle()
     }
 }

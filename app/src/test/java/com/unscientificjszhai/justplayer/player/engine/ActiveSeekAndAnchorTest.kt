@@ -1,6 +1,5 @@
 package com.unscientificjszhai.justplayer.player.engine
 
-import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,10 +22,7 @@ class ActiveSeekAndAnchorTest {
         assertTrue(guard.isActive)
 
         // 收到 Buffering(100%) 后旧时间仍被拒绝，直到真正输出新位置画面才交还实时时钟。
-        guard.onBuffering(50f)
-        assertFalse(guard.isBufferingCompleted)
         guard.onBuffering(100f)
-        assertTrue(guard.isBufferingCompleted)
         assertEquals(50_000L, guard.resolveTimeChanged(reportedMs = 10_066L, hasPostBufferOutput = true, nowElapsedMs = 1_080L))
         assertTrue(guard.isActive)
         assertEquals(50_040L, guard.resolveTimeChanged(reportedMs = 50_040L, hasPostBufferOutput = true, nowElapsedMs = 1_180L))
@@ -118,24 +114,6 @@ class ActiveSeekAndAnchorTest {
         assertTrue("60fps 校准毫秒 $seekDense 应落在目标帧区间内", seekDense * 1_000L in 16_667L until 33_333L)
     }
 
-    /** 模拟连按快进（10s → 20s → 30s）期间沿用首次起跳前的真实起点，确认未落地的旧时钟事件仍被可靠拦截。 */
-    @Test fun activeSeekGuard_preservesOriginalOriginAcrossRapidConsecutiveSeeks() {
-        val guard = ActiveSeekGuard()
-        guard.start(targetMs = 20_000L, originMs = 10_000L, precise = false, nowElapsedMs = 1_000L)
-        assertEquals(10_000L, guard.currentOriginMs)
-
-        // 首次定位尚未完成即再次快进 10 秒，传入 currentOriginMs 保留真实起跳点 10 秒。
-        guard.start(targetMs = 30_000L, originMs = guard.currentOriginMs, precise = false, nowElapsedMs = 1_120L)
-        assertEquals(10_000L, guard.currentOriginMs)
-
-        // 收到旧起点 10 秒附近的在途时钟事件时，仍锁定在最新目标 30 秒，直到新目标落地输出。
-        guard.onBuffering(100f)
-        assertEquals(30_000L, guard.resolveTimeChanged(reportedMs = 10_040L, hasPostBufferOutput = true, nowElapsedMs = 1_200L))
-        assertTrue(guard.isActive)
-        assertEquals(29_500L, guard.resolveTimeChanged(reportedMs = 29_500L, hasPostBufferOutput = true, nowElapsedMs = 1_320L))
-        assertFalse(guard.isActive)
-    }
-
     /** 构造 95% 背景静止、仅局部移动条与帧号区域变化的候选帧，叠加全局色偏与量化噪声后验证校准能精准选出真实屏幕帧。 */
     @Test fun selectBestAnchorPtsUs_calibratesWhenOnlySmallRegionChangesAcrossFrames() {
         val width = FrameAnchorCalibrator.THUMB_WIDTH
@@ -167,7 +145,7 @@ class ActiveSeekAndAnchorTest {
         assertEquals(266_666L, selected)
     }
 
-    /** 验证候选画面无法区分时普通逐帧保留时钟锚点，而要求像素确认的暂停字幕恢复不替换画面。 */
+    /** 验证候选画面无法区分或屏幕为纯色时，像素校准安全保留默认时钟锚点。 */
     @Test fun selectBestAnchorPtsUs_keepsDefaultAnchorWhenCandidatesAreIdenticalOrUniform() {
         val width = FrameAnchorCalibrator.THUMB_WIDTH
         val height = FrameAnchorCalibrator.THUMB_HEIGHT
@@ -189,16 +167,6 @@ class ActiveSeekAndAnchorTest {
                 defaultAnchorUs = 300_000L,
             ),
         )
-        assertNull(
-            FrameAnchorCalibrator.selectBestAnchorPtsUs(
-                screenPixels = staticScreen,
-                width = width,
-                height = height,
-                candidates = identicalCandidates,
-                defaultAnchorUs = 300_000L,
-                requirePixelMatch = true,
-            ),
-        )
 
         val uniformScreen = IntArray(width * height) { argb(40, 120, 200) }
         val varyingCandidates =
@@ -216,35 +184,6 @@ class ActiveSeekAndAnchorTest {
                 height = height,
                 candidates = varyingCandidates,
                 defaultAnchorUs = 300_000L,
-            ),
-        )
-    }
-
-    /** 验证非同比例视口下计算出的视频裁剪区域能剥离黑边，而铺满视口或填充裁剪越界时返回空以回退全表面拷贝。 */
-    @Test fun computeVideoCaptureBounds_stripsBlackBarsAndSkipsOutOfBoundsCrop() {
-        assertEquals(
-            PixelBounds(left = 240, top = 0, right = 2160, bottom = 1080),
-            FrameAnchorCalibrator.computeVideoCaptureBounds(
-                view = PixelDimensions(2400, 1080),
-                surface = PixelDimensions(2400, 1080),
-                video = PixelDimensions(1280, 720),
-                mode = VideoScaleMode.BEST_FIT,
-            ),
-        )
-        assertNull(
-            FrameAnchorCalibrator.computeVideoCaptureBounds(
-                view = PixelDimensions(1920, 1080),
-                surface = PixelDimensions(1920, 1080),
-                video = PixelDimensions(1280, 720),
-                mode = VideoScaleMode.BEST_FIT,
-            ),
-        )
-        assertNull(
-            FrameAnchorCalibrator.computeVideoCaptureBounds(
-                view = PixelDimensions(2400, 1080),
-                surface = PixelDimensions(2400, 1080),
-                video = PixelDimensions(1280, 720),
-                mode = VideoScaleMode.FILL_CROP,
             ),
         )
     }

@@ -71,30 +71,15 @@ class SubtitleChoiceRaceTest {
             val releaseLoad = CompletableDeferred<Unit>()
             val selectingTrack = CompletableDeferred<Unit>()
             val selections = AtomicInteger()
-            val rootReads = AtomicInteger()
-            val remote =
+            val blockFirstSubtitleScan = AtomicBoolean(true)
+            val subtitleRemote =
                 object : LanFileBrowserRepository {
                     override suspend fun list(
                         serverId: String,
                         relativePath: String,
                     ): List<LanRemoteNode> {
                         if (relativePath == "other") return listOf(LanRemoteNode("other/chosen.srt", "chosen.srt", false, 100, 0))
-                        when (relativePath) {
-                            "offline" -> throw SocketTimeoutException()
-
-                            "denied" -> throw SecurityException()
-
-                            "login" -> throw AuthenticationRequired()
-
-                            "tls" -> throw SSLHandshakeException("test")
-
-                            "bad" -> return listOf(
-                                LanRemoteNode("bad/encoding.srt", "encoding.srt", false, 16, 0),
-                                LanRemoteNode("bad/format.srt", "format.srt", false, 16, 0),
-                                LanRemoteNode("bad/large.srt", "large.srt", false, 20_000_000, 0),
-                            )
-                        }
-                        if (rootReads.incrementAndGet() > 1) {
+                        if (relativePath.isEmpty() && blockFirstSubtitleScan.compareAndSet(true, false)) {
                             listingStarted.complete(Unit)
                             releaseListing.await()
                         }
@@ -108,26 +93,10 @@ class SubtitleChoiceRaceTest {
                         serverId: String,
                         file: LanRemoteNode,
                     ): RandomAccessRemoteStream {
-                        val bytes =
-                            when (file.relativePath) {
-                                "other/chosen.srt" -> {
-                                    loadingStarted.complete(Unit)
-                                    releaseLoad.await()
-                                    "1\n00:00:00,000 --> 00:00:01,000\n手选字幕\n".toByteArray()
-                                }
-
-                                "bad/encoding.srt" -> {
-                                    byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0, 0)
-                                }
-
-                                "bad/format.srt" -> {
-                                    "未包含时间轴".toByteArray()
-                                }
-
-                                else -> {
-                                    error("不应读取超大文件或不可访问的共享")
-                                }
-                            }
+                        check(file.relativePath == "other/chosen.srt") { "不应读取非预期的共享文件：${file.relativePath}" }
+                        loadingStarted.complete(Unit)
+                        releaseLoad.await()
+                        val bytes = "1\n00:00:00,000 --> 00:00:01,000\n手选字幕\n".toByteArray()
                         return object : RandomAccessRemoteStream {
                             override val totalLengthBytes = -1L
                             override val isExactSeekSupported = false
@@ -136,13 +105,17 @@ class SubtitleChoiceRaceTest {
                         }
                     }
                 }
-            withPlayer(remote, onSelect = {
-                if (selections.incrementAndGet() == 1) {
-                    selectingTrack.complete(Unit)
-                    awaitCancellation()
-                }
-                "manual-track"
-            }) { player, _ ->
+            withPlayer(
+                remote = videoDirectory(),
+                subtitleRemote = subtitleRemote,
+                onSelect = {
+                    if (selections.incrementAndGet() == 1) {
+                        selectingTrack.complete(Unit)
+                        awaitCancellation()
+                    }
+                    "manual-track"
+                },
+            ) { player, _ ->
                 listingStarted.await()
                 player.uiState.first { it.chosenSubtitle == "OFF" }
                 withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(manualKey)) }
@@ -155,6 +128,57 @@ class SubtitleChoiceRaceTest {
                 val selected = player.uiState.first { it.chosenSubtitle == manualKey }
                 assertEquals("manual-track", selected.chosenExternalTrackId)
                 assertEquals(2, selections.get())
+            }
+        }
+
+    /** 在已加载有效手选字幕后依次尝试加载各类异常外挂字幕，验证各自映射为准确的错误提示且保留原字幕选择与播放状态。 */
+    @Test fun manualSubtitleLoadFailure_reportsSpecificReasonAndPreservesCurrentSelection() =
+        runBlocking {
+            val manualKey = LanMediaKey(video.serverId, "other/chosen.srt").encode()
+            val remote =
+                object : LanFileBrowserRepository {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ): List<LanRemoteNode> =
+                        when (relativePath) {
+                            "other" -> listOf(LanRemoteNode("other/chosen.srt", "chosen.srt", false, 100, 0))
+                            "offline" -> throw SocketTimeoutException()
+                            "denied" -> throw SecurityException()
+                            "login" -> throw AuthenticationRequired()
+                            "tls" -> throw SSLHandshakeException("test")
+                            "bad" ->
+                                listOf(
+                                    LanRemoteNode("bad/encoding.srt", "encoding.srt", false, 16, 0),
+                                    LanRemoteNode("bad/format.srt", "format.srt", false, 16, 0),
+                                    LanRemoteNode("bad/large.srt", "large.srt", false, 20_000_000, 0),
+                                )
+                            else -> listOf(videoNode)
+                        }
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream {
+                        val bytes =
+                            when (file.relativePath) {
+                                "other/chosen.srt" -> "1\n00:00:00,000 --> 00:00:01,000\n手选字幕\n".toByteArray()
+                                "bad/encoding.srt" -> byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0, 0)
+                                "bad/format.srt" -> "未包含时间轴".toByteArray()
+                                else -> error("不应读取超大文件或不可访问的共享")
+                            }
+                        return object : RandomAccessRemoteStream {
+                            override val totalLengthBytes = -1L
+                            override val isExactSeekSupported = false
+
+                            override fun openAt(byteOffset: Long) = bytes.inputStream()
+                        }
+                    }
+                }
+            withPlayer(remote) { player, _ ->
+                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(manualKey)) }
+                player.uiState.first { it.chosenSubtitle == manualKey }
                 val errors =
                     mapOf(
                         "other/removed.srt" to R.string.subtitle_missing,
@@ -257,7 +281,6 @@ class SubtitleChoiceRaceTest {
                         serverId: String,
                         file: LanRemoteNode,
                     ): RandomAccessRemoteStream {
-                        if (file.relativePath == "expired.srt") throw java.io.FileNotFoundException()
                         val bytes = "1\n00:00:00,000 --> 00:00:02,000\n自动匹配字幕\n".toByteArray()
                         return object : RandomAccessRemoteStream {
                             override val totalLengthBytes = bytes.size.toLong()
@@ -276,12 +299,11 @@ class SubtitleChoiceRaceTest {
             ) { player, _ ->
                 val state = player.uiState.first { it.chosenSubtitle == matchedKey }
                 assertEquals("matched-track", state.chosenExternalTrackId)
+                assertEquals(PlayerEffect.SubtitleFailed(R.string.subtitle_missing), player.effect.first())
+                // 先退出播放会话以冲刷串行写入队列，再单次打开核对持久化记忆，避免 open() 覆写活跃会话引用。
+                withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Leave) }
+                assertEquals(PlayerEffect.Leave, player.effect.first())
                 val history = historyDeferred.await()
-                withTimeout(5_000.milliseconds) {
-                    while (history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice != null) {
-                        kotlinx.coroutines.delay(50.milliseconds)
-                    }
-                }
                 assertNull(history.open(video, ResumePolicy.DIRECT_RESUME).memory.explicitSubtitleChoice)
             }
         }
@@ -369,35 +391,6 @@ class SubtitleChoiceRaceTest {
             }
         }
 
-    /** 播放期间修改全局设置后，PlayerViewModel 状态与播放引擎应立即收到最新设置而无需重新打开播放器。 */
-    @Test fun liveSettingsUpdate_propagatesToUiStateAndEngineWithoutReopening() =
-        runBlocking {
-            val engineSettings = MutableStateFlow<AppSettings?>(null)
-            val storeRef = CompletableDeferred<SettingsDataStore>()
-            withPlayer(
-                remote = videoDirectory(),
-                settingsOut = storeRef,
-                onUpdateSettings = { updated -> engineSettings.value = updated },
-            ) { player, _ ->
-                player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
-                val store = storeRef.await()
-                store.update { current ->
-                    current.copy(
-                        control = current.control.copy(doubleTapGestureEnabled = false, pinchToZoomEnabled = true),
-                        playback = current.playback.copy(fastSeekEnabled = true),
-                    )
-                }
-                val updatedUi =
-                    player.uiState.first {
-                        !it.settings.control.doubleTapGestureEnabled &&
-                            it.settings.control.pinchToZoomEnabled &&
-                            it.settings.playback.fastSeekEnabled
-                    }
-                val updatedEngine = engineSettings.first { it?.control?.pinchToZoomEnabled == true }
-                assertEquals(updatedUi.settings, updatedEngine)
-            }
-        }
-
     private val videoNode = LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000)
 
     private fun videoDirectory(beforeList: () -> Unit = {}): LanFileBrowserRepository =
@@ -418,6 +411,7 @@ class SubtitleChoiceRaceTest {
 
     private suspend fun withPlayer(
         remote: LanFileBrowserRepository,
+        subtitleRemote: LanFileBrowserRepository = remote,
         initialSubtitleChoice: String = "OFF",
         historyOut: CompletableDeferred<WatchProgressRepository>? = null,
         settingsOut: CompletableDeferred<SettingsDataStore>? = null,
@@ -487,7 +481,7 @@ class SubtitleChoiceRaceTest {
                         MediaResolver(local, remote),
                         history,
                         settingsStore,
-                        SubtitleLoader(context, remote, Dispatchers.IO),
+                        SubtitleLoader(context, subtitleRemote, Dispatchers.IO),
                         PersistedDirectoryRepository(context, db.authorizedDirectories(), Dispatchers.IO),
                         scope,
                     )

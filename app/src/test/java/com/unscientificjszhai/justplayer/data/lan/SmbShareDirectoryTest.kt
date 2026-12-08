@@ -71,13 +71,21 @@ class SmbShareDirectoryTest {
         assertEquals(listOf("节目"), shares)
     }
 
-    /** 服务端返回拒绝时传出认证相关错误，数据被截断时传出可恢复的 I/O 错误。 */
+    /** 服务端返回空容器拒绝响应时传出认证相关错误，数据被截断时传出可恢复的 I/O 错误。 */
     @Test
     fun distinguishesAccessDeniedFromTruncatedReply() {
-        val denied = page(0).also { buffer(it).putInt(it.size - 4, 5) }
+        val denied = emptyPage(status = 5)
         assertThrows(SmbShareDirectory.AccessDenied::class.java) { readSinglePage(denied) }
-        val corrupt = page(0).copyOf(13)
+        val corrupt = emptyPage(status = 0).copyOf(13)
         assertThrows(IOException::class.java) { readSinglePage(corrupt) }
+    }
+
+    private fun emptyPage(status: Int): ByteArray {
+        val body = buffer(ByteArray(32))
+        body.putInt(1).putInt(1).putInt(0x00020000)
+        body.putInt(0).putInt(0)
+        body.putInt(0).putInt(0).putInt(status)
+        return body.array().copyOf(body.position())
     }
 
     private fun readSinglePage(payload: ByteArray) =

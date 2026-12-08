@@ -380,8 +380,7 @@ internal object FrameAnchorCalibrator {
      * @param height 图像高度，单位为像素。
      * @param candidates 候选帧时间戳（微秒）与对应 ARGB 像素数组的有序列表。
      * @param defaultAnchorUs 依据时钟截断补偿算出的默认锚点时间戳，单位为微秒。
-     * @param requirePixelMatch 无法从候选帧中确认画面时，是否拒绝回退到时钟锚点。
-     * @return 目标锚点时间戳，单位为微秒。要求像素匹配却无法确认时为空。
+     * @return 目标锚点时间戳，单位为微秒；无法显著区分时回退到 [defaultAnchorUs]。
      */
     fun selectBestAnchorPtsUs(
         screenPixels: IntArray,
@@ -389,18 +388,16 @@ internal object FrameAnchorCalibrator {
         height: Int,
         candidates: List<Pair<Long, IntArray>>,
         defaultAnchorUs: Long,
-        requirePixelMatch: Boolean = false,
-    ): Long? {
-        val fallback = defaultAnchorUs.takeUnless { requirePixelMatch }
-        if (candidates.size <= 1 || isUniformPixels(screenPixels, width, height)) return fallback
+    ): Long {
+        if (candidates.size <= 1 || isUniformPixels(screenPixels, width, height)) return defaultAnchorUs
         val rawPatchesByCandidate =
             candidates.mapNotNull { (pts, pixels) ->
                 val patches = computePatchErrors(screenPixels, pixels, width, height)
                 if (patches.isEmpty()) null else pts to patches
             }
-        if (rawPatchesByCandidate.size <= 1) return fallback
+        if (rawPatchesByCandidate.size <= 1) return defaultAnchorUs
         val patchCount = rawPatchesByCandidate.first().second.size
-        if (rawPatchesByCandidate.any { it.second.size != patchCount }) return fallback
+        if (rawPatchesByCandidate.any { it.second.size != patchCount }) return defaultAnchorUs
 
         // 每个网格块在所有候选帧上的最小误差代表静态遮罩（如控制栏）与跨解码器静态残余色差基线。
         val baseline =
@@ -435,16 +432,15 @@ internal object FrameAnchorCalibrator {
                 )
             }
 
-        return chooseAnchor(scores, defaultAnchorUs, requirePixelMatch) ?: fallback
+        return chooseAnchor(scores, defaultAnchorUs) ?: defaultAnchorUs
     }
 
-    private fun chooseAnchor(scores: List<CandidateResidualScore>, defaultAnchorUs: Long, requirePixelMatch: Boolean): Long? {
+    private fun chooseAnchor(scores: List<CandidateResidualScore>, defaultAnchorUs: Long): Long? {
         val ranked = scores.sortedBy { it.residualTopPatch * PATCH_RESIDUAL_WEIGHT + it.residualMean * MEAN_RESIDUAL_WEIGHT }
         val best = ranked.first()
         if (best.cleanHalfDiff >= MAX_CLEAN_HALF_DIFF) return null
-        if (!requirePixelMatch && best.ptsUs == defaultAnchorUs) return null
-        val comparison =
-            if (requirePixelMatch) ranked[1] else scores.firstOrNull { it.ptsUs == defaultAnchorUs }
+        if (best.ptsUs == defaultAnchorUs) return null
+        val comparison = scores.firstOrNull { it.ptsUs == defaultAnchorUs }
         return best.ptsUs.takeIf { comparison == null || improvesAnchor(best, comparison) }
     }
 
