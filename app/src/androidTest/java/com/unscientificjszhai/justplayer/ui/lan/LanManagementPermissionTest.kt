@@ -85,7 +85,7 @@ class LanManagementPermissionTest {
         val intents = mutableListOf<ServersIntent>()
         compose.setContent {
             HomeScreen(
-                state = HomeState(permission = MediaPermissionState.FULL, loading = false),
+                state = HomeState(permission = MediaPermissionState.ALL_FILES, loading = false),
                 onIntent = {},
                 refreshing = false,
                 onRefresh = {},

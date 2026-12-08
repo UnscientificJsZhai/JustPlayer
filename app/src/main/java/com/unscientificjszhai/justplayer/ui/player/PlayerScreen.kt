@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -108,6 +109,8 @@ import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.SettingsActivity
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.launchAllFilesAccessSettings
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
@@ -191,8 +194,10 @@ fun PlayerDestination(
             }
             model.dispatch(PlayerIntent.SecondaryActivityReturned)
         }
-    val allFilesAccess =
-        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    val activity =
+        remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<PlayerActivity>().first() }
+    val requestAllFilesAccess =
+        rememberPlayerAllFilesRequester(context, activity) {
             model.dispatch(PlayerIntent.SecondaryActivityReturned)
         }
     val folder =
@@ -205,8 +210,6 @@ fun PlayerDestination(
             model.dispatch(PlayerIntent.SecondaryActivityReturned)
         }
     val controls by model.controlState.collectAsStateWithLifecycle()
-    val activity =
-        remember(context) { generateSequence(context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<PlayerActivity>().first() }
     val window = rememberPlayerWindow(activity, model, state, controls)
     LaunchedEffect(model, resources) {
         model.effect.collect { effect ->
@@ -246,9 +249,7 @@ fun PlayerDestination(
                 }
 
                 PlayerEffect.OpenAllFilesAccess -> {
-                    launchAllFilesAccess(context, allFilesAccess) {
-                        model.dispatch(PlayerIntent.SecondaryActivityReturned)
-                    }
+                    requestAllFilesAccess()
                 }
 
                 is PlayerEffect.PickTree -> {
@@ -263,28 +264,55 @@ fun PlayerDestination(
     }
 }
 
-private fun launchAllFilesAccess(
+@Composable
+private fun rememberPlayerAllFilesRequester(
     context: Context,
-    launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
+    activity: Activity,
+    onReturned: () -> Unit,
+): () -> Unit {
+    val returned by rememberUpdatedState(onReturned)
+    val settingsLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { returned() }
+    val legacyStorageLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { returned() }
+    val permissionManager = remember(context) { MediaPermissionManager(context.applicationContext) }
+    return {
+        requestPlayerAllFilesAccess(
+            context = context,
+            activity = activity,
+            permissionManager = permissionManager,
+            settingsLauncher = settingsLauncher,
+            legacyStorageLauncher = legacyStorageLauncher,
+            onFallbackComplete = returned,
+        )
+    }
+}
+
+private fun requestPlayerAllFilesAccess(
+    context: Context,
+    activity: Activity,
+    permissionManager: MediaPermissionManager,
+    settingsLauncher: androidx.activity.result.ActivityResultLauncher<Intent>,
+    legacyStorageLauncher: androidx.activity.result.ActivityResultLauncher<String>,
     onFallbackComplete: () -> Unit,
 ) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-        onFallbackComplete()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val launched = launchAllFilesAccessSettings(context.packageName, settingsLauncher::launch)
+        if (!launched) {
+            val detailsIntent =
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            runCatching { settingsLauncher.launch(detailsIntent) }.onFailure { onFallbackComplete() }
+        }
         return
     }
-    val appIntent =
-        Intent(
-            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.fromParts("package", context.packageName, null),
-        )
-    runCatching { launcher.launch(appIntent) }
-        .onFailure {
-            runCatching {
-                launcher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }.onFailure {
-                onFallbackComplete()
-            }
-        }
+    if (permissionManager.canRequestDialog(activity)) {
+        permissionManager.markRequested()
+        legacyStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+    } else {
+        val detailsIntent =
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+        runCatching { settingsLauncher.launch(detailsIntent) }.onFailure { onFallbackComplete() }
+    }
 }
 
 @Composable

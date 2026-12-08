@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +59,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.launchAllFilesAccessSettings
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
 import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserRow
@@ -89,9 +91,13 @@ fun HomeDestination(
     val navigate by rememberUpdatedState(onOpen)
     val context = LocalContext.current
     val activity = context.findActivity()
-    val launcher =
+    val mediaPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = model.canRequestDialog(activity)))
+        }
+    val allFilesLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            model.dispatch(HomeIntent.AllFilesSettingsReturned(canRequestDialog = model.canRequestDialog(activity)))
         }
     LifecycleStartEffect(model, activity) {
         model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = model.canRequestDialog(activity)))
@@ -104,8 +110,15 @@ fun HomeDestination(
                     navigate(effect.destination)
                 }
 
+                HomeEffect.OpenAllFilesAccessSettings -> {
+                    val launched = launchAllFilesAccessSettings(context.packageName, allFilesLauncher::launch)
+                    if (!launched) {
+                        model.dispatch(HomeIntent.AllFilesSettingsReturned(canRequestDialog = model.canRequestDialog(activity)))
+                    }
+                }
+
                 is HomeEffect.RequestPermission -> {
-                    launcher.launch(effect.permissions.toTypedArray())
+                    mediaPermissionLauncher.launch(effect.permissions.toTypedArray())
                 }
 
                 HomeEffect.OpenSystemSettings -> {
@@ -166,7 +179,7 @@ fun HomeScreen(
     serverItems: LazyListScope.(expandedOffline: Boolean, onToggleOffline: () -> Unit) -> Unit = { _, _ -> },
 ) {
     var expandedOffline by rememberSaveable { mutableStateOf(false) }
-    val showBottomPermissionNotice = state.permission != MediaPermissionState.FULL
+    val showBottomPermissionNotice = state.permission != MediaPermissionState.ALL_FILES
     val isEmptyContent = !hasServers && state.folders.isEmpty() && state.videos.isEmpty()
 
     AppPage(
@@ -244,6 +257,28 @@ fun HomeScreen(
             }
         }
     }
+    if (state.showAllFilesRationaleDialog) {
+        AllFilesPermissionDialog(onIntent = onIntent)
+    }
+}
+
+@Composable
+private fun AllFilesPermissionDialog(onIntent: (HomeIntent) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onIntent(HomeIntent.DismissAllFilesDialog) },
+        title = { Text(stringResource(R.string.all_files_prompt_title)) },
+        text = { Text(stringResource(R.string.all_files_prompt_message)) },
+        confirmButton = {
+            TextButton({ onIntent(HomeIntent.ConfirmAllFilesAccess) }) {
+                Text(stringResource(R.string.grant_all_files_access))
+            }
+        },
+        dismissButton = {
+            TextButton({ onIntent(HomeIntent.FallbackToMediaPermission) }) {
+                Text(stringResource(R.string.allow_media_fallback))
+            }
+        },
+    )
 }
 
 @Composable
@@ -251,15 +286,7 @@ private fun MediaPermissionBottomBar(
     state: HomeState,
     onIntent: (HomeIntent) -> Unit,
 ) {
-    val partial = state.permission == MediaPermissionState.PARTIAL
-    val permissionText =
-        stringResource(
-            when {
-                partial -> R.string.partial_media
-                state.usesLegacyStoragePermission -> R.string.denied_storage
-                else -> R.string.denied_media
-            },
-        )
+    val permissionText = permissionNoticeText(state)
     val containerColor =
         if (MaterialTheme.colorScheme.background.luminance() > 0.5f) {
             Color.White
@@ -295,37 +322,88 @@ private fun MediaPermissionBottomBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    when {
-                        partial -> {
-                            OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
-                                Text(stringResource(R.string.adjust_media))
-                            }
-                            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
-                                Text(stringResource(R.string.system_app_settings))
-                            }
-                        }
-
-                        state.canRequestDialog -> {
-                            val actionLabel =
-                                if (state.usesLegacyStoragePermission) R.string.allow_storage else R.string.allow_media
-                            OutlinedButton({ onIntent(HomeIntent.RequestPermission) }) {
-                                Text(stringResource(actionLabel))
-                            }
-                            if (state.hasRequestedPermission) {
-                                TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
-                                    Text(stringResource(R.string.system_app_settings))
-                                }
-                            }
-                        }
-
-                        else -> {
-                            OutlinedButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
-                                Text(stringResource(R.string.system_app_settings))
-                            }
-                        }
-                    }
+                    PermissionBarActions(state = state, onIntent = onIntent)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun permissionNoticeText(state: HomeState): String =
+    stringResource(
+        when (state.permission) {
+            MediaPermissionState.ALL_MEDIA -> R.string.all_media_only_notice
+            MediaPermissionState.PARTIAL_MEDIA -> R.string.partial_media
+            MediaPermissionState.DENIED -> {
+                if (state.supportsSpecialAllFilesAccess) R.string.denied_files_and_media else R.string.denied_storage
+            }
+            MediaPermissionState.ALL_FILES -> R.string.all_media_only_notice
+        },
+    )
+
+@Composable
+private fun PermissionBarActions(
+    state: HomeState,
+    onIntent: (HomeIntent) -> Unit,
+) {
+    when (state.permission) {
+        MediaPermissionState.ALL_MEDIA -> {
+            OutlinedButton({ onIntent(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false)) }) {
+                Text(stringResource(R.string.grant_all_files_access))
+            }
+        }
+
+        MediaPermissionState.PARTIAL_MEDIA -> {
+            OutlinedButton({ onIntent(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false)) }) {
+                Text(stringResource(R.string.grant_all_files_access))
+            }
+            TextButton({ onIntent(HomeIntent.RequestMediaPermission) }) {
+                Text(stringResource(R.string.adjust_media))
+            }
+            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                Text(stringResource(R.string.system_app_settings))
+            }
+        }
+
+        MediaPermissionState.DENIED -> {
+            DeniedPermissionActions(state = state, onIntent = onIntent)
+        }
+
+        MediaPermissionState.ALL_FILES -> Unit
+    }
+}
+
+@Composable
+private fun DeniedPermissionActions(
+    state: HomeState,
+    onIntent: (HomeIntent) -> Unit,
+) {
+    if (state.supportsSpecialAllFilesAccess) {
+        OutlinedButton({ onIntent(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = true)) }) {
+            Text(stringResource(R.string.grant_all_files_access))
+        }
+        if (state.canRequestDialog) {
+            TextButton({ onIntent(HomeIntent.RequestMediaPermission) }) {
+                Text(stringResource(R.string.allow_media_fallback))
+            }
+        } else {
+            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                Text(stringResource(R.string.system_app_settings))
+            }
+        }
+    } else if (state.canRequestDialog) {
+        OutlinedButton({ onIntent(HomeIntent.RequestMediaPermission) }) {
+            Text(stringResource(R.string.allow_storage))
+        }
+        if (state.hasRequestedPermission) {
+            TextButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+                Text(stringResource(R.string.system_app_settings))
+            }
+        }
+    } else {
+        OutlinedButton({ onIntent(HomeIntent.OpenSystemSettings) }) {
+            Text(stringResource(R.string.system_app_settings))
         }
     }
 }

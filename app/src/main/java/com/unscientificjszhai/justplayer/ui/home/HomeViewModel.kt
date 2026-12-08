@@ -25,14 +25,15 @@ import javax.inject.Inject
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * 描述首页根列表的本地目录、直属视频、加载刷新态及其存储/媒体授权范围。
+ * 描述首页根列表的本地目录、直属视频、加载刷新态及其四级文件与媒体授权范围。
  *
  * @property folders 首页本地根层级展示的目录摘要。
  * @property videos 首页内置存储根目录直属的视频列表。
- * @property permission 系统当前授予的存储或视频访问范围。
- * @property usesLegacyStoragePermission 当前设备是否使用 Android 13 以下的存储空间权限模型。
- * @property canRequestDialog 系统是否仍允许弹出运行时授权窗口（未授权且不再询问时为假）。
- * @property hasRequestedPermission 应用此前是否已经请求过媒体或存储权限。
+ * @property permission 系统当前授予的文件或视频访问级别。
+ * @property supportsSpecialAllFilesAccess 当前设备是否通过系统特殊权限页授予所有文件访问权限（Android 11+）。
+ * @property canRequestDialog 系统是否仍允许弹出运行时媒体/存储授权窗口（或调整部分授权范围）。
+ * @property hasRequestedPermission 应用此前是否已经请求过运行时媒体或存储权限。
+ * @property showAllFilesRationaleDialog 是否展示首次引导开启「所有文件访问权限」的应用内对话框。
  * @property loading 首次媒体索引结果尚未到达时为真。
  * @property refreshing 用户触发下拉刷新且本地扫描尚未结束时为真。
  */
@@ -41,19 +42,20 @@ data class HomeState(
     val folders: List<LocalFolderSummary> = emptyList(),
     val videos: List<MediaSource.LocalVideo> = emptyList(),
     val permission: MediaPermissionState,
-    val usesLegacyStoragePermission: Boolean = false,
+    val supportsSpecialAllFilesAccess: Boolean = true,
     val canRequestDialog: Boolean = true,
     val hasRequestedPermission: Boolean = false,
+    val showAllFilesRationaleDialog: Boolean = false,
     val loading: Boolean = true,
     val refreshing: Boolean = false,
 ) : UiState
 
-/** 表示首页发起的本地媒体刷新、授权或导航操作。 */
+/** 表示首页发起的本地媒体刷新、分级授权或导航操作。 */
 sealed interface HomeIntent : UiIntent {
     /**
-     * 启动或回到前台时同步权限状态、按需触发一次启动权限弹窗并静默刷新本地索引。
+     * 启动或回到前台时同步权限状态、按需触发一次启动权限引导并静默刷新本地索引。
      *
-     * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统权限弹窗。
+     * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统运行时权限弹窗。
      */
     data class EnsureLoaded(
         val canRequestDialog: Boolean = true,
@@ -62,8 +64,35 @@ sealed interface HomeIntent : UiIntent {
     /** 用户手动下拉刷新，重新读取权限并触发本地索引扫描。 */
     data object Refresh : HomeIntent
 
-    /** 请求系统显示与当前 Android 版本相应的存储空间或视频权限弹窗。 */
-    data object RequestPermission : HomeIntent
+    /**
+     * 请求跳转系统「所有文件访问权限」设置页。
+     *
+     * @property fallbackToMediaOnReturn 未开启所有文件权限返回且仍为未授权时，是否自动降级申请运行时媒体权限。
+     */
+    data class RequestAllFilesAccess(
+        val fallbackToMediaOnReturn: Boolean = true,
+    ) : HomeIntent
+
+    /** 在首次引导弹窗中确认前往开启「所有文件访问权限」（未开启返回后自动降级申请媒体权限）。 */
+    data object ConfirmAllFilesAccess : HomeIntent
+
+    /** 在首次引导弹窗中选择暂不开启所有文件权限，直接降级申请运行时媒体访问权限。 */
+    data object FallbackToMediaPermission : HomeIntent
+
+    /** 关闭首次「所有文件访问权限」引导弹窗，保留底栏供用户随时授权。 */
+    data object DismissAllFilesDialog : HomeIntent
+
+    /**
+     * 从系统「所有文件访问权限」设置页返回（或设备无该页面立即回退）时同步状态并按需触发降级授权。
+     *
+     * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统运行时媒体权限弹窗。
+     */
+    data class AllFilesSettingsReturned(
+        val canRequestDialog: Boolean = true,
+    ) : HomeIntent
+
+    /** 请求系统显示运行时存储空间或视频权限弹窗（含 Android 14+ 部分授权调整）。 */
+    data object RequestMediaPermission : HomeIntent
 
     /** 要求前往系统应用详情页以调整媒体或存储权限。 */
     data object OpenSystemSettings : HomeIntent
@@ -80,10 +109,13 @@ sealed interface HomeIntent : UiIntent {
 
 /** 由首页执行的权限弹窗、系统设置或页面跳转。 */
 sealed interface HomeEffect : UiEffect {
+    /** 打开本应用在系统中的「所有文件访问权限」特殊授权页面。 */
+    data object OpenAllFilesAccessSettings : HomeEffect
+
     /**
-     * 启动系统存储空间或媒体权限申请。
+     * 启动系统运行时存储空间或媒体权限申请。
      *
-     * @property permissions 本次交给系统申请的权限名称。
+     * @property permissions 本次交给系统申请的权限名称列表。
      */
     data class RequestPermission(
         val permissions: List<String>,
@@ -103,10 +135,10 @@ sealed interface HomeEffect : UiEffect {
 }
 
 /**
- * 订阅本地媒体索引并在权限或内容变化后更新首页，同时在启动时按系统能力自动尝试请求授权。
+ * 订阅本地媒体索引并在权限或内容变化后更新首页，同时按「所有文件 -> 所有媒体 -> 部分媒体」顺序编排启动与降级授权流程。
  *
  * @param library 提供首页目录及直属视频并刷新本地媒体索引。
- * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
+ * @param permissions 查询系统授予的文件或媒体层级、判断弹窗可行性并构造权限申请。
  * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
  */
 @HiltViewModel
@@ -117,7 +149,7 @@ class HomeViewModel internal constructor(
 ) : MviViewModel<HomeState, HomeIntent, HomeEffect>(
         HomeState(
             permission = permissions.currentState(),
-            usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
+            supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
             canRequestDialog = permissions.canRequestDialog(null),
             hasRequestedPermission = permissions.hasRequestedBefore(),
         ),
@@ -126,7 +158,7 @@ class HomeViewModel internal constructor(
      * 供 Hilt 注入真实本地仓库和系统权限管理器的主构造入口。
      *
      * @param library 提供首页目录及直属视频并刷新本地媒体索引。
-     * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
+     * @param permissions 查询系统授予的文件或媒体层级、判断弹窗可行性并构造权限申请。
      * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
      */
     @Inject
@@ -139,6 +171,7 @@ class HomeViewModel internal constructor(
     private var emissions = 0L
     private var refreshJob: Job? = null
     private var startupPermissionChecked = false
+    private var pendingFallbackToMedia = false
 
     init {
         viewModelScope.launch {
@@ -156,82 +189,139 @@ class HomeViewModel internal constructor(
     }
 
     /**
-     * 判断当前宿主窗口是否允许弹出系统存储或媒体权限弹窗。
+     * 判断当前宿主窗口是否允许弹出系统运行时存储或媒体权限弹窗。
      *
      * @param activity 承载首页的宿主 Activity，未获取到时按请求历史估算。
-     * @return 可弹出系统权限对话框时返回真，必须进系统设置修改时返回假。
+     * @return 可弹出系统权限对话框时返回真，必须进系统设置或已具备全部媒体权限时返回假。
      */
     fun canRequestDialog(activity: Activity?): Boolean = permissions.canRequestDialog(activity)
 
     /**
-     * 执行首页刷新，首次打开未授权时自动尝试弹窗，或将系统与导航操作转交给页面。
+     * 执行首页刷新、首次未授权优先引导及链式降级授权，或将系统与导航操作转交给页面。
      *
-     * @param intent 用户动作或生命周期触发的刷新请求。
+     * @param intent 用户动作或生命周期触发的刷新与授权请求。
      */
     override fun dispatch(intent: HomeIntent) {
         when (intent) {
-            is HomeIntent.EnsureLoaded -> {
-                val currentPermission = permissions.currentState()
-                val shouldAutoRequest =
-                    !startupPermissionChecked &&
-                        currentPermission == MediaPermissionState.DENIED &&
-                        intent.canRequestDialog
-                startupPermissionChecked = true
-                if (shouldAutoRequest) {
+            is HomeIntent.EnsureLoaded -> handleEnsureLoaded(intent)
+            HomeIntent.Refresh -> handleRefresh()
+            is HomeIntent.RequestAllFilesAccess -> handleRequestAllFilesAccess(intent.fallbackToMediaOnReturn)
+            HomeIntent.ConfirmAllFilesAccess -> handleRequestAllFilesAccess(fallbackToMediaOnReturn = true)
+            HomeIntent.FallbackToMediaPermission -> handleRequestMediaPermission()
+            HomeIntent.DismissAllFilesDialog -> {
+                pendingFallbackToMedia = false
+                updateState { it.copy(showAllFilesRationaleDialog = false) }
+            }
+            is HomeIntent.AllFilesSettingsReturned -> handleAllFilesSettingsReturned(intent)
+            HomeIntent.RequestMediaPermission -> handleRequestMediaPermission()
+            HomeIntent.OpenSystemSettings -> sendEffect(HomeEffect.OpenSystemSettings)
+            is HomeIntent.Open -> sendEffect(HomeEffect.Navigate(intent.destination))
+        }
+    }
+
+    private fun handleEnsureLoaded(intent: HomeIntent.EnsureLoaded) {
+        val currentPermission = permissions.currentState()
+        val supportsAllFiles = permissions.supportsSpecialAllFilesAccess()
+        var showRationale = uiState.value.showAllFilesRationaleDialog
+        var autoRequestRuntime = false
+
+        if (!startupPermissionChecked) {
+            startupPermissionChecked = true
+            if (currentPermission == MediaPermissionState.DENIED) {
+                if (supportsAllFiles && !permissions.hasRequestedAllFilesBefore()) {
+                    permissions.markAllFilesRequested()
+                    showRationale = true
+                } else if (intent.canRequestDialog) {
                     permissions.markRequested()
+                    autoRequestRuntime = true
                 }
+            }
+        } else if (currentPermission != MediaPermissionState.DENIED) {
+            showRationale = false
+        }
+
+        updateState {
+            it.copy(
+                permission = currentPermission,
+                supportsSpecialAllFilesAccess = supportsAllFiles,
+                canRequestDialog = intent.canRequestDialog,
+                hasRequestedPermission = permissions.hasRequestedBefore(),
+                showAllFilesRationaleDialog = showRationale,
+            )
+        }
+        library.refresh()
+        if (autoRequestRuntime) {
+            sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+        }
+    }
+
+    private fun handleRefresh() {
+        refreshJob?.cancel()
+        refreshJob =
+            viewModelScope.launch {
+                val baseline = emissions
                 updateState {
                     it.copy(
-                        permission = currentPermission,
-                        usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
-                        canRequestDialog = intent.canRequestDialog,
+                        permission = permissions.currentState(),
+                        supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
                         hasRequestedPermission = permissions.hasRequestedBefore(),
+                        refreshing = true,
                     )
                 }
                 library.refresh()
-                if (shouldAutoRequest) {
-                    sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+                withTimeoutOrNull(5_000L.milliseconds) {
+                    library.scanning.first { it }
+                    library.scanning.first { !it }
+                } ?: withTimeoutOrNull(1_500L.milliseconds) {
+                    library.library.first { emissions > baseline }
                 }
+                updateState { it.copy(refreshing = false) }
             }
+    }
 
-            HomeIntent.Refresh -> {
-                refreshJob?.cancel()
-                refreshJob =
-                    viewModelScope.launch {
-                        val baseline = emissions
-                        updateState {
-                            it.copy(
-                                permission = permissions.currentState(),
-                                usesLegacyStoragePermission = permissions.usesLegacyStoragePermission(),
-                                hasRequestedPermission = permissions.hasRequestedBefore(),
-                                refreshing = true,
-                            )
-                        }
-                        library.refresh()
-                        withTimeoutOrNull(5_000L.milliseconds) {
-                            library.scanning.first { it }
-                            library.scanning.first { !it }
-                        } ?: withTimeoutOrNull(1_500L.milliseconds) {
-                            library.library.first { emissions > baseline }
-                        }
-                        updateState { it.copy(refreshing = false) }
-                    }
-            }
+    private fun handleRequestAllFilesAccess(fallbackToMediaOnReturn: Boolean) {
+        permissions.markAllFilesRequested()
+        pendingFallbackToMedia = fallbackToMediaOnReturn && permissions.currentState() == MediaPermissionState.DENIED
+        updateState { it.copy(showAllFilesRationaleDialog = false) }
+        sendEffect(HomeEffect.OpenAllFilesAccessSettings)
+    }
 
-            HomeIntent.RequestPermission -> {
-                permissions.markRequested()
-                updateState { it.copy(hasRequestedPermission = true) }
-                sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
-            }
-
-            HomeIntent.OpenSystemSettings -> {
-                sendEffect(HomeEffect.OpenSystemSettings)
-            }
-
-            is HomeIntent.Open -> {
-                sendEffect(HomeEffect.Navigate(intent.destination))
-            }
+    private fun handleAllFilesSettingsReturned(intent: HomeIntent.AllFilesSettingsReturned) {
+        val currentPermission = permissions.currentState()
+        val shouldFallback =
+            pendingFallbackToMedia &&
+                currentPermission == MediaPermissionState.DENIED &&
+                intent.canRequestDialog
+        pendingFallbackToMedia = false
+        if (shouldFallback) {
+            permissions.markRequested()
         }
+        updateState {
+            it.copy(
+                permission = currentPermission,
+                supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
+                canRequestDialog = intent.canRequestDialog,
+                hasRequestedPermission = permissions.hasRequestedBefore(),
+                showAllFilesRationaleDialog = false,
+            )
+        }
+        library.refresh()
+        if (shouldFallback) {
+            sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+        }
+    }
+
+    private fun handleRequestMediaPermission() {
+        pendingFallbackToMedia = false
+        permissions.markAllFilesRequested()
+        permissions.markRequested()
+        updateState {
+            it.copy(
+                hasRequestedPermission = true,
+                showAllFilesRationaleDialog = false,
+            )
+        }
+        sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
     }
 
     /**

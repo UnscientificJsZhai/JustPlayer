@@ -9,53 +9,72 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 验证按系统版本区分存储与媒体权限、部分授权状态及系统弹窗可行性判定。 */
+/** 验证各 Android 版本的四级文件与媒体权限判定、版本能力映射及弹窗可行性检查。 */
 class MediaPermissionManagerTest {
-    /** 在 API 29、32、33 上检查各自需要的完整读取权限及高低版本归属，确认低版本仅请求存储空间权限、高版本仅请求媒体权限。 */
+    /** 在 API 29（Android 10）验证旧版外部存储权限直接映射为所有文件访问，不使用特殊权限页且不存在部分或仅媒体层级。 */
     @Test
-    fun preAndroid14Permissions_doNotGrantPartialAccess() {
-        for (sdk in listOf(29, 32, 33)) {
-            val full = if (sdk >= 33) READ_MEDIA_VIDEO else READ_EXTERNAL_STORAGE
-            assertArrayEquals(arrayOf(full), MediaPermissionManager.permissionsFor(sdk))
-            assertEquals(sdk < 33, MediaPermissionManager.usesLegacyStoragePermissionFor(sdk))
-            assertEquals(MediaPermissionState.FULL, MediaPermissionManager.stateFor(sdk) { it == full })
+    fun android10LegacyStorage_grantsAllFilesDirectly() {
+        assertFalse(MediaPermissionManager.supportsSpecialAllFilesAccessFor(29))
+        assertArrayEquals(arrayOf(READ_EXTERNAL_STORAGE), MediaPermissionManager.permissionsFor(29))
+        assertEquals(MediaPermissionState.ALL_FILES, MediaPermissionManager.stateFor(29) { it == READ_EXTERNAL_STORAGE })
+        assertEquals(MediaPermissionState.DENIED, MediaPermissionManager.stateFor(29) { it == READ_MEDIA_VIDEO })
+        assertEquals(MediaPermissionState.DENIED, MediaPermissionManager.stateFor(29) { it == READ_MEDIA_VISUAL_USER_SELECTED })
+    }
+
+    /** 在 API 30～32（Android 11～12L）验证所有文件权限为最高级，仅授予 READ_EXTERNAL_STORAGE 时降级为所有媒体而非所有文件。 */
+    @Test
+    fun android11To12L_separatesAllFilesAndScopedMediaStorage() {
+        for (sdk in listOf(30, 31, 32)) {
+            assertTrue(MediaPermissionManager.supportsSpecialAllFilesAccessFor(sdk))
+            assertArrayEquals(arrayOf(READ_EXTERNAL_STORAGE), MediaPermissionManager.permissionsFor(sdk))
+            assertEquals(MediaPermissionState.ALL_FILES, MediaPermissionManager.stateFor(sdk, allFilesAccess = true) { false })
+            assertEquals(MediaPermissionState.ALL_MEDIA, MediaPermissionManager.stateFor(sdk) { it == READ_EXTERNAL_STORAGE })
             assertEquals(MediaPermissionState.DENIED, MediaPermissionManager.stateFor(sdk) { it == READ_MEDIA_VISUAL_USER_SELECTED })
         }
     }
 
-    /** 在 API 35 依次授予部分视频与完整视频权限再撤销，确认访问状态随实际授权变化且不再使用旧存储空间分支。 */
+    /** 在 API 33（Android 13）验证所有文件权限为最高级，仅授予 READ_MEDIA_VIDEO 时为所有媒体且无部分媒体层级。 */
     @Test
-    fun permissionChanges_reflectCurrentSelectedVideoScope() {
-        val granted = mutableSetOf<String>()
-
-        fun state() = MediaPermissionManager.stateFor(35, granted = granted::contains)
-        assertFalse(MediaPermissionManager.usesLegacyStoragePermissionFor(35))
-        assertArrayEquals(arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED), MediaPermissionManager.permissionsFor(35))
-        assertEquals(MediaPermissionState.DENIED, state())
-        granted += READ_MEDIA_VISUAL_USER_SELECTED
-        assertEquals(MediaPermissionState.PARTIAL, state())
-        granted += READ_MEDIA_VIDEO
-        assertEquals(MediaPermissionState.FULL, state())
-        granted.clear()
-        assertEquals(MediaPermissionState.DENIED, state())
+    fun android13_separatesAllFilesAndVideoMedia() {
+        assertTrue(MediaPermissionManager.supportsSpecialAllFilesAccessFor(33))
+        assertArrayEquals(arrayOf(READ_MEDIA_VIDEO), MediaPermissionManager.permissionsFor(33))
+        assertEquals(MediaPermissionState.ALL_FILES, MediaPermissionManager.stateFor(33, allFilesAccess = true) { false })
+        assertEquals(MediaPermissionState.ALL_MEDIA, MediaPermissionManager.stateFor(33) { it == READ_MEDIA_VIDEO })
+        assertEquals(MediaPermissionState.DENIED, MediaPermissionManager.stateFor(33) { it == READ_MEDIA_VISUAL_USER_SELECTED })
     }
 
-    /** 检查首次未请求、拒绝一次可显示说明以及不再询问不可弹窗三种状态，确认不再询问时返回假以免跳转设置。 */
+    /** 在 API 34～37 完整验证「所有文件 -> 所有媒体 -> 部分媒体 -> 未授权」的四级降级与恢复变化。 */
+    @Test
+    fun android14AndAbove_supportsFullFourTierDegradationChain() {
+        for (sdk in listOf(34, 35, 37)) {
+            var allFiles = true
+            val granted = mutableSetOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED)
+
+            fun state() = MediaPermissionManager.stateFor(sdk, allFilesAccess = allFiles, granted = granted::contains)
+
+            assertTrue(MediaPermissionManager.supportsSpecialAllFilesAccessFor(sdk))
+            assertArrayEquals(arrayOf(READ_MEDIA_VIDEO, READ_MEDIA_VISUAL_USER_SELECTED), MediaPermissionManager.permissionsFor(sdk))
+            assertEquals(MediaPermissionState.ALL_FILES, state())
+
+            allFiles = false
+            assertEquals(MediaPermissionState.ALL_MEDIA, state())
+
+            granted -= READ_MEDIA_VIDEO
+            assertEquals(MediaPermissionState.PARTIAL_MEDIA, state())
+
+            granted.clear()
+            assertEquals(MediaPermissionState.DENIED, state())
+
+            allFiles = true
+            assertEquals(MediaPermissionState.ALL_FILES, state())
+        }
+    }
+
+    /** 检查首次未请求、拒绝一次可显示说明以及不再询问不可弹窗三种状态，确认不再询问时返回假以免重复弹窗。 */
     @Test
     fun canRequestDialogFor_distinguishesPromptableAndSettingsRequiredStates() {
         assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = false, shouldShowRationale = false))
         assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = true))
         assertFalse(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = false))
-    }
-
-    /** 在 Android 11+ 上仅持有所有文件访问权限而未授予媒体权限时，确认权限状态仍判定为完整可用。 */
-    @Test
-    fun allFilesAccess_grantsFullStateWithoutMediaPermissions() {
-        for (sdk in listOf(30, 33, 35)) {
-            assertEquals(
-                MediaPermissionState.FULL,
-                MediaPermissionManager.stateFor(sdk = sdk, allFilesAccess = true) { false },
-            )
-        }
     }
 }

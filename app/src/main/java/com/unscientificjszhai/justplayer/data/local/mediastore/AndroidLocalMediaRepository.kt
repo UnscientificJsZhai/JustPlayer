@@ -110,7 +110,7 @@ class AndroidLocalMediaRepository
                                 MediaStoreScanner(context).scan()
                             }
                         val fileSystemScanner = FileSystemScanner()
-                        val scanVolumes = fullFileAccess || (permissionState == MediaPermissionState.FULL && showAllFolders)
+                        val scanVolumes = fullFileAccess || (permissionState == MediaPermissionState.ALL_MEDIA && showAllFolders)
                         val fsResult =
                             if (scanVolumes) {
                                 fileSystemScanner.scanMountedVolumes(context, collectVideos = fullFileAccess)

@@ -1,10 +1,15 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
@@ -44,6 +49,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.launchAllFilesAccessSettings
 import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
 import com.unscientificjszhai.justplayer.ui.components.AppPage
@@ -223,9 +231,7 @@ private fun AppearanceControls(
         headlineContent = { Text(stringResource(R.string.manage_local)) },
         modifier = Modifier.clickable { onOpen(LocalDirectoriesManageRoute) },
     )
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        AllFilesAccessItem()
-    }
+    FileAndMediaPermissionItem()
     ListItem(
         headlineContent = { Text(stringResource(R.string.manage_lan)) },
         modifier = Modifier.clickable { onOpen(LanServersManageRoute) },
@@ -233,41 +239,78 @@ private fun AppearanceControls(
 }
 
 @Composable
-private fun AllFilesAccessItem() {
+private fun FileAndMediaPermissionItem() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var granted by remember {
-        mutableStateOf(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
-    }
-    DisposableEffect(lifecycleOwner) {
+    val permissionManager = remember(context) { MediaPermissionManager(context.applicationContext) }
+    var permissionState by remember(permissionManager) { mutableStateOf(permissionManager.currentState()) }
+    val legacyStorageLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            permissionState = permissionManager.currentState()
+        }
+    DisposableEffect(lifecycleOwner, permissionManager) {
         val observer =
             LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    granted = Environment.isExternalStorageManager()
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    permissionState = permissionManager.currentState()
                 }
             }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    val summaryRes =
+        when (permissionState) {
+            MediaPermissionState.ALL_FILES -> R.string.all_files_access_granted
+            MediaPermissionState.ALL_MEDIA -> R.string.all_media_access_summary
+            MediaPermissionState.PARTIAL_MEDIA -> R.string.partial_media_access_summary
+            MediaPermissionState.DENIED -> R.string.denied_access_summary
+        }
     ListItem(
-        headlineContent = { Text(stringResource(R.string.all_files_access)) },
-        supportingContent = {
-            Text(stringResource(if (granted) R.string.all_files_access_granted else R.string.all_files_access_needed))
-        },
+        headlineContent = { Text(stringResource(R.string.file_and_media_permission)) },
+        supportingContent = { Text(stringResource(summaryRes)) },
         modifier =
             Modifier.clickable {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@clickable
-                val appIntent =
-                    Intent(
-                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.fromParts("package", context.packageName, null),
-                    )
-                runCatching { context.startActivity(appIntent) }
-                    .onFailure {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-                        }
-                    }
+                openPermissionGrantEntry(
+                    context = context,
+                    permissionManager = permissionManager,
+                    permissionState = permissionState,
+                    requestLegacyStorage = { legacyStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE) },
+                )
             },
     )
 }
+
+private fun openPermissionGrantEntry(
+    context: Context,
+    permissionManager: MediaPermissionManager,
+    permissionState: MediaPermissionState,
+    requestLegacyStorage: () -> Unit,
+) {
+    if (permissionManager.supportsSpecialAllFilesAccess()) {
+        val launched = launchAllFilesAccessSettings(context.packageName, context::startActivity)
+        if (!launched) {
+            openAppDetailsSettings(context)
+        }
+        return
+    }
+    val activity = context.findActivity()
+    if (permissionState == MediaPermissionState.DENIED && permissionManager.canRequestDialog(activity)) {
+        permissionManager.markRequested()
+        requestLegacyStorage()
+    } else {
+        openAppDetailsSettings(context)
+    }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    val detailsIntent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+    runCatching { context.startActivity(detailsIntent) }
+}
+
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }

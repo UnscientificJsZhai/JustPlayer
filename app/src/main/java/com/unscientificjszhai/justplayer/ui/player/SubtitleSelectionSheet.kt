@@ -1,6 +1,5 @@
 package com.unscientificjszhai.justplayer.ui.player
 
-import android.os.Build
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
@@ -400,10 +399,8 @@ private fun SubtitleChoices(
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            TrackActionItem(R.drawable.ic_lock_open, R.string.grant_all_files_access) {
-                onIntent(PlayerIntent.OpenAllFilesAccess)
-            }
+        TrackActionItem(R.drawable.ic_lock_open, R.string.grant_all_files_access) {
+            onIntent(PlayerIntent.OpenAllFilesAccess)
         }
         TrackActionItem(R.drawable.ic_folder, R.string.grant_subtitle_directory) {
             onIntent(PlayerIntent.PickDirectory)

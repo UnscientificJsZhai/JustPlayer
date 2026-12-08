@@ -102,7 +102,7 @@ class AccessibilityAuditTest {
 
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
-    /** 依次模拟全部、部分、可弹窗未授权及不可弹窗未授权的媒体/存储状态与不同局域网权限，检查首页底部提醒与顶部服务器权限提示。 */
+    /** 依次模拟所有文件、所有媒体、部分媒体、高/低版本未授权及首次引导弹窗状态与局域网权限，检查首页底部常驻提醒与交互语义。 */
     @Test fun homePermissionsAndOfflineFoldExposeAllStates() {
         val offline =
             MonitoredServer(
@@ -110,19 +110,21 @@ class AccessibilityAuditTest {
                 ProbeResult.Offline("无法连接"),
             )
         var request: HomeIntent? = null
-        var media by mutableStateOf(MediaPermissionState.FULL)
-        var legacyStorage by mutableStateOf(false)
+        var media by mutableStateOf(MediaPermissionState.ALL_FILES)
+        var supportsSpecialAllFiles by mutableStateOf(true)
         var canRequestDialog by mutableStateOf(true)
         var hasRequested by mutableStateOf(false)
+        var showRationale by mutableStateOf(false)
         var lan by mutableStateOf(LanPermissionState.GRANTED)
         compose.setContent {
             HomeScreen(
                 state =
                     HomeState(
                         permission = media,
-                        usesLegacyStoragePermission = legacyStorage,
+                        supportsSpecialAllFilesAccess = supportsSpecialAllFiles,
                         canRequestDialog = canRequestDialog,
                         hasRequestedPermission = hasRequested,
+                        showAllFilesRationaleDialog = showRationale,
                         loading = false,
                     ),
                 onIntent = { request = it },
@@ -138,11 +140,20 @@ class AccessibilityAuditTest {
         compose.onNode(state("已展开，包含 1 台离线服务器")).assertExists()
         audit("首页服务器")
         compose.runOnIdle {
-            media = MediaPermissionState.PARTIAL
+            media = MediaPermissionState.ALL_MEDIA
         }
-        compose.onNode(state("仅显示已授权的部分视频")).assertExists()
+        compose.onNode(state("当前仅具有媒体库访问权限，开启所有文件访问权限可自动读取同目录字幕。")).assertExists()
+        compose.onNodeWithText("授予所有文件访问权限").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false), request) }
+        audit("仅所有媒体授权")
+        compose.runOnIdle {
+            media = MediaPermissionState.PARTIAL_MEDIA
+        }
+        compose.onNode(state("仅显示已授权的部分视频，且无法自动读取同目录字幕。")).assertExists()
+        compose.onNodeWithText("授予所有文件访问权限").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false), request) }
         compose.onNodeWithText("调整授权范围").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestPermission, request) }
+        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
         compose.onNodeWithText("打开系统应用设置").performClick()
         compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
         compose.runOnIdle { lan = LanPermissionState.DENIED_OR_REVOKED }
@@ -150,26 +161,49 @@ class AccessibilityAuditTest {
         audit("部分授权")
         compose.runOnIdle {
             media = MediaPermissionState.DENIED
-            legacyStorage = false
+            supportsSpecialAllFiles = true
             canRequestDialog = true
             hasRequested = false
             lan = LanPermissionState.NOT_REQUESTED
         }
-        compose.onNode(state("尚未获得系统视频库访问权限。仍可浏览手动授权的目录。")).assertExists()
-        compose.onNodeWithText("授权读取视频").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestPermission, request) }
+        compose.onNode(state("尚未获得文件或视频访问权限。仍可浏览手动授权的目录。")).assertExists()
+        compose.onNodeWithText("授予所有文件访问权限").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = true), request) }
+        compose.onNodeWithText("仅授权读取视频").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
         compose.onNode(state("尚未申请局域网访问权限")).assertExists()
         audit("高版本未授权")
         compose.runOnIdle {
-            legacyStorage = true
+            showRationale = true
+        }
+        compose.onNodeWithText("为完整浏览本地目录并自动读取同目录下的外挂字幕（如 SRT、ASS），建议优先授予“所有文件访问权限”。若暂不开启，也可降级为仅访问系统媒体库中的视频。").assertExists()
+        audit("所有文件权限首次引导弹窗")
+        compose.runOnIdle {
+            showRationale = false
             canRequestDialog = false
             hasRequested = true
         }
-        compose.onNode(state("尚未获得存储空间访问权限。仍可浏览手动授权的目录。")).assertExists()
-        compose.onNodeWithText("授权访问存储空间").assertDoesNotExist()
+        compose.onNodeWithText("仅授权读取视频").assertDoesNotExist()
         compose.onNodeWithText("打开系统应用设置").performClick()
         compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
-        audit("低版本不可弹窗未授权")
+        audit("高版本不可弹窗未授权")
+        compose.runOnIdle {
+            supportsSpecialAllFiles = false
+            canRequestDialog = true
+            hasRequested = false
+        }
+        compose.onNode(state("尚未获得所有文件访问权限。仍可浏览手动授权的目录。")).assertExists()
+        compose.onNodeWithText("授权访问所有文件").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
+        audit("Android10可弹窗未授权")
+        compose.runOnIdle {
+            canRequestDialog = false
+            hasRequested = true
+        }
+        compose.onNodeWithText("授权访问所有文件").assertDoesNotExist()
+        compose.onNodeWithText("打开系统应用设置").performClick()
+        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        audit("Android10不可弹窗未授权")
     }
 
     /** 在短列表与长列表场景下验证权限栏固定贴靠页面底边，且长列表滚动到底部时末项与悬浮按钮均避让该权限栏高度。 */
@@ -184,7 +218,7 @@ class AccessibilityAuditTest {
                 state =
                     HomeState(
                         folders = folders,
-                        permission = MediaPermissionState.PARTIAL,
+                        permission = MediaPermissionState.PARTIAL_MEDIA,
                         loading = false,
                     ),
                 onIntent = {},
@@ -193,7 +227,7 @@ class AccessibilityAuditTest {
             )
         }
         val rootBounds = compose.onRoot().getUnclippedBoundsInRoot()
-        val barBounds = compose.onNode(state("仅显示已授权的部分视频")).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val barBounds = compose.onNode(state("仅显示已授权的部分视频，且无法自动读取同目录字幕。")).assertIsDisplayed().getUnclippedBoundsInRoot()
         val firstBounds = compose.onNodeWithText("目录 1").assertIsDisplayed().getUnclippedBoundsInRoot()
         val fabBounds = compose.onNodeWithContentDescription("添加服务器").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertEquals("权限栏应固定贴齐底部边缘", rootBounds.bottom.value, barBounds.bottom.value, 1f)

@@ -112,7 +112,7 @@ class MediaBrowserRowAlignmentTest {
             HomeState(
                 folders = listOf(LocalFolderSummary(LocalFolderId("primary", "Movies"), "电影", "3 个视频")),
                 videos = listOf(loadedVideo),
-                permission = MediaPermissionState.FULL,
+                permission = MediaPermissionState.ALL_FILES,
                 loading = false,
             )
 

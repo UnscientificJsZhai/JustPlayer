@@ -1,9 +1,12 @@
 <resources>
-    <string name="partial_media">仅显示已授权的部分视频</string>
-    <string name="denied_media">尚未获得系统视频库访问权限。仍可浏览手动授权的目录。</string>
-    <string name="denied_storage">尚未获得存储空间访问权限。仍可浏览手动授权的目录。</string>
-    <string name="allow_media">授权读取视频</string>
-    <string name="allow_storage">授权访问存储空间</string>
+    <string name="all_files_prompt_title">授予所有文件访问权限</string>
+    <string name="all_files_prompt_message">为完整浏览本地目录并自动读取同目录下的外挂字幕（如 SRT、ASS），建议优先授予“所有文件访问权限”。若暂不开启，也可降级为仅访问系统媒体库中的视频。</string>
+    <string name="allow_media_fallback">仅授权读取视频</string>
+    <string name="all_media_only_notice">当前仅具有媒体库访问权限，开启所有文件访问权限可自动读取同目录字幕。</string>
+    <string name="partial_media">仅显示已授权的部分视频，且无法自动读取同目录字幕。</string>
+    <string name="denied_files_and_media">尚未获得文件或视频访问权限。仍可浏览手动授权的目录。</string>
+    <string name="denied_storage">尚未获得所有文件访问权限。仍可浏览手动授权的目录。</string>
+    <string name="allow_storage">授权访问所有文件</string>
     <string name="adjust_media">调整授权范围</string>
     <string name="system_app_settings">打开系统应用设置</string>
     <string name="scanning_local">正在读取本地视频…</string>

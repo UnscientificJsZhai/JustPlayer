@@ -1,7 +1,9 @@
 package com.unscientificjszhai.justplayer.data.subtitle
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -123,7 +125,7 @@ class SubtitleLoader
 
         private fun localFileChildren(source: MediaSource.LocalVideo): List<ExternalSubtitle>? {
             val playback = source.playbackUri.toUri()
-            val dir = resolveLocalParentDir(source, playback)?.takeIf { it.isDirectory && canListPhysicalDirectory(it, playback) }
+            val dir = resolveLocalParentDir(source, playback)?.takeIf { it.isDirectory && canListPhysicalDirectory(it) }
                 ?: return null
             val files =
                 try {
@@ -137,14 +139,13 @@ class SubtitleLoader
             }
         }
 
-        private fun canListPhysicalDirectory(
-            dir: File,
-            playback: Uri,
-        ): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
-            if (Environment.isExternalStorageManager()) return true
-            if (playback.scheme == ContentResolver.SCHEME_FILE) return true
-            return isAppPrivateDirectory(dir)
+        private fun canListPhysicalDirectory(dir: File): Boolean {
+            if (isAppPrivateDirectory(dir)) return true
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
         }
 
         private fun isAppPrivateDirectory(dir: File): Boolean {
