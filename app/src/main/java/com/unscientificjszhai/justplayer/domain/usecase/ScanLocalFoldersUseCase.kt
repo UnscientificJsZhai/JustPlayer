@@ -1,5 +1,7 @@
 package com.unscientificjszhai.justplayer.domain.usecase
 
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
+import com.unscientificjszhai.justplayer.domain.model.FileSorter
 import com.unscientificjszhai.justplayer.domain.model.LocalBrowserContents
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
@@ -21,6 +23,7 @@ internal object ScanLocalFoldersUseCase {
      * @param discoveredFolders 扫描到的物理或 SAF 目录集合。
      * @param nomediaFolders 因包含 `.nomedia` 而跳过内部扫描的目录集合。
      * @param showAllFolders 是否显示不含视频的目录及 `.nomedia` 目录入口。
+     * @param folderCreatedAt 已扫描到的目录创建时间戳映射，单位为毫秒。
      * @return 用于首页及本地目录逐级导航的扫描快照。
      */
     fun build(
@@ -29,6 +32,7 @@ internal object ScanLocalFoldersUseCase {
         discoveredFolders: Set<LocalFolderId> = emptySet(),
         nomediaFolders: Set<LocalFolderId> = emptySet(),
         showAllFolders: Boolean = false,
+        folderCreatedAt: Map<LocalFolderId, Long> = emptyMap(),
     ): LocalLibrary {
         fun isSelfOrDescendantOfNomedia(id: LocalFolderId): Boolean =
             generateSequence(id, LocalFolderId::parent).any { it in nomediaFolders }
@@ -36,7 +40,7 @@ internal object ScanLocalFoldersUseCase {
         fun isStrictDescendantOfNomedia(id: LocalFolderId): Boolean =
             generateSequence(id.parent, LocalFolderId::parent).any { it in nomediaFolders }
 
-        val (visibleVideos, directVideos) = indexVisibleVideos(files, ::isSelfOrDescendantOfNomedia)
+        val (visibleVideos, directVideos, earliestVideoCreatedAt) = indexVisibleVideos(files, ::isSelfOrDescendantOfNomedia)
 
         val hasVideosInSubtree =
             directVideos.keys
@@ -81,8 +85,8 @@ internal object ScanLocalFoldersUseCase {
 
         fun summarize(ids: Collection<LocalFolderId>): List<LocalFolderSummary> {
             val names = ids.groupingBy { title(it).lowercase() }.eachCount()
-            return ids
-                .map { id ->
+            val summaries =
+                ids.map { id ->
                     val name = title(id)
                     val summary = countSummary(id)
                     val isNomedia = id in nomediaFolders
@@ -93,8 +97,10 @@ internal object ScanLocalFoldersUseCase {
                         } else {
                             summary
                         }
-                    LocalFolderSummary(id, name, subtitle, isNomedia = isNomedia)
-                }.sortedWith(compareBy({ it.title.lowercase() }, { it.id.bucketKey }, { it.id.relativePath }))
+                    val createdAt = folderCreatedAt[id]?.takeIf { it > 0L } ?: earliestVideoCreatedAt[id] ?: 0L
+                    LocalFolderSummary(id, name, subtitle, isNomedia = isNomedia, createdAtEpochMs = createdAt)
+                }
+            return FileSorter.sortFolders(summaries, FileSortOption())
         }
 
         val primaryRoot = LocalFolderId(PRIMARY_BUCKET, "")
@@ -136,31 +142,54 @@ internal object ScanLocalFoldersUseCase {
     }
 
     /**
-     * 所有可见视频及它们在文件树中的直接父目录映射。
+     * 所有可见视频、它们在文件树中的直接父目录映射及各子树最早视频创建时间。
      *
      * @property videos 忽略隐藏目录后可浏览的视频。
      * @property directVideos 各目录直接包含并去重排序的视频。
+     * @property earliestVideoCreatedAt 各目录及其子树中最早创建视频的时间戳映射，单位为毫秒。
      */
     private data class VideoIndex(
         val videos: List<MediaSource.LocalVideo>,
         val directVideos: Map<LocalFolderId, List<MediaSource.LocalVideo>>,
+        val earliestVideoCreatedAt: Map<LocalFolderId, Long>,
     )
 
-    private fun indexVisibleVideos(files: List<LocatedVideo>, hidden: (LocalFolderId) -> Boolean): VideoIndex {
+    private fun indexVisibleVideos(
+        files: List<LocatedVideo>,
+        hidden: (LocalFolderId) -> Boolean,
+    ): VideoIndex {
         val visibleVideos = mutableListOf<MediaSource.LocalVideo>()
         val directVideoBuckets = mutableMapOf<LocalFolderId, MutableList<MediaSource.LocalVideo>>()
+        val earliestCreatedAt = mutableMapOf<LocalFolderId, Long>()
         for ((video, folder, otherFolders) in files) {
             val folders = (otherFolders + folder).filterNot(hidden)
             if (folders.isEmpty()) continue
             visibleVideos += video
-            folders.forEach { folder ->
-                directVideoBuckets.getOrPut(folder) { mutableListOf() } += video
+            val videoCreated = video.createdAtEpochMs
+            folders.forEach { currentFolder ->
+                directVideoBuckets.getOrPut(currentFolder) { mutableListOf() } += video
+                recordEarliestCreatedAt(currentFolder, videoCreated, earliestCreatedAt)
             }
         }
+        val defaultSort = FileSortOption()
         val directVideos: Map<LocalFolderId, List<MediaSource.LocalVideo>> =
             directVideoBuckets.mapValues { (_, list) ->
-                list.distinctBy(MediaSource.LocalVideo::mediaKey).sortedBy { it.displayName.lowercase() }
+                FileSorter.sortLocalVideos(list.distinctBy(MediaSource.LocalVideo::mediaKey), defaultSort)
             }
-        return VideoIndex(visibleVideos, directVideos)
+        return VideoIndex(visibleVideos, directVideos, earliestCreatedAt)
+    }
+
+    private fun recordEarliestCreatedAt(
+        folder: LocalFolderId,
+        createdAt: Long,
+        earliestCreatedAt: MutableMap<LocalFolderId, Long>,
+    ) {
+        if (createdAt <= 0L) return
+        generateSequence(folder, LocalFolderId::parent).forEach { ancestor ->
+            val previous = earliestCreatedAt[ancestor]
+            if (previous == null || createdAt < previous) {
+                earliestCreatedAt[ancestor] = createdAt
+            }
+        }
     }
 }

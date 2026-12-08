@@ -19,6 +19,7 @@ import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.FileSorter
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
@@ -77,7 +78,7 @@ class AndroidLocalMediaRepository
     constructor(
         @param:ApplicationContext private val context: Context,
         directories: AuthorizedDirectoryRepository,
-        settings: SettingsRepository,
+        private val settings: SettingsRepository,
         private val permissions: MediaPermissionManager,
         @param:IoDispatcher private val dispatcher: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
@@ -129,12 +130,19 @@ class AndroidLocalMediaRepository
                         val videos = MediaDeduplicator.merge(mergedSystemAndFs, saf.videos, ::fileNode)
                         val discoveredFolders = fsResult.discoveredFolders + saf.discoveredFolders
                         val nomediaFolders = fsResult.nomediaFolders + ancestorNomedia + saf.nomediaFolders
+                        val folderTimestamps =
+                            if (scanVolumes) {
+                                saf.folderCreatedAt + fsResult.folderCreatedAt
+                            } else {
+                                saf.folderCreatedAt + fileSystemScanner.readFolderCreationTimes(context, systemFolders)
+                            }
                         ScanLocalFoldersUseCase.build(
                             files = videos,
                             authorizedRoots = saf.roots,
                             discoveredFolders = discoveredFolders,
                             nomediaFolders = nomediaFolders,
                             showAllFolders = showAllFolders,
+                            folderCreatedAt = folderTimestamps,
                         )
                     } finally {
                         _scanning.value = false
@@ -183,7 +191,8 @@ class AndroidLocalMediaRepository
             if (externalUriGrants.containsKey(mediaKey)) return emptyList()
             val scheme = mediaKey.toUri().scheme
             if (scheme == ContentResolver.SCHEME_CONTENT || scheme == ContentResolver.SCHEME_FILE) return emptyList()
-            return library.first().siblingsOf(mediaKey)
+            val sort = settings.settings.first().appearance.fileSort
+            return FileSorter.sortLocalVideos(library.first().siblingsOf(mediaKey), sort)
         }
 
         private suspend fun resolveExternalUri(rawUri: String): MediaSource.LocalVideo? =

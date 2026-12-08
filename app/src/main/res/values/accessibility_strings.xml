@@ -6,6 +6,7 @@
     <string name="controls_locked">控制层已锁定</string>
     <string name="controls_unlocked">控制层已解锁</string>
     <string name="video_progress">播放进度</string>
+    <string name="watched_progress_percent">已观看 %1$d%%</string>
     <string name="frame_seeking">正在定位相邻帧</string>
     <string name="setting_enabled">已开启</string>
     <string name="setting_disabled">已关闭</string>

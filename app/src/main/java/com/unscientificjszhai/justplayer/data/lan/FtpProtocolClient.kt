@@ -12,12 +12,18 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.time.Duration
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 
 private const val CONNECT_TIMEOUT_MS = 4_000
 private const val CONTROL_TIMEOUT_MS = 8_000
 private val DATA_TIMEOUT = Duration.ofSeconds(10)
 private const val MAX_SEQUENTIAL_SKIP_BYTES = 48 * 1024L
+private const val MLSX_BASIC_TIME_LENGTH = 14
+private const val MLSX_MILLIS_DIGITS = 3
+private val MLSX_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
 
 /** 使用 FTP 列举目录并在服务端支持 REST 时按偏移读取视频。 */
 class FtpProtocolClient
@@ -118,7 +124,9 @@ class FtpProtocolClient
                 if (!FTPReply.isPositiveCompletion(ftp.replyCode)) throw ShareUnavailable("无法列出 FTP 目录")
                 return entries.mapNotNull { entry ->
                     val child = childPath(relativePath, entry.name) ?: return@mapNotNull null
-                    LanRemoteNode(child, entry.name, entry.isDirectory, entry.size, entry.timestamp?.timeInMillis ?: 0)
+                    val modified = entry.timestamp?.timeInMillis ?: 0L
+                    val created = parseFtpMlsxCreateTime(entry.rawListing) ?: modified
+                    LanRemoteNode(child, entry.name, entry.isDirectory, entry.size, modified, created)
                 }
             } finally {
                 ftp.disconnect()
@@ -331,3 +339,36 @@ class FtpProtocolClient
             const val MAX_IDLE_SESSIONS = 2
         }
     }
+
+/**
+ * 从 RFC 3659 MLSx 目录行中解析 `create=` 创建时间戳（UTC）。
+ *
+ * @param rawListing FTP 服务端返回的原始目录条目行。
+ * @return 解析成功的毫秒时间戳；条目不含有效 `create=` 属性时为空。
+ */
+internal fun parseFtpMlsxCreateTime(rawListing: String?): Long? {
+    val rawValue =
+        rawListing
+            ?.takeIf(String::isNotBlank)
+            ?.substringBefore(' ', "")
+            ?.split(';')
+            ?.firstOrNull { it.startsWith("create=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.takeIf { it.length >= MLSX_BASIC_TIME_LENGTH }
+            ?: return null
+    val basePart = rawValue.take(MLSX_BASIC_TIME_LENGTH)
+    if (!basePart.all(Char::isDigit)) return null
+    val baseMillis =
+        runCatching {
+            LocalDateTime.parse(basePart, MLSX_TIME_FORMATTER).toInstant(ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull() ?: return null
+    val fractionPart = rawValue.substringAfter('.', "")
+    val extraMillis =
+        if (fractionPart.isNotEmpty() && fractionPart.all(Char::isDigit)) {
+            fractionPart.padEnd(MLSX_MILLIS_DIGITS, '0').take(MLSX_MILLIS_DIGITS).toLongOrNull() ?: 0L
+        } else {
+            0L
+        }
+    return (baseMillis + extraMillis).takeIf { it > 0L }
+}

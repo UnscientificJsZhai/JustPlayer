@@ -8,6 +8,8 @@ import androidx.room.Upsert
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.SavedPosition
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
+import kotlinx.coroutines.flow.Flow
 
 /**
  * 记录一项媒体的续播位置、文件签名和完成状态。
@@ -38,6 +40,19 @@ data class WatchProgressEntity(
      * @return 供续播规则比较的已保存进度。
      */
     fun saved(): SavedPosition = SavedPosition(positionMs, ContentSignature(fileSizeBytes, lastModifiedEpochMs), isCompleted)
+
+    /**
+     * 提取文件列表展示进度条所需的位置、总时长、文件签名和完成状态。
+     *
+     * @return 供文件列表校验签名并计算观看比例的存储进度快照。
+     */
+    fun storedProgress(): StoredWatchProgress =
+        StoredWatchProgress(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            signature = ContentSignature(fileSizeBytes, lastModifiedEpochMs),
+            completed = isCompleted,
+        )
 }
 
 /**
@@ -74,6 +89,14 @@ interface WatchHistoryDao {
      */
     @Query("SELECT * FROM watch_progress WHERE mediaKey = :key")
     suspend fun progress(key: String): WatchProgressEntity?
+
+    /**
+     * 实时观察所有处于观看中途（位置大于零且未播完）的媒体观看进度行。
+     *
+     * @return 随数据库观看进度表变更自动刷新的未播完进度列表流。
+     */
+    @Query("SELECT * FROM watch_progress WHERE isCompleted = 0 AND positionMs > 0")
+    fun observeActiveProgress(): Flow<List<WatchProgressEntity>>
 
     /**
      * 按媒体键查询上次保存的播放设置。

@@ -1,7 +1,12 @@
 package com.unscientificjszhai.justplayer.data.playback
 
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
+import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
 import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
+import com.unscientificjszhai.justplayer.domain.model.FileSortField
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
@@ -9,6 +14,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -91,6 +97,87 @@ class MediaResolverSiblingsTest {
             assertEquals(1, listCalls)
             assertEquals("b.mp4", resolved.source.displayName)
             assertEquals(listOf("A.mp4", "b.mp4", "c.mkv"), resolved.siblings.map { it.displayName })
+        }
+
+    /** 配置按大小倒序和按创建时间倒序时，解析局域网视频返回的同目录相邻视频顺序同步遵循全局排序偏好。 */
+    @Test
+    fun resolveWithSiblings_ordersLanSiblingsAccordingToGlobalFileSort() =
+        runTest {
+            val local =
+                object : LocalMediaRepository {
+                    override val library = emptyFlow<LocalLibrary>()
+
+                    override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
+
+                    override fun refresh() = Unit
+                }
+            val remote =
+                object : LanFileBrowserRepository {
+                    override suspend fun list(
+                        serverId: String,
+                        relativePath: String,
+                    ): List<LanRemoteNode> =
+                        listOf(
+                            LanRemoteNode(
+                                relativePath = "Movies/a.mp4",
+                                name = "a.mp4",
+                                directory = false,
+                                sizeBytes = 100L,
+                                lastModifiedEpochMs = 10L,
+                                createdAtEpochMs = 300L,
+                            ),
+                            LanRemoteNode(
+                                relativePath = "Movies/b.mp4",
+                                name = "b.mp4",
+                                directory = false,
+                                sizeBytes = 500L,
+                                lastModifiedEpochMs = 20L,
+                                createdAtEpochMs = 100L,
+                            ),
+                            LanRemoteNode(
+                                relativePath = "Movies/c.mkv",
+                                name = "c.mkv",
+                                directory = false,
+                                sizeBytes = 300L,
+                                lastModifiedEpochMs = 30L,
+                                createdAtEpochMs = 200L,
+                            ),
+                        )
+
+                    override suspend fun open(
+                        serverId: String,
+                        file: LanRemoteNode,
+                    ): RandomAccessRemoteStream = error("不应读取文件流")
+                }
+            val settings =
+                SettingsRepository.inMemory(
+                    AppSettings(
+                        appearance =
+                            AppearanceSettings(
+                                fileSort = FileSortOption(FileSortField.SIZE, FileSortDirection.DESCENDING),
+                            ),
+                    ),
+                )
+            val resolver = MediaResolver(local, remote, settings)
+            val key = LanMediaKey("srv-1", "Movies/a.mp4").encode()
+
+            assertEquals(
+                listOf("b.mp4", "c.mkv", "a.mp4"),
+                resolver.resolveWithSiblings(key).siblings.map { it.displayName },
+            )
+
+            settings.update { current ->
+                current.copy(
+                    appearance =
+                        current.appearance.copy(
+                            fileSort = FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING),
+                        ),
+                )
+            }
+            assertEquals(
+                listOf("a.mp4", "c.mkv", "b.mp4"),
+                resolver.resolveWithSiblings(key).siblings.map { it.displayName },
+            )
         }
 
     private fun localVideo(name: String): MediaSource.LocalVideo {

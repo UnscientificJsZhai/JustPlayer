@@ -35,12 +35,14 @@ enum class DeblockingMode { AUTO, DISABLED, LOW, MEDIUM, FULL }
  * @property themeMode 应用界面的明暗模式。
  * @property useDynamicColor 设备支持时是否使用系统动态配色。
  * @property showAllFolders 是否显示不含视频及包含 .nomedia 的本地目录。
+ * @property fileSort 首页与文件夹浏览页共享的文件列表排序偏好。
  */
 @Serializable
 data class AppearanceSettings(
     val themeMode: ThemeMode = ThemeMode.FOLLOW_SYSTEM,
     val useDynamicColor: Boolean = true,
     val showAllFolders: Boolean = false,
+    val fileSort: FileSortOption = FileSortOption(),
 )
 
 /**

@@ -7,10 +7,14 @@ import com.unscientificjszhai.justplayer.data.local.db.WatchProgressEntity
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.lang.ref.WeakReference
@@ -48,6 +52,12 @@ class WatchProgressRepository
         private val dao = db.watchHistory()
         private val mutex = Mutex()
         private val current = mutableMapOf<String, WeakReference<PlaybackRecord>>()
+
+        override val activeProgress: Flow<Map<String, StoredWatchProgress>> =
+            dao
+                .observeActiveProgress()
+                .map { rows -> rows.associate { row -> row.mediaKey to row.storedProgress() } }
+                .distinctUntilChanged()
 
         /**
          * 比较文件签名并读取续播决定和逐媒体设置，文件已替换时重置旧记录。

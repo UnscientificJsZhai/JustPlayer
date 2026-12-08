@@ -225,12 +225,15 @@ class SmbProtocolClient
                     }
                 entries.mapNotNull { item ->
                     val path = childPath(relativePath, item.fileName) ?: return@mapNotNull null
+                    val modified = item.lastWriteTime.toEpochMillis()
+                    val created = item.creationTime.toEpochMillis().takeIf { it > 0L } ?: modified
                     LanRemoteNode(
                         path,
                         item.fileName,
                         item.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L,
                         item.endOfFile,
-                        item.lastWriteTime.toEpochMillis(),
+                        modified,
+                        created,
                     )
                 }
             }

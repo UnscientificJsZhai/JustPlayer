@@ -1,15 +1,19 @@
 package com.unscientificjszhai.justplayer.di
 
+import com.unscientificjszhai.justplayer.data.local.mediastore.AndroidLocalFileManagementRepository
 import com.unscientificjszhai.justplayer.data.local.mediastore.AndroidLocalMediaRepository
 import com.unscientificjszhai.justplayer.data.local.mediastore.PersistedDirectoryRepository
+import com.unscientificjszhai.justplayer.data.playback.FfmpegMediaInfoRepository
 import com.unscientificjszhai.justplayer.data.playback.MediaResolver
 import com.unscientificjszhai.justplayer.data.playback.WatchProgressRepository
 import com.unscientificjszhai.justplayer.data.subtitle.SubtitleLoader
 import com.unscientificjszhai.justplayer.data.thumbnail.LocalVideoThumbnailLoader
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
+import com.unscientificjszhai.justplayer.domain.repository.LocalFileManagementRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
+import com.unscientificjszhai.justplayer.domain.repository.MediaInfoRepository
 import com.unscientificjszhai.justplayer.domain.repository.MediaSourceResolver
 import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import dagger.Binds
@@ -74,4 +78,22 @@ abstract class LocalMediaModule {
      */
     @Binds
     abstract fun watchHistory(repository: WatchProgressRepository): WatchHistoryRepository
+
+    /**
+     * 绑定本地视频文件与文件夹管理仓库接口。
+     *
+     * @param repository 协调物理存储卷与 SAF 文档树的文件管理实现。
+     * @return 本地文件管理仓库接口。
+     */
+    @Binds
+    abstract fun localFileManagement(repository: AndroidLocalFileManagementRepository): LocalFileManagementRepository
+
+    /**
+     * 绑定媒体容器与轨道信息探测仓库接口。
+     *
+     * @param repository 基于 FFmpeg 解复用器与系统元数据读取器的实现。
+     * @return 媒体信息探测仓库接口。
+     */
+    @Binds
+    abstract fun mediaInfo(repository: FfmpegMediaInfoRepository): MediaInfoRepository
 }

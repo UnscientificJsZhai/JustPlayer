@@ -77,4 +77,23 @@ class MediaPermissionManagerTest {
         assertTrue(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = true))
         assertFalse(MediaPermissionManager.canRequestDialogFor(hasRequestedBefore = true, shouldShowRationale = false))
     }
+
+    /** 在 Android 11+ 上仅持有所有文件访问权限而未授予媒体权限时，确认权限状态仍判定为所有文件可用。 */
+    @Test
+    fun allFilesAccess_grantsAllFilesStateWithoutMediaPermissions() {
+        for (sdk in listOf(30, 33, 35)) {
+            assertEquals(
+                MediaPermissionState.ALL_FILES,
+                MediaPermissionManager.stateFor(sdk = sdk, allFilesAccess = true) { false },
+            )
+        }
+    }
+
+    /** 验证仅 Android 10 使用旧版写入权限分支，Android 11 及以上统一使用所有文件访问权限引导。 */
+    @Test
+    fun usesLegacyWritePermissionFor_distinguishesApi29AndApi30Plus() {
+        assertTrue(MediaPermissionManager.usesLegacyWritePermissionFor(29))
+        assertFalse(MediaPermissionManager.usesLegacyWritePermissionFor(30))
+        assertFalse(MediaPermissionManager.usesLegacyWritePermissionFor(35))
+    }
 }

@@ -61,6 +61,7 @@ class LanCredentials(
  * @property directory 该项是否为目录。
  * @property sizeBytes 已知文件长度，单位为字节。
  * @property lastModifiedEpochMs 远端报告的最后修改时间戳，单位为毫秒。
+ * @property createdAtEpochMs 远端报告的创建时间戳，单位为毫秒，不可获取时回退为最后修改时间。
  */
 data class LanRemoteNode(
     val relativePath: String,
@@ -68,6 +69,7 @@ data class LanRemoteNode(
     val directory: Boolean,
     val sizeBytes: Long,
     val lastModifiedEpochMs: Long,
+    val createdAtEpochMs: Long = lastModifiedEpochMs,
 )
 
 /** 描述服务器在线时当前凭据的验证结果。 */

@@ -25,11 +25,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
+import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
@@ -40,6 +43,8 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
  * @property destination 用户点击该行后打开的目的地。
  * @property subtitle 列表行的补充说明，无需说明时为空。
  * @property video 本地视频的播放来源，目录或远程条目为空。
+ * @property actionTarget 长按该行时可执行管理操作的目标描述，不支持长按时为空。
+ * @property watchProgress 归一化到 `(0f, 1f]` 的当前文件观看进度，目录、未观看或已播完时为空。
  */
 data class BrowserEntry(
     val key: String,
@@ -47,16 +52,19 @@ data class BrowserEntry(
     val destination: AppDestination,
     val subtitle: String? = null,
     val video: MediaSource.LocalVideo? = null,
+    val actionTarget: BrowserActionTarget? = null,
+    val watchProgress: Float? = null,
 )
 
 /**
- * 描述文件夹浏览页的标题、刷新态与当前可见项目。
+ * 描述文件夹浏览页的标题、刷新态、排序方式与当前可见项目。
  *
  * @property title 文件夹标题。
  * @property entries 按显示顺序排列的项目，空列表显示空目录或 `.nomedia` 提示。
  * @property loading 正在等待目录的首批数据时为真。
  * @property refreshing 用户触发下拉刷新尚未完成时为真。
  * @property isNomedia 当前目录是否因包含 `.nomedia` 而未扫描内部。
+ * @property sortOption 当前生效的文件列表排序字段与方向。
  */
 @Immutable
 data class FolderState(
@@ -65,9 +73,10 @@ data class FolderState(
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val isNomedia: Boolean = false,
+    val sortOption: FileSortOption = FileSortOption(),
 ) : UiState
 
-/** 表示用户在文件夹浏览页发起的导航与刷新操作。 */
+/** 表示用户在文件夹浏览页发起的导航、排序与刷新操作。 */
 sealed interface FolderIntent : UiIntent {
     /** 返回此文件夹的上一层导航页面。 */
     data object Back : FolderIntent
@@ -77,6 +86,15 @@ sealed interface FolderIntent : UiIntent {
 
     /** 请求重新读取当前目录内容。 */
     data object Refresh : FolderIntent
+
+    /**
+     * 更新全局文件列表排序方式。
+     *
+     * @property sort 用户新选择的排序字段与方向。
+     */
+    data class ChangeSort(
+        val sort: FileSortOption,
+    ) : FolderIntent
 
     /**
      * 请求打开所选文件夹或媒体。
@@ -95,6 +113,7 @@ sealed interface FolderIntent : UiIntent {
  * @param listState 列表滚动状态，也供调用方判断哪些远程缩略图进入视口。
  * @param leadingContent 绘制在各行名称之前的缩略图或目录图标。
  * @param loadingMessage 等待目录数据时显示的提示资源。
+ * @param onLongPressEntry 长按支持管理操作的条目时触发的回调，为空时禁用长按菜单。
  * @param onIntent 接收用户返回、下拉刷新或打开项目的操作。
  */
 @Composable
@@ -103,11 +122,24 @@ fun FolderScreen(
     listState: LazyListState = rememberLazyListState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     @StringRes loadingMessage: Int = R.string.scanning_local,
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
     onIntent: (FolderIntent) -> Unit,
 ) {
+    ObserveSortScrollReset(
+        listState = listState,
+        loading = state.loading,
+        hasItems = state.entries.isNotEmpty(),
+        sortOption = state.sortOption,
+    )
     AppPage(
         state.title,
         onBack = { onIntent(FolderIntent.Back) },
+        actions = {
+            FileSortMenuButton(
+                sortOption = state.sortOption,
+                onSortChange = { onIntent(FolderIntent.ChangeSort(it)) },
+            )
+        },
     ) {
         PullToRefreshBox(
             isRefreshing = state.refreshing,
@@ -147,11 +179,16 @@ fun FolderScreen(
                     }
                 } else {
                     items(state.entries, key = { it.key }) { entry ->
+                        val longPress =
+                            entry.actionTarget?.let { target ->
+                                onLongPressEntry?.let { callback -> { callback(target) } }
+                            }
                         MediaBrowserRow(
                             title = entry.title,
                             subtitle = entry.subtitle,
                             leading = { leadingContent(entry) },
                             onClick = { onIntent(FolderIntent.Open(entry.destination)) },
+                            onLongClick = longPress,
                         )
                     }
                 }
