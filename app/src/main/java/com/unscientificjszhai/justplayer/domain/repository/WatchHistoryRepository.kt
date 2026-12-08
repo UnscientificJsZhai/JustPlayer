@@ -3,7 +3,15 @@ package com.unscientificjszhai.justplayer.domain.repository
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.SavedPosition
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
 
 /** 关联一次打开媒体取得的续播决定与逐媒体偏好。 */
 interface PlaybackSessionRecord {
@@ -14,6 +22,10 @@ interface PlaybackSessionRecord {
 
 /** 按媒体管理观看进度和专属设置，并拒绝已被新会话取代的写入。 */
 interface WatchHistoryRepository {
+    /** 实时发布所有处于观看中途媒体的存储进度，按 `mediaKey` 索引。 */
+    val activeProgress: Flow<Map<String, StoredWatchProgress>>
+        get() = flowOf(emptyMap())
+
     /**
      * 比较文件签名并读取续播决定和逐媒体设置，文件已替换时重置旧记录。
      *
@@ -54,4 +66,110 @@ interface WatchHistoryRepository {
 
     /** 清空所有媒体的观看进度，保留各媒体的播放设置。 */
     suspend fun clearProgress()
+
+    /** 提供便于测试或默认构造使用的内存观看历史仓库工厂。 */
+    companion object {
+        /**
+         * 创建仅驻留在内存中的观看历史仓库，便于视图模型默认参数与单元测试注入初始观看进度。
+         *
+         * @param initialProgress 初始的按 `mediaKey` 索引的观看进度快照。
+         * @return 支持实时读取观看进度流的内存仓库实现。
+         */
+        fun inMemory(initialProgress: Map<String, StoredWatchProgress> = emptyMap()): WatchHistoryRepository =
+            InMemoryWatchHistoryRepository(initialProgress)
+    }
 }
+
+/**
+ * 驻留内存的观看历史仓库实现，供视图模型默认参数与测试夹具模拟进度读写及实时订阅。
+ *
+ * @param initialProgress 初始的观看进度快照映射。
+ */
+private class InMemoryWatchHistoryRepository(
+    initialProgress: Map<String, StoredWatchProgress>,
+) : WatchHistoryRepository {
+    private val entries = MutableStateFlow(initialProgress)
+    private val memories = mutableMapOf<String, PerMediaMemory>()
+    private val active =
+        MutableStateFlow(
+            initialProgress.filterValues { !it.completed && it.positionMs > 0L },
+        )
+
+    override val activeProgress: Flow<Map<String, StoredWatchProgress>> = active.asStateFlow()
+
+    override suspend fun open(
+        source: MediaSource,
+        policy: ResumePolicy,
+    ): PlaybackSessionRecord {
+        val key = source.mediaKey
+        val previous = entries.value[key]
+        val saved = previous?.let { SavedPosition(it.positionMs, it.signature, it.completed) }
+        if (saved != null && ResolveResumeActionUseCase.replaced(saved.signature, source.signature)) {
+            memories.remove(key)
+            updateEntry(key, StoredWatchProgress(0L, 0L, source.signature, completed = false))
+        }
+        val decision = ResolveResumeActionUseCase.decide(saved, source.signature, policy)
+        val memory = memories[key] ?: PerMediaMemory()
+        return InMemoryPlaybackSessionRecord(source, decision, memory)
+    }
+
+    override suspend fun save(
+        record: PlaybackSessionRecord,
+        positionMs: Long,
+        durationMs: Long,
+        completed: Boolean,
+    ) {
+        if (positionMs < 0L) return
+        val key = record.source.mediaKey
+        val previousDuration = entries.value[key]?.durationMs ?: 0L
+        val effectiveDuration = durationMs.takeIf { it > 0L } ?: previousDuration
+        val next =
+            StoredWatchProgress(
+                positionMs = if (completed) 0L else positionMs,
+                durationMs = effectiveDuration,
+                signature = record.source.signature,
+                completed = completed,
+            )
+        updateEntry(key, next)
+    }
+
+    override suspend fun remember(
+        record: PlaybackSessionRecord,
+        transform: (PerMediaMemory) -> PerMediaMemory,
+    ) {
+        val key = record.source.mediaKey
+        memories[key] = transform(memories[key] ?: PerMediaMemory())
+    }
+
+    override suspend fun clearProgress() {
+        entries.value = emptyMap()
+        active.value = emptyMap()
+    }
+
+    private fun updateEntry(
+        key: String,
+        value: StoredWatchProgress,
+    ) {
+        entries.update { it + (key to value) }
+        active.update { current ->
+            if (!value.completed && value.positionMs > 0L) {
+                current + (key to value)
+            } else {
+                current - key
+            }
+        }
+    }
+}
+
+/**
+ * 内存观看历史仓库打开媒体时返回的轻量会话记录。
+ *
+ * @property source 本次打开的媒体来源。
+ * @property decision 本次会话计算出的起播决定。
+ * @property memory 打开时读取到的逐媒体播放偏好。
+ */
+private data class InMemoryPlaybackSessionRecord(
+    override val source: MediaSource,
+    override val decision: ResumeDecision,
+    override val memory: PerMediaMemory,
+) : PlaybackSessionRecord

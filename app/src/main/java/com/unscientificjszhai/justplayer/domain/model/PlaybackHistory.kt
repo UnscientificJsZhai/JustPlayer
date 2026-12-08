@@ -25,3 +25,18 @@ data class SavedPosition(
     val signature: ContentSignature,
     val completed: Boolean,
 )
+
+/**
+ * 保存用于核对文件签名并计算列表展示进度的位置、总时长与完成标记。
+ *
+ * @property positionMs 已保存的播放位置，单位为毫秒。
+ * @property durationMs 最近一次已知的有效媒体总时长，单位为毫秒，未知时为非正数。
+ * @property signature 保存进度时的文件大小和最后修改时间。
+ * @property completed 该媒体是否已完整播放至结尾。
+ */
+data class StoredWatchProgress(
+    val positionMs: Long,
+    val durationMs: Long,
+    val signature: ContentSignature,
+    val completed: Boolean = false,
+)

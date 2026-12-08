@@ -11,6 +11,8 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
@@ -51,6 +53,7 @@ sealed interface FolderEffect : UiEffect {
  * @param repository 提供索引快照并接受刷新请求。
  * @param thumbnails 负责读取或生成本地视频预览的加载器。
  * @param settings 读写全局文件列表排序偏好的设置仓库。
+ * @param watchHistory 实时提供当前文件观看进度的历史仓库。
  */
 @HiltViewModel
 class LocalFolderViewModel internal constructor(
@@ -58,6 +61,7 @@ class LocalFolderViewModel internal constructor(
     private val repository: LocalMediaRepository,
     private val thumbnails: LocalThumbnailRepository,
     private val settings: SettingsRepository = SettingsRepository.inMemory(),
+    private val watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
 ) : MviViewModel<FolderState, FolderIntent, FolderEffect>(
         FolderState(savedState.toRoute<LocalFolderRoute>().title, loading = true),
     ) {
@@ -72,6 +76,7 @@ class LocalFolderViewModel internal constructor(
      * @param repository 提供索引快照并接受刷新请求。
      * @param thumbnails 负责读取或生成本地视频预览的加载器。
      * @param settings 读写全局文件列表排序偏好的设置仓库。
+     * @param watchHistory 实时提供当前文件观看进度的历史仓库。
      * @param appScope 用于保存排序偏好的应用级作用域，避免离开目录时取消落盘。
      */
     @Inject
@@ -80,8 +85,9 @@ class LocalFolderViewModel internal constructor(
         repository: LocalMediaRepository,
         thumbnails: LocalThumbnailRepository,
         settings: SettingsRepository,
+        watchHistory: WatchHistoryRepository,
         @ApplicationScope appScope: CoroutineScope,
-    ) : this(savedState, repository, thumbnails, settings) {
+    ) : this(savedState, repository, thumbnails, settings, watchHistory) {
         persistenceScope = appScope
     }
 
@@ -93,8 +99,9 @@ class LocalFolderViewModel internal constructor(
             combine(
                 repository.library.onEach { emissions += 1 },
                 sortFlow,
-            ) { library, sort -> library to sort }
-                .collect { (library, sort) ->
+                watchHistory.activeProgress,
+            ) { library, sort, progress -> Triple(library, sort, progress) }
+                .collect { (library, sort, progress) ->
                     val contents = library.contents(folderId)
                     val sortedFolders = FileSorter.sortFolders(contents.folders, sort)
                     val sortedVideos = FileSorter.sortLocalVideos(contents.videos, sort)
@@ -122,6 +129,12 @@ class LocalFolderViewModel internal constructor(
                                     destination = PlayerRoute(video.mediaKey),
                                     video = video,
                                     actionTarget = BrowserActionTarget.LocalVideoItem(video, folderId),
+                                    watchProgress =
+                                        ResolveResumeActionUseCase.displayProgress(
+                                            progress[video.mediaKey],
+                                            video.signature,
+                                            video.durationMs,
+                                        ),
                                 )
                             }
                     updateState {

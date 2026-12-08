@@ -296,7 +296,7 @@ private fun LazyListScope.homeLocalItems(
             }
         MediaBrowserRow(
             title = video.displayName,
-            leading = { VideoThumbnail(bitmap) },
+            leading = { VideoThumbnail(bitmap, progress = state.watchProgress[video.mediaKey]) },
             onClick = { onIntent(HomeIntent.Open(PlayerRoute(video.mediaKey))) },
             onLongClick = onLongClickVideo,
         )

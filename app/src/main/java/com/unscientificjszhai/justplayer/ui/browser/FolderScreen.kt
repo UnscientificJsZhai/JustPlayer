@@ -44,6 +44,7 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
  * @property subtitle 列表行的补充说明，无需说明时为空。
  * @property video 本地视频的播放来源，目录或远程条目为空。
  * @property actionTarget 长按该行时可执行管理操作的目标描述，不支持长按时为空。
+ * @property watchProgress 归一化到 `(0f, 1f]` 的当前文件观看进度，目录、未观看或已播完时为空。
  */
 data class BrowserEntry(
     val key: String,
@@ -52,6 +53,7 @@ data class BrowserEntry(
     val subtitle: String? = null,
     val video: MediaSource.LocalVideo? = null,
     val actionTarget: BrowserActionTarget? = null,
+    val watchProgress: Float? = null,
 )
 
 /**

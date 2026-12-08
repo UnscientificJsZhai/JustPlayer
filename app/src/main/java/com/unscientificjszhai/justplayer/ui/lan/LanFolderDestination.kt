@@ -200,7 +200,7 @@ internal fun LanFolderGrid(
             if (node == null) {
                 FolderIcon()
             } else {
-                VideoThumbnail(images[node])
+                VideoThumbnail(images[node], progress = entry.watchProgress)
             }
         },
         loadingMessage = R.string.lan_loading_folder,

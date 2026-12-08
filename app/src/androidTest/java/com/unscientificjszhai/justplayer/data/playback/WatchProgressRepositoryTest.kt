@@ -9,9 +9,12 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -64,6 +67,50 @@ class WatchProgressRepositoryTest {
                 repo.save(reindexed, 200, 700)
                 val sameSecond = b.copy(signature = ContentSignature(777, 40456))
                 assertEquals(ResumeDecision.StartFromZero, repo.open(sameSecond, policy).decision)
+            } finally {
+                db.close()
+            }
+        }
+
+    /** 验证 Room 观看进度流仅发布观看中途的条目，并在首次打开零位置、播完及清除历史后自动过滤或清空。 */
+    @Test
+    fun activeProgressFlow_emitsOnlyInProgressEntriesAndUpdatesOnCompletionOrClear() =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
+            try {
+                val repo = WatchProgressRepository(db)
+                val firstVideo = MediaSource.LanVideo("srv-1", "Movies/one.mkv", "one.mkv", ContentSignature(500L, 1_000L))
+                val secondVideo = MediaSource.LanVideo("srv-1", "Movies/two.mkv", "two.mkv", ContentSignature(900L, 2_000L))
+
+                assertTrue(repo.activeProgress.first().isEmpty())
+
+                val firstSession = repo.open(firstVideo, ResumePolicy.DIRECT_RESUME)
+                assertTrue(repo.activeProgress.first().isEmpty())
+
+                repo.save(firstSession, positionMs = 1_500L, durationMs = 6_000L)
+                assertEquals(
+                    mapOf(
+                        firstVideo.mediaKey to
+                            StoredWatchProgress(
+                                positionMs = 1_500L,
+                                durationMs = 6_000L,
+                                signature = firstVideo.signature,
+                                completed = false,
+                            ),
+                    ),
+                    repo.activeProgress.first(),
+                )
+
+                val secondSession = repo.open(secondVideo, ResumePolicy.DIRECT_RESUME)
+                repo.save(secondSession, positionMs = 2_000L, durationMs = 4_000L)
+                assertEquals(setOf(firstVideo.mediaKey, secondVideo.mediaKey), repo.activeProgress.first().keys)
+
+                repo.save(firstSession, positionMs = 6_000L, durationMs = 6_000L, completed = true)
+                assertEquals(setOf(secondVideo.mediaKey), repo.activeProgress.first().keys)
+
+                repo.clearProgress()
+                assertTrue(repo.activeProgress.first().isEmpty())
             } finally {
                 db.close()
             }

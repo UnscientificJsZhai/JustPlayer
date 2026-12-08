@@ -13,9 +13,12 @@ import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -143,6 +146,57 @@ class HomeViewModelTest {
             model.dispatch(HomeIntent.ChangeSort(byCreatedDesc))
             assertEquals(listOf("Zulu", "Alpha"), model.uiState.value.folders.map { it.title })
             assertEquals(listOf("a.mp4", "z.mp4"), model.uiState.value.videos.map { it.displayName })
+        }
+
+    /** 验证首页直属视频实时同步观看中途进度，并在播完、文件签名被替换及清空观看历史后自动隐藏进度条。 */
+    @Test
+    fun watchProgress_tracksInProgressVideosAndHidesCompletedReplacedOrClearedEntries() =
+        runTest {
+            val activeVideo = localVideo("active.mp4", size = 500L, created = 2_000L)
+            val replacedVideo = localVideo("replaced.mp4", size = 800L, created = 3_000L)
+            val unwatchedVideo = localVideo("unwatched.mp4", size = 300L, created = 1_000L)
+            val library =
+                FakeLibrary(
+                    LocalLibrary(
+                        homeContents = LocalBrowserContents(videos = listOf(activeVideo, replacedVideo, unwatchedVideo)),
+                    ),
+                )
+            val history =
+                WatchHistoryRepository.inMemory(
+                    mapOf(
+                        activeVideo.mediaKey to
+                            StoredWatchProgress(
+                                positionMs = 250L,
+                                durationMs = 1_000L,
+                                signature = activeVideo.signature,
+                            ),
+                        replacedVideo.mediaKey to
+                            StoredWatchProgress(
+                                positionMs = 400L,
+                                durationMs = 1_000L,
+                                signature = replacedVideo.signature.copy(sizeBytes = 999L),
+                            ),
+                    ),
+                )
+            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.FULL), FakeThumbnails(), watchHistory = history)
+
+            assertEquals(0.25f, model.uiState.value.watchProgress[activeVideo.mediaKey]!!, 0.0001f)
+            assertFalse(replacedVideo.mediaKey in model.uiState.value.watchProgress)
+            assertFalse(unwatchedVideo.mediaKey in model.uiState.value.watchProgress)
+
+            val activeSession = history.open(activeVideo, ResumePolicy.DIRECT_RESUME)
+            history.save(activeSession, positionMs = 600L, durationMs = 1_000L)
+            assertEquals(0.6f, model.uiState.value.watchProgress[activeVideo.mediaKey]!!, 0.0001f)
+
+            history.save(activeSession, positionMs = 1_000L, durationMs = 1_000L, completed = true)
+            assertFalse(activeVideo.mediaKey in model.uiState.value.watchProgress)
+
+            val unwatchedSession = history.open(unwatchedVideo, ResumePolicy.DIRECT_RESUME)
+            history.save(unwatchedSession, positionMs = 500L, durationMs = 1_000L)
+            assertEquals(0.5f, model.uiState.value.watchProgress[unwatchedVideo.mediaKey]!!, 0.0001f)
+
+            history.clearProgress()
+            assertTrue(model.uiState.value.watchProgress.isEmpty())
         }
 
     private fun localVideo(

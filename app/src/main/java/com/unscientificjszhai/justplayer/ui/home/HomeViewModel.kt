@@ -15,6 +15,8 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
@@ -45,6 +47,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * @property loading 首次媒体索引结果尚未到达时为真。
  * @property refreshing 用户触发下拉刷新且本地扫描尚未结束时为真。
  * @property sortOption 当前生效的文件列表排序字段与方向。
+ * @property watchProgress 首页直属视频按媒体键索引的归一化观看进度比例，未观看或已播完的条目不包含在内。
  */
 @Immutable
 data class HomeState(
@@ -57,6 +60,7 @@ data class HomeState(
     val loading: Boolean = true,
     val refreshing: Boolean = false,
     val sortOption: FileSortOption = FileSortOption(),
+    val watchProgress: Map<String, Float> = emptyMap(),
 ) : UiState
 
 /** 表示首页发起的本地媒体刷新、排序、授权或导航操作。 */
@@ -129,6 +133,7 @@ sealed interface HomeEffect : UiEffect {
  * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
  * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
  * @param settings 读写全局文件列表排序偏好的设置仓库。
+ * @param watchHistory 实时提供当前文件观看进度的历史仓库。
  */
 @HiltViewModel
 class HomeViewModel internal constructor(
@@ -136,6 +141,7 @@ class HomeViewModel internal constructor(
     private val permissions: MediaPermissionGateway,
     private val thumbnails: LocalThumbnailRepository,
     private val settings: SettingsRepository = SettingsRepository.inMemory(),
+    private val watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
 ) : MviViewModel<HomeState, HomeIntent, HomeEffect>(
         HomeState(
             permission = permissions.currentState(),
@@ -153,6 +159,7 @@ class HomeViewModel internal constructor(
      * @param permissions 查询系统授予的存储或媒体范围、判断弹窗可行性并构造权限申请。
      * @param thumbnails 负责加载根目录直属视频缩略图的仓库。
      * @param settings 读写全局文件列表排序偏好的设置仓库。
+     * @param watchHistory 实时提供当前文件观看进度的历史仓库。
      * @param appScope 用于保存排序偏好的应用级作用域，避免页面退出时取消落盘。
      */
     @Inject
@@ -161,8 +168,9 @@ class HomeViewModel internal constructor(
         permissions: MediaPermissionManager,
         thumbnails: LocalThumbnailRepository,
         settings: SettingsRepository,
+        watchHistory: WatchHistoryRepository,
         @ApplicationScope appScope: CoroutineScope,
-    ) : this(library, permissions as MediaPermissionGateway, thumbnails, settings) {
+    ) : this(library, permissions as MediaPermissionGateway, thumbnails, settings, watchHistory) {
         persistenceScope = appScope
     }
 
@@ -176,14 +184,31 @@ class HomeViewModel internal constructor(
             combine(
                 library.library.onEach { emissions += 1 },
                 sortFlow,
-            ) { snapshot, sort -> snapshot to sort }
-                .collect { (snapshot, sort) ->
+                watchHistory.activeProgress,
+            ) { snapshot, sort, progress -> Triple(snapshot, sort, progress) }
+                .collect { (snapshot, sort, progress) ->
+                    val sortedVideos = FileSorter.sortLocalVideos(snapshot.homeContents.videos, sort)
+                    val videoProgress =
+                        buildMap {
+                            for (video in sortedVideos) {
+                                val fraction =
+                                    ResolveResumeActionUseCase.displayProgress(
+                                        progress[video.mediaKey],
+                                        video.signature,
+                                        video.durationMs,
+                                    )
+                                if (fraction != null) {
+                                    put(video.mediaKey, fraction)
+                                }
+                            }
+                        }
                     updateState {
                         it.copy(
                             folders = FileSorter.sortFolders(snapshot.homeContents.folders, sort),
-                            videos = FileSorter.sortLocalVideos(snapshot.homeContents.videos, sort),
+                            videos = sortedVideos,
                             loading = false,
                             sortOption = sort,
+                            watchProgress = videoProgress,
                         )
                     }
                 }

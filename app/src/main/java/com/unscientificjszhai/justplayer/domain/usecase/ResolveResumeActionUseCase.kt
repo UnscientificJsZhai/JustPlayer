@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.domain.usecase
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SavedPosition
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 
 private const val MILLIS_PER_SECOND = 1_000L
 
@@ -75,6 +76,34 @@ object ResolveResumeActionUseCase {
             ResumePolicy.ASK_ON_OPEN -> ResumeDecision.AskUser(saved.positionMs)
             ResumePolicy.START_FROM_BEGINNING -> ResumeDecision.StartFromZero
         }
+    }
+
+    /**
+     * 根据已存储的观看记录、当前文件签名与可选回退时长计算列表缩略图应展示的观看进度比例。
+     * 仅当存在记录、尚未播完、播放位置大于零、文件签名未被替换且能确定有效总时长时返回进度比例；
+     * 未观看、已播完、文件已替换或总时长未知时均返回 null。
+     *
+     * @param saved 数据库中记录的观看进度快照，从未保存过时为 null。
+     * @param current 当前文件列表中读取到的文件大小与修改时间签名。
+     * @param fallbackDurationMs 记录中时长非正数时采用的媒体已知总时长，单位为毫秒，未知时为 null。
+     * @return 归一化到 `(0f, 1f]` 区间的观看比例，不应显示进度条时返回 null。
+     */
+    fun displayProgress(
+        saved: StoredWatchProgress?,
+        current: ContentSignature,
+        fallbackDurationMs: Long? = null,
+    ): Float? {
+        if (saved == null || saved.completed || saved.positionMs <= 0L || replaced(saved.signature, current)) {
+            return null
+        }
+        val effectiveDuration =
+            saved.durationMs.takeIf { it > 0L }
+                ?: fallbackDurationMs?.takeIf { it > 0L }
+                ?: return null
+        return (saved.positionMs.toDouble() / effectiveDuration.toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+            .takeIf { it > 0f }
     }
 
     private fun changed(

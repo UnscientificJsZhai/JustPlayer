@@ -15,10 +15,13 @@ import com.unscientificjszhai.justplayer.domain.model.FileSorter
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
+import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.ui.browser.BrowserActionTarget
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
@@ -32,6 +35,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -59,6 +63,7 @@ data class LanDirectoryState(
  * @param permissions 检查应用的局域网访问权限。
  * @param thumbnails 生成或复用远程视频的预览帧。
  * @param settings 读写全局文件列表排序偏好的设置仓库。
+ * @param watchHistory 实时提供当前远程文件观看进度的历史仓库。
  */
 @HiltViewModel
 class LanFolderViewModel internal constructor(
@@ -67,6 +72,7 @@ class LanFolderViewModel internal constructor(
     private val permissions: LanPermissionManager,
     private val thumbnails: LanThumbnailRepository,
     private val settings: SettingsRepository = SettingsRepository.inMemory(),
+    private val watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
 ) : MviViewModel<LanDirectoryState, FolderIntent, FolderEffect>(
         LanDirectoryState(FolderState(savedState.toRoute<LanFolderRoute>().title, loading = true)),
     ) {
@@ -77,6 +83,7 @@ class LanFolderViewModel internal constructor(
     private var lastPermission: LanPermissionState? = null
     private var rawNodes: List<LanRemoteNode> = emptyList()
     private var currentSort: FileSortOption = FileSortOption()
+    private var currentProgress: Map<String, StoredWatchProgress> = emptyMap()
 
     /**
      * 供 Hilt 注入真实仓库与应用级持久化作用域的构造入口。
@@ -86,6 +93,7 @@ class LanFolderViewModel internal constructor(
      * @param permissions 检查应用的局域网访问权限。
      * @param thumbnails 生成或复用远程视频的预览帧。
      * @param settings 读写全局文件列表排序偏好的设置仓库。
+     * @param watchHistory 实时提供当前远程文件观看进度的历史仓库。
      * @param appScope 用于保存排序偏好的应用级作用域，避免离开目录时取消落盘。
      */
     @Inject
@@ -95,20 +103,21 @@ class LanFolderViewModel internal constructor(
         permissions: LanPermissionManager,
         thumbnails: LanThumbnailRepository,
         settings: SettingsRepository,
+        watchHistory: WatchHistoryRepository,
         @ApplicationScope appScope: CoroutineScope,
-    ) : this(savedState, browser, permissions, thumbnails, settings) {
+    ) : this(savedState, browser, permissions, thumbnails, settings, watchHistory) {
         persistenceScope = appScope
     }
 
     init {
+        val sortFlow = settings.settings.map { it.appearance.fileSort }.distinctUntilChanged()
         viewModelScope.launch {
-            settings.settings
-                .map { it.appearance.fileSort }
-                .distinctUntilChanged()
-                .collect { sort ->
+            combine(sortFlow, watchHistory.activeProgress) { sort, progress -> sort to progress }
+                .collect { (sort, progress) ->
                     currentSort = sort
+                    currentProgress = progress
                     if (loaded) {
-                        val (entries, files) = buildEntries(rawNodes, sort)
+                        val (entries, files) = buildEntries(rawNodes, sort, progress)
                         updateState {
                             it.copy(
                                 folder = it.folder.copy(entries = entries, sortOption = sort),
@@ -194,7 +203,7 @@ class LanFolderViewModel internal constructor(
                     val nodes = browser.list(route.serverId, route.remotePath)
                     ensureActive()
                     rawNodes = nodes
-                    val (entries, files) = buildEntries(nodes, currentSort)
+                    val (entries, files) = buildEntries(nodes, currentSort, currentProgress)
                     loaded = true
                     updateState {
                         LanDirectoryState(FolderState(route.title, entries, sortOption = currentSort), files)
@@ -206,6 +215,7 @@ class LanFolderViewModel internal constructor(
     private fun buildEntries(
         nodes: List<LanRemoteNode>,
         sort: FileSortOption,
+        progress: Map<String, StoredWatchProgress>,
     ): Pair<List<BrowserEntry>, Map<String, LanRemoteNode>> {
         val files = mutableMapOf<String, LanRemoteNode>()
         val entries =
@@ -222,6 +232,7 @@ class LanFolderViewModel internal constructor(
                             files[key] = node
                             PlayerRoute(key)
                         }
+                    val signature = ContentSignature(node.sizeBytes, node.lastModifiedEpochMs)
                     val actionTarget =
                         if (node.directory) {
                             null
@@ -231,12 +242,18 @@ class LanFolderViewModel internal constructor(
                                     serverId = route.serverId,
                                     relativePath = node.relativePath,
                                     displayName = node.name,
-                                    signature = ContentSignature(node.sizeBytes, node.lastModifiedEpochMs),
+                                    signature = signature,
                                     createdAtEpochMs = node.createdAtEpochMs,
                                 )
                             BrowserActionTarget.LanVideoItem(lanVideo, node)
                         }
-                    BrowserEntry(key, node.name, destination, actionTarget = actionTarget)
+                    val watchProgress =
+                        if (node.directory) {
+                            null
+                        } else {
+                            ResolveResumeActionUseCase.displayProgress(progress[key], signature)
+                        }
+                    BrowserEntry(key, node.name, destination, actionTarget = actionTarget, watchProgress = watchProgress)
                 }
         return entries to files
     }
