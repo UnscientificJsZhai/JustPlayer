@@ -1,0 +1,64 @@
+JustPlayer
+Copyright 2026 UnscientificJsZhai
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+===============================================================================
+Third-Party Notices
+===============================================================================
+
+FFmpeg (LGPL-2.1-or-later)
+--------------------------
+JustPlayer dynamically links unmodified FFmpeg 9.1 shared libraries
+(libavutil, libswresample, libswscale, libavcodec, libavformat) compiled
+strictly under GNU Lesser General Public License v2.1 or later
+(--disable-gpl --disable-version3 --disable-nonfree --enable-shared).
+
+Corresponding FFmpeg 9.1 source archive:
+  https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+  SHA-256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+
+Build configuration and relinking instructions are provided in
+app/src/main/cpp/CMakeLists.txt of the JustPlayer source repository.
+
+This software is based in part on the work of the Independent JPEG Group (IJG),
+via FFmpeg's mjpeg decoder components.
+
+-------------------------------------------------------------------------------
+
+Apache Commons IO
+Copyright 2002-2025 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (https://www.apache.org/).
+
+-------------------------------------------------------------------------------
+
+Apache Commons Net
+Copyright 2001-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (https://www.apache.org/).
+
+-------------------------------------------------------------------------------
+
+Eclipse Jakarta Dependency Injection
+This content is produced and maintained by the Eclipse Jakarta Dependency
+Injection project (https://projects.eclipse.org/projects/cdi.batch).
+Jakarta Dependency Injection is a trademark of the Eclipse Foundation.
+Licensed under the Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
+
+OkHttp / Public Suffix List (MPL-2.0)
+OkHttp includes public_suffix_list.dat compiled from The Public Suffix List:
+  https://publicsuffix.org/list/public_suffix_list.dat
+Subject to the terms of the Mozilla Public License, v. 2.0:
+  https://mozilla.org/MPL/2.0/
+
+-------------------------------------------------------------------------------
+
+For the complete list of third-party open source components, copyright notices,
+and full license texts bundled with the application, see
+app/src/main/assets/open_source_licenses.json or the in-app Open Source
+Licenses screen.
