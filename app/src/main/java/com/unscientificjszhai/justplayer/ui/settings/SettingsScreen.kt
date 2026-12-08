@@ -57,6 +57,7 @@ import com.unscientificjszhai.justplayer.domain.model.ThemeMode
 import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.components.isWideWindow
+import com.unscientificjszhai.justplayer.ui.navigation.AboutRoute
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LocalDirectoriesManageRoute
@@ -160,6 +161,10 @@ private fun SettingsPage(
                         )
                     }
                     HorizontalDivider()
+                    ListItem(
+                        headlineContent = { Text(stringResource(R.string.about)) },
+                        modifier = Modifier.clickable { onOpen(AboutRoute) },
+                    )
                     ListItem(
                         headlineContent = { Text(stringResource(R.string.licenses)) },
                         modifier = Modifier.clickable { onOpen(OpenSourceLicensesRoute) },

@@ -20,6 +20,8 @@
     <string name="nomedia_folder_empty">包含 .nomedia，未扫描此目录</string>
     <string name="no_servers">尚未添加服务器。</string>
     <string name="player">播放器</string>
+    <string name="about">关于</string>
+    <string name="about_icon_description">应用图标</string>
     <string name="licenses">开源组件许可与归属声明</string>
     <string name="sort_files">排序方式</string>
     <string name="sort_by_name">名称</string>

@@ -77,6 +77,10 @@ data object LocalDirectoriesManageRoute : AppDestination
 @Serializable
 data object LanServersManageRoute : AppDestination
 
+/** 进入应用关于与基本信息页面。 */
+@Serializable
+data object AboutRoute : AppDestination
+
 /** 进入开放源代码组件及许可证页面。 */
 @Serializable
 data object OpenSourceLicensesRoute : AppDestination
