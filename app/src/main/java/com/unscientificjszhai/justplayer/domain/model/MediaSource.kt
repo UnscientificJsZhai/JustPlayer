@@ -42,6 +42,7 @@ sealed interface MediaSource {
     val mediaKey: String
     val displayName: String
     val signature: ContentSignature
+    val createdAtEpochMs: Long get() = signature.lastModifiedEpochMs
 
     /**
      * 记录本地视频的稳定标识、播放 URI、文件签名及已知的父目录授权信息。
@@ -54,6 +55,7 @@ sealed interface MediaSource {
      * @property safParentTreeUri 授予父目录读取权限的文档树 URI。
      * @property durationMs 已知视频时长，单位为毫秒。
      * @property safParentDocumentId 树内实际父目录的文档 ID。
+     * @property createdAtEpochMs 文件创建或入库时间戳，单位为毫秒，不可获取时回退为最后修改时间。
      */
     @Serializable
     data class LocalVideo(
@@ -65,6 +67,7 @@ sealed interface MediaSource {
         val safParentTreeUri: String?,
         val durationMs: Long?,
         val safParentDocumentId: String? = null,
+        override val createdAtEpochMs: Long = signature.lastModifiedEpochMs,
     ) : MediaSource
 
     /**
@@ -74,6 +77,7 @@ sealed interface MediaSource {
      * @property relativePath 视频相对共享根的路径。
      * @property displayName 播放器显示的文件名。
      * @property signature 用于识别内容替换的文件签名。
+     * @property createdAtEpochMs 远端报告的文件创建时间戳，单位为毫秒，不可获取时回退为最后修改时间。
      * @property mediaKey 由服务器和相对路径生成的稳定媒体键。
      */
     @Serializable
@@ -82,6 +86,7 @@ sealed interface MediaSource {
         val relativePath: String,
         override val displayName: String,
         override val signature: ContentSignature,
+        override val createdAtEpochMs: Long = signature.lastModifiedEpochMs,
     ) : MediaSource {
         override val mediaKey: String get() = LanMediaKey(serverId, relativePath).encode()
     }

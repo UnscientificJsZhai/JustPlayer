@@ -38,12 +38,14 @@ internal fun treeLocation(treeUri: String): String {
  * @property title 显示给用户的目录名。
  * @property subtitle 视频与含视频子目录数量、来源提示或 `.nomedia` 未扫描说明。
  * @property isNomedia 该目录是否因包含 `.nomedia` 而跳过内部扫描。
+ * @property createdAtEpochMs 目录创建时间戳，单位为毫秒，未知时为 0。
  */
 data class LocalFolderSummary(
     val id: LocalFolderId,
     val title: String,
     val subtitle: String,
     val isNomedia: Boolean = false,
+    val createdAtEpochMs: Long = 0L,
 )
 
 /**

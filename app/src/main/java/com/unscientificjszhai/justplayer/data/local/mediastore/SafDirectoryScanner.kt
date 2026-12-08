@@ -25,18 +25,20 @@ internal class SafDirectoryScanner(
     private val resolver: ContentResolver,
 ) {
     /**
-     * 一次 SAF 扫描得到的视频、授权根目录、已发现目录及 `.nomedia` 目录。
+     * 一次 SAF 扫描得到的视频、授权根目录、已发现目录、`.nomedia` 目录及目录时间戳。
      *
      * @property videos 按所在目录记录的文档树视频。
      * @property roots 授权根目录标识及其显示名称。
      * @property discoveredFolders 扫描到的未包含 `.nomedia` 的目录。
      * @property nomediaFolders 因包含 `.nomedia` 而跳过内部扫描的目录。
+     * @property folderCreatedAt 扫描到的授权目录与子目录时间戳映射，单位为毫秒。
      */
     data class Result(
         val videos: List<LocatedVideo>,
         val roots: Map<LocalFolderId, String>,
         val discoveredFolders: Set<LocalFolderId> = emptySet(),
         val nomediaFolders: Set<LocalFolderId> = emptySet(),
+        val folderCreatedAt: Map<LocalFolderId, Long> = emptyMap(),
     )
 
     /**
@@ -65,7 +67,10 @@ internal class SafDirectoryScanner(
         val roots = mutableMapOf<LocalFolderId, String>()
         val discovered = linkedSetOf<LocalFolderId>()
         val nomedia = linkedSetOf<LocalFolderId>()
-        for ((treeUri, displayName) in directories) {
+        val folderCreatedAt = linkedMapOf<LocalFolderId, Long>()
+        for (directory in directories) {
+            val treeUri = directory.treeUri
+            val displayName = directory.displayName
             val tree = treeUri.toUri()
             val rootId = DocumentsContract.getTreeDocumentId(tree)
             val rootFolder =
@@ -76,6 +81,9 @@ internal class SafDirectoryScanner(
                     resolver.query(root, arrayOf(Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { it.moveToFirst() }
                 }
             if (exists != true) continue
+            if (directory.addedAtEpochMs > 0L) {
+                folderCreatedAt[rootFolder] = directory.addedAtEpochMs
+            }
             val queue = ArrayDeque<Pair<String, LocalFolderId>>()
             val visited = mutableSetOf<String>()
             queue.add(rootId to rootFolder)
@@ -95,17 +103,33 @@ internal class SafDirectoryScanner(
                     continue
                 }
                 discovered += folder
-                for (entry in entries) {
-                    if (entry.mime == Document.MIME_TYPE_DIR) {
-                        val path = listOf(folder.relativePath, entry.name).filter(String::isNotEmpty).joinToString("/")
-                        queue.add(entry.id to folder.copy(relativePath = path))
-                    } else if (entry.mime.startsWith("video/") || isVideoFileName(entry.name)) {
-                        files += LocatedVideo(entry.toVideo(tree, treeUri, parentId), folder)
-                    }
+                collectChildEntries(entries, folder, queue, folderCreatedAt) { entry ->
+                    files += LocatedVideo(entry.toVideo(tree, treeUri, parentId), folder)
                 }
             }
         }
-        return Result(files, roots, discovered, nomedia)
+        return Result(files, roots, discovered, nomedia, folderCreatedAt)
+    }
+
+    private fun collectChildEntries(
+        entries: List<ChildEntry>,
+        folder: LocalFolderId,
+        queue: ArrayDeque<Pair<String, LocalFolderId>>,
+        folderCreatedAt: MutableMap<LocalFolderId, Long>,
+        onVideo: (ChildEntry) -> Unit,
+    ) {
+        for (entry in entries) {
+            if (entry.mime == Document.MIME_TYPE_DIR) {
+                val path = listOf(folder.relativePath, entry.name).filter(String::isNotEmpty).joinToString("/")
+                val childFolder = folder.copy(relativePath = path)
+                if (entry.modified > 0L) {
+                    folderCreatedAt[childFolder] = entry.modified
+                }
+                queue.add(entry.id to childFolder)
+            } else if (entry.mime.startsWith("video/") || isVideoFileName(entry.name)) {
+                onVideo(entry)
+            }
+        }
     }
 
     private suspend fun readChildren(

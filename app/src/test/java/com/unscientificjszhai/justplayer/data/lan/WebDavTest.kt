@@ -21,6 +21,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.time.Instant
 import javax.net.ssl.SSLHandshakeException
 
 /** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析和 TLS 信任校验。 */
@@ -177,5 +178,62 @@ class WebDavTest {
                 assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), davClient.probe(endpoint, valid))
             }
         }
+    }
+
+    /** 验证 WebDAV 多状态响应中的 creationdate 被正确解析，并在 creationdate 返回 404 propstat 时回退为最后修改时间。 */
+    @Test fun propfindParsesCreationDateAndFallsBackToLastModifiedWhenMissing() {
+        val responseXml =
+            """<D:multistatus xmlns:D="DAV:">
+                <D:response>
+                    <D:href>/dav/with-created.mp4</D:href>
+                    <D:propstat>
+                        <D:prop>
+                            <D:getcontentlength>512</D:getcontentlength>
+                            <D:getlastmodified>Wed, 21 Oct 2026 07:28:00 GMT</D:getlastmodified>
+                            <D:creationdate>2026-05-01T12:30:00Z</D:creationdate>
+                        </D:prop>
+                        <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                </D:response>
+                <D:response>
+                    <D:href>/dav/fallback.mp4</D:href>
+                    <D:propstat>
+                        <D:prop>
+                            <D:getcontentlength>256</D:getcontentlength>
+                            <D:getlastmodified>Wed, 21 Oct 2026 07:28:00 GMT</D:getlastmodified>
+                        </D:prop>
+                        <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                    <D:propstat>
+                        <D:prop><D:creationdate/></D:prop>
+                        <D:status>HTTP/1.1 404 Not Found</D:status>
+                    </D:propstat>
+                </D:response>
+            </D:multistatus>"""
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(207).setBody(responseXml))
+            server.start()
+            val files = WebDavProtocolClient().list(config(server), null, "")
+            val expectedModified = Instant.parse("2026-10-21T07:28:00Z").toEpochMilli()
+            val expectedCreated = Instant.parse("2026-05-01T12:30:00Z").toEpochMilli()
+            assertEquals(2, files.size)
+            assertEquals(expectedCreated, files[0].createdAtEpochMs)
+            assertEquals(expectedModified, files[0].lastModifiedEpochMs)
+            assertEquals(expectedModified, files[1].createdAtEpochMs)
+            assertEquals(expectedModified, files[1].lastModifiedEpochMs)
+        }
+    }
+
+    /** 验证 FTP MLSx 原始条目中 RFC 3659 的 create 时间戳解析及缺失时返回空的回退行为。 */
+    @Test fun parseFtpMlsxCreateTime_parsesUtcTimestampAndReturnsNullWhenAbsent() {
+        val withMillis = parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800;create=20260501123045.125; clip.mp4")
+        assertEquals(Instant.parse("2026-05-01T12:30:45.125Z").toEpochMilli(), withMillis)
+
+        val secondsOnly = parseFtpMlsxCreateTime("type=dir;Modify=20261021072800;Create=20260501123045; Movies")
+        assertEquals(Instant.parse("2026-05-01T12:30:45Z").toEpochMilli(), secondsOnly)
+
+        assertEquals(null, parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800; clip.mp4"))
+        assertEquals(null, parseFtpMlsxCreateTime("-rw-r--r-- 1 user group 1024 Oct 21 07:28 clip.mp4"))
+        assertEquals(null, parseFtpMlsxCreateTime(null))
     }
 }

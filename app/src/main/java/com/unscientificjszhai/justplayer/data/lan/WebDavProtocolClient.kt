@@ -22,6 +22,8 @@ import java.net.HttpURLConnection.HTTP_OK
 import java.net.HttpURLConnection.HTTP_PARTIAL
 import java.net.HttpURLConnection.HTTP_UNAUTHORIZED
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -32,6 +34,8 @@ import javax.inject.Inject
 import javax.xml.parsers.SAXParserFactory
 
 private const val HTTP_MULTI_STATUS = 207
+private const val HTTP_SUCCESS_MIN = 200
+private const val HTTP_SUCCESS_MAX = 299
 private const val DIGEST_COUNT_DIGITS = 8
 private const val HEX_RADIX = 16
 private const val CONNECT_TIMEOUT_SECONDS = 4L
@@ -278,7 +282,10 @@ class WebDavProtocolClient(
         verifyIdentity: Boolean,
     ): List<LanRemoteNode> {
         val directory = url(server, relativePath).newBuilder().addPathSegment("").build()
-        val body = """<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"""
+        val body =
+            """<D:propfind xmlns:D="DAV:"><D:prop>""" +
+                """<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:creationdate/>""" +
+                """</D:prop></D:propfind>"""
         val request =
             Request
                 .Builder()
@@ -440,6 +447,12 @@ internal fun parseDav(
             var collection = false
             var length = -1L
             var modified = 0L
+            var created = 0L
+            var propCollection = false
+            var propLength: Long? = null
+            var propModified: Long? = null
+            var propCreated: Long? = null
+            var propStatus = ""
             val value = StringBuilder()
 
             override fun startElement(
@@ -454,12 +467,21 @@ internal fun parseDav(
                     "response" -> {
                         href = ""
                         collection = false
-                        length = -1
-                        modified = 0
+                        length = -1L
+                        modified = 0L
+                        created = 0L
+                    }
+
+                    "propstat" -> {
+                        propCollection = false
+                        propLength = null
+                        propModified = null
+                        propCreated = null
+                        propStatus = ""
                     }
 
                     "collection" -> {
-                        collection = true
+                        propCollection = true
                     }
                 }
             }
@@ -485,20 +507,29 @@ internal fun parseDav(
                         href = text
                     }
 
+                    "status" -> {
+                        propStatus = text
+                    }
+
                     "getcontentlength" -> {
-                        length = text.toLongOrNull() ?: -1
+                        propLength = text.toLongOrNull()
                     }
 
                     "getlastmodified" -> {
-                        modified =
-                            runCatching {
-                                ZonedDateTime
-                                    .parse(
-                                        text,
-                                        DateTimeFormatter.RFC_1123_DATE_TIME,
-                                    ).toInstant()
-                                    .toEpochMilli()
-                            }.getOrDefault(0)
+                        propModified = parseDavLastModified(text)
+                    }
+
+                    "creationdate" -> {
+                        propCreated = parseDavCreationDate(text)
+                    }
+
+                    "propstat" -> {
+                        if (isDavSuccessStatus(propStatus)) {
+                            if (propCollection) collection = true
+                            propLength?.let { length = it }
+                            propModified?.takeIf { it > 0L }?.let { modified = it }
+                            propCreated?.takeIf { it > 0L }?.let { created = it }
+                        }
                     }
 
                     "response" -> {
@@ -510,11 +541,33 @@ internal fun parseDav(
                         }
                         val name = parts.last()
                         val path = childPath(parent, name) ?: return
-                        nodes += LanRemoteNode(path, name, collection, length, modified)
+                        val createdAt = if (created > 0L) created else modified
+                        nodes += LanRemoteNode(path, name, collection, length, modified, createdAt)
                     }
                 }
             }
         },
     )
     return nodes
+}
+
+private fun isDavSuccessStatus(status: String): Boolean {
+    if (status.isEmpty()) return true
+    val code = status.split(' ').getOrNull(1)?.toIntOrNull() ?: return false
+    return code in HTTP_SUCCESS_MIN..HTTP_SUCCESS_MAX
+}
+
+private fun parseDavLastModified(text: String): Long? {
+    if (text.isEmpty()) return null
+    return runCatching {
+        ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+    }.getOrNull()
+}
+
+private fun parseDavCreationDate(text: String): Long? {
+    if (text.isEmpty()) return null
+    return runCatching { Instant.parse(text).toEpochMilli() }
+        .recoverCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }
+        .recoverCatching { ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }
+        .getOrNull()
 }

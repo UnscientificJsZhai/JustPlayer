@@ -21,4 +21,11 @@
     <string name="no_servers">尚未添加服务器。</string>
     <string name="player">播放器</string>
     <string name="licenses">开源组件许可与归属声明</string>
+    <string name="sort_files">排序方式</string>
+    <string name="sort_by_name">名称</string>
+    <string name="sort_by_size">大小</string>
+    <string name="sort_by_created_time">创建时间</string>
+    <string name="sort_ascending">正序</string>
+    <string name="sort_descending">倒序</string>
+    <string name="sort_state_summary">%1$s，%2$s</string>
 </resources>

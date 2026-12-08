@@ -10,6 +10,9 @@ import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
 import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
+import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
+import com.unscientificjszhai.justplayer.domain.model.FileSortField
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
@@ -44,7 +47,13 @@ class SettingsDataStoreTest {
         runTest {
             val expected =
                 AppSettings(
-                    appearance = AppearanceSettings(themeMode = ThemeMode.DARK, useDynamicColor = false, showAllFolders = true),
+                    appearance =
+                        AppearanceSettings(
+                            themeMode = ThemeMode.DARK,
+                            useDynamicColor = false,
+                            showAllFolders = true,
+                            fileSort = FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING),
+                        ),
                     playback =
                         PlaybackSettings(
                             hardwareAcceleration = HardwareAccelerationMode.DECODING_ONLY,

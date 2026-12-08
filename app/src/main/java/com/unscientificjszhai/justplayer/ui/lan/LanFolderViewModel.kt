@@ -8,11 +8,15 @@ import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.withOperationFailure
+import com.unscientificjszhai.justplayer.di.ApplicationScope
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
+import com.unscientificjszhai.justplayer.domain.model.FileSorter
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
+import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
@@ -22,8 +26,11 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -42,101 +49,190 @@ data class LanDirectoryState(
 ) : UiState
 
 /**
- * 依据路由和局域网权限列举共享目录，保留子目录及可播放视频。
+ * 依据路由、局域网权限和全局排序设置列举共享目录，保留子目录及可播放视频。
  *
  * @param savedState 提供服务器、当前目录及标题的路由参数。
  * @param browser 读取指定共享目录的仓库。
  * @param permissions 检查应用的局域网访问权限。
  * @param thumbnails 生成或复用远程视频的预览帧。
+ * @param settings 读写全局文件列表排序偏好的设置仓库。
  */
 @HiltViewModel
-class LanFolderViewModel
+class LanFolderViewModel internal constructor(
+    savedState: SavedStateHandle,
+    private val browser: LanFileBrowserRepository,
+    private val permissions: LanPermissionManager,
+    private val thumbnails: LanThumbnailRepository,
+    private val settings: SettingsRepository = SettingsRepository.inMemory(),
+) : MviViewModel<LanDirectoryState, FolderIntent, FolderEffect>(
+        LanDirectoryState(FolderState(savedState.toRoute<LanFolderRoute>().title, loading = true)),
+    ) {
+    val route = savedState.toRoute<LanFolderRoute>()
+    private var persistenceScope: CoroutineScope? = null
+    private var listing: Job? = null
+    private var loaded = false
+    private var lastPermission: LanPermissionState? = null
+    private var rawNodes: List<LanRemoteNode> = emptyList()
+    private var currentSort: FileSortOption = FileSortOption()
+
+    /**
+     * 供 Hilt 注入真实仓库与应用级持久化作用域的构造入口。
+     *
+     * @param savedState 提供服务器、当前目录及标题的路由参数。
+     * @param browser 读取指定共享目录的仓库。
+     * @param permissions 检查应用的局域网访问权限。
+     * @param thumbnails 生成或复用远程视频的预览帧。
+     * @param settings 读写全局文件列表排序偏好的设置仓库。
+     * @param appScope 用于保存排序偏好的应用级作用域，避免离开目录时取消落盘。
+     */
     @Inject
     constructor(
         savedState: SavedStateHandle,
-        private val browser: LanFileBrowserRepository,
-        private val permissions: LanPermissionManager,
-        private val thumbnails: LanThumbnailRepository,
-    ) : MviViewModel<LanDirectoryState, FolderIntent, FolderEffect>(
-            LanDirectoryState(FolderState(savedState.toRoute<LanFolderRoute>().title, loading = true)),
-        ) {
-        val route = savedState.toRoute<LanFolderRoute>()
-        private var listing: Job? = null
-        private var loaded = false
-        private var lastPermission: LanPermissionState? = null
+        browser: LanFileBrowserRepository,
+        permissions: LanPermissionManager,
+        thumbnails: LanThumbnailRepository,
+        settings: SettingsRepository,
+        @ApplicationScope appScope: CoroutineScope,
+    ) : this(savedState, browser, permissions, thumbnails, settings) {
+        persistenceScope = appScope
+    }
 
-        /**
-         * 重新读取共享目录、首次进入按需加载或请求进入选定项目。
-         *
-         * @param intent 来自共享目录的刷新或导航操作。
-         */
-        override fun dispatch(intent: FolderIntent) {
-            when (intent) {
-                FolderIntent.Back -> sendEffect(FolderEffect.Back)
-                is FolderIntent.Open -> sendEffect(FolderEffect.Open(intent.destination))
-                FolderIntent.EnsureLoaded -> if (!loaded || lastPermission != permissions.currentState()) reload(showRefreshing = false)
-                FolderIntent.Refresh -> reload(showRefreshing = true)
-            }
-        }
-
-        private fun reload(showRefreshing: Boolean) {
-            listing?.cancel()
-            val permission = permissions.currentState()
-            lastPermission = permission
-            if (permission != LanPermissionState.GRANTED) {
-                loaded = false
-                updateState { LanDirectoryState(FolderState(route.title)) }
-                return
-            }
-            listing =
-                viewModelScope.launch {
-                    updateState {
-                        it.copy(
-                            folder = it.folder.copy(loading = it.folder.entries.isEmpty(), refreshing = showRefreshing),
-                            error = null,
-                        )
-                    }
-                    withOperationFailure(
-                        recover = { error ->
-                            ensureActive()
-                            loaded = false
-                            updateState { LanDirectoryState(FolderState(route.title), error = connectionError(error)) }
-                        },
-                    ) {
-                        val nodes = browser.list(route.serverId, route.remotePath)
-                        ensureActive()
-                        val files = mutableMapOf<String, LanRemoteNode>()
-                        val entries =
-                            nodes
-                                .filter { it.directory || isVideoFileName(it.name) }
-                                .sortedWith(
-                                    compareByDescending<LanRemoteNode> { it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
-                                ).map { node ->
-                                    val key = LanMediaKey(route.serverId, node.relativePath).encode()
-                                    val destination =
-                                        if (node.directory) {
-                                            LanFolderRoute(route.serverId, node.relativePath, node.name)
-                                        } else {
-                                            files[key] = node
-                                            PlayerRoute(key)
-                                        }
-                                    BrowserEntry(key, node.name, destination)
-                                }
-                        loaded = true
-                        updateState { LanDirectoryState(FolderState(route.title, entries), files) }
+    init {
+        viewModelScope.launch {
+            settings.settings
+                .map { it.appearance.fileSort }
+                .distinctUntilChanged()
+                .collect { sort ->
+                    currentSort = sort
+                    if (loaded) {
+                        val (entries, files) = buildEntries(rawNodes, sort)
+                        updateState {
+                            it.copy(
+                                folder = it.folder.copy(entries = entries, sortOption = sort),
+                                files = files,
+                            )
+                        }
+                    } else {
+                        updateState { it.copy(folder = it.folder.copy(sortOption = sort)) }
                     }
                 }
         }
-
-        /**
-         * 按视口优先级向缩略图仓库请求当前版本的预览，跟随调用方的生命周期取消。
-         *
-         * @param node 当前共享目录中的视频节点。
-         * @param visible 请求发起时该节点是否位于当前可见视口内。
-         * @return 可显示的预览帧，所用协议或文件无法提供预览时为空。
-         */
-        suspend fun thumbnail(
-            node: LanRemoteNode,
-            visible: Boolean = true,
-        ): Bitmap? = thumbnails.load(route.serverId, node, visible)
     }
+
+    /**
+     * 重新读取共享目录、首次进入按需加载、切换全局排序或请求进入选定项目。
+     *
+     * @param intent 来自共享目录的刷新、排序或导航操作。
+     */
+    override fun dispatch(intent: FolderIntent) {
+        when (intent) {
+            FolderIntent.Back -> {
+                sendEffect(FolderEffect.Back)
+            }
+
+            is FolderIntent.Open -> {
+                sendEffect(FolderEffect.Open(intent.destination))
+            }
+
+            FolderIntent.EnsureLoaded -> {
+                if (!loaded || lastPermission != permissions.currentState()) reload(showRefreshing = false)
+            }
+
+            FolderIntent.Refresh -> {
+                reload(showRefreshing = true)
+            }
+
+            is FolderIntent.ChangeSort -> {
+                (persistenceScope ?: viewModelScope).launch {
+                    settings.update { current ->
+                        current.copy(appearance = current.appearance.copy(fileSort = intent.sort))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reload(showRefreshing: Boolean) {
+        listing?.cancel()
+        val permission = permissions.currentState()
+        lastPermission = permission
+        if (permission != LanPermissionState.GRANTED) {
+            loaded = false
+            rawNodes = emptyList()
+            updateState { LanDirectoryState(FolderState(route.title, sortOption = currentSort)) }
+            return
+        }
+        listing =
+            viewModelScope.launch {
+                updateState {
+                    it.copy(
+                        folder =
+                            it.folder.copy(
+                                loading = it.folder.entries.isEmpty(),
+                                refreshing = showRefreshing,
+                                sortOption = currentSort,
+                            ),
+                        error = null,
+                    )
+                }
+                withOperationFailure(
+                    recover = { error ->
+                        ensureActive()
+                        loaded = false
+                        rawNodes = emptyList()
+                        updateState {
+                            LanDirectoryState(
+                                FolderState(route.title, sortOption = currentSort),
+                                error = connectionError(error),
+                            )
+                        }
+                    },
+                ) {
+                    val nodes = browser.list(route.serverId, route.remotePath)
+                    ensureActive()
+                    rawNodes = nodes
+                    val (entries, files) = buildEntries(nodes, currentSort)
+                    loaded = true
+                    updateState {
+                        LanDirectoryState(FolderState(route.title, entries, sortOption = currentSort), files)
+                    }
+                }
+            }
+    }
+
+    private fun buildEntries(
+        nodes: List<LanRemoteNode>,
+        sort: FileSortOption,
+    ): Pair<List<BrowserEntry>, Map<String, LanRemoteNode>> {
+        val files = mutableMapOf<String, LanRemoteNode>()
+        val entries =
+            FileSorter
+                .sortLanNodes(
+                    nodes.filter { it.directory || isVideoFileName(it.name) },
+                    sort,
+                ).map { node ->
+                    val key = LanMediaKey(route.serverId, node.relativePath).encode()
+                    val destination =
+                        if (node.directory) {
+                            LanFolderRoute(route.serverId, node.relativePath, node.name)
+                        } else {
+                            files[key] = node
+                            PlayerRoute(key)
+                        }
+                    BrowserEntry(key, node.name, destination)
+                }
+        return entries to files
+    }
+
+    /**
+     * 按视口优先级向缩略图仓库请求当前版本的预览，跟随调用方的生命周期取消。
+     *
+     * @param node 当前共享目录中的视频节点。
+     * @param visible 请求发起时该节点是否位于当前可见视口内。
+     * @return 可显示的预览帧，所用协议或文件无法提供预览时为空。
+     */
+    suspend fun thumbnail(
+        node: LanRemoteNode,
+        visible: Boolean = true,
+    ): Bitmap? = thumbnails.load(route.serverId, node, visible)
+}

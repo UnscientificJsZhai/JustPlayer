@@ -3,13 +3,23 @@ package com.unscientificjszhai.justplayer.ui.home
 import android.app.Activity
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionGateway
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
+import com.unscientificjszhai.justplayer.domain.model.FileSortField
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
+import com.unscientificjszhai.justplayer.domain.model.LocalBrowserContents
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
+import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -100,6 +110,60 @@ class HomeViewModelTest {
             collector.cancel()
         }
 
+    /** 在首页切换排序方式后，全局设置同步更新，首页目录按规则重排（按大小时保持名称正序）且直属视频按所选字段与方向重排。 */
+    @Test
+    fun changeSort_updatesSettingsAndReordersHomeFoldersAndVideosWithoutRescanning() =
+        runTest {
+            val folders =
+                listOf(
+                    LocalFolderSummary(LocalFolderId("primary", "Alpha"), "Alpha", "1 个视频", createdAtEpochMs = 100L),
+                    LocalFolderSummary(LocalFolderId("primary", "Zulu"), "Zulu", "2 个视频", createdAtEpochMs = 300L),
+                )
+            val videos =
+                listOf(
+                    localVideo("a.mp4", size = 100L, created = 300L),
+                    localVideo("z.mp4", size = 500L, created = 100L),
+                )
+            val library = FakeLibrary(LocalLibrary(homeContents = LocalBrowserContents(folders = folders, videos = videos)))
+            val settings = SettingsRepository.inMemory()
+            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.FULL), FakeThumbnails(), settings)
+
+            assertEquals(listOf("Alpha", "Zulu"), model.uiState.value.folders.map { it.title })
+            assertEquals(listOf("a.mp4", "z.mp4"), model.uiState.value.videos.map { it.displayName })
+
+            val bySizeDesc = FileSortOption(FileSortField.SIZE, FileSortDirection.DESCENDING)
+            model.dispatch(HomeIntent.ChangeSort(bySizeDesc))
+            assertEquals(bySizeDesc, settings.settings.first().appearance.fileSort)
+            assertEquals(bySizeDesc, model.uiState.value.sortOption)
+            assertEquals(listOf("Alpha", "Zulu"), model.uiState.value.folders.map { it.title })
+            assertEquals(listOf("z.mp4", "a.mp4"), model.uiState.value.videos.map { it.displayName })
+            assertEquals(0, library.refreshCount)
+
+            val byCreatedDesc = FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING)
+            model.dispatch(HomeIntent.ChangeSort(byCreatedDesc))
+            assertEquals(listOf("Zulu", "Alpha"), model.uiState.value.folders.map { it.title })
+            assertEquals(listOf("a.mp4", "z.mp4"), model.uiState.value.videos.map { it.displayName })
+        }
+
+    private fun localVideo(
+        name: String,
+        size: Long,
+        created: Long,
+    ): MediaSource.LocalVideo {
+        val identity = CanonicalFileIdentity("primary", "", name)
+        return MediaSource.LocalVideo(
+            mediaKey = identity.key(),
+            displayName = name,
+            signature = ContentSignature(size, created),
+            playbackUri = "content://video/$name",
+            canonicalIdentity = identity,
+            safParentTreeUri = null,
+            durationMs = 1_000L,
+            createdAtEpochMs = created,
+        )
+    }
+
+    /** 模拟媒体权限网关的测试替身。 */
     private class FakePermissions(
         private var state: MediaPermissionState,
         private val legacyStorage: Boolean = false,
@@ -121,9 +185,12 @@ class HomeViewModelTest {
         override fun canRequestDialog(activity: Activity?): Boolean = !requestedBefore
     }
 
-    private class FakeLibrary : LocalMediaRepository {
+    /** 模拟本地媒体仓库并统计刷新次数的测试替身。 */
+    private class FakeLibrary(
+        initial: LocalLibrary = LocalLibrary(),
+    ) : LocalMediaRepository {
         var refreshCount = 0
-        override val library = MutableStateFlow(LocalLibrary())
+        override val library = MutableStateFlow(initial)
 
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
 
@@ -132,6 +199,7 @@ class HomeViewModelTest {
         }
     }
 
+    /** 始终返回空缩略图的测试替身。 */
     private class FakeThumbnails : LocalThumbnailRepository {
         override suspend fun load(
             mediaKey: String,

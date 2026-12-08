@@ -2,6 +2,8 @@ package com.unscientificjszhai.justplayer.data.local.mediastore
 
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
+import android.net.Uri
 import android.provider.MediaStore
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
@@ -35,26 +37,13 @@ internal class MediaStoreScanner(
                     MediaStore.Video.Media.SIZE,
                     MediaStore.Video.Media.DATE_MODIFIED,
                     MediaStore.Video.Media.DURATION,
+                    MediaStore.Video.Media.DATE_ADDED,
                 )
             try {
                 context.contentResolver.query(collection, projection, null, null, null)?.use { rows ->
                     while (rows.moveToNext()) {
                         currentCoroutineContext().ensureActive()
-                        val uri = ContentUris.withAppendedId(collection, rows.getLong(0)).toString()
-                        val name = rows.getString(1) ?: continue
-                        val folderPath = rows.getString(2)?.trim('/') ?: ""
-                        val identity = MediaDeduplicator.identity(volume, folderPath, name)
-                        val video =
-                            MediaSource.LocalVideo(
-                                mediaKey = identity.key(),
-                                displayName = name,
-                                signature = ContentSignature(rows.getLong(3), rows.getLong(4) * 1000),
-                                playbackUri = uri,
-                                canonicalIdentity = identity,
-                                safParentTreeUri = null,
-                                durationMs = if (rows.isNull(5)) null else rows.getLong(5),
-                            )
-                        result += LocatedVideo(video, LocalFolderId(identity.normalizedVolumeId, folderPath))
+                        readRow(collection, volume, rows)?.let(result::add)
                     }
                 }
             } catch (_: SecurityException) {
@@ -65,5 +54,43 @@ internal class MediaStoreScanner(
             }
         }
         return result
+    }
+
+    private fun readRow(
+        collection: Uri,
+        volume: String,
+        rows: Cursor,
+    ): LocatedVideo? {
+        val name = rows.getString(COL_DISPLAY_NAME) ?: return null
+        val uri = ContentUris.withAppendedId(collection, rows.getLong(COL_ID)).toString()
+        val folderPath = rows.getString(COL_RELATIVE_PATH)?.trim('/') ?: ""
+        val identity = MediaDeduplicator.identity(volume, folderPath, name)
+        val modifiedMs = rows.getLong(COL_DATE_MODIFIED) * MILLIS_PER_SECOND
+        val addedSeconds = if (rows.isNull(COL_DATE_ADDED)) 0L else rows.getLong(COL_DATE_ADDED)
+        val createdMs = if (addedSeconds > 0L) addedSeconds * MILLIS_PER_SECOND else modifiedMs
+        val video =
+            MediaSource.LocalVideo(
+                mediaKey = identity.key(),
+                displayName = name,
+                signature = ContentSignature(rows.getLong(COL_SIZE), modifiedMs),
+                playbackUri = uri,
+                canonicalIdentity = identity,
+                safParentTreeUri = null,
+                durationMs = if (rows.isNull(COL_DURATION)) null else rows.getLong(COL_DURATION),
+                createdAtEpochMs = createdMs,
+            )
+        return LocatedVideo(video, LocalFolderId(identity.normalizedVolumeId, folderPath))
+    }
+
+    /** 声明 MediaStore 查询列索引与秒转毫秒系数。 */
+    private companion object {
+        const val COL_ID = 0
+        const val COL_DISPLAY_NAME = 1
+        const val COL_RELATIVE_PATH = 2
+        const val COL_SIZE = 3
+        const val COL_DATE_MODIFIED = 4
+        const val COL_DURATION = 5
+        const val COL_DATE_ADDED = 6
+        const val MILLIS_PER_SECOND = 1_000L
     }
 }

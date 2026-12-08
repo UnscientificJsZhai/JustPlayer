@@ -25,11 +25,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.domain.model.FileSortOption
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
+import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
@@ -50,13 +53,14 @@ data class BrowserEntry(
 )
 
 /**
- * 描述文件夹浏览页的标题、刷新态与当前可见项目。
+ * 描述文件夹浏览页的标题、刷新态、排序方式与当前可见项目。
  *
  * @property title 文件夹标题。
  * @property entries 按显示顺序排列的项目，空列表显示空目录或 `.nomedia` 提示。
  * @property loading 正在等待目录的首批数据时为真。
  * @property refreshing 用户触发下拉刷新尚未完成时为真。
  * @property isNomedia 当前目录是否因包含 `.nomedia` 而未扫描内部。
+ * @property sortOption 当前生效的文件列表排序字段与方向。
  */
 @Immutable
 data class FolderState(
@@ -65,9 +69,10 @@ data class FolderState(
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val isNomedia: Boolean = false,
+    val sortOption: FileSortOption = FileSortOption(),
 ) : UiState
 
-/** 表示用户在文件夹浏览页发起的导航与刷新操作。 */
+/** 表示用户在文件夹浏览页发起的导航、排序与刷新操作。 */
 sealed interface FolderIntent : UiIntent {
     /** 返回此文件夹的上一层导航页面。 */
     data object Back : FolderIntent
@@ -77,6 +82,15 @@ sealed interface FolderIntent : UiIntent {
 
     /** 请求重新读取当前目录内容。 */
     data object Refresh : FolderIntent
+
+    /**
+     * 更新全局文件列表排序方式。
+     *
+     * @property sort 用户新选择的排序字段与方向。
+     */
+    data class ChangeSort(
+        val sort: FileSortOption,
+    ) : FolderIntent
 
     /**
      * 请求打开所选文件夹或媒体。
@@ -105,9 +119,21 @@ fun FolderScreen(
     @StringRes loadingMessage: Int = R.string.scanning_local,
     onIntent: (FolderIntent) -> Unit,
 ) {
+    ObserveSortScrollReset(
+        listState = listState,
+        loading = state.loading,
+        hasItems = state.entries.isNotEmpty(),
+        sortOption = state.sortOption,
+    )
     AppPage(
         state.title,
         onBack = { onIntent(FolderIntent.Back) },
+        actions = {
+            FileSortMenuButton(
+                sortOption = state.sortOption,
+                onSortChange = { onIntent(FolderIntent.ChangeSort(it)) },
+            )
+        },
     ) {
         PullToRefreshBox(
             isRefreshing = state.refreshing,

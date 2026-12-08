@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -64,7 +65,9 @@ import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserRow
 import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
+import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.lan.lanServerItems
@@ -166,12 +169,23 @@ fun HomeScreen(
     serverItems: LazyListScope.(expandedOffline: Boolean, onToggleOffline: () -> Unit) -> Unit = { _, _ -> },
 ) {
     var expandedOffline by rememberSaveable { mutableStateOf(false) }
+    val listState = rememberLazyListState()
     val showBottomPermissionNotice = state.permission != MediaPermissionState.FULL
     val isEmptyContent = !hasServers && state.folders.isEmpty() && state.videos.isEmpty()
 
+    ObserveSortScrollReset(
+        listState = listState,
+        loading = state.loading,
+        hasItems = !isEmptyContent,
+        sortOption = state.sortOption,
+    )
     AppPage(
         stringResource(R.string.app_name),
         actions = {
+            FileSortMenuButton(
+                sortOption = state.sortOption,
+                onSortChange = { onIntent(HomeIntent.ChangeSort(it)) },
+            )
             AccessibleIconButton(
                 R.drawable.ic_playlist,
                 stringResource(R.string.playlists),
@@ -203,6 +217,7 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(top = 8.dp, bottom = LocalBottomSystemInset.current + 88.dp),
             ) {

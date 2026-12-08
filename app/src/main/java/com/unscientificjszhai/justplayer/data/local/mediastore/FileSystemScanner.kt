@@ -14,6 +14,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.ArrayDeque
 
 /**
@@ -30,11 +32,13 @@ internal class FileSystemScanner(
      * @property videos 扫描到的本地视频及其所在目录。
      * @property discoveredFolders 已访问且未包含 `.nomedia` 的全部物理目录。
      * @property nomediaFolders 检测到存在 `.nomedia` 文件而被中止内部扫描的目录。
+     * @property folderCreatedAt 已读取到的目录创建时间戳映射，单位为毫秒。
      */
     data class Result(
         val videos: List<LocatedVideo> = emptyList(),
         val discoveredFolders: Set<LocalFolderId> = emptySet(),
         val nomediaFolders: Set<LocalFolderId> = emptySet(),
+        val folderCreatedAt: Map<LocalFolderId, Long> = emptyMap(),
     )
 
     /**
@@ -53,14 +57,16 @@ internal class FileSystemScanner(
         val videos = mutableListOf<LocatedVideo>()
         val discovered = linkedSetOf<LocalFolderId>()
         val nomedia = linkedSetOf<LocalFolderId>()
+        val folderCreatedAt = linkedMapOf<LocalFolderId, Long>()
         for ((volumeId, rootDir) in volumes) {
             currentCoroutineContext().ensureActive()
             val part = scanVolume(volumeId, rootDir, collectVideos)
             videos += part.videos
             discovered += part.discoveredFolders
             nomedia += part.nomediaFolders
+            folderCreatedAt += part.folderCreatedAt
         }
-        return Result(videos, discovered, nomedia)
+        return Result(videos, discovered, nomedia, folderCreatedAt)
     }
 
     /**
@@ -80,6 +86,7 @@ internal class FileSystemScanner(
         val videos = mutableListOf<LocatedVideo>()
         val discovered = linkedSetOf<LocalFolderId>()
         val nomedia = linkedSetOf<LocalFolderId>()
+        val folderCreatedAt = linkedMapOf<LocalFolderId, Long>()
         val visitedDirs = mutableSetOf<String>()
         val queue = ArrayDeque<Pair<File, String>>()
         queue.add(rootDir to "")
@@ -90,6 +97,10 @@ internal class FileSystemScanner(
             val children = listUnvisitedDirectory(dir, visitedDirs) ?: continue
 
             val folderId = LocalFolderId(volumeId, relativePath)
+            val dirCreatedAt = dir.creationEpochMs()
+            if (dirCreatedAt > 0L) {
+                folderCreatedAt[folderId] = dirCreatedAt
+            }
             if (children.any { !it.isDirectory && it.name.equals(NOMEDIA_FILE_NAME, ignoreCase = true) }) {
                 nomedia += folderId
                 continue
@@ -105,21 +116,23 @@ internal class FileSystemScanner(
                     queue.add(child to childPath)
                 } else if (collectVideos && child.isFile && isVideoFileName(childName)) {
                     val identity = CanonicalFileIdentity(volumeId, relativePath, childName)
+                    val modified = child.lastModified()
                     val video =
                         MediaSource.LocalVideo(
                             mediaKey = identity.key(),
                             displayName = childName,
-                            signature = ContentSignature(child.length(), child.lastModified()),
+                            signature = ContentSignature(child.length(), modified),
                             playbackUri = uriOf(child),
                             canonicalIdentity = identity,
                             safParentTreeUri = null,
                             durationMs = null,
+                            createdAtEpochMs = child.creationEpochMs(modified),
                         )
                     videos += LocatedVideo(video, folderId)
                 }
             }
         }
-        return Result(videos, discovered, nomedia)
+        return Result(videos, discovered, nomedia, folderCreatedAt)
     }
 
     private fun listUnvisitedDirectory(
@@ -175,6 +188,50 @@ internal class FileSystemScanner(
             }
         }
         return nomedia
+    }
+
+    /**
+     * 尝试读取给定目录及其祖先目录在物理文件系统中的创建时间，不可读时安全忽略。
+     *
+     * @param context 用于定位已挂载存储卷根路径的上下文。
+     * @param folders 待查询时间戳的目录集合。
+     * @return 成功读取到的目录创建时间戳映射，单位为毫秒。
+     */
+    fun readFolderCreationTimes(
+        context: Context,
+        folders: Set<LocalFolderId>,
+    ): Map<LocalFolderId, Long> {
+        if (folders.isEmpty()) return emptyMap()
+        val roots = mountedVolumeRoots(context).toMap()
+        if (roots.isEmpty()) return emptyMap()
+        val timestamps = linkedMapOf<LocalFolderId, Long>()
+        for (folder in folders) {
+            val root = roots[folder.bucketKey] ?: continue
+            var current: LocalFolderId? = folder
+            while (current != null && current !in timestamps) {
+                val dir = if (current.relativePath.isEmpty()) root else File(root, current.relativePath)
+                if (dir.isDirectory) {
+                    val created = dir.creationEpochMs()
+                    if (created > 0L) {
+                        timestamps[current] = created
+                    }
+                }
+                current = current.parent
+            }
+        }
+        return timestamps
+    }
+
+    private fun File.creationEpochMs(fallbackModifiedMs: Long = lastModified()): Long {
+        val created =
+            try {
+                Files.readAttributes(toPath(), BasicFileAttributes::class.java).creationTime().toMillis()
+            } catch (_: IOException) {
+                0L
+            } catch (_: SecurityException) {
+                0L
+            }
+        return if (created > 0L) created else fallbackModifiedMs.coerceAtLeast(0L)
     }
 
     private fun containsNomedia(dir: File): Boolean {

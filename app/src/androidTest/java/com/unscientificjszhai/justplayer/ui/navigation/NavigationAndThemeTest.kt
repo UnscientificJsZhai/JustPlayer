@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.os.Build
@@ -46,12 +47,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
+
+private fun mediaPermissionRule(): ExternalResource =
+    object : ExternalResource() {
+        override fun before() {
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val permission =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.READ_MEDIA_VIDEO
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+            instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, permission)
+        }
+    }
 
 /** 通过真实 Activity 验证设置导航、预测返回手势及界面重建后的外观选择。 */
 @RunWith(AndroidJUnit4::class)
 class NavigationAndThemeTest {
-    @get:Rule
+    @get:Rule(order = 0)
+    val mediaPermission = mediaPermissionRule()
+
+    @get:Rule(order = 1)
     val compose = createAndroidComposeRule<MainActivity>()
 
     private fun awaitDarkSelection() {
@@ -459,7 +478,10 @@ class NavigationAndThemeTest {
 /** 验证从目录进入独立播放器再返回，以及文件夹层级间预测返回的行为与滚动位置恢复。 */
 @RunWith(AndroidJUnit4::class)
 class FolderReturnTest {
-    @get:Rule
+    @get:Rule(order = 0)
+    val mediaPermission = mediaPermissionRule()
+
+    @get:Rule(order = 1)
     val compose = createAndroidComposeRule<MainActivity>()
 
     /** 将目录滚到指定视频并额外偏移少量像素，打开独立的 PlayerActivity 后返回，确认视频节点的完整边界与离开前相同。 */
@@ -493,6 +515,7 @@ class FolderReturnTest {
 
                                 FolderIntent.EnsureLoaded,
                                 FolderIntent.Refresh,
+                                is FolderIntent.ChangeSort,
                                 -> {}
                             }
                         }
@@ -550,7 +573,10 @@ class FolderReturnTest {
                             when (action) {
                                 is FolderIntent.Open -> controller.navigate(action.destination)
                                 FolderIntent.Back -> controller.popBackStack()
-                                FolderIntent.EnsureLoaded, FolderIntent.Refresh -> Unit
+                                FolderIntent.EnsureLoaded,
+                                FolderIntent.Refresh,
+                                is FolderIntent.ChangeSort,
+                                -> Unit
                             }
                         }
                     }

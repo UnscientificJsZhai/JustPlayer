@@ -273,6 +273,11 @@ class AccessibilityAuditTest {
                 compose.onNodeWithText("FFmpeg").performClick()
             }
             audit(page)
+            if (page == "local") {
+                compose.onNodeWithContentDescription("排序方式").performClick()
+                audit("排序菜单")
+                compose.onNodeWithText("名称").performClick()
+            }
         }
     }
 
