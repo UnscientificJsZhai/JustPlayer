@@ -13,6 +13,8 @@ import java.nio.charset.Charset
 import java.util.concurrent.CopyOnWriteArrayList
 
 private const val DEFAULT_PLAIN_CUE_DURATION_US = 5_000_000L
+private const val ASS_ANIMATION_BUCKET_US = 20_000L
+private const val MICROS_PER_MILLISECOND = 1_000L
 private const val MAX_CACHED_CUES = 4_096
 private const val ASS_EVENT_TYPE_SRT = 1
 private const val ASS_EVENT_TYPE_ASS = 2
@@ -89,6 +91,7 @@ internal class JustPlayerSubtitleRenderer(
         val mediaPositionUs = toMediaTimeUs(positionUs)
         inputStreamEnded = false
         cachedCues.clear()
+        documentHeader?.assStreamBuffer?.flush()
         lastPublishedSignature = null
         lastSampleTimeUs = mediaPositionUs
         publishIfChanged(mediaPositionUs - subtitleDelayUsProvider(), force = true)
@@ -204,6 +207,7 @@ internal class JustPlayerSubtitleRenderer(
         val header = documentHeader ?: SubtitleDocument(format = SubtitleFormatKind.ASS_SSA)
         val fallbackEndUs = startUs + DEFAULT_PLAIN_CUE_DURATION_US
         for (line in raw.lineSequence()) {
+            header.assStreamBuffer?.appendPacket(line, startUs, DEFAULT_PLAIN_CUE_DURATION_US)
             val cue = SubtitleParser.parseAssSampleLine(header, line, startUs, fallbackEndUs, sampleOrder++) ?: continue
             addCueDeduplicated(cue)
         }
@@ -262,12 +266,19 @@ internal class JustPlayerSubtitleRenderer(
         force: Boolean,
     ) {
         val (header, active) = snapshotAt(sampleTimeUs)
-        val hasAnimatedMove = active.any { it.moveToX != null && it.moveToY != null }
+        val sampleTimeMs = (sampleTimeUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+        val activeStreamPackets = header?.assStreamBuffer?.activePacketsAt(sampleTimeMs).orEmpty()
+        val hasAnimation =
+            active.any { it.moveToX != null && it.moveToY != null } ||
+                activeStreamPackets.any { it.hasAnimation }
         val signature =
-            if (hasAnimatedMove) {
-                "anim:$sampleTimeUs:${active.size}"
+            if (hasAnimation) {
+                val frameBucket = sampleTimeUs / ASS_ANIMATION_BUCKET_US
+                "anim:$frameBucket:${activeStreamPackets.size}:${active.size}"
             } else {
-                active.joinToString("|") { "${it.startUs}:${it.endUs}:${it.readOrder}" }
+                val cuePart = active.joinToString("|") { "${it.startUs}:${it.endUs}:${it.readOrder}" }
+                val streamPart = activeStreamPackets.joinToString(",") { it.id.toString() }
+                "$cuePart#$streamPart"
             }
         if (!force && signature == lastPublishedSignature) return
         lastPublishedSignature = signature

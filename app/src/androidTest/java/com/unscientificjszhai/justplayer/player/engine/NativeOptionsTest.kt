@@ -11,6 +11,7 @@ import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,6 +28,8 @@ class NativeOptionsTest {
     @Test
     fun packagedNativeLibrary_acceptsPlaybackAndStepOptionsAndAppliesEditedEqualizerCurve() {
         assertTrue("随包 FFmpeg 动态库应可正常加载", FfmpegLibrary.isAvailable())
+        assertTrue("随包原生 libass 渲染引擎应可正常加载", LibassBridge.isAvailable())
+        assertTrue("原生 libass 版本号应大于 0", LibassBridge.version() > 0)
         assertEquals("LGPL version 2.1 or later", FfmpegLibrary.license())
         assertEquals("LGPL version 2.1 or later", FfmpegLibrary.avformatLicense())
         val config = FfmpegLibrary.configuration()

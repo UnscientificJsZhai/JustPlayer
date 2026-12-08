@@ -8,10 +8,10 @@ import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import java.nio.ByteBuffer
 
 /**
- * 加载并封装严格按 LGPL-2.1 动态链接编译的 FFmpeg 原生库与 JNI 桥接接口。
+ * 加载并封装严格按 LGPL-2.1 动态链接编译的 FFmpeg、FriBidi 原生库与 JNI 桥接接口。
  *
- * 按动态库依赖拓扑顺序依次加载 `avutil`、`swresample`、`swscale`、`avcodec` 和
- * `justplayer_ffmpeg_jni`，供 Media3 音视频软解渲染器与设备能力自检调用。
+ * 按动态库依赖拓扑顺序依次加载 `avutil`、`swresample`、`swscale`、`avcodec`、`avformat`、
+ * `fribidi` 和 `justplayer_ffmpeg_jni`，供 Media3 音视频软解渲染器、原生 `libass` 字幕渲染与设备能力自检调用。
  */
 @OptIn(UnstableApi::class)
 @Suppress("TooManyFunctions") // 原生 JNI 桥接统一入口集中声明音视频与版本查询方法。
@@ -25,10 +25,11 @@ object FfmpegLibrary {
             System.loadLibrary("swscale")
             System.loadLibrary("avcodec")
             System.loadLibrary("avformat")
+            System.loadLibrary("fribidi")
             System.loadLibrary("justplayer_ffmpeg_jni")
             true
         } catch (error: UnsatisfiedLinkError) {
-            RedactingLogger.w(TAG, "加载 FFmpeg 原生库失败：${error.message}")
+            RedactingLogger.w(TAG, "加载 FFmpeg/libass 原生库失败：${error.message}")
             false
         }
 

@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -18,6 +19,9 @@ import androidx.media3.common.util.UnstableApi
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -25,7 +29,9 @@ private const val SEMI_TRANSPARENT_ALPHA = 128
 private const val OPAQUE_ALPHA = 255
 private const val PLAIN_TEXT_BASE_REF_HEIGHT = 360f
 private const val PLAIN_TEXT_BOTTOM_MARGIN_RATIO = 0.06f
+private const val PLAIN_TEXT_MAX_WIDTH_RATIO = 0.9f
 private const val PLAIN_TEXT_BOX_PADDING_RATIO = 0.25f
+private const val PLAIN_TEXT_STACK_GAP_RATIO = 0.35f
 private const val LINE_SPACING_MULTIPLIER = 1.2f
 private const val OUTLINE_STROKE_MULTIPLIER = 2f
 private const val PERCENT_DIVISOR = 100f
@@ -36,15 +42,23 @@ private const val BORDER_STYLE_OPAQUE_BOX = 3
 private const val MIN_BOX_PADDING_PX = 4f
 private const val MIN_PLAIN_TEXT_PX = 12f
 private const val MIN_ASS_TEXT_PX = 10f
+private const val MAX_ASS_RENDER_DIM = 2_560
+private const val BOUNDS_ARRAY_SIZE = 4
+private const val BOUNDS_LEFT_INDEX = 0
+private const val BOUNDS_TOP_INDEX = 1
+private const val BOUNDS_RIGHT_INDEX = 2
+private const val BOUNDS_BOTTOM_INDEX = 3
 
 /**
- * 封装单次字幕渲染帧所需的文档模板、生效事件、图形字幕、采样时刻与样式设置。
+ * 封装单次字幕渲染帧所需的文档模板、生效事件、图形字幕、采样时刻、视频存储尺寸与样式设置。
  *
  * @property document 当前字幕文档模板，可为空。
  * @property activeCues 当前生效文本与矢量字幕事件列表。
  * @property bitmapCues 来自 Media3 的图形位图字幕列表。
  * @property sampleTimeUs 扣除用户字幕延迟后的媒体采样时刻，单位为微秒。
  * @property settings 全局字幕样式设置。
+ * @property storageWidth 视频原始显示宽度（供 `libass` 推导单边 `PlayRes` 与宽高比），未知时为 `0`。
+ * @property storageHeight 视频原始显示高度，未知时为 `0`。
  */
 @OptIn(UnstableApi::class)
 internal data class SubtitleRenderPayload(
@@ -53,17 +67,25 @@ internal data class SubtitleRenderPayload(
     val bitmapCues: List<Cue>,
     val sampleTimeUs: Long,
     val settings: SubtitleSettings,
+    val storageWidth: Int = 0,
+    val storageHeight: Int = 0,
 )
 
 /**
- * 负责将文本字幕（SRT/WebVTT）、高级样式与矢量图形字幕（ASS/SSA）以及图形字幕（PGS/VobSub/DVB）
+ * 负责将文本字幕（SRT/WebVTT/TX3G）、高级样式与矢量图形字幕（ASS/SSA）以及图形字幕（PGS/VobSub/DVB）
  * 渲染到透明字幕 `SurfaceView` 或透明位图上。
  *
- * 画幅几何严格与 [PausedVideoLayer] 及 [FrameAnchorCalibrator] 保持一致，
- * 确保在所有 [VideoScaleMode] 下字幕都与视频内容精确对齐。
+ * ASS/SSA 字幕在原生库可用时优先交由原生 `libass`（FreeType + HarfBuzz + FriBidi）渲染，
+ * 精确还原字体、内封字体附件、字号度量、多段样式、碰撞避让与动画特效；纯 JVM 测试环境下自动降级到 Canvas 回退路径。
+ * 画幅几何严格与 [PausedVideoLayer] 及 [FrameAnchorCalibrator] 保持一致。
+ *
+ * @param context 应用上下文，用于准备 `libass` 精选系统字体符号链接目录，单元测试时可为空。
  */
 @OptIn(UnstableApi::class)
-internal class SubtitleOverlayRenderer {
+@Suppress("TooManyFunctions") // 统筹原生 libass 会话管理、普通文本与图形字幕渲染及几何对齐辅助方法。
+internal class SubtitleOverlayRenderer(
+    private val context: Context? = null,
+) : Closeable {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -75,6 +97,47 @@ internal class SubtitleOverlayRenderer {
             style = Paint.Style.FILL
         }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val fallbackAssDrawer = FallbackCanvasAssDrawer(fillPaint, strokePaint, boxPaint)
+
+    private val surfaceSession = LibassSessionHolder(context)
+    private val bitmapSession = LibassSessionHolder(context)
+    private val fontsVersion = AtomicLong(0L)
+
+    @Volatile
+    private var containerFonts: List<EmbeddedFontAttachment> = emptyList()
+
+    private var lastSurfaceW = 0
+    private var lastSurfaceH = 0
+    private val lastContentRect = RectF()
+    private var surfaceEmpty = true
+
+    /**
+     * 更新当前媒体容器提取出的内封字体附件（如 MKV `Attachments`），供所有 `libass` 会话加载。
+     *
+     * @param fonts 容器提取出的内封字体附件列表。
+     */
+    fun setContainerFonts(fonts: List<EmbeddedFontAttachment>) {
+        containerFonts = fonts
+        fontsVersion.incrementAndGet()
+    }
+
+    /** 切换媒体或停止播放时重置所有 `libass` 轨道状态与内封字体缓存。 */
+    fun resetSession() {
+        containerFonts = emptyList()
+        fontsVersion.incrementAndGet()
+        surfaceSession.resetTrackAndFonts()
+        bitmapSession.resetTrackAndFonts()
+        lastSurfaceW = 0
+        lastSurfaceH = 0
+        lastContentRect.setEmpty()
+        surfaceEmpty = true
+    }
+
+    /** 释放持有的原生 `libass` 句柄与复用位图资源。 */
+    override fun close() {
+        surfaceSession.close()
+        bitmapSession.close()
+    }
 
     /**
      * 计算视频画面在容器视口内的绘制矩形，与 [PausedVideoLayer] 几何公式完全一致。
@@ -139,6 +202,7 @@ internal class SubtitleOverlayRenderer {
      * @param scaleMode 当前视频缩放模式。
      * @param settings 全局字幕样式设置。
      * @param zoom 额外画面缩放倍率，默认 `1f`。
+     * @param forceRedraw 是否强制重绘（用于画幅、缩放、延迟变更或 Surface 重建场景）。
      */
     @Suppress("LongParameterList") // 渲染单帧字幕需要完整的画幅、时间、文档与样式上下文。
     fun renderToSurface(
@@ -152,10 +216,26 @@ internal class SubtitleOverlayRenderer {
         scaleMode: VideoScaleMode,
         settings: SubtitleSettings,
         zoom: Float = 1f,
+        forceRedraw: Boolean = false,
     ) {
         val view = surfaceView ?: return
         val holder = view.holder
         if (!holder.surface.isValid) return
+
+        if (canUseLibass(document) && bitmapCues.isEmpty()) {
+            renderAssToSurfaceWithLibass(
+                view = view,
+                document = checkNotNull(document),
+                sampleTimeUs = sampleTimeUs,
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                scaleMode = scaleMode,
+                zoom = zoom,
+                forceRedraw = forceRedraw,
+            )
+            return
+        }
+
         val canvas =
             try {
                 holder.lockCanvas()
@@ -166,7 +246,22 @@ internal class SubtitleOverlayRenderer {
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             if (activeCues.isNotEmpty() || bitmapCues.isNotEmpty()) {
                 val contentRect = computeVideoContentRect(canvas.width, canvas.height, videoWidth, videoHeight, scaleMode, zoom)
-                drawAll(canvas, contentRect, SubtitleRenderPayload(document, activeCues, bitmapCues, sampleTimeUs, settings))
+                drawAll(
+                    canvas,
+                    contentRect,
+                    SubtitleRenderPayload(
+                        document = document,
+                        activeCues = activeCues,
+                        bitmapCues = bitmapCues,
+                        sampleTimeUs = sampleTimeUs,
+                        settings = settings,
+                        storageWidth = videoWidth,
+                        storageHeight = videoHeight,
+                    ),
+                )
+                surfaceEmpty = false
+            } else {
+                surfaceEmpty = true
             }
         } finally {
             try {
@@ -193,6 +288,7 @@ internal class SubtitleOverlayRenderer {
             videoHeight = 0,
             scaleMode = VideoScaleMode.BEST_FIT,
             settings = SubtitleSettings(),
+            forceRedraw = true,
         )
     }
 
@@ -209,12 +305,235 @@ internal class SubtitleOverlayRenderer {
         height: Int,
         payload: SubtitleRenderPayload,
     ): Bitmap? {
-        if (width <= 0 || height <= 0 || (payload.activeCues.isEmpty() && payload.bitmapCues.isEmpty())) return null
+        if (width <= 0 || height <= 0) return null
+        if (canUseLibass(payload.document)) {
+            return renderAssToBitmapWithLibass(width, height, payload)
+        }
+        if (payload.activeCues.isEmpty() && payload.bitmapCues.isEmpty()) return null
         val bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val contentRect = RectF(0f, 0f, width.toFloat(), height.toFloat())
         drawAll(canvas, contentRect, payload)
         return bitmap
+    }
+
+    private fun renderAssToBitmapWithLibass(
+        width: Int,
+        height: Int,
+        payload: SubtitleRenderPayload,
+    ): Bitmap? {
+        if (payload.sampleTimeUs < 0L) {
+            return if (payload.bitmapCues.isEmpty()) null else renderBitmapCuesOnly(width, height, payload.bitmapCues)
+        }
+        val bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val storageW = payload.storageWidth.takeIf { it > 0 } ?: width
+        val storageH = payload.storageHeight.takeIf { it > 0 } ?: height
+        val status =
+            bitmapSession.renderIntoBitmap(
+                document = checkNotNull(payload.document),
+                fonts = containerFonts,
+                fontsGen = fontsVersion.get(),
+                timeMs = (payload.sampleTimeUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L),
+                frameW = width,
+                frameH = height,
+                storageW = storageW,
+                storageH = storageH,
+                forceRedraw = true,
+                targetBitmap = bitmap,
+                outBounds = IntArray(BOUNDS_ARRAY_SIZE),
+            )
+        val hasAssPixels = status == LibassBridge.RENDER_DRAWN
+        if (payload.bitmapCues.isEmpty() && !hasAssPixels) {
+            bitmap.recycle()
+            return null
+        }
+        if (payload.bitmapCues.isNotEmpty()) {
+            val canvas = Canvas(bitmap)
+            val contentRect = RectF(0f, 0f, width.toFloat(), height.toFloat())
+            for (cue in payload.bitmapCues) {
+                drawBitmapCue(canvas, contentRect, cue)
+            }
+        }
+        return bitmap
+    }
+
+    private fun renderBitmapCuesOnly(
+        width: Int,
+        height: Int,
+        bitmapCues: List<Cue>,
+    ): Bitmap {
+        val bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val contentRect = RectF(0f, 0f, width.toFloat(), height.toFloat())
+        for (cue in bitmapCues) {
+            drawBitmapCue(canvas, contentRect, cue)
+        }
+        return bitmap
+    }
+
+    private fun canUseLibass(document: SubtitleDocument?): Boolean =
+        document != null &&
+            document.format == SubtitleFormatKind.ASS_SSA &&
+            (document.rawAssScript != null || document.assStreamBuffer != null) &&
+            LibassBridge.isAvailable()
+
+    @Suppress("LongParameterList") // 传递单次原生 ASS Surface 合成所需的全部画幅与状态参数。
+    private fun renderAssToSurfaceWithLibass(
+        view: SurfaceView,
+        document: SubtitleDocument,
+        sampleTimeUs: Long,
+        videoWidth: Int,
+        videoHeight: Int,
+        scaleMode: VideoScaleMode,
+        zoom: Float,
+        forceRedraw: Boolean,
+    ) {
+        val holder = view.holder
+        val frame = holder.surfaceFrame
+        val surfaceW = frame.width().takeIf { it > 0 } ?: view.width
+        val surfaceH = frame.height().takeIf { it > 0 } ?: view.height
+        if (surfaceW <= 0 || surfaceH <= 0) return
+
+        val contentRect = computeVideoContentRect(surfaceW, surfaceH, videoWidth, videoHeight, scaleMode, zoom)
+        val geometryChanged = surfaceW != lastSurfaceW || surfaceH != lastSurfaceH || contentRect != lastContentRect
+        val effectiveForce = forceRedraw || geometryChanged
+
+        if (sampleTimeUs < 0L) {
+            clearSurfaceIfNeeded(holder, surfaceW, surfaceH, contentRect, effectiveForce)
+            return
+        }
+
+        val (renderW, renderH) = computeCappedAssRenderSize(contentRect, surfaceW, surfaceH)
+        val result =
+            surfaceSession.renderReusable(
+                document = document,
+                fonts = containerFonts,
+                fontsGen = fontsVersion.get(),
+                timeMs = (sampleTimeUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L),
+                frameW = renderW,
+                frameH = renderH,
+                storageW = videoWidth.takeIf { it > 0 } ?: renderW,
+                storageH = videoHeight.takeIf { it > 0 } ?: renderH,
+                forceRedraw = effectiveForce,
+            )
+
+        when (result.status) {
+            LibassBridge.RENDER_UNCHANGED -> Unit
+            LibassBridge.RENDER_EMPTY -> clearSurfaceIfNeeded(holder, surfaceW, surfaceH, contentRect, effectiveForce)
+            LibassBridge.RENDER_DRAWN -> {
+                blitLibassBitmapToSurface(
+                    holder = holder,
+                    result = result,
+                    surfaceW = surfaceW,
+                    surfaceH = surfaceH,
+                    renderW = renderW,
+                    renderH = renderH,
+                    contentRect = contentRect,
+                    videoWidth = videoWidth,
+                    videoHeight = videoHeight,
+                    scaleMode = scaleMode,
+                    zoom = zoom,
+                )
+            }
+        }
+    }
+
+    private fun clearSurfaceIfNeeded(
+        holder: android.view.SurfaceHolder,
+        surfaceW: Int,
+        surfaceH: Int,
+        contentRect: RectF,
+        forceClear: Boolean,
+    ) {
+        if (surfaceEmpty && !forceClear) return
+        postSurfaceCanvas(holder) { canvas ->
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        }
+        lastSurfaceW = surfaceW
+        lastSurfaceH = surfaceH
+        lastContentRect.set(contentRect)
+        surfaceEmpty = true
+    }
+
+    @Suppress("LongParameterList") // 提交脏区位图到字幕 Surface 所需的目标与源几何参数。
+    private fun blitLibassBitmapToSurface(
+        holder: android.view.SurfaceHolder,
+        result: LibassRenderResult,
+        surfaceW: Int,
+        surfaceH: Int,
+        renderW: Int,
+        renderH: Int,
+        contentRect: RectF,
+        videoWidth: Int,
+        videoHeight: Int,
+        scaleMode: VideoScaleMode,
+        zoom: Float,
+    ) {
+        val renderedBitmap = result.bitmap ?: return
+        val srcDirty =
+            Rect(
+                result.bounds[BOUNDS_LEFT_INDEX],
+                result.bounds[BOUNDS_TOP_INDEX],
+                result.bounds[BOUNDS_RIGHT_INDEX],
+                result.bounds[BOUNDS_BOTTOM_INDEX],
+            )
+        postSurfaceCanvas(holder) { canvas ->
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            val actualRect =
+                if (canvas.width == surfaceW && canvas.height == surfaceH) {
+                    contentRect
+                } else {
+                    computeVideoContentRect(canvas.width, canvas.height, videoWidth, videoHeight, scaleMode, zoom)
+                }
+            val scaleToX = actualRect.width() / renderW.toFloat()
+            val scaleToY = actualRect.height() / renderH.toFloat()
+            val dstDirty =
+                RectF(
+                    actualRect.left + srcDirty.left * scaleToX,
+                    actualRect.top + srcDirty.top * scaleToY,
+                    actualRect.left + srcDirty.right * scaleToX,
+                    actualRect.top + srcDirty.bottom * scaleToY,
+                )
+            canvas.drawBitmap(renderedBitmap, srcDirty, dstDirty, bitmapPaint)
+        }
+        lastSurfaceW = surfaceW
+        lastSurfaceH = surfaceH
+        lastContentRect.set(contentRect)
+        surfaceEmpty = false
+    }
+
+    private fun postSurfaceCanvas(
+        holder: android.view.SurfaceHolder,
+        draw: (Canvas) -> Unit,
+    ) {
+        val canvas =
+            try {
+                holder.lockCanvas()
+            } catch (_: Exception) {
+                null
+            } ?: return
+        try {
+            draw(canvas)
+        } finally {
+            try {
+                holder.unlockCanvasAndPost(canvas)
+            } catch (_: Exception) {
+                // 表面销毁竞态下忽略提交异常。
+            }
+        }
+    }
+
+    private fun computeCappedAssRenderSize(
+        contentRect: RectF,
+        surfaceW: Int,
+        surfaceH: Int,
+    ): Pair<Int, Int> {
+        val rawW = contentRect.width().coerceAtLeast(1f)
+        val rawH = contentRect.height().coerceAtLeast(1f)
+        val cap = maxOf(surfaceW, surfaceH, 1920).coerceAtMost(MAX_ASS_RENDER_DIM).toFloat()
+        val maxSide = maxOf(rawW, rawH)
+        val factor = if (maxSide > cap) cap / maxSide else 1f
+        return (rawW * factor).roundToInt().coerceAtLeast(1) to (rawH * factor).roundToInt().coerceAtLeast(1)
     }
 
     private fun drawAll(
@@ -227,11 +546,12 @@ internal class SubtitleOverlayRenderer {
         }
         val playResX = payload.document?.playResX?.takeIf { it > 0f } ?: contentRect.width().coerceAtLeast(1f)
         val playResY = payload.document?.playResY?.takeIf { it > 0f } ?: contentRect.height().coerceAtLeast(1f)
+        var nextPlainBottomY: Float? = null
         for (cue in payload.activeCues) {
             if (cue.format == SubtitleFormatKind.ASS_SSA) {
-                drawAssCue(canvas, contentRect, playResX, playResY, cue, payload.sampleTimeUs)
+                fallbackAssDrawer.drawAssCue(canvas, contentRect, playResX, playResY, cue, payload.sampleTimeUs)
             } else {
-                drawPlainTextCue(canvas, contentRect, cue, payload.settings)
+                nextPlainBottomY = drawPlainTextCue(canvas, contentRect, cue, payload.settings, nextPlainBottomY)
             }
         }
     }
@@ -270,9 +590,10 @@ internal class SubtitleOverlayRenderer {
         contentRect: RectF,
         cue: SubtitleCueEvent,
         settings: SubtitleSettings,
-    ) {
+        previousTopY: Float?,
+    ): Float? {
         val fullText = cue.spans.joinToString("") { it.text }.trim()
-        if (fullText.isEmpty()) return
+        if (fullText.isEmpty()) return previousTopY
         val visibleRect = RectF(contentRect)
         if (canvas.width > 0 && canvas.height > 0) {
             val intersected = visibleRect.intersect(0f, 0f, canvas.width.toFloat(), canvas.height.toFloat())
@@ -296,13 +617,20 @@ internal class SubtitleOverlayRenderer {
             strokeWidth = max(2f, textSize * PLAIN_TEXT_OUTLINE_RATIO)
             textAlign = Paint.Align.CENTER
         }
-        val lines = fullText.lines()
+        val maxAllowedWidth = (visibleRect.width() * PLAIN_TEXT_MAX_WIDTH_RATIO).coerceAtLeast(textSize)
+        val lines = wrapPlainTextLines(fullText, fillPaint, maxAllowedWidth)
         val fm = fillPaint.fontMetrics
         val lineHeight = (fm.descent - fm.ascent) * LINE_SPACING_MULTIPLIER
         val totalHeight = lineHeight * lines.size
         val maxWidth = lines.maxOfOrNull { fillPaint.measureText(it) } ?: 0f
         val centerX = visibleRect.centerX()
-        val bottomY = visibleRect.bottom - visibleRect.height() * PLAIN_TEXT_BOTTOM_MARGIN_RATIO
+        val stackGap = textSize * PLAIN_TEXT_STACK_GAP_RATIO
+        val bottomY =
+            if (previousTopY != null) {
+                previousTopY - stackGap
+            } else {
+                visibleRect.bottom - visibleRect.height() * PLAIN_TEXT_BOTTOM_MARGIN_RATIO
+            }
         val topY = bottomY - totalHeight
 
         val boxAlpha =
@@ -311,8 +639,8 @@ internal class SubtitleOverlayRenderer {
                 SubtitleBackgroundStyle.SEMI_TRANSPARENT_BOX -> SEMI_TRANSPARENT_ALPHA
                 SubtitleBackgroundStyle.OPAQUE_BOX -> OPAQUE_ALPHA
             }
+        val pad = if (boxAlpha > 0) textSize * PLAIN_TEXT_BOX_PADDING_RATIO else 0f
         if (boxAlpha > 0) {
-            val pad = textSize * PLAIN_TEXT_BOX_PADDING_RATIO
             boxPaint.color = Color.argb(boxAlpha, 0, 0, 0)
             canvas.drawRect(
                 centerX - maxWidth / 2f - pad,
@@ -327,9 +655,67 @@ internal class SubtitleOverlayRenderer {
             if (boxAlpha == 0) canvas.drawText(line, centerX, baseline, strokePaint)
             canvas.drawText(line, centerX, baseline, fillPaint)
         }
+        return topY - pad
     }
 
-    private fun drawAssCue(
+    private fun wrapPlainTextLines(
+        text: String,
+        paint: Paint,
+        maxWidth: Float,
+    ): List<String> =
+        buildList {
+            for (paragraph in text.lines()) {
+                if (paragraph.isEmpty() || paint.measureText(paragraph) <= maxWidth) {
+                    add(paragraph)
+                    continue
+                }
+                var start = 0
+                while (start < paragraph.length) {
+                    val count = paint.breakText(paragraph, start, paragraph.length, true, maxWidth, null).coerceAtLeast(1)
+                    var end = start + count
+                    if (end < paragraph.length) {
+                        val lastSpace = paragraph.lastIndexOf(' ', end - 1)
+                        if (lastSpace > start) {
+                            end = lastSpace
+                        }
+                    }
+                    add(paragraph.substring(start, end).trimEnd())
+                    start = if (end < paragraph.length && paragraph[end] == ' ') end + 1 else end
+                }
+            }
+        }
+
+    /** 保留与旧测试和截帧逻辑一致的整型矩形边界换算辅助方法。 */
+    internal companion object {
+        /**
+         * 将浮点内容矩形取整为整型 [Rect]。
+         *
+         * @param rect 浮点内容矩形。
+         * @return 取整后的矩形。
+         */
+        fun toRoundedRect(rect: RectF): Rect =
+            Rect(
+                rect.left.roundToInt(),
+                rect.top.roundToInt(),
+                rect.right.roundToInt(),
+                rect.bottom.roundToInt(),
+            )
+    }
+}
+
+/**
+ * 在纯 JVM 测试或原生 `libass` 不可用时使用的 Canvas ASS/SSA 兜底绘制器。
+ *
+ * @param fillPaint 复用的填充画笔。
+ * @param strokePaint 复用的描边画笔。
+ * @param boxPaint 复用的不透明背景框画笔。
+ */
+private class FallbackCanvasAssDrawer(
+    private val fillPaint: Paint,
+    private val strokePaint: Paint,
+    private val boxPaint: Paint,
+) {
+    fun drawAssCue(
         canvas: Canvas,
         contentRect: RectF,
         playResX: Float,
@@ -573,21 +959,253 @@ internal class SubtitleOverlayRenderer {
             1 -> targetY - bounds.centerY()
             else -> targetY - bounds.top
         }
+}
 
-    /** 保留与旧测试和截帧逻辑一致的整型矩形边界换算辅助方法。 */
-    internal companion object {
-        /**
-         * 将浮点内容矩形取整为整型 [Rect]。
-         *
-         * @param rect 浮点内容矩形。
-         * @return 取整后的矩形。
-         */
-        fun toRoundedRect(rect: RectF): Rect =
-            Rect(
-                rect.left.roundToInt(),
-                rect.top.roundToInt(),
-                rect.right.roundToInt(),
-                rect.bottom.roundToInt(),
+/**
+ * 封装单次原生 `libass` 帧渲染的输出状态、位图引用与脏矩形边界。
+ *
+ * @property status [LibassBridge.RENDER_UNCHANGED]、[LibassBridge.RENDER_EMPTY] 或 [LibassBridge.RENDER_DRAWN]。
+ * @property bitmap 已绘制预乘像素的可复用位图引用，未绘制时为空。
+ * @property bounds 长度为 4 的有效像素边界数组 `[minX, minY, maxX, maxY]`。
+ */
+private class LibassRenderResult(
+    val status: Int,
+    val bitmap: Bitmap?,
+    val bounds: IntArray,
+)
+
+/**
+ * 管理单个原生 `libass` 会话的轨道增量同步、容器内封字体同步与可复用离屏位图生命周期。
+ *
+ * @param context 应用上下文，用于初始化精选系统字体符号链接目录。
+ */
+private class LibassSessionHolder(
+    private val context: Context?,
+) : Closeable {
+    private var handle: Long = 0L
+    private var loadedFontsGen: Long = -1L
+    private var loadedScriptText: String? = null
+    private var loadedStreamBuffer: EmbeddedAssStreamBuffer? = null
+    private var syncedFlushGen: Long = -1L
+    private var syncedPacketCount: Int = 0
+    private var reusableBitmap: Bitmap? = null
+    private val dirtyBounds = IntArray(BOUNDS_ARRAY_SIZE)
+
+    @Synchronized
+    fun resetTrackAndFonts() {
+        loadedScriptText = null
+        loadedStreamBuffer = null
+        syncedFlushGen = -1L
+        syncedPacketCount = 0
+        loadedFontsGen = -1L
+        if (handle != 0L) {
+            LibassBridge.clearFonts(handle)
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        if (handle != 0L) {
+            LibassBridge.releaseSession(handle)
+            handle = 0L
+        }
+        reusableBitmap?.recycle()
+        reusableBitmap = null
+        loadedScriptText = null
+        loadedStreamBuffer = null
+        syncedFlushGen = -1L
+        syncedPacketCount = 0
+        loadedFontsGen = -1L
+    }
+
+    @Suppress("LongParameterList") // 集中同步字体、轨道与目标帧尺寸至原生 libass 复用缓冲。
+    @Synchronized
+    fun renderReusable(
+        document: SubtitleDocument,
+        fonts: List<EmbeddedFontAttachment>,
+        fontsGen: Long,
+        timeMs: Long,
+        frameW: Int,
+        frameH: Int,
+        storageW: Int,
+        storageH: Int,
+        forceRedraw: Boolean,
+    ): LibassRenderResult {
+        val bitmap = ensureReusableBitmap(frameW, frameH)
+        val status =
+            renderIntoBitmapLocked(
+                document = document,
+                fonts = fonts,
+                fontsGen = fontsGen,
+                timeMs = timeMs,
+                frameW = frameW,
+                frameH = frameH,
+                storageW = storageW,
+                storageH = storageH,
+                forceRedraw = forceRedraw,
+                targetBitmap = bitmap,
+                outBounds = dirtyBounds,
             )
+        return LibassRenderResult(status, bitmap.takeIf { status == LibassBridge.RENDER_DRAWN }, dirtyBounds)
+    }
+
+    @Suppress("LongParameterList") // 供暂停离屏位图渲染直接复用完整同步逻辑。
+    @Synchronized
+    fun renderIntoBitmap(
+        document: SubtitleDocument,
+        fonts: List<EmbeddedFontAttachment>,
+        fontsGen: Long,
+        timeMs: Long,
+        frameW: Int,
+        frameH: Int,
+        storageW: Int,
+        storageH: Int,
+        forceRedraw: Boolean,
+        targetBitmap: Bitmap,
+        outBounds: IntArray,
+    ): Int =
+        renderIntoBitmapLocked(
+            document = document,
+            fonts = fonts,
+            fontsGen = fontsGen,
+            timeMs = timeMs,
+            frameW = frameW,
+            frameH = frameH,
+            storageW = storageW,
+            storageH = storageH,
+            forceRedraw = forceRedraw,
+            targetBitmap = targetBitmap,
+            outBounds = outBounds,
+        )
+
+    @Suppress("LongParameterList") // 锁内执行原生会话创建、字体同步、轨道同步与单帧渲染。
+    private fun renderIntoBitmapLocked(
+        document: SubtitleDocument,
+        fonts: List<EmbeddedFontAttachment>,
+        fontsGen: Long,
+        timeMs: Long,
+        frameW: Int,
+        frameH: Int,
+        storageW: Int,
+        storageH: Int,
+        forceRedraw: Boolean,
+        targetBitmap: Bitmap,
+        outBounds: IntArray,
+    ): Int {
+        val sessionHandle = ensureSessionLocked()
+        if (sessionHandle == 0L) return LibassBridge.RENDER_EMPTY
+        val fontsUpdated = syncFontsLocked(sessionHandle, fonts, fontsGen)
+        val trackSynced = syncTrackLocked(sessionHandle, document, forceReload = fontsUpdated)
+        if (!trackSynced) return LibassBridge.RENDER_EMPTY
+        return LibassBridge.renderFrame(
+            handle = sessionHandle,
+            timeMs = timeMs,
+            frameWidth = frameW,
+            frameHeight = frameH,
+            storageWidth = storageW,
+            storageHeight = storageH,
+            forceRedraw = forceRedraw || fontsUpdated,
+            bitmap = targetBitmap,
+            outBounds = outBounds,
+        )
+    }
+
+    private fun ensureSessionLocked(): Long {
+        if (handle != 0L) return handle
+        val systemFonts = LibassBridge.prepareSystemFonts(context)
+        handle = LibassBridge.createSession(systemFonts)
+        return handle
+    }
+
+    private fun ensureReusableBitmap(
+        width: Int,
+        height: Int,
+    ): Bitmap {
+        val existing = reusableBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        existing?.recycle()
+        return createBitmap(width, height, Bitmap.Config.ARGB_8888).also { reusableBitmap = it }
+    }
+
+    private fun syncFontsLocked(
+        sessionHandle: Long,
+        fonts: List<EmbeddedFontAttachment>,
+        fontsGen: Long,
+    ): Boolean {
+        if (loadedFontsGen == fontsGen) return false
+        LibassBridge.clearFonts(sessionHandle)
+        for (font in fonts) {
+            LibassBridge.addFont(sessionHandle, font.name, font.data)
+        }
+        if (fonts.isNotEmpty()) {
+            LibassBridge.refreshFonts(sessionHandle)
+        }
+        loadedFontsGen = fontsGen
+        return true
+    }
+
+    private fun syncTrackLocked(
+        sessionHandle: Long,
+        document: SubtitleDocument,
+        forceReload: Boolean,
+    ): Boolean {
+        val rawScript = document.rawAssScript
+        if (rawScript != null) {
+            return syncRawScriptLocked(sessionHandle, rawScript, forceReload)
+        }
+        val streamBuffer = document.assStreamBuffer ?: return false
+        return syncStreamBufferLocked(sessionHandle, streamBuffer, forceReload)
+    }
+
+    private fun syncRawScriptLocked(
+        sessionHandle: Long,
+        rawScript: String,
+        forceReload: Boolean,
+    ): Boolean {
+        val sameScript = loadedScriptText == rawScript && loadedStreamBuffer == null && !forceReload
+        if (sameScript) return true
+        loadedStreamBuffer = null
+        syncedFlushGen = -1L
+        syncedPacketCount = 0
+        val ok = LibassBridge.loadScript(sessionHandle, rawScript.toByteArray(Charsets.UTF_8))
+        loadedScriptText = if (ok) rawScript else null
+        return ok
+    }
+
+    private fun syncStreamBufferLocked(
+        sessionHandle: Long,
+        streamBuffer: EmbeddedAssStreamBuffer,
+        forceReload: Boolean,
+    ): Boolean {
+        if (loadedStreamBuffer !== streamBuffer || forceReload) {
+            loadedScriptText = null
+            val ok = LibassBridge.initStreamTrack(sessionHandle, streamBuffer.codecPrivate.toByteArray(Charsets.UTF_8))
+            if (!ok) {
+                loadedStreamBuffer = null
+                return false
+            }
+            loadedStreamBuffer = streamBuffer
+            syncedFlushGen = -1L
+            syncedPacketCount = 0
+        }
+        val (flushGen, packets) = streamBuffer.snapshot()
+        if (flushGen != syncedFlushGen || syncedPacketCount > packets.size) {
+            LibassBridge.flushEvents(sessionHandle)
+            syncedFlushGen = flushGen
+            syncedPacketCount = 0
+        }
+        for (i in syncedPacketCount until packets.size) {
+            val pkt = packets[i]
+            val bytes = pkt.payload.toByteArray(Charsets.UTF_8)
+            if (pkt.isMatroskaChunk) {
+                LibassBridge.processChunk(sessionHandle, bytes, pkt.startMs, pkt.durationMs)
+            } else {
+                LibassBridge.processDialogue(sessionHandle, bytes)
+            }
+        }
+        syncedPacketCount = packets.size
+        return true
     }
 }

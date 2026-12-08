@@ -26,6 +26,49 @@ via FFmpeg's mjpeg decoder components.
 
 -------------------------------------------------------------------------------
 
+FriBidi (LGPL-2.1-or-later)
+---------------------------
+JustPlayer dynamically links unmodified FriBidi 1.0.16 shared library
+(libfribidi.so) compiled under GNU Lesser General Public License v2.1 or later
+(--enable-shared --disable-static).
+
+Corresponding FriBidi 1.0.16 source archive:
+  https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz
+  SHA-256: 1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c
+
+Build configuration and relinking instructions are provided in
+app/src/main/cpp/CMakeLists.txt of the JustPlayer source repository.
+
+-------------------------------------------------------------------------------
+
+libass (ISC)
+------------
+Copyright (C) 2006-2016 libass contributors
+Source archive (libass 0.17.4):
+  https://github.com/libass/libass/releases/download/0.17.4/libass-0.17.4.tar.xz
+  SHA-256: 78f1179b838d025e9c26e8fef33f8092f65611444ffa1bfc0cfac6a33511a05a
+
+-------------------------------------------------------------------------------
+
+FreeType (The FreeType Project License - FTL)
+---------------------------------------------
+Portions of this software are copyright © 2024 The FreeType Project
+(www.freetype.org). All rights reserved.
+Source archive (FreeType 2.13.3):
+  https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
+  SHA-256: 0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289
+
+-------------------------------------------------------------------------------
+
+HarfBuzz (Old MIT)
+------------------
+HarfBuzz is licensed under the Old MIT license.
+Source archive (HarfBuzz 10.2.0):
+  https://github.com/harfbuzz/harfbuzz/releases/download/10.2.0/harfbuzz-10.2.0.tar.xz
+  SHA-256: 620e3468faec2ea8685d32c46a58469b850ef63040b3565cde05959825b48227
+
+-------------------------------------------------------------------------------
+
 Apache Commons IO
 Copyright 2002-2025 The Apache Software Foundation
 

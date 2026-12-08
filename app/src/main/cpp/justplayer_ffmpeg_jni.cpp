@@ -974,6 +974,16 @@ const char* mapCodecToMime(AVCodecID codecId, int& outPcmEncoding) {
         case AV_CODEC_ID_PCM_F32LE:
             outPcmEncoding = kPcmF32Le;
             return "audio/raw";
+        case AV_CODEC_ID_ASS:
+        case AV_CODEC_ID_SSA:
+            return "text/x-ssa";
+        case AV_CODEC_ID_SUBRIP:
+        case AV_CODEC_ID_TEXT:
+            return "application/x-subrip";
+        case AV_CODEC_ID_WEBVTT:
+            return "text/vtt";
+        case AV_CODEC_ID_MOV_TEXT:
+            return "application/x-quicktime-tx3g";
         default:
             return nullptr;
     }
@@ -1007,18 +1017,28 @@ jbyteArray emitDemuxerPacket(JNIEnv* env, const DemuxerContext* ctx, const AVPac
         rawTs = pkt->dts;
     }
     int64_t ptsUs = 0;
-    if (st != nullptr && rawTs != AV_NOPTS_VALUE) {
+    int64_t durationUs = -1;
+    if (st != nullptr) {
         const AVRational usBase = {1, 1000000};
-        ptsUs = std::max<int64_t>(0, av_rescale_q(rawTs, st->time_base, usBase));
+        if (rawTs != AV_NOPTS_VALUE) {
+            ptsUs = std::max<int64_t>(0, av_rescale_q(rawTs, st->time_base, usBase));
+        }
+        if (pkt->duration > 0) {
+            durationUs = av_rescale_q(pkt->duration, st->time_base, usBase);
+        }
     }
     const int64_t ioPos = (ctx->fmtCtx->pb != nullptr) ? avio_tell(ctx->fmtCtx->pb) : -1;
-    const jlong meta[4] = {
+    const jlong meta[5] = {
         static_cast<jlong>(streamIdx),
         static_cast<jlong>(ptsUs),
         (pkt->flags & AV_PKT_FLAG_KEY) != 0 ? 1L : 0L,
         static_cast<jlong>(ioPos),
+        static_cast<jlong>(durationUs),
     };
-    env->SetLongArrayRegion(outMeta, 0, 4, meta);
+    const jsize metaLen = std::min<jsize>(5, env->GetArrayLength(outMeta));
+    if (metaLen > 0) {
+        env->SetLongArrayRegion(outMeta, 0, metaLen, meta);
+    }
 
     const jsize size = static_cast<jsize>(std::max(0, pkt->size));
     jbyteArray payload = env->NewByteArray(size);
@@ -1319,8 +1339,11 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeReadDem
     jlongArray outMeta) {
     auto* ctx = reinterpret_cast<DemuxerContext*>(handle);
     if (ctx == nullptr || ctx->fmtCtx == nullptr || ctx->packet == nullptr) {
-        const jlong eofMeta[4] = {-1L, 0L, 0L, -1L};
-        env->SetLongArrayRegion(outMeta, 0, 4, eofMeta);
+        const jlong eofMeta[5] = {-1L, 0L, 0L, -1L, -1L};
+        const jsize metaLen = std::min<jsize>(5, env->GetArrayLength(outMeta));
+        if (metaLen > 0) {
+            env->SetLongArrayRegion(outMeta, 0, metaLen, eofMeta);
+        }
         return nullptr;
     }
     while (true) {
@@ -1338,8 +1361,11 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeReadDem
         av_packet_unref(ctx->packet);
         const int readRet = av_read_frame(ctx->fmtCtx, ctx->packet);
         if (readRet < 0) {
-            const jlong eofMeta[4] = {-1L, 0L, 0L, -1L};
-            env->SetLongArrayRegion(outMeta, 0, 4, eofMeta);
+            const jlong eofMeta[5] = {-1L, 0L, 0L, -1L, -1L};
+            const jsize metaLen = std::min<jsize>(5, env->GetArrayLength(outMeta));
+            if (metaLen > 0) {
+                env->SetLongArrayRegion(outMeta, 0, metaLen, eofMeta);
+            }
             return nullptr;
         }
         const int streamIdx = ctx->packet->stream_index;

@@ -128,6 +128,75 @@ class JustPlayerSubtitleRendererTest {
         assertEquals("PLAIN-TOP", snapshot.single().spans.single().text)
     }
 
+    /** 推送带 `\0` 结尾的 CodecPrivate 与 Media3 相对时长 Matroska ASS 数据包，验证流式缓冲解析、动画标记与 Seek 清空。 */
+    @Test
+    fun assStreamBuffer_parsesMatroskaRelativeDurationAnimationAndFlushesOnSeek() {
+        val updates = mutableListOf<Triple<SubtitleDocument?, List<SubtitleCueEvent>, Long>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { doc, cues, timeUs -> updates += Triple(doc, cues, timeUs) },
+            )
+        val codecPrivate =
+            """
+            [Script Info]
+            ScriptType: v4.00+
+            PlayResX: 1920
+            PlayResY: 1080
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            Style: Default,Noto Sans CJK SC,64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,30,1
+            """.trimIndent() + "\u0000"
+        val format =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                .setInitializationData(
+                    listOf(
+                        "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
+                        codecPrivate.toByteArray(),
+                    ),
+                ).build()
+        val matroskaPacket = "Dialogue: 0:00:00:00,0:00:02:50,7,0,Default,,0,0,0,,{\\fad(300,300)}Fading Line\u0000"
+        val stream = FakeSubtitleSampleStream(format, listOf(1_000_000L to matroskaPacket.toByteArray()))
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            mediaPeriodId,
+        )
+        renderer.start()
+        renderer.render(1_100_000L, 0L)
+        renderer.render(1_200_000L, 0L)
+
+        val buffer = requireNotNull(updates.last().first?.assStreamBuffer)
+        assertTrue(!buffer.codecPrivate.contains('\u0000'))
+        val (_, packets) = buffer.snapshot()
+        assertEquals(1, packets.size)
+        assertTrue(packets.single().isMatroskaChunk)
+        assertTrue(packets.single().hasAnimation)
+        assertEquals(1_000L, packets.single().startMs)
+        assertEquals(2_500L, packets.single().durationMs)
+        assertEquals("7,0,Default,,0,0,0,,{\\fad(300,300)}Fading Line", packets.single().payload)
+        // 含 \fad 动画时两次间隔 100ms 的渲染应分别触发回调推进动画。
+        assertTrue("含动画标签时应持续推送更新，实际回调次数：${updates.size}", updates.size >= 2)
+
+        val prevFlushGen = buffer.flushGeneration
+        renderer.resetPosition(0L, false)
+        assertEquals(prevFlushGen + 1L, buffer.flushGeneration)
+        assertTrue(buffer.snapshot().second.isEmpty())
+    }
+
     /**
      * 按顺序输出字幕格式与带时间戳原始样本的轻量 [SampleStream] 测试替身。
      *
