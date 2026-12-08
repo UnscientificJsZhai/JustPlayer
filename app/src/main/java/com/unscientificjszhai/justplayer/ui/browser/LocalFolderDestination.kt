@@ -30,12 +30,14 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
  * @param onOpen 打开选择的子目录或视频。
  * @param onBack 返回上一级页面。
  * @param model 当前本地目录的视图模型。
+ * @param onLongPressEntry 长按可管理条目时触发的菜单回调，为空时禁用长按菜单。
  */
 @Composable
 fun LocalFolderDestination(
     onOpen: (AppDestination) -> Unit,
     onBack: () -> Unit,
     model: LocalFolderViewModel = hiltViewModel(),
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
@@ -65,6 +67,7 @@ fun LocalFolderDestination(
                 FolderIcon()
             }
         },
+        onLongPressEntry = onLongPressEntry,
         onIntent = model::dispatch,
     )
 }

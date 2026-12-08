@@ -43,6 +43,7 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
  * @property destination 用户点击该行后打开的目的地。
  * @property subtitle 列表行的补充说明，无需说明时为空。
  * @property video 本地视频的播放来源，目录或远程条目为空。
+ * @property actionTarget 长按该行时可执行管理操作的目标描述，不支持长按时为空。
  */
 data class BrowserEntry(
     val key: String,
@@ -50,6 +51,7 @@ data class BrowserEntry(
     val destination: AppDestination,
     val subtitle: String? = null,
     val video: MediaSource.LocalVideo? = null,
+    val actionTarget: BrowserActionTarget? = null,
 )
 
 /**
@@ -109,6 +111,7 @@ sealed interface FolderIntent : UiIntent {
  * @param listState 列表滚动状态，也供调用方判断哪些远程缩略图进入视口。
  * @param leadingContent 绘制在各行名称之前的缩略图或目录图标。
  * @param loadingMessage 等待目录数据时显示的提示资源。
+ * @param onLongPressEntry 长按支持管理操作的条目时触发的回调，为空时禁用长按菜单。
  * @param onIntent 接收用户返回、下拉刷新或打开项目的操作。
  */
 @Composable
@@ -117,6 +120,7 @@ fun FolderScreen(
     listState: LazyListState = rememberLazyListState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     @StringRes loadingMessage: Int = R.string.scanning_local,
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
     onIntent: (FolderIntent) -> Unit,
 ) {
     ObserveSortScrollReset(
@@ -173,11 +177,16 @@ fun FolderScreen(
                     }
                 } else {
                     items(state.entries, key = { it.key }) { entry ->
+                        val longPress =
+                            entry.actionTarget?.let { target ->
+                                onLongPressEntry?.let { callback -> { callback(target) } }
+                            }
                         MediaBrowserRow(
                             title = entry.title,
                             subtitle = entry.subtitle,
                             leading = { leadingContent(entry) },
                             onClick = { onIntent(FolderIntent.Open(entry.destination)) },
+                            onLongClick = longPress,
                         )
                     }
                 }

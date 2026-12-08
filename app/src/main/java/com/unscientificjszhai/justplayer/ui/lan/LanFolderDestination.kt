@@ -33,6 +33,7 @@ import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.ui.browser.BrowserActionTarget
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
 import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
@@ -50,6 +51,7 @@ import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
  * @param onBack 返回上一级。
  * @param model 此服务器和目录对应的视图模型。
  * @param serversModel 提供局域网权限检查与登录交互的服务器宿主视图模型。
+ * @param onLongPressEntry 长按远程视频条目时触发的菜单回调，为空时禁用长按菜单。
  */
 @Composable
 fun LanFolderDestination(
@@ -57,6 +59,7 @@ fun LanFolderDestination(
     onBack: () -> Unit,
     model: LanFolderViewModel = hiltViewModel(),
     serversModel: LanServersViewModel = hiltViewModel(),
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
@@ -142,7 +145,7 @@ fun LanFolderDestination(
                 }
             }
         } else {
-            LanFolderGrid(state, listState, model::thumbnail, model::dispatch)
+            LanFolderGrid(state, listState, model::thumbnail, model::dispatch, onLongPressEntry)
         }
     }
 }
@@ -154,6 +157,7 @@ fun LanFolderDestination(
  * @param listState 提供当前实际布局的列表状态。
  * @param thumbnail 按当前可见性加载缩略图。
  * @param onIntent 处理目录刷新及导航操作。
+ * @param onLongPressEntry 长按远程视频条目时触发的回调，为空时禁用长按菜单。
  */
 @Composable
 internal fun LanFolderGrid(
@@ -161,6 +165,7 @@ internal fun LanFolderGrid(
     listState: LazyListState,
     thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap?,
     onIntent: (FolderIntent) -> Unit,
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
 ) {
     val visible by remember(listState, state.files) {
         derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapNotNull { state.files[it.key] } }
@@ -199,6 +204,7 @@ internal fun LanFolderGrid(
             }
         },
         loadingMessage = R.string.lan_loading_folder,
+        onLongPressEntry = onLongPressEntry,
         onIntent = onIntent,
     )
 }

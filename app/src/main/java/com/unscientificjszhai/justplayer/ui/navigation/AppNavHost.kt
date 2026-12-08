@@ -14,6 +14,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.unscientificjszhai.justplayer.PlayerActivity
+import com.unscientificjszhai.justplayer.ui.browser.FileBrowserActionsHost
 import com.unscientificjszhai.justplayer.ui.browser.LocalFolderDestination
 import com.unscientificjszhai.justplayer.ui.components.isWideWindow
 import com.unscientificjszhai.justplayer.ui.home.HomeDestination
@@ -91,9 +92,21 @@ private fun AppNavHost(
         navController = navController,
         startDestination = startDestination,
     ) {
-        page<HomeRoute> { HomeDestination(open) }
-        page<LocalFolderRoute> { LocalFolderDestination(open, back) }
-        page<LanFolderRoute> { LanFolderDestination(open, back) }
+        page<HomeRoute> {
+            FileBrowserActionsHost { openMenu ->
+                HomeDestination(open, onLongPressLocalTarget = openMenu)
+            }
+        }
+        page<LocalFolderRoute> {
+            FileBrowserActionsHost { openMenu ->
+                LocalFolderDestination(open, back, onLongPressEntry = openMenu)
+            }
+        }
+        page<LanFolderRoute> {
+            FileBrowserActionsHost { openMenu ->
+                LanFolderDestination(open, back, onLongPressEntry = openMenu)
+            }
+        }
         page<SettingsRoute> { entry ->
             val selected by entry.savedStateHandle.getStateFlow<String?>(WIDE_SETTINGS_CATEGORY, null).collectAsState()
             val wideSettings = isWideWindow()

@@ -9,14 +9,17 @@ import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.ApplicationScope
+import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.FileSortOption
 import com.unscientificjszhai.justplayer.domain.model.FileSorter
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.isVideoFileName
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
+import com.unscientificjszhai.justplayer.ui.browser.BrowserActionTarget
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderEffect
 import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
@@ -219,7 +222,21 @@ class LanFolderViewModel internal constructor(
                             files[key] = node
                             PlayerRoute(key)
                         }
-                    BrowserEntry(key, node.name, destination)
+                    val actionTarget =
+                        if (node.directory) {
+                            null
+                        } else {
+                            val lanVideo =
+                                MediaSource.LanVideo(
+                                    serverId = route.serverId,
+                                    relativePath = node.relativePath,
+                                    displayName = node.name,
+                                    signature = ContentSignature(node.sizeBytes, node.lastModifiedEpochMs),
+                                    createdAtEpochMs = node.createdAtEpochMs,
+                                )
+                            BrowserActionTarget.LanVideoItem(lanVideo, node)
+                        }
+                    BrowserEntry(key, node.name, destination, actionTarget = actionTarget)
                 }
         return entries to files
     }

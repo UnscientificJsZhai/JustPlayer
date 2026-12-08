@@ -101,10 +101,28 @@ class LocalFolderViewModel internal constructor(
                     val entries =
                         sortedFolders.map { folder ->
                             val child = LocalFolderRoute(folder.id.bucketKey, folder.id.relativePath, folder.title)
-                            BrowserEntry("folder/" + folder.id.relativePath, folder.title, child, folder.subtitle)
+                            val target =
+                                if (folder.id.relativePath.isNotEmpty()) {
+                                    BrowserActionTarget.LocalFolderItem(folder)
+                                } else {
+                                    null
+                                }
+                            BrowserEntry(
+                                key = "folder/" + folder.id.relativePath,
+                                title = folder.title,
+                                destination = child,
+                                subtitle = folder.subtitle,
+                                actionTarget = target,
+                            )
                         } +
                             sortedVideos.map { video ->
-                                BrowserEntry(video.mediaKey, video.displayName, PlayerRoute(video.mediaKey), video = video)
+                                BrowserEntry(
+                                    key = video.mediaKey,
+                                    title = video.displayName,
+                                    destination = PlayerRoute(video.mediaKey),
+                                    video = video,
+                                    actionTarget = BrowserActionTarget.LocalVideoItem(video, folderId),
+                                )
                             }
                     updateState {
                         it.copy(

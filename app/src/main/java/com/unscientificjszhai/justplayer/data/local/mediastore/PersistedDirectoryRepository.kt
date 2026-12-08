@@ -47,18 +47,28 @@ class PersistedDirectoryRepository
             }
 
         /**
-         * 持久保留文档树的读权限并保存目录元数据。
+         * 持久保留文档树的读写权限（提供方仅支持只读时回退读权限）并保存目录元数据。
          *
          * @param treeUri 文档选择器返回的树 URI。
          */
         override suspend fun add(treeUri: String) {
             val tree = treeUri.toUri()
             require(DocumentsContract.isTreeUri(tree))
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            val readFlag = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            val writeFlag = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             changes.withLock {
                 withContext(dispatcher + NonCancellable) {
-                    val previouslyHeld = resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
-                    resolver.takePersistableUriPermission(tree, flags)
+                    val existing = resolver.persistedUriPermissions.firstOrNull { it.uri == tree }
+                    val previouslyRead = existing?.isReadPermission == true
+                    val previouslyWrite = existing?.isWritePermission == true
+                    val acquiredWrite =
+                        try {
+                            resolver.takePersistableUriPermission(tree, readFlag or writeFlag)
+                            true
+                        } catch (_: SecurityException) {
+                            resolver.takePersistableUriPermission(tree, readFlag)
+                            false
+                        }
                     var saved = false
                     try {
                         val id = DocumentsContract.getTreeDocumentId(tree)
@@ -71,14 +81,21 @@ class PersistedDirectoryRepository
                         dao.insert(AuthorizedDirectoryEntity(treeUri, label, path.ifEmpty { label }, System.currentTimeMillis()))
                         saved = true
                     } finally {
-                        if (!saved && !previouslyHeld) resolver.releasePersistableUriPermission(tree, flags)
+                        if (!saved) {
+                            var rollbackFlags = 0
+                            if (!previouslyRead) rollbackFlags = rollbackFlags or readFlag
+                            if (acquiredWrite && !previouslyWrite) rollbackFlags = rollbackFlags or writeFlag
+                            if (rollbackFlags != 0) {
+                                runCatching { resolver.releasePersistableUriPermission(tree, rollbackFlags) }
+                            }
+                        }
                     }
                 }
             }
         }
 
         /**
-         * 移除授权目录记录并释放相应持久读取权限。
+         * 移除授权目录记录并释放相应持久读写权限。
          *
          * @param treeUri 待移除目录的树 URI。
          */
@@ -86,8 +103,12 @@ class PersistedDirectoryRepository
             val tree = treeUri.toUri()
             changes.withLock {
                 withContext(dispatcher + NonCancellable) {
-                    if (resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }) {
-                        resolver.releasePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val held = resolver.persistedUriPermissions.firstOrNull { it.uri == tree }
+                    var releaseFlags = 0
+                    if (held?.isReadPermission == true) releaseFlags = releaseFlags or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    if (held?.isWritePermission == true) releaseFlags = releaseFlags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    if (releaseFlags != 0) {
+                        runCatching { resolver.releasePersistableUriPermission(tree, releaseFlags) }
                     }
                     dao.delete(treeUri)
                 }

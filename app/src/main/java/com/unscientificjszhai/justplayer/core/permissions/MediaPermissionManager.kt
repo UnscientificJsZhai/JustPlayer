@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.core.permissions
 import android.Manifest.permission.READ_EXTERNAL_STORAGE
 import android.Manifest.permission.READ_MEDIA_VIDEO
 import android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+import android.Manifest.permission.WRITE_EXTERNAL_STORAGE
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -39,6 +40,20 @@ interface MediaPermissionGateway {
      * @return Android 11+ 已授予所有文件访问权限或 Android 10 已授予完整存储权限时为真。
      */
     fun hasAllFilesAccess(): Boolean = false
+
+    /**
+     * 判断当前应用是否持有在本地共享存储中执行文件与目录写操作的权限。
+     *
+     * @return Android 11+ 已授予所有文件访问权限，或 Android 10 已授予外部存储写权限时为真。
+     */
+    fun hasWriteFilesAccess(): Boolean = hasAllFilesAccess()
+
+    /**
+     * 判断当前设备是否使用旧版外部存储写入权限（Android 10）而非所有文件访问权限页面。
+     *
+     * @return 系统版本低于 Android 11 时返回真。
+     */
+    fun usesLegacyWritePermission(): Boolean = false
 
     /**
      * 按设备版本选择需要申请的存储空间权限或媒体视频权限。
@@ -110,6 +125,25 @@ class MediaPermissionManager
                 currentState() == MediaPermissionState.FULL
             }
 
+        /**
+         * 判断当前应用是否持有在本地共享存储中执行文件与目录写操作的权限。
+         *
+         * @return Android 11+ 已授予所有文件访问权限，或 Android 10 已授予外部存储写权限时为真。
+         */
+        override fun hasWriteFilesAccess(): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                context.checkSelfPermission(WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+
+        /**
+         * 判断当前设备是否使用旧版外部存储写入权限（Android 10）而非所有文件访问权限页面。
+         *
+         * @return 系统版本低于 Android 11 时返回真。
+         */
+        override fun usesLegacyWritePermission(): Boolean = usesLegacyWritePermissionFor(Build.VERSION.SDK_INT)
+
         private fun isAllFilesManagerGranted(): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
@@ -158,6 +192,14 @@ class MediaPermissionManager
              * @return API 低于 33 时返回真。
              */
             internal fun usesLegacyStoragePermissionFor(sdk: Int): Boolean = sdk < Build.VERSION_CODES.TIRAMISU
+
+            /**
+             * 判断指定系统版本是否使用旧版外部存储写入运行时权限（Android 10）。
+             *
+             * @param sdk Android API 级别。
+             * @return API 低于 30 时返回真。
+             */
+            internal fun usesLegacyWritePermissionFor(sdk: Int): Boolean = sdk < Build.VERSION_CODES.R
 
             /**
              * 根据是否曾请求过以及系统是否展示权限说明，判断是否还能弹出系统权限框。

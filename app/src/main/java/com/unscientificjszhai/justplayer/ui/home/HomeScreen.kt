@@ -59,7 +59,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.ui.browser.BrowserActionTarget
 import com.unscientificjszhai.justplayer.ui.browser.FolderIcon
 import com.unscientificjszhai.justplayer.ui.browser.MediaBrowserRow
 import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
@@ -82,11 +84,13 @@ import com.unscientificjszhai.justplayer.ui.navigation.SettingsRoute
  *
  * @param onOpen 打开设置、播放列表、本地目录、局域网目录或播放器。
  * @param model 观察本地媒体索引并处理权限变化的视图模型。
+ * @param onLongPressLocalTarget 长按首页本地目录或直属视频时触发的菜单回调，为空时禁用长按菜单。
  */
 @Composable
 fun HomeDestination(
     onOpen: (AppDestination) -> Unit,
     model: HomeViewModel = hiltViewModel(),
+    onLongPressLocalTarget: ((BrowserActionTarget) -> Unit)? = null,
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val navigate by rememberUpdatedState(onOpen)
@@ -141,6 +145,7 @@ fun HomeDestination(
             serverItems = { expandedOffline, onToggleOffline ->
                 lanServerItems(servers, expandedOffline, onToggleOffline, dispatch)
             },
+            onLongPressLocalTarget = onLongPressLocalTarget,
         )
     }
 }
@@ -156,6 +161,7 @@ fun HomeDestination(
  * @param hasServers 当前是否已添加至少一台局域网服务器，用于判断是否处于完全空列表状态。
  * @param videoThumbnail 为首页根目录直属视频提供缩略图。
  * @param serverItems 向首页列表顶部填充局域网服务器条目的扩展函数。
+ * @param onLongPressLocalTarget 长按首页可管理本地文件夹或直属视频时触发的回调，为空时禁用长按菜单。
  */
 @Composable
 fun HomeScreen(
@@ -167,6 +173,7 @@ fun HomeScreen(
     hasServers: Boolean = false,
     videoThumbnail: @Composable (MediaSource.LocalVideo) -> Bitmap? = { null },
     serverItems: LazyListScope.(expandedOffline: Boolean, onToggleOffline: () -> Unit) -> Unit = { _, _ -> },
+    onLongPressLocalTarget: ((BrowserActionTarget) -> Unit)? = null,
 ) {
     var expandedOffline by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -222,26 +229,12 @@ fun HomeScreen(
                 contentPadding = PaddingValues(top = 8.dp, bottom = LocalBottomSystemInset.current + 88.dp),
             ) {
                 serverItems(expandedOffline) { expandedOffline = !expandedOffline }
-                items(state.folders, key = { "folder:${it.id.bucketKey}:${it.id.relativePath}" }) { folder ->
-                    MediaBrowserRow(
-                        title = folder.title,
-                        subtitle = folder.subtitle,
-                        leading = { FolderIcon() },
-                        onClick = {
-                            onIntent(
-                                HomeIntent.Open(LocalFolderRoute(folder.id.bucketKey, folder.id.relativePath, folder.title)),
-                            )
-                        },
-                    )
-                }
-                items(state.videos, key = { "video:${it.mediaKey}" }) { video ->
-                    val bitmap = videoThumbnail(video)
-                    MediaBrowserRow(
-                        title = video.displayName,
-                        leading = { VideoThumbnail(bitmap) },
-                        onClick = { onIntent(HomeIntent.Open(PlayerRoute(video.mediaKey))) },
-                    )
-                }
+                homeLocalItems(
+                    state = state,
+                    videoThumbnail = videoThumbnail,
+                    onIntent = onIntent,
+                    onLongPressLocalTarget = onLongPressLocalTarget,
+                )
                 if (isEmptyContent) {
                     item(key = "home-empty") {
                         Box(
@@ -258,6 +251,55 @@ fun HomeScreen(
                 }
             }
         }
+    }
+}
+
+private fun LazyListScope.homeLocalItems(
+    state: HomeState,
+    videoThumbnail: @Composable (MediaSource.LocalVideo) -> Bitmap?,
+    onIntent: (HomeIntent) -> Unit,
+    onLongPressLocalTarget: ((BrowserActionTarget) -> Unit)?,
+) {
+    items(state.folders, key = { "folder:${it.id.bucketKey}:${it.id.relativePath}" }) { folder ->
+        val folderTarget =
+            if (folder.id.relativePath.isNotEmpty()) {
+                BrowserActionTarget.LocalFolderItem(folder)
+            } else {
+                null
+            }
+        val onLongClickFolder: (() -> Unit)? =
+            if (folderTarget != null && onLongPressLocalTarget != null) {
+                { onLongPressLocalTarget(folderTarget) }
+            } else {
+                null
+            }
+        MediaBrowserRow(
+            title = folder.title,
+            subtitle = folder.subtitle,
+            leading = { FolderIcon() },
+            onClick = {
+                onIntent(
+                    HomeIntent.Open(LocalFolderRoute(folder.id.bucketKey, folder.id.relativePath, folder.title)),
+                )
+            },
+            onLongClick = onLongClickFolder,
+        )
+    }
+    items(state.videos, key = { "video:${it.mediaKey}" }) { video ->
+        val bitmap = videoThumbnail(video)
+        val parentRoot = LocalFolderId("primary", "")
+        val onLongClickVideo: (() -> Unit)? =
+            if (onLongPressLocalTarget != null) {
+                { onLongPressLocalTarget(BrowserActionTarget.LocalVideoItem(video, parentRoot)) }
+            } else {
+                null
+            }
+        MediaBrowserRow(
+            title = video.displayName,
+            leading = { VideoThumbnail(bitmap) },
+            onClick = { onIntent(HomeIntent.Open(PlayerRoute(video.mediaKey))) },
+            onLongClick = onLongClickVideo,
+        )
     }
 }
 

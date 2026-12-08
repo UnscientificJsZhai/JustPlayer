@@ -16,6 +16,26 @@ data class LocalFolderId(
 ) {
     val name: String get() = relativePath.substringAfterLast('/')
     val parent: LocalFolderId? get() = if (relativePath.isEmpty()) null else copy(relativePath = relativePath.substringBeforeLast('/', ""))
+
+    /**
+     * 判断当前目录是否与 [ancestor] 相同，或位于 [ancestor] 的任意层级子目录内。
+     *
+     * @param ancestor 作为比较基准的祖先目录标识。
+     * @return 同存储源且当前目录等于或深于 [ancestor] 时为真。
+     */
+    fun isSelfOrDescendantOf(ancestor: LocalFolderId): Boolean {
+        if (bucketKey != ancestor.bucketKey) return false
+        if (ancestor.relativePath.isEmpty()) return true
+        return relativePath == ancestor.relativePath || relativePath.startsWith("${ancestor.relativePath}/")
+    }
+
+    /**
+     * 判断当前目录是否严格位于 [ancestor] 内部的下级目录中（不包含自身）。
+     *
+     * @param ancestor 作为比较基准的祖先目录标识。
+     * @return 当前目录不等于 [ancestor] 且为其子孙目录时为真。
+     */
+    fun isStrictDescendantOf(ancestor: LocalFolderId): Boolean = this != ancestor && isSelfOrDescendantOf(ancestor)
 }
 
 /**

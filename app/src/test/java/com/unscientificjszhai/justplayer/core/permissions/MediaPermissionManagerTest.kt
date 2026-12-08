@@ -58,4 +58,12 @@ class MediaPermissionManagerTest {
             )
         }
     }
+
+    /** 验证仅 Android 10 使用旧版写入权限分支，Android 11 及以上统一使用所有文件访问权限引导。 */
+    @Test
+    fun usesLegacyWritePermissionFor_distinguishesApi29AndApi30Plus() {
+        assertTrue(MediaPermissionManager.usesLegacyWritePermissionFor(29))
+        assertFalse(MediaPermissionManager.usesLegacyWritePermissionFor(30))
+        assertFalse(MediaPermissionManager.usesLegacyWritePermissionFor(35))
+    }
 }
