@@ -1,0 +1,60 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns:
+          - '*'
+
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      build-toolchain:
+        patterns:
+          - com.android.*
+          - org.jetbrains.kotlin.*
+          - com.google.devtools.ksp*
+          - com.google.dagger:*
+          - io.gitlab.arturbosch.detekt*
+      media3:
+        patterns:
+          - androidx.media3:*
+      androidx:
+        patterns:
+          - androidx.*
+        exclude-patterns:
+          - androidx.media3:*
+      third-party:
+        patterns:
+          - org.jetbrains.kotlinx:*
+          - com.squareup.okhttp3:*
+          - commons-net:*
+          - com.hierynomus:*
+          - org.slf4j:*
+          - junit:*
+    ignore:
+      # 与 gradle/libs.versions.toml 保持一致：2026.11.01 起需要 compileSdk 37.1，当前项目使用 37.0。
+      - dependency-name: androidx.compose:compose-bom
+        versions:
+          - '>= 2026.11.00'
+      # 与 gradle/libs.versions.toml 保持一致：Hilt 2.61 注解处理器最多支持 Kotlin 2.4 元数据。
+      - dependency-name: org.jetbrains.kotlin.*
+        versions:
+          - '>= 2.5.0'

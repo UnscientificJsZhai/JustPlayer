@@ -11,63 +11,62 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
-    name: ${{ matrix.check }}
+  unit-tests:
+    name: unit-tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - check: unit-tests
-            task: :app:testDebugUnitTest
-            reports: |
-              app/build/reports/tests/testDebugUnitTest/
-              app/build/test-results/testDebugUnitTest/
-          - check: instrumented-tests
-            task: :app:connectedDebugAndroidTest
-            reports: |
-              app/build/reports/androidTests/connected/
-              app/build/outputs/androidTest-results/connected/
+    timeout-minutes: 15
 
     steps:
-      - &checkout
-        uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - &setup-java
-        uses: actions/setup-java@v6.3.0
+      - uses: ./.github/actions/setup-android
         with:
-          distribution: temurin
-          java-version: '25'
+          install-sdk: 'true'
+          install-ndk: 'false'
 
-      - &setup-gradle
-        uses: gradle/actions/setup-gradle@v6.4.1
+      - name: Run unit tests
+        run: ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
 
-      - &install-android-sdk
-        name: Install Android SDK packages
-        if: matrix.check != 'detekt'
-        run: |
-          if [ "${{ matrix.check }}" = "instrumented-tests" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-              'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.31.6'
-          else
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-              'platforms;android-37.0' 'build-tools;36.0.0'
-          fi
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: unit-tests-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: ignore
 
-      - name: Run Gradle check
-        if: matrix.check != 'instrumented-tests'
-        env:
-          GRADLE_TASK: ${{ matrix.task }}
-        run: ./gradlew --no-daemon --console=plain "$GRADLE_TASK"
+  instrumented-tests:
+    name: instrumented-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-android
+        with:
+          install-sdk: 'true'
+          install-ndk: 'true'
+
+      - name: Cache native FFmpeg and libass builds
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            .gradle/ffmpeg-cache/install-lgpl21-v2/x86_64
+            .gradle/ffmpeg-cache/libass-stack-v1/x86_64
+          key: native-deps-${{ runner.os }}-x86_64-ndk28.2.13676358-cmake3.31.6-${{ hashFiles('app/src/main/cpp/CMakeLists.txt') }}
 
       - name: Enable KVM
-        if: matrix.check == 'instrumented-tests'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
@@ -76,28 +75,53 @@ jobs:
           test -r /dev/kvm
           test -w /dev/kvm
 
-      - name: Run tests on Android emulator
-        if: matrix.check == 'instrumented-tests'
+      - name: Cache AVD snapshot
+        id: avd-cache
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ runner.os }}-api35-google_apis-x86_64-v1
+
+      - name: Create AVD and generate snapshot for caching
+        if: steps.avd-cache.outputs.cache-hit != 'true'
         uses: reactivecircus/android-emulator-runner@v2.38.0
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim
-          script: ./gradlew --no-daemon --console=plain ${{ matrix.task }}
+          force-avd-creation: false
+          disable-animations: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: echo "Generated AVD snapshot for caching."
 
-      - &upload-reports
-        name: Upload reports
+      - name: Run tests on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: ./gradlew --no-daemon --console=plain --stacktrace -Pjustplayer.abiFilters=x86_64 :app:connectedDebugAndroidTest
+
+      - name: Upload reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ matrix.check }}-reports
-          path: ${{ matrix.reports }}
+          name: instrumented-tests-reports
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+          retention-days: 14
+          if-no-files-found: ignore
 
   static-analysis:
     name: ${{ matrix.check }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: read
@@ -108,30 +132,44 @@ jobs:
         include:
           - check: detekt
             task: :detekt
+            install-sdk: 'false'
             reports: build/reports/detekt/
             sarif: build/reports/detekt/detekt.sarif
           - check: android-lint
             task: :app:lintDebug
+            install-sdk: 'true'
             reports: app/build/reports/lint-results-debug.*
             sarif: app/build/reports/lint-results-debug.sarif
 
     steps:
-      - *checkout
-      - *setup-java
-      - *setup-gradle
-      - *install-android-sdk
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-android
+        with:
+          install-sdk: ${{ matrix.install-sdk }}
+          install-ndk: 'false'
 
       - name: Run Gradle analysis
         env:
           GRADLE_TASK: ${{ matrix.task }}
           SARIF_FILE: ${{ matrix.sarif }}
         run: |
-          ./gradlew --no-daemon --console=plain "$GRADLE_TASK"
+          ./gradlew --no-daemon --console=plain --stacktrace "$GRADLE_TASK"
           test -s "$SARIF_FILE"
 
-      - *upload-reports
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.check }}-reports
+          path: ${{ matrix.reports }}
+          retention-days: 14
+          if-no-files-found: ignore
 
       # 私有或内部仓库启用 GitHub Code Security 后，将 ENABLE_CODE_SCANNING 设为 true。
+      # GitHub 官方建议 codeql-action 追踪 v4 大版本以持续获取最新 CodeQL bundle 与安全更新。
       - name: Upload SARIF to GitHub code scanning
         if: >-
           ${{ !cancelled() && hashFiles(matrix.sarif) != '' &&

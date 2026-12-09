@@ -22,33 +22,7 @@ set(FFMPEG_SHARED_LIBS
 )
 
 file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}")
-# 多 ABI 与 Debug/Release 并行配置 CMake 时通过文件锁串行化同 ABI 下载与编译，避免临时文件竞态
-file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY)
-
-if(NOT EXISTS "${FFMPEG_TARBALL}")
-    set(_tmp_tarball "${FFMPEG_TARBALL}.${ANDROID_ABI}.${CMAKE_BUILD_TYPE}.tmp")
-    message(STATUS "正在下载官方 FFmpeg ${FFMPEG_VERSION} 源码包...")
-    file(DOWNLOAD "${FFMPEG_URL}" "${_tmp_tarball}"
-        EXPECTED_HASH "SHA256=${FFMPEG_SHA256}"
-        SHOW_PROGRESS
-        STATUS _dl_status
-    )
-    list(GET _dl_status 0 _dl_code)
-    if(NOT _dl_code EQUAL 0)
-        file(REMOVE "${_tmp_tarball}")
-        file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-        message(FATAL_ERROR "下载 FFmpeg ${FFMPEG_VERSION} 失败：${_dl_status}")
-    endif()
-    file(RENAME "${_tmp_tarball}" "${FFMPEG_TARBALL}")
-else()
-    file(SHA256 "${FFMPEG_TARBALL}" _actual_sha256)
-    if(NOT "${_actual_sha256}" STREQUAL "${FFMPEG_SHA256}")
-        file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-        message(FATAL_ERROR "缓存的 FFmpeg 源码包 SHA256 不匹配：${_actual_sha256}")
-    endif()
-endif()
-file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-
+# 多 ABI 与 Debug/Release 并行配置 CMake 时通过文件锁串行化同 ABI 编译，避免临时文件竞态
 file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY)
 set(FFMPEG_READY TRUE)
 foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
@@ -58,6 +32,35 @@ foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
 endforeach()
 if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h")
     set(FFMPEG_READY FALSE)
+endif()
+
+if(NOT FFMPEG_READY)
+    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY)
+    if(NOT EXISTS "${FFMPEG_TARBALL}")
+        set(_tmp_tarball "${FFMPEG_TARBALL}.${ANDROID_ABI}.${CMAKE_BUILD_TYPE}.tmp")
+        message(STATUS "正在下载官方 FFmpeg ${FFMPEG_VERSION} 源码包...")
+        file(DOWNLOAD "${FFMPEG_URL}" "${_tmp_tarball}"
+            EXPECTED_HASH "SHA256=${FFMPEG_SHA256}"
+            SHOW_PROGRESS
+            STATUS _dl_status
+        )
+        list(GET _dl_status 0 _dl_code)
+        if(NOT _dl_code EQUAL 0)
+            file(REMOVE "${_tmp_tarball}")
+            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
+            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
+            message(FATAL_ERROR "下载 FFmpeg ${FFMPEG_VERSION} 失败：${_dl_status}")
+        endif()
+        file(RENAME "${_tmp_tarball}" "${FFMPEG_TARBALL}")
+    else()
+        file(SHA256 "${FFMPEG_TARBALL}" _actual_sha256)
+        if(NOT "${_actual_sha256}" STREQUAL "${FFMPEG_SHA256}")
+            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
+            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
+            message(FATAL_ERROR "缓存的 FFmpeg 源码包 SHA256 不匹配：${_actual_sha256}")
+        endif()
+    endif()
+    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
 endif()
 
 # 共享 NDK 工具链与并发度变量（供 FFmpeg 与 libass 技术栈共同复用）
@@ -288,13 +291,6 @@ function(justplayer_ensure_tarball _name _tarball _url _fallback_url _sha256)
     endif()
 endfunction()
 
-file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY)
-justplayer_ensure_tarball("FreeType ${FREETYPE_VERSION}" "${FREETYPE_TARBALL}" "${FREETYPE_URL}" "${FREETYPE_FALLBACK_URL}" "${FREETYPE_SHA256}")
-justplayer_ensure_tarball("FriBidi ${FRIBIDI_VERSION}" "${FRIBIDI_TARBALL}" "${FRIBIDI_URL}" "" "${FRIBIDI_SHA256}")
-justplayer_ensure_tarball("HarfBuzz ${HARFBUZZ_VERSION}" "${HARFBUZZ_TARBALL}" "${HARFBUZZ_URL}" "" "${HARFBUZZ_SHA256}")
-justplayer_ensure_tarball("libass ${LIBASS_VERSION}" "${LIBASS_TARBALL}" "${LIBASS_URL}" "" "${LIBASS_SHA256}")
-file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY RELEASE)
-
 file(LOCK "${FFMPEG_CACHE_ROOT}/libass-build-${ANDROID_ABI}.lock" DIRECTORY)
 set(LIBASS_STACK_READY TRUE)
 foreach(_artifact IN ITEMS
@@ -310,6 +306,13 @@ foreach(_artifact IN ITEMS
 endforeach()
 
 if(NOT LIBASS_STACK_READY)
+    file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY)
+    justplayer_ensure_tarball("FreeType ${FREETYPE_VERSION}" "${FREETYPE_TARBALL}" "${FREETYPE_URL}" "${FREETYPE_FALLBACK_URL}" "${FREETYPE_SHA256}")
+    justplayer_ensure_tarball("FriBidi ${FRIBIDI_VERSION}" "${FRIBIDI_TARBALL}" "${FRIBIDI_URL}" "" "${FRIBIDI_SHA256}")
+    justplayer_ensure_tarball("HarfBuzz ${HARFBUZZ_VERSION}" "${HARFBUZZ_TARBALL}" "${HARFBUZZ_URL}" "" "${HARFBUZZ_SHA256}")
+    justplayer_ensure_tarball("libass ${LIBASS_VERSION}" "${LIBASS_TARBALL}" "${LIBASS_URL}" "" "${LIBASS_SHA256}")
+    file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY RELEASE)
+
     set(ASS_BUILD_WORK "${CMAKE_CURRENT_BINARY_DIR}/libass-work")
     file(REMOVE_RECURSE "${ASS_BUILD_WORK}")
     file(MAKE_DIRECTORY "${ASS_BUILD_WORK}")

@@ -27,8 +27,19 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        val configuredAbiFilters =
+            providers
+                .gradleProperty("justplayer.abiFilters")
+                .orNull
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                ?.takeIf { it.isNotEmpty() }
+                ?: setOf("arm64-v8a", "x86_64")
+
         ndk {
-            abiFilters += setOf("arm64-v8a", "x86_64")
+            abiFilters += configuredAbiFilters
         }
 
         externalNativeBuild {
