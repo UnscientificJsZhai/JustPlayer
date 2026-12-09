@@ -54,6 +54,11 @@ private const val GREEN_SHIFT = 8
 private const val COLOR_WHITE = -0x1
 private const val COLOR_BLACK = -0x1000000
 private const val DEFAULT_PERCENT = 100f
+private const val MAX_STREAM_ASS_PACKETS = 4_096
+private const val MATROSKA_ASS_FIELD_COUNT = 9
+private const val ASS_EFFECT_COLUMN_INDEX = 7
+private const val ASS_TEXT_COLUMN_INDEX = 8
+private val ASS_ANIMATION_TAG_REGEX = Regex("""\\(?:move|fad|fade|t)\(|\\[kK][fo]?\d""")
 
 private fun packArgb(
     alpha: Int,
@@ -201,7 +206,180 @@ internal data class SubtitleCueEvent(
 )
 
 /**
- * 保存一份完整或流式字幕轨道的脚本头信息、样式表与事件列表。
+ * 描述流式内嵌 ASS/SSA 轨道中收到的一条原始对白数据包。
+ *
+ * @property id 轨道内单调递增的数据包序号。
+ * @property startMs 生效起点，单位毫秒（含）。
+ * @property durationMs 持续时长，单位毫秒。
+ * @property payload 传给 `libass` 的原始载荷（9 字段 Matroska 块或完整 `Dialogue:` 行）。
+ * @property isMatroskaChunk 为真时使用 `ass_process_chunk`，否则使用 `ass_process_data`。
+ * @property hasAnimation 是否包含 `\fad`、`\move`、`\t`、卡拉 OK 或滚动特效。
+ */
+internal data class AssStreamPacket(
+    val id: Long,
+    val startMs: Long,
+    val durationMs: Long,
+    val payload: String,
+    val isMatroskaChunk: Boolean,
+    val hasAnimation: Boolean,
+)
+
+/**
+ * 线程安全地保存流式内嵌 ASS/SSA 轨道的 `CodecPrivate` 头部与原始对白数据包。
+ *
+ * 纯 Kotlin 实现不依赖 JNI，使 JVM 单元测试可完整验证流式解析与 Seek 清空语义；
+ * 在 Android 设备上由 [SubtitleOverlayRenderer] 增量同步给原生 `libass` 轨道。
+ *
+ * @property codecPrivate 容器提供的原始 ASS/SSA 头部文本（`[Script Info]` 与样式表）。
+ */
+internal class EmbeddedAssStreamBuffer(
+    val codecPrivate: String,
+) {
+    private val lock = Any()
+    private val packets = mutableListOf<AssStreamPacket>()
+    private var nextPacketId: Long = 1L
+
+    @Volatile
+    var flushGeneration: Long = 0L
+        private set
+
+    /**
+     * 追加一条从解复用器收到的流式 ASS/SSA 对白行并去重。
+     *
+     * @param rawLine 原始样本行（可为 Media3 合成的 `Dialogue: 0:00:00:00,<dur>,<9字段>` 或标准 `Dialogue:` 行）。
+     * @param startUs 样本时间戳起点，单位微秒。
+     * @param fallbackDurationUs 无法解析时长时的回退持续时间，单位微秒。
+     */
+    fun appendPacket(
+        rawLine: String,
+        startUs: Long,
+        fallbackDurationUs: Long,
+    ) {
+        val clean = rawLine.replace("\u0000", "").trim()
+        if (clean.isEmpty() || clean.startsWith("Comment:", ignoreCase = true)) return
+        val packet = parseStreamPacket(clean, startUs, fallbackDurationUs) ?: return
+        synchronized(lock) {
+            val duplicate =
+                packets.any { existing ->
+                    existing.startMs == packet.startMs &&
+                        existing.durationMs == packet.durationMs &&
+                        existing.payload == packet.payload
+                }
+            if (!duplicate) {
+                packets += packet.copy(id = nextPacketId++)
+                while (packets.size > MAX_STREAM_ASS_PACKETS) {
+                    packets.removeAt(0)
+                }
+            }
+        }
+    }
+
+    /** 清空已缓冲的流式数据包并递增清空代数（用于 Seek 重置）。 */
+    fun flush() {
+        synchronized(lock) {
+            packets.clear()
+            flushGeneration++
+        }
+    }
+
+    /**
+     * 查询指定时刻可能生效的流式数据包列表。
+     *
+     * @param timeMs 扣除延迟后的采样时刻，单位毫秒。
+     * @return 在 [timeMs] 处于生效区间内的数据包列表。
+     */
+    fun activePacketsAt(timeMs: Long): List<AssStreamPacket> =
+        synchronized(lock) {
+            packets.filter { timeMs in it.startMs until (it.startMs + it.durationMs) }
+        }
+
+    /**
+     * 返回当前清空代数与已收到数据包列表的只读快照，供渲染器增量推送至原生 `libass`。
+     *
+     * @return `(flushGeneration, packets)` 二元组。
+     */
+    fun snapshot(): Pair<Long, List<AssStreamPacket>> =
+        synchronized(lock) {
+            flushGeneration to packets.toList()
+        }
+
+    private fun parseStreamPacket(
+        cleanLine: String,
+        startUs: Long,
+        fallbackDurationUs: Long,
+    ): AssStreamPacket? {
+        val fallbackMs = (fallbackDurationUs / MICROS_PER_MILLISECOND).coerceAtLeast(1L)
+        if (!cleanLine.startsWith("Dialogue:", ignoreCase = true)) {
+            val startMs = (startUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+            return AssStreamPacket(
+                id = 0L,
+                startMs = startMs,
+                durationMs = fallbackMs,
+                payload = cleanLine,
+                isMatroskaChunk = true,
+                hasAnimation = detectMatroskaChunkAnimation(cleanLine),
+            )
+        }
+        val body = cleanLine.substringAfter(':').trimStart()
+        val firstComma = body.indexOf(',')
+        val secondComma = if (firstComma >= 0) body.indexOf(',', firstComma + 1) else -1
+        if (firstComma > 0 && secondComma > firstComma) {
+            val field0 = body.substring(0, firstComma).trim()
+            val field1 = body.substring(firstComma + 1, secondComma).trim()
+            val parsedStartUs = SubtitleParser.parseAssTimeUsInternal(field0)
+            val parsedEndUs = SubtitleParser.parseAssTimeUsInternal(field1)
+            val remainder = body.substring(secondComma + 1)
+            val isMatroskaRelative =
+                parsedStartUs == 0L &&
+                    parsedEndUs != null &&
+                    parsedEndUs > 0L &&
+                    remainder.count { it == ',' } >= MATROSKA_ASS_FIELD_COUNT - 1
+            if (isMatroskaRelative) {
+                val startMs = (startUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+                val durationMs = (parsedEndUs / MICROS_PER_MILLISECOND).coerceAtLeast(1L)
+                return AssStreamPacket(
+                    id = 0L,
+                    startMs = startMs,
+                    durationMs = durationMs,
+                    payload = remainder,
+                    isMatroskaChunk = true,
+                    hasAnimation = detectMatroskaChunkAnimation(remainder),
+                )
+            }
+        }
+        // 标准完整 Dialogue 行（如 Layer,Start,End,Style,...）
+        val fields = body.split(',', limit = 10)
+        val parsedStartUs = fields.getOrNull(1)?.trim()?.let(SubtitleParser::parseAssTimeUsInternal)
+        val parsedEndUs = fields.getOrNull(2)?.trim()?.let(SubtitleParser::parseAssTimeUsInternal)
+        val startMs = ((parsedStartUs ?: startUs) / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+        val durationMs =
+            if (parsedStartUs != null && parsedEndUs != null && parsedEndUs > parsedStartUs) {
+                ((parsedEndUs - parsedStartUs) / MICROS_PER_MILLISECOND).coerceAtLeast(1L)
+            } else {
+                fallbackMs
+            }
+        val effect = fields.getOrNull(8)?.trim().orEmpty()
+        val text = fields.getOrNull(9).orEmpty()
+        return AssStreamPacket(
+            id = 0L,
+            startMs = startMs,
+            durationMs = durationMs,
+            payload = cleanLine,
+            isMatroskaChunk = false,
+            hasAnimation = effect.isNotEmpty() || ASS_ANIMATION_TAG_REGEX.containsMatchIn(text),
+        )
+    }
+
+    private fun detectMatroskaChunkAnimation(chunk: String): Boolean {
+        val fields = chunk.split(',', limit = MATROSKA_ASS_FIELD_COUNT)
+        val effect = fields.getOrNull(ASS_EFFECT_COLUMN_INDEX)?.trim().orEmpty()
+        val text = fields.getOrNull(ASS_TEXT_COLUMN_INDEX).orEmpty()
+        return effect.isNotEmpty() || ASS_ANIMATION_TAG_REGEX.containsMatchIn(text)
+    }
+}
+
+/**
+ * 保存一份完整或流式字幕轨道的脚本头信息、样式表、原文与事件列表。
  *
  * @property format 字幕格式类型。
  * @property playResX 脚本水平分辨率。
@@ -209,6 +387,8 @@ internal data class SubtitleCueEvent(
  * @property styles 已解析的 ASS/SSA 样式映射（按小写名称索引）。
  * @property eventFormatColumns `[Events]` 中 `Format:` 声明的列名序列（小写）。
  * @property cues 已解析的字幕事件列表。
+ * @property rawAssScript 完整 ASS/SSA 脚本文本（外挂文件或暂停重建脚本），供原生 `libass` 直接加载。
+ * @property assStreamBuffer 流式内嵌 ASS/SSA 轨道数据包缓冲，供原生 `libass` 增量渲染。
  */
 internal data class SubtitleDocument(
     val format: SubtitleFormatKind,
@@ -217,6 +397,8 @@ internal data class SubtitleDocument(
     val styles: Map<String, AssStyle> = mapOf("default" to AssStyle()),
     val eventFormatColumns: List<String> = emptyList(),
     val cues: List<SubtitleCueEvent> = emptyList(),
+    val rawAssScript: String? = null,
+    val assStreamBuffer: EmbeddedAssStreamBuffer? = null,
 ) {
     /**
      * 查询指定时刻全部生效的字幕事件，按层级和原始顺序排序。
@@ -253,7 +435,7 @@ internal object SubtitleParser {
         rawText: String,
         extension: String? = null,
     ): SubtitleDocument {
-        val text = rawText.removePrefix("\uFEFF")
+        val text = rawText.replace("\u0000", "").removePrefix("\uFEFF")
         val ext = extension?.lowercase(Locale.ROOT)
         val isAss =
             ext == "ass" || ext == "ssa" ||
@@ -261,7 +443,7 @@ internal object SubtitleParser {
                 text.contains("[V4+ Styles]", ignoreCase = true) ||
                 text.contains("[V4 Styles]", ignoreCase = true)
         return if (isAss) {
-            parseAssDocument(text)
+            parseAssDocument(text).copy(rawAssScript = text)
         } else {
             parseSrtOrVtt(text)
         }
@@ -274,10 +456,23 @@ internal object SubtitleParser {
      * @return 不含事件的头部 [SubtitleDocument] 模板。
      */
     fun parseAssHeader(headerChunks: List<String>): SubtitleDocument {
-        val merged = headerChunks.joinToString("\n")
-        val doc = parseAssDocument(merged).copy(cues = emptyList())
+        val cleanedChunks = headerChunks.map { it.replace("\u0000", "").removePrefix("\uFEFF") }
+        val merged = cleanedChunks.joinToString("\n")
+        val codecPrivate =
+            cleanedChunks
+                .filter { chunk ->
+                    val trimmed = chunk.trim()
+                    trimmed.isNotEmpty() &&
+                        !(trimmed.startsWith("Format:", ignoreCase = true) && !trimmed.contains('\n'))
+                }.joinToString("\n")
+                .ifBlank { merged }
+        val doc =
+            parseAssDocument(merged).copy(
+                cues = emptyList(),
+                assStreamBuffer = EmbeddedAssStreamBuffer(codecPrivate),
+            )
         val streamFormatLine =
-            headerChunks
+            cleanedChunks
                 .asSequence()
                 .flatMap { it.lineSequence() }
                 .map(String::trim)
@@ -309,7 +504,7 @@ internal object SubtitleParser {
         fallbackEndUs: Long,
         readOrder: Int,
     ): SubtitleCueEvent? {
-        val trimmed = line.trim()
+        val trimmed = line.replace("\u0000", "").trim()
         if (trimmed.isEmpty()) return null
         val columns =
             header.eventFormatColumns.ifEmpty {
@@ -925,6 +1120,8 @@ internal object SubtitleParser {
     }
 
     private fun mapLegacyAlignment(v4Align: Int): Int = LEGACY_V4_ALIGNMENT_MAP[v4Align] ?: DEFAULT_ALIGNMENT
+
+    internal fun parseAssTimeUsInternal(value: String): Long? = parseAssTimeUs(value)
 
     private fun parseAssTimeUs(value: String): Long? {
         val match = assTimeRegex.matchEntire(value) ?: return null

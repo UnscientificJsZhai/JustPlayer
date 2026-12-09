@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -16,6 +17,7 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.SeekPoint
 import androidx.media3.extractor.TrackOutput
 import java.io.IOException
+import java.util.Locale
 import kotlin.math.abs
 
 private const val PROBE_BUFFER_BYTES = 32 * 1024
@@ -25,7 +27,7 @@ private const val IDX_INFO_DURATION_US = 0
 private const val IDX_INFO_STREAM_COUNT = 1
 private const val TRACK_INT_INFO_SIZE = 10
 private const val TRACK_FLOAT_INFO_SIZE = 1
-private const val PACKET_META_SIZE = 4
+private const val PACKET_META_SIZE = 5
 private const val TRACK_TYPE_VIDEO = 1
 private const val TRACK_TYPE_AUDIO = 2
 private const val TRACK_TYPE_TEXT = 3
@@ -43,6 +45,15 @@ private const val IDX_FPS = 0
 private const val IDX_META_STREAM = 0
 private const val IDX_META_PTS_US = 1
 private const val IDX_META_KEYFRAME = 2
+private const val IDX_META_DURATION_US = 4
+private const val MICROS_PER_CENTISECOND = 10_000L
+private const val CENTISECONDS_PER_SECOND = 100L
+private const val SECONDS_PER_MINUTE = 60L
+private const val MINUTES_PER_HOUR = 60L
+private const val SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR
+private const val DEFAULT_ASS_PACKET_DURATION_US = 5_000_000L
+private val SSA_DIALOGUE_FORMAT_BYTES =
+    "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(Charsets.UTF_8)
 private const val STREAM_EOF = -1L
 private const val WHENCE_SET = 0
 private const val WHENCE_CUR = 1
@@ -108,6 +119,7 @@ internal class FfmpegContainerExtractor(
     private val avioBridge = FfmpegAvioBridge(dataSourceFactory, streamUri, exactSeekable)
     private val packetMeta = LongArray(PACKET_META_SIZE)
     private val trackOutputs = linkedMapOf<Int, TrackOutput>()
+    private val trackMimes = linkedMapOf<Int, String>()
 
     private var extractorOutput: ExtractorOutput? = null
     private var demuxerHandle: Long = 0L
@@ -170,6 +182,7 @@ internal class FfmpegContainerExtractor(
         }
         avioBridge.closeAux()
         trackOutputs.clear()
+        trackMimes.clear()
     }
 
     private fun prepareDemuxerAndSeek(input: ExtractorInput): Boolean {
@@ -196,12 +209,19 @@ internal class FfmpegContainerExtractor(
         val payload = FfmpegLibrary.readDemuxerPacket(demuxerHandle, packetMeta)
         val streamIndex = packetMeta[IDX_META_STREAM]
         if (streamIndex == STREAM_EOF) return Extractor.RESULT_END_OF_INPUT
-        val trackOutput = trackOutputs[streamIndex.toInt()]
+        val streamIdx = streamIndex.toInt()
+        val trackOutput = trackOutputs[streamIdx]
         if (trackOutput != null && payload != null && payload.isNotEmpty()) {
             val ptsUs = packetMeta[IDX_META_PTS_US]
             val flags = if (packetMeta[IDX_META_KEYFRAME] != 0L) C.BUFFER_FLAG_KEY_FRAME else 0
-            trackOutput.sampleData(ParsableByteArray(payload), payload.size)
-            trackOutput.sampleMetadata(ptsUs, flags, payload.size, 0, null)
+            val data =
+                if (trackMimes[streamIdx] == MimeTypes.TEXT_SSA) {
+                    wrapAssStreamPacket(payload, packetMeta[IDX_META_DURATION_US])
+                } else {
+                    payload
+                }
+            trackOutput.sampleData(ParsableByteArray(data), data.size)
+            trackOutput.sampleMetadata(ptsUs, flags, data.size, 0, null)
         }
         return Extractor.RESULT_CONTINUE
     }
@@ -259,6 +279,7 @@ internal class FfmpegContainerExtractor(
         val trackOutput = output.track(index, trackType)
         trackOutput.format(format)
         trackOutputs[index] = trackOutput
+        trackMimes[index] = sampleMime
     }
 
     @Suppress("LongParameterList") // 聚合单条轨道从 JNI 解出的标量元数据与初始化载荷。
@@ -280,7 +301,11 @@ internal class FfmpegContainerExtractor(
         if (language != null) builder.setLanguage(language)
         if (intInfo[IDX_BIT_RATE] > 0) builder.setAverageBitrate(intInfo[IDX_BIT_RATE])
         if (extraData != null && extraData.isNotEmpty()) {
-            builder.setInitializationData(listOf(extraData))
+            if (sampleMime == MimeTypes.TEXT_SSA) {
+                builder.setInitializationData(listOf(SSA_DIALOGUE_FORMAT_BYTES, extraData))
+            } else {
+                builder.setInitializationData(listOf(extraData))
+            }
         }
         when (intInfo[IDX_TRACK_TYPE]) {
             TRACK_TYPE_VIDEO -> {
@@ -303,6 +328,30 @@ internal class FfmpegContainerExtractor(
             }
         }
         return builder.build()
+    }
+
+    private fun wrapAssStreamPacket(
+        payload: ByteArray,
+        durationUs: Long,
+    ): ByteArray {
+        val text = String(payload, Charsets.UTF_8).trimStart()
+        if (text.startsWith("Dialogue:", ignoreCase = true)) return payload
+        val effectiveDurationUs = if (durationUs > 0L) durationUs else DEFAULT_ASS_PACKET_DURATION_US
+        val prefix = "Dialogue: 0:00:00:00,${formatAssDuration(effectiveDurationUs)},".toByteArray(Charsets.UTF_8)
+        return prefix + payload
+    }
+
+    private fun formatAssDuration(durationUs: Long): String {
+        val centis = (durationUs.coerceAtLeast(MICROS_PER_CENTISECOND) + MICROS_PER_CENTISECOND / 2) / MICROS_PER_CENTISECOND
+        val totalSeconds = centis / CENTISECONDS_PER_SECOND
+        return String.format(
+            Locale.ROOT,
+            "%d:%02d:%02d:%02d",
+            totalSeconds / SECONDS_PER_HOUR,
+            totalSeconds / SECONDS_PER_MINUTE % MINUTES_PER_HOUR,
+            totalSeconds % SECONDS_PER_MINUTE,
+            centis % CENTISECONDS_PER_SECOND,
+        )
     }
 
     private fun mapPcmCodeToEncoding(code: Int): Int =

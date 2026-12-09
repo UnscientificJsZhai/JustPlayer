@@ -27,6 +27,10 @@ internal object MatroskaFormat {
     const val CODEC_ID = 0x86
     const val CODEC_PRIVATE = 0x63a2
     const val ATTACHMENTS = 0x1941a469
+    const val ATTACHED_FILE = 0x61a7
+    const val FILE_NAME = 0x466e
+    const val FILE_MIME_TYPE = 0x4660
+    const val FILE_DATA = 0x465c
     const val CLUSTER = 0x1f43b675
     const val TIMESTAMP = 0xe7
     const val BLOCK_GROUP = 0xa0

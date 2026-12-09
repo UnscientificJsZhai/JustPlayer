@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.ATTACHED_FILE
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.ATTACHMENTS
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.BLOCK
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.BLOCK_ADDITIONS
@@ -22,6 +23,9 @@ import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.CUE_TRACK
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.CUE_TRACK_POSITIONS
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.DISCARD_PADDING
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.EBML
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.FILE_DATA
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.FILE_MIME_TYPE
+import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.FILE_NAME
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.INFO
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.REFERENCE_BLOCK
 import com.unscientificjszhai.justplayer.player.engine.MatroskaFormat.SEEK
@@ -44,7 +48,26 @@ import java.nio.ByteBuffer
 import java.util.Locale
 
 /**
- * 利用 Matroska 的 SeekHead 与 Cues 读取选定文本轨的字幕包。
+ * 描述从 Matroska 容器 `Attachments` 中提取的内封字体附件。
+ *
+ * @property name 字体文件名或标识名称。
+ * @property data 原始字体二进制字节（TTF/OTF/TTC/WOFF）。
+ */
+internal data class EmbeddedFontAttachment(
+    val name: String,
+    val data: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EmbeddedFontAttachment) return false
+        return name == other.name && data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int = 31 * name.hashCode() + data.contentHashCode()
+}
+
+/**
+ * 利用 Matroska 的 SeekHead 与 Cues 读取选定文本轨的字幕包，并按需提取容器内封字体附件。
  * 定位表、页缓存和每次调用的 I/O 预算均有上限，视频与音频包不参与扫描。
  *
  * @param length 允许寻址的原容器字节数。
@@ -141,10 +164,130 @@ internal class IndexedMatroskaCaptions(
     private val checked = mutableMapOf<Int, Checked>()
     private val retryAfterNs = mutableMapOf<Int, Long>()
     private var videoNumbers: List<Int>? = null
+    private var cachedFontAttachments: List<EmbeddedFontAttachment>? = null
     private var checking = false
     private var deadlineNs = 0L
     private var readsLeft = 0
     private var elementsLeft = 0
+
+    /**
+     * 提取 Matroska 容器 `Attachments` 中的全部字体附件（跳过封面图片等非字体文件）。
+     *
+     * @return 按出现顺序排列的内封字体附件列表；非 Matroska、无字体附件或读取失败时返回空列表。
+     */
+    fun fontAttachments(): List<EmbeddedFontAttachment> {
+        cachedFontAttachments?.let { return it }
+        if (length < MIN_CONTAINER_BYTES) return emptyList()
+        val extracted =
+            try {
+                resetIndexBudget()
+                val seg = segment()
+                val attachmentElements = collectAttachmentElements(seg)
+                val result = mutableListOf<EmbeddedFontAttachment>()
+                var totalBytes = 0L
+                for (container in attachmentElements) {
+                    for (attached in children(container).filter { it.id == ATTACHED_FILE }) {
+                        if (result.size >= MAX_FONT_ATTACHMENTS) break
+                        val font = parseFontAttachment(attached, totalBytes, result.size + 1)
+                        if (font != null) {
+                            totalBytes += font.data.size
+                            result += font
+                        }
+                    }
+                }
+                result
+            } catch (_: Exception) {
+                emptyList()
+            }
+        cachedFontAttachments = extracted
+        return extracted
+    }
+
+    private fun parseFontAttachment(
+        attached: Element,
+        currentTotalBytes: Long,
+        fallbackIndex: Int,
+    ): EmbeddedFontAttachment? {
+        val fields = children(attached).associateBy { it.id }
+        val fileData = fields[FILE_DATA] ?: return null
+        val fileName = fields[FILE_NAME]?.let(::string)?.trim().orEmpty()
+        val fileMime = fields[FILE_MIME_TYPE]?.let(::string)?.trim().orEmpty()
+        if (!isFontAttachment(fileName, fileMime)) return null
+        val dataSize = fileData.end - fileData.data
+        if (dataSize !in 1L..MAX_SINGLE_FONT_BYTES || currentTotalBytes + dataSize > MAX_TOTAL_FONTS_BYTES) return null
+        val bytes = readRangeExact(fileData.data, dataSize.toInt())
+        return EmbeddedFontAttachment(fileName.ifEmpty { "embedded-font-$fallbackIndex.ttf" }, bytes)
+    }
+
+    private fun collectAttachmentElements(seg: Element): List<Element> {
+        val result = mutableListOf<Element>()
+        val seenOffsets = mutableSetOf<Long>()
+        val seekHeads = mutableListOf<Element>()
+        for (item in children(seg).takeWhile { it.id != CLUSTER }) {
+            when (item.id) {
+                ATTACHMENTS -> {
+                    if (seenOffsets.add(item.data)) result += item
+                }
+
+                SEEK_HEAD -> {
+                    seekHeads += item
+                }
+            }
+        }
+        val visitedHeads = mutableSetOf<Long>()
+        var chainedFollowed = false
+        val queue = ArrayDeque(seekHeads)
+        while (queue.isNotEmpty()) {
+            val head = queue.removeFirst()
+            if (!visitedHeads.add(head.data)) continue
+            val targets = seekTargets(seg, head)
+            targets[ATTACHMENTS]?.let { offset ->
+                runCatching { element(offset, seg.end) }
+                    .getOrNull()
+                    ?.takeIf { it.id == ATTACHMENTS && seenOffsets.add(it.data) }
+                    ?.let(result::add)
+            }
+            if (!chainedFollowed) {
+                targets[SEEK_HEAD]?.let { nextHeadOffset ->
+                    runCatching { element(nextHeadOffset, seg.end) }
+                        .getOrNull()
+                        ?.takeIf { it.id == SEEK_HEAD && it.data !in visitedHeads }
+                        ?.let {
+                            chainedFollowed = true
+                            queue.addLast(it)
+                        }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun isFontAttachment(
+        fileName: String,
+        mimeType: String,
+    ): Boolean {
+        val lowerMime = mimeType.lowercase(Locale.ROOT)
+        if (lowerMime.startsWith("font/") || lowerMime in FONT_MIME_TYPES) return true
+        val lowerName = fileName.lowercase(Locale.ROOT)
+        return FONT_FILE_EXTENSIONS.any(lowerName::endsWith)
+    }
+
+    private fun readRangeExact(
+        offset: Long,
+        count: Int,
+    ): ByteArray {
+        require(offset >= 0 && count > 0 && offset + count <= length)
+        val out = ByteArray(count)
+        var copied = 0
+        while (copied < count) {
+            val chunkSize = minOf(FONT_READ_CHUNK_BYTES, count - copied)
+            val chunk = readAt(offset + copied, chunkSize)
+            require(chunk.size == chunkSize)
+            chunk.copyInto(out, copied)
+            copied += chunkSize
+        }
+        return out
+    }
 
     /** 按 TrackEntry 的文件顺序返回视频 TrackNumber，供不公开 Matroska 轨号的提取器对齐。 */
     fun videoTrackNumbers(): List<Int>? {
@@ -338,8 +481,8 @@ internal class IndexedMatroskaCaptions(
         val seg = segment()
         val head = children(seg).takeWhile { it.id != CLUSTER }.first { it.id == SEEK_HEAD }
         val targets = seekTargets(seg, head)
-        // 首个 SeekHead 列出附件等顶层元数据；附件可能提供原渲染使用的字体。
-        require(ATTACHMENTS !in targets && SEEK_HEAD !in targets)
+        // 字体附件已由 fontAttachments() 提取注入原生 libass，仅对链式多 SeekHead 退回原容器路径。
+        require(SEEK_HEAD !in targets)
 
         fun table(id: Int): Element = element(targets.getValue(id), seg.end).also { require(it.id == id) }
         val scale = children(table(INFO)).firstOrNull { it.id == TIMESTAMP_SCALE }?.let(::uint) ?: DEFAULT_TICK_NS
@@ -536,5 +679,20 @@ internal class IndexedMatroskaCaptions(
         const val SECONDS_PER_MINUTE = 60L
         const val MINUTES_PER_HOUR = 60L
         const val SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR
+        const val MAX_FONT_ATTACHMENTS = 128
+        const val MAX_SINGLE_FONT_BYTES = 32L * 1024L * 1024L
+        const val MAX_TOTAL_FONTS_BYTES = 96L * 1024L * 1024L
+        const val FONT_READ_CHUNK_BYTES = 256 * 1024
+        val FONT_MIME_TYPES =
+            setOf(
+                "application/x-truetype-font",
+                "application/vnd.ms-opentype",
+                "application/x-font-ttf",
+                "application/x-font-otf",
+                "application/font-sfnt",
+                "application/font-woff",
+                "application/x-font",
+            )
+        val FONT_FILE_EXTENSIONS = setOf(".ttf", ".otf", ".ttc", ".otc", ".woff")
     }
 }

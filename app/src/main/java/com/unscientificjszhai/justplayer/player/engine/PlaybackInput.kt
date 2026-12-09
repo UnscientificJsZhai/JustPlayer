@@ -240,6 +240,14 @@ internal class PlaybackInput : Closeable {
         timeUs: Long,
     ): IndexedMatroskaCaptions.Sidecar? = withMatroskaIndex { it.at(trackId, timeUs) }
 
+    /**
+     * 提取 Matroska 容器内封的字体附件；非 Matroska 或无字体附件时返回空列表。
+     *
+     * @return 提取到的内封字体附件列表。
+     */
+    @Synchronized
+    fun fontAttachments(): List<EmbeddedFontAttachment> = withMatroskaIndex(IndexedMatroskaCaptions::fontAttachments).orEmpty()
+
     private fun <T> withMatroskaIndex(read: (IndexedMatroskaCaptions) -> T?): T? {
         val descriptor = fd
         val remote = stream

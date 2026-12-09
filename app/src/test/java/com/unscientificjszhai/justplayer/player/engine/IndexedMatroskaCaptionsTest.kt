@@ -70,7 +70,7 @@ class IndexedMatroskaCaptionsTest {
         assertNull(reader(fixture(overlapAtStart = true, unknownOverlapDuration = true)).at("spu/4", 1_000_000))
     }
 
-    /** ASS 事件使用原始字体、位置、动画及原始时钟；遇到字体附件、编码变换或时间偏移交回原容器。 */
+    /** ASS 事件使用原始字体、位置、动画及原始时钟；支持含字体附件的容器，遇到自定义列序、编码变换或时间偏移交回原容器。 */
     @Test
     fun styledEventKeepsOriginalClockAndDefersWhenContextIsMissing() {
         val styled = requireNotNull(reader(fixture(codec = "S_TEXT/ASS")).at("spu/4", 510_000))
@@ -78,13 +78,60 @@ class IndexedMatroskaCaptionsTest {
         val expected = "Dialogue: 1,0:00:00.50,0:00:04.50,Default,Name,0,0,0,,{\\fad(200,80)}A,B"
         assertTrue(styled.text.contains(expected))
         assertEquals(510_000L, styled.renderTimeUs)
-        assertNull(reader(fixture(codec = "S_TEXT/ASS", attachments = true)).at("spu/4", 510_000))
+        assertNotNull(reader(fixture(codec = "S_TEXT/ASS", attachments = true)).at("spu/4", 510_000))
         assertNull(reader(fixture(codec = "S_TEXT/ASS", customColumns = true)).at("spu/4", 510_000))
         assertNull(reader(fixture(transformed = true)).at("spu/4", 510_000))
         assertNull(reader(fixture(offset = true)).at("spu/4", 510_000))
         assertNull(reader(fixture(withIndex = false)).at("spu/4", 510_000))
         assertNull(reader(fixture(chainedHead = true)).at("spu/4", 510_000))
         assertNull(reader(fixture(unknownDuration = true)).at("spu/4", 4_550_000))
+    }
+
+    /** 构造包含 TrueType 字体、OpenType 字体与 JPEG 封面的 Matroska 附件表，验证仅提取字体并完整保留字节内容。 */
+    @Test
+    fun fontAttachments_extractsEmbeddedFontsAndSkipsNonFontFiles() {
+        val ttfPayload = byteArrayOf(0x00, 0x01, 0x00, 0x00, 0x11, 0x22, 0x33)
+        val otfPayload = "OTTO-TEST-FONT".toByteArray()
+        val coverPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+
+        fun attachedFile(
+            name: String,
+            mime: String,
+            data: ByteArray,
+        ) = element(
+            0x61a7,
+            element(0x466e, name.toByteArray()) +
+                element(0x4660, mime.toByteArray()) +
+                element(0x465c, data),
+        )
+
+        val attachmentsElement =
+            element(
+                0x1941a469,
+                attachedFile("CustomSans.ttf", "application/x-truetype-font", ttfPayload) +
+                    attachedFile("cover.jpg", "image/jpeg", coverPayload) +
+                    attachedFile("TitleFont.otf", "application/octet-stream", otfPayload),
+            )
+        val info = element(0x1549a966, element(0x2ad7b1, uint(1_000_000)))
+        val tracks = element(0x1654ae6b, fixtureSubtitleTrack("S_TEXT/ASS", transformed = false, offset = false, customColumns = false))
+        val cluster = element(0x1f43b675, element(0xe7, uint(0)))
+
+        fun seekEntry(
+            id: Int,
+            at: Int,
+        ) = element(0x4dbb, element(0x53ab, uint(id)) + element(0x53ac, uint(at)))
+
+        val dummyHead = element(0x114d9b74, seekEntry(0x1941a469, 0))
+        val attachmentsOffset = dummyHead.size + info.size + tracks.size + cluster.size
+        val seekHead = element(0x114d9b74, seekEntry(0x1941a469, attachmentsOffset))
+        val container = element(0x1a45dfa3, byteArrayOf()) + element(0x18538067, seekHead + info + tracks + cluster + attachmentsElement)
+
+        val extracted = reader(container).fontAttachments()
+        assertEquals(2, extracted.size)
+        assertEquals("CustomSans.ttf", extracted[0].name)
+        assertTrue(ttfPayload.contentEquals(extracted[0].data))
+        assertEquals("TitleFont.otf", extracted[1].name)
+        assertTrue(otfPayload.contentEquals(extracted[1].data))
     }
 
     /** 旧式 `S_TEXT/SSA` 轨在保留 `[V4 Styles]` 与 `Marked=` 字段重建独立字幕后按原始时钟采样。 */
