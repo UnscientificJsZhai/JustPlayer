@@ -391,6 +391,37 @@ class SubtitleChoiceRaceTest {
             }
         }
 
+    /** 手动选择未附带调用方文件名的本地字幕时，轨道与自定义字幕列表应保留原始文件名而非缓存摘要哈希。 */
+    @Test fun manualLocalSubtitleWithoutCallerName_preservesOriginalFileNameInsteadOfCacheHash() =
+        runBlocking {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val subtitleDir = File(context.cacheDir, "manual-subtitle-${UUID.randomUUID()}").apply { mkdirs() }
+            val manualFile =
+                File(subtitleDir, "QA-Manual.srt").apply {
+                    writeText("1\n00:00:00,000 --> 00:00:01,500\n手动外挂字幕\n", Charsets.UTF_8)
+                }
+            val key = Uri.fromFile(manualFile).toString()
+            var receivedDisplayName: String? = null
+            try {
+                withPlayer(
+                    videoDirectory(),
+                    onSelectWithName = { _, displayName ->
+                        receivedDisplayName = displayName
+                        "ext:1"
+                    },
+                ) { player, _ ->
+                    player.uiState.first { it.playback.status == PlaybackStatus.PLAYING }
+                    withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Subtitle(key)) }
+                    val updated = player.uiState.first { it.chosenSubtitle == key }
+                    assertEquals("QA-Manual.srt", receivedDisplayName)
+                    assertEquals("QA-Manual.srt", updated.chosenExternalName)
+                    assertEquals("QA-Manual.srt", updated.customSubtitles.single { it.key == key }.displayName)
+                }
+            } finally {
+                subtitleDir.deleteRecursively()
+            }
+        }
+
     private val videoNode = LanRemoteNode("film.mkv", "film.mkv", false, 120, 1000)
 
     private fun videoDirectory(beforeList: () -> Unit = {}): LanFileBrowserRepository =
@@ -418,6 +449,7 @@ class SubtitleChoiceRaceTest {
         playback: MutableStateFlow<PlaybackSessionState> = MutableStateFlow(PlaybackSessionState()),
         seekable: Boolean = false,
         onSelect: suspend () -> String = { "manual-track" },
+        onSelectWithName: (suspend (Uri, String?) -> String)? = null,
         onUpdateSettings: (AppSettings) -> Unit = {},
         scenario: suspend (PlayerViewModel, PlaylistRepositoryImpl) -> Unit,
     ) {
@@ -455,7 +487,10 @@ class SubtitleChoiceRaceTest {
                     state.value = PlaybackSessionState()
                 }
 
-                override suspend fun addSubtitle(uri: Uri): String = onSelect()
+                override suspend fun addSubtitle(
+                    uri: Uri,
+                    displayName: String?,
+                ): String = onSelectWithName?.invoke(uri, displayName) ?: onSelect()
 
                 override fun updateSettings(settings: AppSettings) {
                     onUpdateSettings(settings)

@@ -219,9 +219,13 @@ interface PlaybackPresentation {
      * 加载外挂字幕并选择对应的轨道。
      *
      * @param uri 字幕文件可供引擎读取的 URI。
+     * @param displayName 可选的字幕展示文件名，为空时由引擎从 URI 推断。
      * @return 已选字幕轨的标识；加载或选择失败时为空。
      */
-    suspend fun addSubtitle(uri: Uri): String?
+    suspend fun addSubtitle(
+        uri: Uri,
+        displayName: String? = null,
+    ): String?
 }
 
 /** 管理会话内外挂音轨与外挂字幕的动态加载与卸载。 */

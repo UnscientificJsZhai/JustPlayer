@@ -14,6 +14,7 @@ import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.SMB2GuestSigningRequiredException
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.PipeShare
@@ -142,6 +143,8 @@ class SmbProtocolClient
                 } else {
                     ShareUnavailable("SMB 服务器无法打开此共享")
                 }
+            } catch (failure: SMBRuntimeException) {
+                throw classifySmbRuntimeFailure(failure)
             } finally {
                 if (!transferred) runCatching { client.close() }
             }
@@ -168,6 +171,8 @@ class SmbProtocolClient
             } catch (failure: SMBApiException) {
                 // SESSION_SETUP 的拒绝代表该认证方式不可用；共享路径尚未参与请求。
                 throw AuthenticationRequired(cause = failure)
+            } catch (failure: SMBRuntimeException) {
+                throw classifySmbSessionFailure(failure)
             }
 
         private fun SMBApiException.isLoginDenied() =
@@ -564,4 +569,30 @@ class SmbProtocolClient
             const val INITIAL_STREAM_CHUNK_BYTES = 256 * 1024
             const val RANGE_PREFETCH_BYTES = 2 * 1024 * 1024
         }
+    }
+
+/**
+ * 将 SMB 会话认证阶段抛出的运行时异常归类为认证失败或底层传输异常。
+ *
+ * @param failure SMBJ 在建立会话期间抛出的运行时异常。
+ * @return 供上层展示对应提示的 [AuthenticationRequired] 或传输 [IOException]。
+ */
+internal fun classifySmbSessionFailure(failure: SMBRuntimeException): IOException =
+    when {
+        failure is SMB2GuestSigningRequiredException -> AuthenticationRequired(cause = failure)
+        failure.cause is IOException -> failure.cause as IOException
+        else -> AuthenticationRequired(cause = failure)
+    }
+
+/**
+ * 将 SMB 共享访问阶段抛出的运行时异常归类为认证失败或连接异常，避免直接落入通用失败提示。
+ *
+ * @param failure SMBJ 在共享连接与读写期间抛出的运行时异常。
+ * @return 供上层识别的 [AuthenticationRequired] 或 [IOException]。
+ */
+internal fun classifySmbRuntimeFailure(failure: SMBRuntimeException): IOException =
+    when {
+        failure is SMB2GuestSigningRequiredException -> AuthenticationRequired(cause = failure)
+        failure.cause is IOException -> failure.cause as IOException
+        else -> IOException("SMB 协议通信异常", failure)
     }

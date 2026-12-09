@@ -100,8 +100,9 @@ class SubtitleEndpointTest {
                 )
             for ((name, content) in expectedText) {
                 val subtitle = matching.getValue(name)
-                val file = loader.load(subtitle.key, name, "UTF-8")
-                assertTrue("字幕内容与编码 $name", content in file.readText(Charsets.UTF_8))
+                val loaded = loader.load(subtitle.key, name, "UTF-8")
+                assertEquals(name, loaded.displayName)
+                assertTrue("字幕内容与编码 $name", content in loaded.file.readText(Charsets.UTF_8))
             }
         }
     }

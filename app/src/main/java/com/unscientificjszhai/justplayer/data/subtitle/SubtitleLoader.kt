@@ -22,6 +22,7 @@ import com.unscientificjszhai.justplayer.domain.model.MissingExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.domain.repository.LoadedExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.usecase.MatchExternalSubtitlesUseCase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
@@ -239,18 +240,18 @@ class SubtitleLoader
         }
 
         /**
-         * 读取指定字幕，校验格式并将 UTF-8 文本按内容摘要写入应用缓存。
+         * 读取指定字幕，校验格式并将 UTF-8 文本按内容摘要写入应用缓存，同时保留原始文件名。
          *
          * @param key 本地字幕的 content URI 或编码后的局域网文件键。
          * @param displayName 内容提供者未返回文件名时使用的备用名称。
          * @param encoding UTF-8 解码失败时尝试的后备字符集。
-         * @return 可直接传给播放器的 UTF-8 字幕缓存文件。
+         * @return 包含缓存文件与原始文件名的已加载字幕。
          */
         override suspend fun load(
             key: String,
             displayName: String?,
             encoding: String,
-        ): File =
+        ): LoadedExternalSubtitle =
             withContext(io) {
                 val loading = currentCoroutineContext()
                 val lanKey = LanMediaKey.parse(key)
@@ -280,7 +281,7 @@ class SubtitleLoader
                         tmp.delete()
                     }
                 }
-                target
+                LoadedExternalSubtitle(file = target, displayName = name)
             }
 
         private fun readLocalSubtitle(key: String, displayName: String?, loading: CoroutineContext): Pair<String, ByteArray> {

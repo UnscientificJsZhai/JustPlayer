@@ -564,7 +564,10 @@ class PlayerControlInteractionsTest {
 
         override fun mediaInfo() = ""
 
-        override suspend fun addSubtitle(uri: android.net.Uri): String? = null
+        override suspend fun addSubtitle(
+            uri: android.net.Uri,
+            displayName: String?,
+        ): String? = null
 
         override fun stop() = Unit
 

@@ -1,11 +1,15 @@
 package com.unscientificjszhai.justplayer.ui.playlist
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -69,16 +73,26 @@ class PlaylistsScreenTest {
             )
         }
 
+        val list = compose.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasText("旅行备用"))
         compose.onNodeWithText("旅行备用", useUnmergedTree = true).performClick()
+        list.performScrollToNode(hasText("第二集.mp4"))
         compose.onNodeWithText("第二集.mp4", useUnmergedTree = true).performClick()
+        list.performScrollToNode(hasText("第一集.mp4"))
         compose.onAllNodesWithContentDescription("下移")[0].performClick()
-        compose.onAllNodesWithContentDescription("上移")[1].performClick()
+        list.performScrollToNode(hasText("第二集.mp4"))
+        compose.onAllNodesWithContentDescription("上移").fetchSemanticsNodes().let { nodes ->
+            compose.onAllNodesWithContentDescription("上移")[nodes.lastIndex].performClick()
+        }
+        list.performScrollToNode(hasText("第一集.mp4"))
         compose.onAllNodesWithContentDescription("移除")[0].performClick()
 
+        list.performScrollToIndex(0)
         compose.onAllNodesWithText("重命名")[0].performClick()
         compose.onNodeWithText("列表名称").performTextReplacement("周末片单")
         compose.onNodeWithText("保存").performClick()
 
+        list.performScrollToIndex(0)
         compose.onAllNodesWithText("删除列表")[0].performClick()
         compose.onNodeWithText("确定删除播放列表「收藏清单」及其所有条目？").assertIsDisplayed()
         compose.onAllNodesWithText("删除列表").fetchSemanticsNodes().let { nodes ->

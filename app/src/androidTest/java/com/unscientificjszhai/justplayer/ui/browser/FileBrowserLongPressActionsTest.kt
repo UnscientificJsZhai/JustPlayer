@@ -17,6 +17,7 @@ import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -92,15 +93,15 @@ class FileBrowserLongPressActionsTest {
             }
 
             compose.onNodeWithText("clip.mp4").performTouchInput { longClick() }
-            compose.onNodeWithText("重命名").assertIsDisplayed()
-            compose.onNodeWithText("移动").assertIsDisplayed()
-            compose.onNodeWithText("复制").assertIsDisplayed()
-            compose.onNodeWithText("添加到播放列表").assertIsDisplayed()
-            compose.onNodeWithText("媒体信息").assertIsDisplayed()
-            compose.onNodeWithText("删除文件").assertIsDisplayed()
+            compose.onNodeWithText("重命名").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("移动").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("复制").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("添加到播放列表").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("媒体信息").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("删除文件").performScrollTo().assertIsDisplayed()
             auditReadableActions("本地视频长按菜单")
 
-            compose.onNodeWithText("删除文件").performClick()
+            compose.onNodeWithText("删除文件").performScrollTo().performClick()
             compose.onNodeWithText("确定从设备中永久删除“clip.mp4”吗？此操作无法撤销。").assertIsDisplayed()
             assertEquals("打开二次确认框时不应立即删除文件", 0, fileManager.deletedVideos.size)
 
@@ -108,15 +109,15 @@ class FileBrowserLongPressActionsTest {
             assertEquals("取消二次确认后不应删除文件", 0, fileManager.deletedVideos.size)
 
             compose.onNodeWithText("clip.mp4").performTouchInput { longClick() }
-            compose.onNodeWithText("删除文件").performClick()
+            compose.onNodeWithText("删除文件").performScrollTo().performClick()
             compose.onNodeWithText("删除").performClick()
             compose.waitUntil(5_000) { fileManager.deletedVideos == listOf("clip.mp4") }
 
             compose.onNodeWithText("Action").performTouchInput { longClick() }
-            compose.onNodeWithText("重命名").assertIsDisplayed()
-            compose.onNodeWithText("移动").assertIsDisplayed()
-            compose.onNodeWithText("复制").assertIsDisplayed()
-            compose.onNodeWithText("删除文件夹").assertIsDisplayed()
+            compose.onNodeWithText("重命名").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("移动").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("复制").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("删除文件夹").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("媒体信息").assertDoesNotExist()
             compose.onNodeWithText("添加到播放列表").assertDoesNotExist()
         } finally {
@@ -172,7 +173,7 @@ class FileBrowserLongPressActionsTest {
             compose.waitUntil(5_000) { fileManager.renamedVideos == listOf("renamed.mkv") }
 
             compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("媒体信息").performClick()
+            compose.onNodeWithText("媒体信息").performScrollTo().performClick()
             compose.waitUntil(5_000) {
                 runCatching { compose.onNodeWithText("容器格式：Matroska / WebM").assertExists() }.isSuccess
             }
@@ -235,13 +236,13 @@ class FileBrowserLongPressActionsTest {
             compose.onNodeWithText("删除文件夹").assertDoesNotExist()
 
             compose.onNodeWithText("Movies").performTouchInput { longClick() }
-            compose.onNodeWithText("删除文件夹").assertIsDisplayed()
-            compose.onNodeWithText("重命名").assertIsDisplayed()
+            compose.onNodeWithText("删除文件夹").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("重命名").performScrollTo().assertIsDisplayed()
             model.dispatch(BrowserActionsIntent.Dismiss)
 
             compose.onNodeWithText("root.mp4").performTouchInput { longClick() }
-            compose.onNodeWithText("删除文件").assertIsDisplayed()
-            compose.onNodeWithText("添加到播放列表").assertIsDisplayed()
+            compose.onNodeWithText("删除文件").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("添加到播放列表").performScrollTo().assertIsDisplayed()
         } finally {
             model.viewModelScope.cancel()
         }

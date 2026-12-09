@@ -32,6 +32,7 @@ import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
+import com.unscientificjszhai.justplayer.domain.repository.LoadedExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.repository.MediaSourceResolver
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
@@ -153,7 +154,10 @@ class PipCloseProgressTest {
 
         override fun mediaInfo() = ""
 
-        override suspend fun addSubtitle(uri: Uri): String? = null
+        override suspend fun addSubtitle(
+            uri: Uri,
+            displayName: String?,
+        ): String? = null
 
         override fun stop() {
             stopCalls++
@@ -320,7 +324,7 @@ class PipCloseProgressTest {
                     key: String,
                     displayName: String?,
                     encoding: String,
-                ): File = error("未使用")
+                ): LoadedExternalSubtitle = error("未使用")
             }
         val directoriesRepo =
             object : AuthorizedDirectoryRepository {

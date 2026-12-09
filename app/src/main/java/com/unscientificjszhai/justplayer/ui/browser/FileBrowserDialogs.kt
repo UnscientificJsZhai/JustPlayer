@@ -93,23 +93,30 @@ internal fun BrowserActionMenuSheet(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp).semantics { heading() },
             )
             HorizontalDivider()
-            target.availableActions().forEach { action ->
-                val isDestructive = action == BrowserMenuAction.DELETE
-                val tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                ListItem(
-                    headlineContent = { Text(stringResource(menuActionLabel(action, isFolder)), color = tint) },
-                    leadingContent = {
-                        Icon(
-                            painter = painterResource(menuActionIcon(action)),
-                            contentDescription = null,
-                            tint = tint,
-                        )
-                    },
-                    modifier =
-                        Modifier.clickable {
-                            onIntent(BrowserActionsIntent.SelectMenuAction(action))
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+            ) {
+                target.availableActions().forEach { action ->
+                    val isDestructive = action == BrowserMenuAction.DELETE
+                    val tint = if (isDestructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    ListItem(
+                        headlineContent = { Text(stringResource(menuActionLabel(action, isFolder)), color = tint) },
+                        leadingContent = {
+                            Icon(
+                                painter = painterResource(menuActionIcon(action)),
+                                contentDescription = null,
+                                tint = tint,
+                            )
                         },
-                )
+                        modifier =
+                            Modifier.clickable {
+                                onIntent(BrowserActionsIntent.SelectMenuAction(action))
+                            },
+                    )
+                }
             }
         }
     }

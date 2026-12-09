@@ -316,18 +316,28 @@ internal class ExternalSubtitleStore {
      * @param context 应用上下文，用于读取 `content://` 流与解析显示文件名。
      * @param uri 外挂字幕 URI。
      * @param fallbackCharset 非 UTF-8 文件的回退字符集。
+     * @param displayName 可选的原始字幕展示名称，为空时由 URI 推断。
      * @return 注册成功的外挂字幕条目；读取或解析失败时为空。
      */
     fun addOrGet(
         context: Context,
         uri: Uri,
         fallbackCharset: Charset,
+        displayName: String? = null,
     ): ExternalSubtitleEntry? {
-        entries[uri]?.let { return it }
+        val preferredName = displayName?.takeIf(String::isNotBlank)
+        val existing = entries[uri]
+        if (existing != null) {
+            return if (preferredName != null && existing.label != preferredName) {
+                existing.copy(label = preferredName).also { entries[uri] = it }
+            } else {
+                existing
+            }
+        }
         val bytes = readBytes(context, uri)?.takeIf { it.isNotEmpty() && it.size <= MAX_EXTERNAL_SUBTITLE_BYTES } ?: return null
         val text = decodeSubtitleBytes(bytes, fallbackCharset)
-        val displayName = resolveDisplayName(context, uri)
-        val extension = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val resolvedName = preferredName ?: resolveDisplayName(context, uri)
+        val extension = resolvedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val document = SubtitleParser.parse(text, extension = extension)
         if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) return null
         val id = "ext:${nextIndex++}"
@@ -335,7 +345,7 @@ internal class ExternalSubtitleStore {
         return ExternalSubtitleEntry(
             id = id,
             uri = uri,
-            label = displayName,
+            label = resolvedName,
             document = document,
             formatLabel = formatLabel,
         ).also {

@@ -2164,10 +2164,13 @@ class ExoFfmpegPlayerEngine
             }
         }
 
-        override suspend fun addSubtitle(uri: Uri): String? {
+        override suspend fun addSubtitle(
+            uri: Uri,
+            displayName: String?,
+        ): String? {
             if (exoPlayer == null) return null
             val charset = resolveDefaultSubtitleCharset()
-            val entry = withContext(io) { externalSubtitles.addOrGet(context, uri, charset) } ?: return null
+            val entry = withContext(io) { externalSubtitles.addOrGet(context, uri, charset, displayName) } ?: return null
             explicitSubtitle = true
             selectedSubtitleId = entry.id
             trackSelector?.let { selector ->

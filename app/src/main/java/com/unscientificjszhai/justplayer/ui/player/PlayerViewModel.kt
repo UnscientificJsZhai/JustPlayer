@@ -1077,6 +1077,7 @@ class PlayerViewModel
                         pendingTrack = null
                         preferredInternalLanguage = null
                         var externalId: String? = null
+                        var resolvedExternalName = name?.takeIf(String::isNotBlank)
                         when {
                             key == "OFF" -> {
                                 engine.selectSubtitle(null)
@@ -1095,8 +1096,9 @@ class PlayerViewModel
                             }
 
                             else -> {
-                                val file = subtitles.load(key, name, uiState.value.settings.subtitle.defaultTextEncoding)
-                                externalId = engine.addSubtitle(Uri.fromFile(file))
+                                val loaded = subtitles.load(key, name, uiState.value.settings.subtitle.defaultTextEncoding)
+                                resolvedExternalName = resolvedExternalName ?: loaded.displayName.takeIf(String::isNotBlank)
+                                externalId = engine.addSubtitle(Uri.fromFile(loaded.file), resolvedExternalName)
                                 if (externalId == null) {
                                     handleSubtitleLoadFailure(current, key, persist, R.string.subtitle_engine_failed)
                                     return@launch
@@ -1119,7 +1121,7 @@ class PlayerViewModel
                             val nextCustom =
                                 if (externalId != null && !knownInDirectory && !alreadyInCustom) {
                                     val resolvedName =
-                                        name?.takeIf(String::isNotBlank)
+                                        resolvedExternalName
                                             ?: state.playback.subtitleTracks.firstOrNull { it.id == externalId }?.label
                                             ?: key.substringAfterLast('/')
                                     state.customSubtitles + ExternalSubtitle(key = key, displayName = resolvedName)
@@ -1129,7 +1131,7 @@ class PlayerViewModel
                             state.copy(
                                 chosenSubtitle = key,
                                 chosenExternalTrackId = externalId,
-                                chosenExternalName = name,
+                                chosenExternalName = resolvedExternalName,
                                 customSubtitles = nextCustom,
                                 loadedExternalSubtitles = nextLoaded,
                                 notice = null,

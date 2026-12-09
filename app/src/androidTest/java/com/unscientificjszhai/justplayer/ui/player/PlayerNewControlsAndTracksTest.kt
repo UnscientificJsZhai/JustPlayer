@@ -20,6 +20,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.unit.dp
@@ -177,15 +178,15 @@ class PlayerNewControlsAndTracksTest {
             SubtitleSelectionSheet(state, intents::add) {}
         }
 
-        compose.onNodeWithText("加载本地音轨").assertIsDisplayed().performClick()
-        compose.onNodeWithText("从局域网共享选择音轨").assertIsDisplayed()
-        compose.onNodeWithText("手动选择本地字幕").assertIsDisplayed().performClick()
-        compose.onNodeWithText("从局域网共享选择字幕").assertIsDisplayed()
+        compose.onNodeWithText("加载本地音轨").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("从局域网共享选择音轨").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("手动选择本地字幕").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("从局域网共享选择字幕").performScrollTo().assertIsDisplayed()
 
         compose.onNode(hasContentDescription("取消加载 日语原声")).assertDoesNotExist()
         compose.onNode(hasContentDescription("取消加载 简中特效")).assertDoesNotExist()
-        compose.onNode(hasContentDescription("取消加载 commentary.flac")).assertIsDisplayed().performClick()
-        compose.onNode(hasContentDescription("取消加载 custom.srt")).assertIsDisplayed().performClick()
+        compose.onNode(hasContentDescription("取消加载 commentary.flac")).performScrollTo().assertIsDisplayed().performClick()
+        compose.onNode(hasContentDescription("取消加载 custom.srt")).performScrollTo().assertIsDisplayed().performClick()
 
         compose.runOnIdle {
             assertTrue(PlayerIntent.PickAudioFile in intents)
@@ -429,7 +430,10 @@ class PlayerNewControlsAndTracksTest {
 
             override fun mediaInfo() = ""
 
-            override suspend fun addSubtitle(uri: android.net.Uri): String? = null
+            override suspend fun addSubtitle(
+                uri: android.net.Uri,
+                displayName: String?,
+            ): String? = null
 
             override fun stop() = Unit
 
