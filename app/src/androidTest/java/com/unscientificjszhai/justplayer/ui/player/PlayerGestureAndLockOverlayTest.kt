@@ -3,7 +3,6 @@ package com.unscientificjszhai.justplayer.ui.player
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,7 +13,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -29,6 +31,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -92,9 +95,11 @@ class PlayerGestureAndLockOverlayTest {
         var showQueue by mutableStateOf(false)
         var showSeek by mutableStateOf(true)
         var containerWidth by mutableStateOf(320.dp)
+        var contentDensity = compose.density
         val intents = mutableListOf<PlayerIntent>()
         compose.setContent {
-            Box(Modifier.width(containerWidth)) {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(containerWidth, 360.dp))) {
+                contentDensity = LocalDensity.current
                 PlayerScreen(
                     PlayerUiState(
                         playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000, 60_000, true),
@@ -115,13 +120,13 @@ class PlayerGestureAndLockOverlayTest {
                 .fetchSemanticsNode()
                 .boundsInWindow
 
-        val touchTarget = with(compose.density) { 48.dp.toPx() }
         for ((withQueue, withSeek) in listOf(false to true, true to false)) {
             compose.runOnIdle {
                 containerWidth = 320.dp
                 showQueue = withQueue
                 showSeek = withSeek
             }
+            val touchTarget = with(contentDensity) { 48.dp.toPx() }
             val viewport = compose.onNodeWithTag("player-progress-row").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val pause = bounds("暂停")
             val lock = bounds("锁定控制层")
