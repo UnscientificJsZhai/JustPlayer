@@ -12,7 +12,6 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.SurfaceView
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
 import android.widget.ProgressBar
@@ -22,8 +21,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -84,7 +81,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -97,13 +93,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
@@ -144,13 +134,9 @@ private const val SECONDS_PER_MINUTE = 60L
 private const val MINUTES_PER_HOUR = 60L
 private const val SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR
 
-private const val MENU_ENTER_DURATION_MS = 220
-private const val MENU_EXIT_DURATION_MS = 180
 internal const val DEFAULT_CONTROLS_AUTO_HIDE_MS = 4_000
-private const val SYSTEM_BARS_SHOW_DELAY_MS = 180L
 private const val LOADING_INDICATOR_DEBOUNCE_MS = 120L
 private const val PERCENT_SCALE = 100f
-private val MenuFadeEasing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f)
 
 /** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
 internal val LocalPlayerSafeDrawingInsets = compositionLocalOf<WindowInsets?> { null }
@@ -464,7 +450,7 @@ private fun UpdatePlayerSystemBars(
 ) {
     val hasModalOverlay = !control.locked && (options || tracks || asksToResume)
     val systemBarsShown = !control.inPip && (controlsShown || hasModalOverlay)
-    SyncPlayerSystemBars(visible = systemBarsShown, immediateShow = hasModalOverlay)
+    SyncPlayerSystemBars(visible = systemBarsShown)
 }
 
 @Composable
@@ -1044,67 +1030,6 @@ private fun ClassicProgressSlider(
     )
 }
 
-@Composable
-private fun SyncPlayerSystemBars(
-    visible: Boolean,
-    immediateShow: Boolean = false,
-) {
-    val view = LocalView.current
-    if (view.isInEditMode) return
-    val context = LocalContext.current
-    val activity =
-        remember(context) {
-            generateSequence(context) { (it as? ContextWrapper)?.baseContext }
-                .filterIsInstance<Activity>()
-                .firstOrNull()
-        } ?: return
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val currentVisible by rememberUpdatedState(visible)
-
-    fun applyBars(show: Boolean) {
-        val window = activity.window ?: return
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (show) {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        }
-    }
-
-    LaunchedEffect(visible, immediateShow) {
-        if (visible && !immediateShow) {
-            // 稍作延后以规避全屏沉浸态下双击手势首击引发的系统栏短暂抽动，并等待顶底栏深色衬底铺开。
-            delay(SYSTEM_BARS_SHOW_DELAY_MS.milliseconds)
-        }
-        applyBars(visible)
-    }
-
-    DisposableEffect(activity, lifecycleOwner, view) {
-        val focusListener =
-            ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-                if (hasFocus && !currentVisible) {
-                    applyBars(false)
-                }
-            }
-        val lifecycleObserver =
-            LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME && !currentVisible) {
-                    applyBars(false)
-                }
-            }
-        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        onDispose {
-            if (view.viewTreeObserver.isAlive) {
-                view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-            }
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            applyBars(true)
-        }
-    }
-}
-
 private fun resolveControlsTimeoutMs(context: Context): Long {
     val manager = context.getSystemService(AccessibilityManager::class.java) ?: return DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong()
     val recommended =
@@ -1123,8 +1048,8 @@ private fun resolveControlsTimeoutMs(context: Context): Long {
 private fun FadeOverlay(
     visible: Boolean,
     modifier: Modifier = Modifier,
-    enterDurationMs: Int = MENU_ENTER_DURATION_MS,
-    exitDurationMs: Int = MENU_EXIT_DURATION_MS,
+    enterDurationMs: Int = OVERLAY_ENTER_DURATION_MS,
+    exitDurationMs: Int = OVERLAY_EXIT_DURATION_MS,
     content: @Composable () -> Unit,
 ) {
     val alpha = rememberOverlayAlpha(visible, enterDurationMs, exitDurationMs) ?: return
@@ -1136,8 +1061,8 @@ private fun FadeOverlay(
 @Composable
 private fun rememberOverlayAlpha(
     visible: Boolean,
-    enterDurationMs: Int = MENU_ENTER_DURATION_MS,
-    exitDurationMs: Int = MENU_EXIT_DURATION_MS,
+    enterDurationMs: Int = OVERLAY_ENTER_DURATION_MS,
+    exitDurationMs: Int = OVERLAY_EXIT_DURATION_MS,
 ): Animatable<Float, AnimationVector1D>? {
     var shouldCompose by remember { mutableStateOf(visible) }
     if (visible && !shouldCompose) {
@@ -1148,13 +1073,13 @@ private fun rememberOverlayAlpha(
         if (visible) {
             alpha.animateTo(
                 targetValue = 1f,
-                animationSpec = tween(durationMillis = enterDurationMs, easing = MenuFadeEasing),
+                animationSpec = overlayFadeSpec(true, enterDurationMs, exitDurationMs),
             )
         } else {
             if (!shouldCompose && alpha.value == 0f) return@LaunchedEffect
             alpha.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(durationMillis = exitDurationMs, easing = MenuFadeEasing),
+                animationSpec = overlayFadeSpec(false, enterDurationMs, exitDurationMs),
             )
             shouldCompose = false
         }

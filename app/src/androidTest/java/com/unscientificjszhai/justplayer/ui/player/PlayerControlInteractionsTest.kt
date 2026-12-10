@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.View
 import androidx.compose.runtime.collectAsState
@@ -437,6 +438,49 @@ class PlayerControlInteractionsTest {
 
         compose.runOnIdle { controlState = controlState.copy(visible = true) }
         compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = true) }
+    }
+
+    /**
+     * 暂停测试时钟后从隐藏态展开控制层，只推进约三帧动画时间，验证系统栏与控制层同时开始淡入，
+     * 不再等到控制层淡入结束后才延迟显示。
+     */
+    @Test
+    fun showingControls_startsSystemBarsWithControlsFade() {
+        var controlState by mutableStateOf(ControlState(visible = false))
+        var decorView: View? = null
+        compose.setContent {
+            decorView = LocalView.current.rootView
+            PlayerScreen(
+                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED, 10_000L, 60_000L, true)),
+                controlState,
+                false,
+                {},
+                {},
+            ) {}
+        }
+
+        fun statusBarVisible(): Boolean =
+            compose.runOnUiThread {
+                decorView
+                    ?.let(ViewCompat::getRootWindowInsets)
+                    ?.isVisible(WindowInsetsCompat.Type.statusBars()) == true
+            }
+
+        compose.waitUntil(timeoutMillis = 5_000L) { !statusBarVisible() }
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnUiThread { controlState = controlState.copy(visible = true) }
+            // 旧实现会在控制层淡入期间额外等待 180 ms 才请求显示系统栏。
+            compose.mainClock.advanceTimeBy(48L)
+            val deadline = SystemClock.uptimeMillis() + 2_000L
+            while (!statusBarVisible() && SystemClock.uptimeMillis() < deadline) {
+                Thread.sleep(16L)
+            }
+            assertTrue("系统栏应与控制层在同一时刻开始显示", statusBarVisible())
+            compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
     }
 
     /** 验证顶部逐帧查看开关可启用与退出逐帧控制条，且默认暂停态不自动展开逐帧控制条。 */
