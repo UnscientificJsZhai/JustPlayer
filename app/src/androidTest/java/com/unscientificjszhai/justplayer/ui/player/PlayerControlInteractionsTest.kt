@@ -93,7 +93,7 @@ class PlayerControlInteractionsTest {
         compose.onNodeWithText("中文字幕").assertIsNotSelected()
     }
 
-    /** 关闭双击跳转后分别双击两侧和中央，确认左中右均响应暂停/播放；同时开启单击暂停时双击任意位置均展示播放器菜单。 */
+    /** 关闭双击跳转后分别双击两侧和中央，确认左中右均响应暂停/播放；同时开启单击暂停时双击任意位置均展示播放器菜单且保留首击的播放切换。 */
     @Test
     fun disablingDoubleTapSeek_togglesPlaybackOrShowsMenuAcrossAllZones() {
         val sent = mutableListOf<PlayerIntent>()
@@ -128,10 +128,12 @@ class PlayerControlInteractionsTest {
         compose.runOnIdle {
             assertFalse(sent.any { it is PlayerIntent.Seek })
             assertEquals(3, sent.count { it == PlayerIntent.Control(ControlAction.SetVisible(true)) })
+            // 每次双击的首击立即切换播放，第二击只显示面板、不再切回。
+            assertEquals(3, sent.count { it == PlayerIntent.TogglePlay })
         }
     }
 
-    /** 启用单击播放模式后双击中央、双击右侧及单击，依次检查显示面板、快进和暂停只触发各自的动作。 */
+    /** 启用单击播放模式后双击中央、双击右侧及单击，依次检查中央双击立即切换播放后再显示面板、右侧双击只快进、单击只暂停。 */
     @Test
     fun tapPlaybackModeKeepsDoubleTapActionsIndependent() {
         val sent = mutableListOf<PlayerIntent>()
@@ -144,10 +146,15 @@ class PlayerControlInteractionsTest {
             doubleClick(Offset(width * .85f, centerY))
             click(Offset(centerX, centerY))
         }
-        compose.waitUntil(2_000) { PlayerIntent.TogglePlay in sent }
+        compose.waitUntil(2_000) { sent.count { it == PlayerIntent.TogglePlay } == 2 }
         compose.runOnIdle {
             assertEquals(
-                listOf(PlayerIntent.Control(ControlAction.SetVisible(true)), PlayerIntent.Seek(30000), PlayerIntent.TogglePlay),
+                listOf(
+                    PlayerIntent.TogglePlay,
+                    PlayerIntent.Control(ControlAction.SetVisible(true)),
+                    PlayerIntent.Seek(30000),
+                    PlayerIntent.TogglePlay,
+                ),
                 sent,
             )
         }

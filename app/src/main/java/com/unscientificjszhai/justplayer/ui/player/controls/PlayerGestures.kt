@@ -149,27 +149,25 @@ fun PlayerGestures(
                     dispatch = { dispatch(it) },
                 ).pointerInput(control.locked, preferences, seekable) {
                     detectPlaybackTaps(
-                        preferences = preferences,
-                        locked = control.locked,
+                        rules =
+                            PlaybackTapRules(
+                                locked = control.locked,
+                                tapPlayback = preferences.tapPlaybackEnabled,
+                                holdForDoubleSpeed = preferences.holdForDoubleSpeed,
+                                seekEnabled = seekable && preferences.doubleTapGestureEnabled,
+                            ),
                         read = { PlaybackTapState(isPlaying, pinching) },
                         dispatch = { dispatch(it) },
                         hold = { active ->
                             holding = active
                             dispatch(PlayerIntent.Control(ControlAction.HoldDoubleSpeed(active)))
                         },
-                        onDoubleTap = { position, fraction ->
-                            val forward = seekDirection(fraction, seekable && preferences.doubleTapGestureEnabled)
-                            if (forward != null) {
-                                val delta = if (forward) QUICK_SEEK_STEP_MS else -QUICK_SEEK_STEP_MS
-                                dispatch(PlayerIntent.Seek(currentPosition + delta))
-                                val previousSeconds = ripple?.takeIf { it.isForward == forward }?.seconds ?: 0
-                                val stepSeconds = (QUICK_SEEK_STEP_MS / MILLIS_PER_SECOND).toInt()
-                                ripple = DoubleTapSeekRipple(++rippleSeq, forward, position, previousSeconds + stepSeconds)
-                            } else if (preferences.tapPlaybackEnabled) {
-                                dispatch(PlayerIntent.Control(ControlAction.SetVisible(true)))
-                            } else if (!preferences.doubleTapGestureEnabled || fraction in SEEK_BACK_TAP_LIMIT..SEEK_FORWARD_TAP_LIMIT) {
-                                dispatch(PlayerIntent.TogglePlay)
-                            }
+                        onSeekDoubleTap = { position, forward ->
+                            val delta = if (forward) QUICK_SEEK_STEP_MS else -QUICK_SEEK_STEP_MS
+                            dispatch(PlayerIntent.Seek(currentPosition + delta))
+                            val previousSeconds = ripple?.takeIf { it.isForward == forward }?.seconds ?: 0
+                            val stepSeconds = (QUICK_SEEK_STEP_MS / MILLIS_PER_SECOND).toInt()
+                            ripple = DoubleTapSeekRipple(++rippleSeq, forward, position, previousSeconds + stepSeconds)
                         },
                     )
                 }.observePlaybackDrag(
@@ -197,6 +195,20 @@ fun PlayerGestures(
 private data class PlaybackTapState(
     val playing: Boolean,
     val pinching: Boolean,
+)
+
+/**
+ * 点按识别在一次手势监听周期内保持不变的规则。
+ * @property locked 控制层是否已锁定，锁定时单击只唤出解锁入口。
+ * @property tapPlayback 单击是否切换播放状态；为假时单击切换控制层。
+ * @property holdForDoubleSpeed 是否允许长按临时两倍速。
+ * @property seekEnabled 左右两侧双击是否用于快进快退。
+ */
+private data class PlaybackTapRules(
+    val locked: Boolean,
+    val tapPlayback: Boolean,
+    val holdForDoubleSpeed: Boolean,
+    val seekEnabled: Boolean,
 )
 
 private fun Modifier.observePinchZoom(
@@ -244,23 +256,31 @@ private fun Modifier.observePinchZoom(
         }
     }
 
+/**
+ * 识别播放画面上的单击、双击与长按。
+ *
+ * 中央区域（或未启用双击跳转时的整个画面）的首击会立即执行单击动作，不再等待双击超时；
+ * 若随后构成双击，首击效果保留，再叠加执行双击动作。左右两侧可双击跳转时，首击仍等待双击超时，
+ * 确认不是双击后才回退为单击，避免快进快退时闪出控制层或误切播放状态。
+ */
 private suspend fun PointerInputScope.detectPlaybackTaps(
-    preferences: ControlSettings,
-    locked: Boolean,
+    rules: PlaybackTapRules,
     read: () -> PlaybackTapState,
     dispatch: (PlayerIntent) -> Unit,
     hold: (Boolean) -> Unit,
-    onDoubleTap: (Offset, Float) -> Unit,
+    onSeekDoubleTap: (Offset, Boolean) -> Unit,
 ) {
     val doubleTapSlopPx = 132.dp.toPx()
-    val tapPlayback = preferences.tapPlaybackEnabled && !locked
+    val locked = rules.locked
+    val seekEnabled = rules.seekEnabled
+    val tapPlayback = rules.tapPlayback && !locked
     val toggle = PlayerIntent.Control(ControlAction.ToggleVisible)
     val singleTap = if (tapPlayback) PlayerIntent.TogglePlay else toggle
     awaitEachGesture {
         val firstDown = awaitFirstDown()
         val startState = read()
         if (startState.pinching) return@awaitEachGesture
-        val allowHold = preferences.holdForDoubleSpeed && !locked && startState.playing
+        val allowHold = rules.holdForDoubleSpeed && !locked && startState.playing
         val firstUp = awaitTapOrHold(firstDown, allowHold, { read().pinching }, hold) ?: return@awaitEachGesture
         if (read().pinching) return@awaitEachGesture
         firstUp.consume()
@@ -268,11 +288,31 @@ private suspend fun PointerInputScope.detectPlaybackTaps(
             dispatch(toggle)
             return@awaitEachGesture
         }
+        val width = size.width.coerceAtLeast(1)
+        // 首击落在双击跳转区以外时立即响应单击，消除等待双击超时带来的延迟。
+        val singleTapApplied = seekDirection(firstUp.position.x / width, seekEnabled) == null
+        if (singleTapApplied) dispatch(singleTap)
         val secondUp =
             awaitSecondTapRelease(firstUp.position, doubleTapSlopPx, allowHold, read, hold) {
-                dispatch(singleTap)
+                if (!singleTapApplied) dispatch(singleTap)
             } ?: return@awaitEachGesture
-        onDoubleTap(secondUp.position, secondUp.position.x / size.width.coerceAtLeast(1))
+        // 首击已按单击生效时，整个手势按中央双击处理，避免出现单击效果叠加快进快退。
+        val forward = if (singleTapApplied) null else seekDirection(secondUp.position.x / width, seekEnabled)
+        when {
+            forward != null -> {
+                onSeekDoubleTap(secondUp.position, forward)
+            }
+
+            tapPlayback -> {
+                // 单击切换播放、双击显示面板：保留首击的播放切换，只额外弹出控制层。
+                dispatch(PlayerIntent.Control(ControlAction.SetVisible(true)))
+            }
+
+            else -> {
+                // 单击切换面板、双击切换播放：保留首击的面板切换，只额外切换播放状态。
+                dispatch(PlayerIntent.TogglePlay)
+            }
+        }
     }
 }
 
