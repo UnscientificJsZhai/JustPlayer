@@ -140,9 +140,7 @@ fun HomeDestination(
         HomeScreen(
             state = state,
             onIntent = model::dispatch,
-            refreshing =
-                state.refreshing ||
-                    (servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null }),
+            refreshingServers = servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null },
             onRefresh = {
                 model.dispatch(HomeIntent.Refresh)
                 dispatch(ServersIntent.Refresh)
@@ -168,8 +166,8 @@ fun HomeDestination(
  *
  * @param state 本地目录列表、根目录直属视频、加载进度及媒体授权状态。
  * @param onIntent 接收本地权限、目录或设置操作。
- * @param refreshing 是否显示下拉刷新指示。
  * @param onRefresh 请求重新扫描本地目录并探测服务器状态。
+ * @param refreshingServers 是否仍在探测首页中的局域网服务器。
  * @param onAddServer 点击右下角新增局域网服务器按钮的回调。
  * @param hasServers 当前是否已添加至少一台局域网服务器，用于判断是否处于完全空列表状态。
  * @param videoThumbnail 为首页根目录直属视频提供缩略图。
@@ -180,8 +178,8 @@ fun HomeDestination(
 fun HomeScreen(
     state: HomeState,
     onIntent: (HomeIntent) -> Unit,
-    refreshing: Boolean,
     onRefresh: () -> Unit,
+    refreshingServers: Boolean = false,
     onAddServer: () -> Unit = {},
     hasServers: Boolean = false,
     videoThumbnail: @Composable (MediaSource.LocalVideo) -> Bitmap? = { null },
@@ -232,7 +230,7 @@ fun HomeScreen(
         },
     ) {
         PullToRefreshBox(
-            isRefreshing = refreshing,
+            isRefreshing = state.loading || state.refreshing || refreshingServers,
             onRefresh = onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {

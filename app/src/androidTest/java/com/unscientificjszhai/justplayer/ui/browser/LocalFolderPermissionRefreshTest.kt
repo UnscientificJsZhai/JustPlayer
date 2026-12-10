@@ -1,6 +1,9 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.lifecycle.Lifecycle
@@ -24,19 +27,20 @@ class LocalFolderPermissionRefreshTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    /** 模拟离开目录修改部分授权后直接返回，原目录移除应用已看不到的视频。 */
+    /** 从权限设置返回已有内容的目录时，保留视频并显示扫描指示器，扫描结束后移除不再可见的视频和指示器。 */
     @Test fun returningToOpenFolderRefreshesLimitedSelection() {
         val folder = LocalFolderId("primary", "Movies")
         val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
-        var available = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
+        val cached = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
         val repository =
             object : LocalMediaRepository {
-                override val library = MutableStateFlow(available)
+                override val library = MutableStateFlow(cached)
+                override val scanning = MutableStateFlow(false)
 
                 override suspend fun resolveVideo(mediaKey: String) = library.value.video(mediaKey)
 
                 override fun refresh() {
-                    library.value = available
+                    scanning.value = true
                 }
             }
         val thumbnails =
@@ -50,13 +54,24 @@ class LocalFolderPermissionRefreshTest {
             }
         val saved = SavedStateHandle(mapOf("bucketKey" to folder.bucketKey, "currentRelativePath" to folder.relativePath, "title" to "影片"))
         val model = LocalFolderViewModel(saved, repository, thumbnails)
+        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
             compose.setContent { LocalFolderDestination({}, {}, model) }
-            compose.onNodeWithText(video.displayName).assertExists()
+            compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertIsDisplayed()
+            compose.runOnIdle { repository.scanning.value = false }
+            indicator.assertDoesNotExist()
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-            compose.activityRule.scenario.onActivity { available = LocalLibrary() }
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertIsDisplayed()
+            compose.runOnIdle {
+                repository.library.value = LocalLibrary()
+                repository.scanning.value = false
+            }
             compose.onNodeWithText(video.displayName).assertDoesNotExist()
+            compose.onNodeWithText("目录为空").assertIsDisplayed()
+            indicator.assertDoesNotExist()
         } finally {
             model.viewModelScope.cancel()
         }

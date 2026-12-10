@@ -90,13 +90,14 @@ fun LanFolderDestination(
                 state.error
             }
         if (!hasPermission || error != null) {
+            val checkingServer = servers.servers.any { it.config.serverId == serverId && it.status == null }
             val retry = {
                 handleServer(ServersIntent.Retry(serverId))
                 model.dispatch(FolderIntent.Refresh)
             }
             AppPage(state.folder.title, onBack) {
                 PullToRefreshBox(
-                    isRefreshing = state.folder.refreshing,
+                    isRefreshing = hasPermission && (state.folder.showRefreshIndicator || checkingServer),
                     onRefresh = {
                         if (hasPermission) retry() else handleServer(ServersIntent.Refresh)
                     },

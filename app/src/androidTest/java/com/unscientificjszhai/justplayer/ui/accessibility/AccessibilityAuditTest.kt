@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -104,6 +106,25 @@ class AccessibilityAuditTest {
 
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
+    /** 首页首次扫描时空态提示与进度指示器同时可见，后续重扫期间保留目录行，扫描结束后收起指示器。 */
+    @Test fun homeLoading_keepsEmptyHintOrCachedRowsVisibleWithProgress() {
+        var home by mutableStateOf(HomeState(permission = MediaPermissionState.ALL_FILES))
+        compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}) }
+        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+        compose.onNodeWithText("正在读取本地视频…").assertIsDisplayed()
+        indicator.assertIsDisplayed()
+
+        val movies = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
+        compose.runOnIdle { home = home.copy(loading = false, folders = listOf(movies)) }
+        compose.onNodeWithText("影片").assertIsDisplayed()
+        indicator.assertDoesNotExist()
+        compose.runOnIdle { home = home.copy(refreshing = true) }
+        compose.onNodeWithText("影片").assertIsDisplayed()
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { home = home.copy(refreshing = false) }
+        indicator.assertDoesNotExist()
+    }
+
     /** 依次模拟所有文件、所有媒体、部分媒体、高/低版本未授权及首次引导弹窗状态与局域网权限，检查首页底部常驻提醒与交互语义。 */
     @Test fun homePermissionsAndOfflineFoldExposeAllStates() {
         val offline =
@@ -130,7 +151,6 @@ class AccessibilityAuditTest {
                         loading = false,
                     ),
                 onIntent = { request = it },
-                refreshing = false,
                 onRefresh = {},
                 hasServers = true,
                 serverItems = { expanded, toggle ->
@@ -224,7 +244,6 @@ class AccessibilityAuditTest {
                         loading = false,
                     ),
                 onIntent = {},
-                refreshing = false,
                 onRefresh = {},
             )
         }

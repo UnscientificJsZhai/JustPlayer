@@ -62,9 +62,10 @@ data class BrowserEntry(
  * @property title 文件夹标题。
  * @property entries 按显示顺序排列的项目，空列表显示空目录或 `.nomedia` 提示。
  * @property loading 正在等待目录的首批数据时为真。
- * @property refreshing 用户触发下拉刷新尚未完成时为真。
+ * @property refreshing 正在扫描本地索引或刷新共享目录时为真。
  * @property isNomedia 当前目录是否因包含 `.nomedia` 而未扫描内部。
  * @property sortOption 当前生效的文件列表排序字段与方向。
+ * @property showRefreshIndicator 首次读取目录或后续刷新期间显示列表顶部的下拉刷新指示器。
  */
 @Immutable
 data class FolderState(
@@ -74,7 +75,9 @@ data class FolderState(
     val refreshing: Boolean = false,
     val isNomedia: Boolean = false,
     val sortOption: FileSortOption = FileSortOption(),
-) : UiState
+) : UiState {
+    val showRefreshIndicator: Boolean get() = loading || refreshing
+}
 
 /** 表示用户在文件夹浏览页发起的导航、排序与刷新操作。 */
 sealed interface FolderIntent : UiIntent {
@@ -142,7 +145,7 @@ fun FolderScreen(
         },
     ) {
         PullToRefreshBox(
-            isRefreshing = state.refreshing,
+            isRefreshing = state.showRefreshIndicator,
             onRefresh = { onIntent(FolderIntent.Refresh) },
             modifier = Modifier.fillMaxSize(),
         ) {

@@ -35,7 +35,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/** 验证首页视图模型按「所有文件 -> 所有媒体 -> 部分媒体」顺序编排引导、自动降级与启动静默刷新策略。 */
+/** 验证首页的分级权限引导、本地索引刷新及根目录内容。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeViewModelTest {
     private val mainDispatcher = UnconfinedTestDispatcher()
@@ -51,6 +51,24 @@ class HomeViewModelTest {
     fun tearDown() {
         Dispatchers.resetMain()
     }
+
+    /** 首页已有索引时，自动扫描和较慢的手动重扫都保留目录；即使结果未变化，扫描结束也会清除刷新状态。 */
+    @Test
+    fun rescanningCachedIndex_tracksScanUntilItFinishesWithoutNewResults() =
+        runTest {
+            val folder = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
+            val library = FakeLibrary(LocalLibrary(homeContents = LocalBrowserContents(folders = listOf(folder))))
+            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), FakeThumbnails())
+
+            library.scanning.value = true
+            assertTrue(model.uiState.value.refreshing)
+            model.dispatch(HomeIntent.Refresh)
+            testScheduler.advanceTimeBy(10_000)
+            assertTrue(model.uiState.value.refreshing)
+            assertEquals(listOf(folder), model.uiState.value.folders)
+            library.scanning.value = false
+            assertFalse(model.uiState.value.refreshing)
+        }
 
     /** Android 11+ 首次未授权启动时先弹出应用内所有文件权限说明框，确认前往设置且未开启返回后自动降级请求媒体权限。 */
     @Test
@@ -378,6 +396,7 @@ class HomeViewModelTest {
     ) : LocalMediaRepository {
         var refreshCount = 0
         override val library = MutableStateFlow(initial)
+        override val scanning = MutableStateFlow(false)
 
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
 

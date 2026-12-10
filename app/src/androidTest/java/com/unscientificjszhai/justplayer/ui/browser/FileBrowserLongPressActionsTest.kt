@@ -225,7 +225,6 @@ class FileBrowserLongPressActionsTest {
                                 loading = false,
                             ),
                         onIntent = {},
-                        refreshing = false,
                         onRefresh = {},
                         onLongPressLocalTarget = openMenu,
                     )

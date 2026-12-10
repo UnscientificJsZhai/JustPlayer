@@ -24,16 +24,11 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
-import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 描述首页根列表的本地目录、直属视频、排序偏好、加载刷新态及其四级文件与媒体授权范围。
@@ -46,7 +41,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * @property hasRequestedPermission 应用此前是否已经请求过运行时媒体或存储权限。
  * @property showAllFilesRationaleDialog 是否展示首次引导开启「所有文件访问权限」的应用内对话框。
  * @property loading 首次媒体索引结果尚未到达时为真。
- * @property refreshing 用户触发下拉刷新且本地扫描尚未结束时为真。
+ * @property refreshing 本地媒体索引正在扫描时为真，包括自动和手动触发的扫描。
  * @property sortOption 当前生效的文件列表排序字段与方向。
  * @property watchProgress 首页直属视频按媒体键索引的归一化观看进度比例，未观看或已播完的条目不包含在内。
  */
@@ -68,7 +63,7 @@ data class HomeState(
 /** 表示首页发起的本地媒体刷新、排序、分级授权或导航操作。 */
 sealed interface HomeIntent : UiIntent {
     /**
-     * 启动或回到前台时同步权限状态、按需触发一次启动权限引导并静默刷新本地索引。
+     * 启动或回到前台时同步权限状态、按需触发一次启动权限引导并刷新本地索引。
      *
      * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统运行时权限弹窗。
      */
@@ -206,16 +201,17 @@ class HomeViewModel internal constructor(
         persistenceScope = appScope
     }
 
-    private var emissions = 0L
-    private var refreshJob: Job? = null
     private var startupPermissionChecked = false
     private var pendingFallbackToMedia = false
 
     init {
         val sortFlow = settings.settings.map { it.appearance.fileSort }.distinctUntilChanged()
         viewModelScope.launch {
+            library.scanning.collect { scanning -> updateState { it.copy(refreshing = scanning) } }
+        }
+        viewModelScope.launch {
             combine(
-                library.library.onEach { emissions += 1 },
+                library.library,
                 sortFlow,
                 watchHistory.activeProgress,
             ) { snapshot, sort, progress -> Triple(snapshot, sort, progress) }
@@ -317,27 +313,14 @@ class HomeViewModel internal constructor(
     }
 
     private fun handleRefresh() {
-        refreshJob?.cancel()
-        refreshJob =
-            viewModelScope.launch {
-                val baseline = emissions
-                updateState {
-                    it.copy(
-                        permission = permissions.currentState(),
-                        supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
-                        hasRequestedPermission = permissions.hasRequestedBefore(),
-                        refreshing = true,
-                    )
-                }
-                library.refresh()
-                withTimeoutOrNull(5_000L.milliseconds) {
-                    library.scanning.first { it }
-                    library.scanning.first { !it }
-                } ?: withTimeoutOrNull(1_500L.milliseconds) {
-                    library.library.first { emissions > baseline }
-                }
-                updateState { it.copy(refreshing = false) }
-            }
+        updateState {
+            it.copy(
+                permission = permissions.currentState(),
+                supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
+                hasRequestedPermission = permissions.hasRequestedBefore(),
+            )
+        }
+        library.refresh()
     }
 
     private fun handleRequestAllFilesAccess(fallbackToMediaOnReturn: Boolean) {
