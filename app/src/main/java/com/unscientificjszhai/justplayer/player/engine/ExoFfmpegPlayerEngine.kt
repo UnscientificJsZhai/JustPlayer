@@ -1151,6 +1151,7 @@ class ExoFfmpegPlayerEngine
                     else -> previous.positionMs
                 }
             val ioBuffering = playbackState == Player.STATE_BUFFERING || nextStatus == PlaybackStatus.OPENING
+            val bufferedRanges = resolveBufferedRangesMs(session, guardedPosition, durationMs)
             current.value =
                 previous.copy(
                     status = nextStatus,
@@ -1159,6 +1160,7 @@ class ExoFfmpegPlayerEngine
                     seekable = seekable,
                     buffering = buffering,
                     ioBuffering = ioBuffering,
+                    bufferedRangesMs = bufferedRanges,
                 )
             if (playbackState == Player.STATE_READY) {
                 onExoReadyConfirmOutput(session)
@@ -1618,6 +1620,31 @@ class ExoFfmpegPlayerEngine
             when {
                 preview != null && !playRequested -> pollPausedSeekProgress(session, previous, posMs, durationMs, seekable, preview)
                 playRequested && (audioOnly || videoView != null) -> pollPlayingProgress(session, previous, posMs, durationMs, seekable)
+                !playRequested && openedSource is MediaSource.LanVideo -> {
+                    val ranges = resolveBufferedRangesMs(session, previous.positionMs, durationMs)
+                    if (ranges != previous.bufferedRangesMs) {
+                        current.value = previous.copy(bufferedRangesMs = ranges)
+                    }
+                }
+            }
+        }
+
+        private fun resolveBufferedRangesMs(
+            session: ExoPlayer,
+            positionMs: Long,
+            durationMs: Long,
+        ): List<LongRange> {
+            if (openedSource !is MediaSource.LanVideo || durationMs <= 0L) return emptyList()
+            val clampedPos = positionMs.coerceIn(0L, durationMs)
+            if (clampedPos >= durationMs) return emptyList()
+            val exoBuffered = session.bufferedPosition.takeIf { it != C.TIME_UNSET }?.coerceIn(0L, durationMs) ?: 0L
+            val cache = input?.remoteCache
+            return if (cache != null) {
+                cache.cachedTimeRangesAfter(clampedPos, durationMs, exoBuffered)
+            } else if (exoBuffered > clampedPos) {
+                listOf(clampedPos..exoBuffered)
+            } else {
+                emptyList()
             }
         }
 
@@ -1639,6 +1666,7 @@ class ExoFfmpegPlayerEngine
                     durationMs = durationMs,
                     seekable = seekable,
                     confirmedPositionMs = landed,
+                    bufferedRangesMs = resolveBufferedRangesMs(session, landed, durationMs),
                 )
             refreshActiveSubtitleSurface()
         }
@@ -1658,7 +1686,15 @@ class ExoFfmpegPlayerEngine
                         recordOutput()
                 val resolved = activeSeekGuard.resolveTimeChanged(posMs, hasOutput, now)
                 val status = if (session.playbackState == Player.STATE_READY) PlaybackStatus.PLAYING else previous.status
-                val next = previous.copy(status = status, durationMs = durationMs, seekable = seekable, positionMs = resolved)
+                val ranges = resolveBufferedRangesMs(session, resolved, durationMs)
+                val next =
+                    previous.copy(
+                        status = status,
+                        durationMs = durationMs,
+                        seekable = seekable,
+                        positionMs = resolved,
+                        bufferedRangesMs = ranges,
+                    )
                 current.value = if (activeSeekGuard.isActive) next else next.copy(confirmedPositionMs = resolved)
             } else if (session.playbackState == Player.STATE_READY && recordOutput()) {
                 val target = awaitingStartOutputMs
@@ -1672,6 +1708,7 @@ class ExoFfmpegPlayerEngine
                             positionMs = posMs,
                             confirmedPositionMs = posMs,
                             buffering = BUFFERING_FULL_PERCENT,
+                            bufferedRangesMs = resolveBufferedRangesMs(session, posMs, durationMs),
                         )
                 }
             }

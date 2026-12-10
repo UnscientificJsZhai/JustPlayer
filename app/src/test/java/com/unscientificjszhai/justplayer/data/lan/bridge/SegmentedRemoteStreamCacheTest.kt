@@ -488,6 +488,65 @@ class SegmentedRemoteStreamCacheTest {
         assertEquals(0, cacheDir.listFiles()?.size ?: 0)
     }
 
+    /** 验证 cachedTimeRangesAfter 仅返回当前播放进度之后的已缓存时间区间，忽略历史缓存并正确合并播放器缓冲终点。 */
+    @Test fun cachedTimeRangesAfter_onlyReportsCachedSegmentsAfterCurrentPosition() {
+        val totalBlocks = 40 // 10 MiB，按线性索引映射为 40 分钟（1 块/分钟）
+        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
+        val sample = buildFixture(totalBlocks * blockSize)
+        val durationMs = totalBlocks.toLong() * 60_000L
+        val upstream =
+            object : RandomAccessRemoteStream {
+                override val totalLengthBytes = sample.size.toLong()
+                override val isExactSeekSupported = true
+
+                override fun openAt(byteOffset: Long): InputStream =
+                    sample.inputStream(byteOffset.toInt(), sample.size - byteOffset.toInt())
+
+                override fun readRange(
+                    byteOffset: Long,
+                    count: Int,
+                ): ByteArray = sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
+            }
+        SegmentedRemoteStreamCache(
+            upstream = upstream,
+            cacheDirectory = null,
+            maxMemoryBytes = 16L * 1024 * 1024,
+            maxDiskBytes = 0L,
+            prefetchAheadBytes = 0L,
+        ).use { cache ->
+            val mapper =
+                object : SeekPositionMapper {
+                    override val isSeekable: Boolean = true
+                    override val durationUs: Long = durationMs * 1_000L
+
+                    override fun bytePositionAt(timeUs: Long): Long =
+                        ((timeUs.coerceIn(0L, durationUs) / 60_000_000L) * blockSize.toLong())
+                            .coerceAtMost(sample.size.toLong() - 1L)
+                }
+            assertTrue(cache.updateSeekIndex(mapper))
+
+            // 缓存历史块 8..11、当前播放位置（第 15 分钟）之后的近处块 15..18，以及远处不连续块 24..26。
+            for (b in listOf(8, 9, 10, 11, 15, 16, 17, 18, 24, 25, 26)) {
+                cache.readRange(b.toLong() * blockSize, 4096)
+            }
+
+            val currentPosMs = 15L * 60_000L
+            val ranges =
+                cache.cachedTimeRangesAfter(
+                    positionMs = currentPosMs,
+                    durationMs = durationMs,
+                    exoBufferedPositionMs = 16L * 60_000L,
+                )
+            assertTrue("应返回至少 2 段不连续的前向已缓存区间，实际 $ranges", ranges.size >= 2)
+            assertTrue("所有返回区间起点必须不小于当前播放进度", ranges.all { it.first >= currentPosMs })
+            assertTrue("首段应覆盖 15..19 分钟区域", ranges.first().first == currentPosMs && ranges.first().last >= 18L * 60_000L)
+            assertTrue(
+                "应包含远端 24..26 分钟已缓存段",
+                ranges.any { it.first <= 25L * 60_000L && it.last >= 26L * 60_000L },
+            )
+        }
+    }
+
     /** 验证底层抛出认证异常时原样透传且允许后续重试恢复，并确认 cancelActiveReads 立即唤醒阻塞等待线程。 */
     @Test fun errorsUnwrapOriginalException_retryRecoversAndCancelUnblocksWaiters() {
         val sample = buildFixture(2 * 1024 * 1024)

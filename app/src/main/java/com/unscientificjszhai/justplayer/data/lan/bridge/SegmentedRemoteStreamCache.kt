@@ -290,6 +290,93 @@ class SegmentedRemoteStreamCache(
         }
 
     /**
+     * 计算当前播放时间之后已经驻留在本地缓存中的有序时间区间列表（不包含小于 [positionMs] 的历史区间与在途块）。
+     *
+     * @param positionMs 当前播放位置，单位毫秒。
+     * @param durationMs 媒体总时长，单位毫秒。
+     * @param exoBufferedPositionMs 播放器解码队列已缓冲到的最远时间，单位毫秒，会与分块缓存区间合并。
+     * @return 位于 `(positionMs, durationMs]` 内的有序非重叠已缓存时间区间列表。
+     */
+    fun cachedTimeRangesAfter(
+        positionMs: Long,
+        durationMs: Long,
+        exoBufferedPositionMs: Long = 0L,
+    ): List<LongRange> {
+        if (durationMs <= 0L) return emptyList()
+        val startMs = positionMs.coerceIn(0L, durationMs)
+        if (startMs >= durationMs) return emptyList()
+
+        val rawRanges = mutableListOf<LongRange>()
+        val exoEnd = exoBufferedPositionMs.coerceIn(0L, durationMs)
+        if (exoEnd > startMs) {
+            rawRanges += startMs..exoEnd
+        }
+
+        val remainingMs = durationMs - startMs
+        val bucketCount = min(CACHED_RANGE_SAMPLE_BUCKETS.toLong(), remainingMs).toInt().coerceAtLeast(1)
+        val sampledBlocks = IntArray(bucketCount)
+        var hasValidMapping = false
+        for (i in 0 until bucketCount) {
+            val midMs = startMs + ((remainingMs * (2L * i + 1L)) / (2L * bucketCount))
+            val block = windowPlanner.estimateBlockAtTimeMs(midMs, fallbackDurationMs = durationMs)
+            if (block == null) {
+                sampledBlocks[i] = -1
+            } else {
+                sampledBlocks[i] = block
+                hasValidMapping = true
+            }
+        }
+
+        if (hasValidMapping) {
+            val cachedFlags = BooleanArray(bucketCount)
+            stateLock.withLock {
+                for (i in 0 until bucketCount) {
+                    val block = sampledBlocks[i]
+                    if (block in 0 until totalBlocks) {
+                        cachedFlags[i] =
+                            block in pinnedBlocks ||
+                            block in ramBlocks ||
+                            diskStore.isLocallyCachedLocked(block)
+                    }
+                }
+            }
+            var runStart = -1
+            for (i in 0..bucketCount) {
+                val cached = i < bucketCount && cachedFlags[i]
+                if (cached && runStart < 0) {
+                    runStart = i
+                } else if (!cached && runStart >= 0) {
+                    val rangeStart = startMs + (remainingMs * runStart) / bucketCount
+                    val rangeEnd = startMs + (remainingMs * i) / bucketCount
+                    if (rangeEnd > rangeStart) {
+                        rawRanges += rangeStart..rangeEnd
+                    }
+                    runStart = -1
+                }
+            }
+        }
+        return mergeTimeRanges(rawRanges)
+    }
+
+    private fun mergeTimeRanges(ranges: List<LongRange>): List<LongRange> {
+        if (ranges.size <= 1) return ranges
+        val sorted = ranges.sortedBy { it.first }
+        val merged = ArrayList<LongRange>(sorted.size)
+        var current = sorted[0]
+        for (i in 1 until sorted.size) {
+            val next = sorted[i]
+            if (next.first <= current.last) {
+                current = current.first..maxOf(current.last, next.last)
+            } else {
+                merged += current
+                current = next
+            }
+        }
+        merged += current
+        return merged
+    }
+
+    /**
      * 打开从指定字节偏移开始的无状态游标输入流，读取间隙不持有远端协议句柄或内部锁。
      *
      * @param byteOffset 相对文件起点的字节偏移，范围为 `0..totalLengthBytes`。
@@ -829,5 +916,6 @@ class SegmentedRemoteStreamCache(
         private const val MAX_CONCURRENT_FOREGROUND_FETCHES = 3
         private const val FAR_JUMP_THRESHOLD_BLOCKS = 32
         private const val PREFETCH_ERROR_BACKOFF_NS = 500_000_000L
+        private const val CACHED_RANGE_SAMPLE_BUCKETS = 200
     }
 }

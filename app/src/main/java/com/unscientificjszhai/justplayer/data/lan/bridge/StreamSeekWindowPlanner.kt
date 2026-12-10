@@ -200,6 +200,41 @@ class StreamSeekWindowPlanner(
         fallbackCursorByte: Long = -1L,
     ): Int = planWindow(positionMs, fallbackCursorByte).anchorBlock
 
+    /**
+     * 将目标播放时间映射为对应的缓存块号，供进度条查询各时间点是否已驻留本地缓存。
+     *
+     * 优先使用通过校验的容器原生定位索引；缺失可靠索引但总时长已知时按总长度线性估算。
+     *
+     * @param positionMs 目标播放时间，单位毫秒。
+     * @param fallbackDurationMs 外部提供的媒体总时长（毫秒），用于索引未上报时长时的线性估算。
+     * @return 对应缓存块号；时长未知且无索引时返回 `null`。
+     */
+    fun estimateBlockAtTimeMs(
+        positionMs: Long,
+        fallbackDurationMs: Long = 0L,
+    ): Int? {
+        val mapperSnapshot: SeekPositionMapper?
+        val durationSnapshot: Long
+        synchronized(lock) {
+            mapperSnapshot = reliableMapper
+            durationSnapshot = if (knownDurationMs > 0L) knownDurationMs else fallbackDurationMs
+        }
+        val lastByte = totalLengthBytes - 1L
+        if (mapperSnapshot != null) {
+            val durationMs = (mapperSnapshot.durationUs / MICROS_PER_MILLISECOND).coerceAtLeast(1L)
+            val clampedMs = positionMs.coerceIn(0L, durationMs)
+            val offset = mapperSnapshot.bytePositionAt(clampedMs * MICROS_PER_MILLISECOND).coerceIn(0L, lastByte)
+            return byteToBlock(offset)
+        }
+        if (durationSnapshot <= 0L) return null
+        val clampedMs = positionMs.coerceIn(0L, durationSnapshot)
+        val estimatedByte =
+            ((totalLengthBytes.toDouble() * clampedMs.toDouble()) / durationSnapshot.toDouble())
+                .toLong()
+                .coerceIn(0L, lastByte)
+        return byteToBlock(estimatedByte)
+    }
+
     private fun planWithSeekIndex(
         mapper: SeekPositionMapper,
         positionMs: Long,
