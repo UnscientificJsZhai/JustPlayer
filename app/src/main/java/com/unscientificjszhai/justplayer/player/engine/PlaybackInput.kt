@@ -54,6 +54,15 @@ internal class PlaybackInput : Closeable {
     var exact = true
         private set
     val canResume: Boolean get() = fd != null || stream?.isExactSeekSupported == true
+
+    /** 当前局域网随机访问流关联的分块缓存实例；本地播放或顺序流为空。 */
+    val remoteCache: SegmentedRemoteStreamCache?
+        get() = stream as? SegmentedRemoteStreamCache
+
+    /** 供 ExoPlayer 主播放器直连读取的远端媒体流（已透明叠加 HDR 头补丁），绕过本机回环 HTTP 短连接开销。 */
+    var directStream: RandomAccessRemoteStream? = null
+        private set
+
     var hdrSource = false
         private set
     var videoMime: String? = null
@@ -616,6 +625,7 @@ internal class PlaybackInput : Closeable {
                 }
             }
         val server = LoopbackRangeMediaServer(onFailure)
+        directStream = served
         bridge = server
         location = server.registerSession { served }.loopbackUrl.toUri()
     }
@@ -639,6 +649,6 @@ internal class PlaybackInput : Closeable {
         const val DEFAULT_NETWORK_CACHING_MS = 400
         const val MIN_MEMORY_CACHE_BYTES = 16L * 1024 * 1024
         const val MAX_MEMORY_CACHE_BYTES = 48L * 1024 * 1024
-        const val MIN_FREE_DISK_RESERVE_BYTES = 256L * 1024 * 1024
+        const val MIN_FREE_DISK_RESERVE_BYTES = 1024L * 1024 * 1024
     }
 }
