@@ -43,7 +43,10 @@ class LanFolderConnectionTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 共享子目录首读的前半秒只显示空态提示，继续等待读取才显示指示器，手动重试和刷新则立即反馈。 */
+    /**
+     * 只有当前服务器离线才居中显示失败，重试后重新加载目录。首读的前半秒只显示加载提示，继续等待才显示指示器；
+     * 点击重试和下拉刷新立即显示指示器，直到目录读取和服务器探测都结束才收起。
+     */
     @Test fun currentServerOffline_centersFailureAndRetryReloadsDirectory() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (Build.VERSION.SDK_INT >= 37) {

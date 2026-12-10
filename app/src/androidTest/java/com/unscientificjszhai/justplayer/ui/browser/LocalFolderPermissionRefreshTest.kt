@@ -30,7 +30,7 @@ class LocalFolderPermissionRefreshTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    /** 首次扫描时手动下拉会立即显示指示器，返回目录后重扫也保持反馈，扫描结束后移除不再可见的视频。 */
+    /** 手动下拉会立即显示指示器，返回目录后的自动重扫超过半秒才显示，扫描结束后移除不再可见的视频。 */
     @Test fun returningToOpenFolderRefreshesLimitedSelection() {
         val folder = LocalFolderId("primary", "Movies")
         val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
@@ -73,9 +73,14 @@ class LocalFolderPermissionRefreshTest {
             compose.runOnIdle { repository.scanning.value = false }
             indicator.assertDoesNotExist()
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
+            compose.mainClock.autoAdvance = false
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.mainClock.advanceTimeBy(96)
             compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(500)
             indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
             compose.runOnIdle {
                 repository.library.value = LocalLibrary()
                 repository.scanning.value = false

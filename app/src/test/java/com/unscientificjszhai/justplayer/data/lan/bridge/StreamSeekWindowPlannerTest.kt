@@ -71,10 +71,9 @@ class StreamSeekWindowPlannerTest {
         val expectedFwdBlocks = (5L * 60L * highRate / blockBytes).toInt()
         assertEquals(expectedBackBlocks, window.backwardBlocks)
         assertEquals(expectedFwdBlocks, window.forwardBlocks)
-        assertTrue("高码率前向块数应显著大于低码率后向块数", window.forwardBlocks > window.backwardBlocks * 4)
     }
 
-    /** 总容量受限时应动态收缩且前向预读至少保底 50%，总块数严格不超过总容量。 */
+    /** 总容量不足以容纳前后各 5 分钟时，前向先分得除锚点外预算的一半（向上取整），其余留给后向，总块数恰好等于容量。 */
     @Test fun constrainedBudget_shrinksWithForwardPriorityAndNeverExceedsCapacity() {
         val durationSec = 20L * 60L
         val bytesPerSec = 6_250_000L // 50 Mbps
@@ -89,11 +88,9 @@ class StreamSeekWindowPlannerTest {
 
         val window = planner.planWindow(positionMs = 10L * 60L * 1000L)
         assertEquals(capacityBlocks, window.totalBlocks)
-        assertTrue(
-            "前向预读应至少占总额外预算的 50%，实际 forward=${window.forwardBlocks}, backward=${window.backwardBlocks}",
-            window.forwardBlocks >= (capacityBlocks - 1) / 2,
-        )
-        assertTrue(window.forwardBlocks >= window.backwardBlocks)
+        // 除锚点外预算 1999 块：前向分得 ceil(1999 / 2) = 1000 块，后向 999 块。
+        assertEquals(1000, window.forwardBlocks)
+        assertEquals(999, window.backwardBlocks)
     }
 
     /** 靠近文件首尾边界时窗口应安全夹紧在 `[0, totalBlocks - 1]`，并把多余预算让给另一侧。 */
@@ -181,6 +178,39 @@ class StreamSeekWindowPlannerTest {
         assertEquals((600L * 1024L * 1024L / blockBytes).toInt(), fallbackWindow.anchorBlock)
         assertEquals(1200, fallbackWindow.backwardBlocks)
         assertEquals(1200, fallbackWindow.forwardBlocks)
+    }
+
+    /**
+     * 播放引擎每 50 ms 上报一次读取位置时，规划器仍应按至少 500 ms 的间隔采样局部码率；
+     * 定位后重置基准，跳转前后的位置差不会被当作码率样本。
+     */
+    @Test fun highFrequencyObservations_stillSampleLocalBitrateAndIgnoreSeekJumps() {
+        val mib = 1024L * 1024L
+        val totalBytes = 2_400L * mib
+        val durationMs = 40L * 60L * 1000L // 平均 1 MiB/s，跳转后前向窗口不会碰到文件末尾
+        val planner = StreamSeekWindowPlanner(totalLengthBytes = totalBytes, totalCapacityBlocks = 8192)
+        planner.updateDurationMs(durationMs)
+        val cursor = 600L * mib
+        val baseline = planner.planWindow(positionMs = 10L * 60L * 1000L, fallbackCursorByte = cursor)
+        assertEquals(1200, baseline.forwardBlocks)
+
+        // 以 2 MiB/s 的局部码率每 50 ms 上报一次，持续 3 秒。
+        val startMs = 10L * 60L * 1000L
+        for (step in 0..60) {
+            val elapsedMs = step * 50L
+            planner.recordObservedRead(startMs + elapsedMs, cursor + elapsedMs * 2L * mib / 1000L)
+        }
+        // 混合码率 = 0.6 × 1 + 0.4 × 2 = 1.4 MiB/s，前向 5 分钟约 420 MiB = 1680 块。
+        val sampled = planner.planWindow(positionMs = startMs + 3_000L, fallbackCursorByte = cursor + 6L * mib)
+        assertTrue("应采样到局部码率，实际前向 ${sampled.forwardBlocks} 块", sampled.forwardBlocks in 1670..1690)
+
+        // 定位跳过 500 MiB 后重置基准，随后恢复 2 MiB/s，窗口不应被跳转放大。
+        planner.resetObservation()
+        val jumpCursor = cursor + 500L * mib
+        planner.recordObservedRead(startMs + 5_000L, jumpCursor)
+        planner.recordObservedRead(startMs + 5_600L, jumpCursor + 600L * 2L * mib / 1000L)
+        val afterSeek = planner.planWindow(positionMs = startMs + 5_600L, fallbackCursorByte = jumpCursor)
+        assertTrue("跳转不应被当作码率样本，实际前向 ${afterSeek.forwardBlocks} 块", afterSeek.forwardBlocks in 1670..1690)
     }
 
     private fun linearMapper(

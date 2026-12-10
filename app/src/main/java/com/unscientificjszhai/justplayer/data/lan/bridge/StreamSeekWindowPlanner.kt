@@ -133,6 +133,9 @@ class StreamSeekWindowPlanner(
     /**
      * 记录顺序播放期间观测到的播放时间与主读取字节位置，用于无索引流估算局部码率。
      *
+     * 调用方可以高频上报；距上一个采样基准不足最小间隔时只忽略本次观测、保留基准，
+     * 时间或字节回退、间隔过长时以本次观测重新建立基准。
+     *
      * @param positionMs 当前播放时间，单位毫秒。
      * @param byteOffset 当前主读取流的绝对字节偏移。
      */
@@ -144,10 +147,11 @@ class StreamSeekWindowPlanner(
         synchronized(lock) {
             val prevPos = lastObservedPositionMs
             val prevByte = lastObservedByteOffset
+            val deltaMs = positionMs - prevPos
+            if (prevPos >= 0L && prevByte >= 0L && deltaMs in 0L until MIN_SAMPLE_DELTA_MS) return
             lastObservedPositionMs = positionMs
             lastObservedByteOffset = byteOffset
             if (prevPos < 0L || prevByte < 0L) return
-            val deltaMs = positionMs - prevPos
             val deltaBytes = byteOffset - prevByte
             if (deltaMs in MIN_SAMPLE_DELTA_MS..MAX_SAMPLE_DELTA_MS && deltaBytes > 0L) {
                 val sampleRate = deltaBytes.toDouble() / deltaMs.toDouble()
@@ -159,6 +163,14 @@ class StreamSeekWindowPlanner(
                         previous * (1.0 - LOCAL_BITRATE_EMA_ALPHA) + sampleRate * LOCAL_BITRATE_EMA_ALPHA
                     }
             }
+        }
+    }
+
+    /** 定位或横滑后丢弃码率采样基准，避免把跳转前后的位置差当作顺序播放的码率。 */
+    fun resetObservation() {
+        synchronized(lock) {
+            lastObservedPositionMs = -1L
+            lastObservedByteOffset = -1L
         }
     }
 

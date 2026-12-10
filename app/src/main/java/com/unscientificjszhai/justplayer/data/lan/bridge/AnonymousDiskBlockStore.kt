@@ -77,6 +77,12 @@ internal class AnonymousDiskBlockStore(
     private var disabled: Boolean = cacheDirectory == null || maxDiskSlots <= 0
     private var accessSeq: Long = 0L
 
+    /** 正在锁外读写匿名文件的操作数（须在 [stateLock] 内访问），大于零时推迟关闭文件。 */
+    private var activeIoCount: Int = 0
+
+    /** 磁盘层已熔断、但仍有读写在进行时暂存的待关闭文件，由最后一个结束的读写操作关闭。 */
+    private var deferredCloseFile: RandomAccessFile? = null
+
     @Volatile
     private var posixIoAvailable: Boolean = true
 
@@ -189,23 +195,24 @@ internal class AnonymousDiskBlockStore(
     fun readFromSlot(
         blockIndex: Int,
         entry: DiskEntry,
-    ): ByteArray? =
+    ): ByteArray? {
+        val file = stateLock.withLock { beginIoLocked() }
         try {
-            val file = stateLock.withLock { diskFile } ?: return null
+            if (file == null) return null
             val result = ByteArray(entry.length)
             val fileOffset = entry.slotIndex.toLong() * blockBytes.toLong()
             if (!readWithPosix(file.fd, result, fileOffset)) {
-                val channel = stateLock.withLock { diskChannel } ?: return null
-                readWithChannel(channel, result, fileOffset)
+                readWithChannel(file.channel, result, fileOffset)
             }
-            result
+            return result
         } catch (_: ClosedByInterruptException) {
             // JVM 回退路径下若被外部中断，不熔断磁盘层。
-            null
+            return null
         } catch (_: IOException) {
             disableDiskTier()
-            null
+            return null
         } finally {
+            if (file != null) endIo()
             stateLock.withLock {
                 entry.readingCount = (entry.readingCount - 1).coerceAtLeast(0)
                 if (!disabled && entries[blockIndex] === entry && !entry.writing && entry.readingCount == 0) {
@@ -213,11 +220,17 @@ internal class AnonymousDiskBlockStore(
                 }
             }
         }
+    }
 
     /** 采样当前匿名临时文件占用的真实磁盘字节数（优先使用 `Os.fstat`）。 */
     fun sampleActualDiskBytes(): Long {
-        val currentFile = stateLock.withLock { diskFile }
-        val queried = currentFile?.let(::queryActualAllocatedBytes) ?: 0L
+        val currentFile = stateLock.withLock { beginIoLocked() }
+        val queried =
+            try {
+                currentFile?.let(::queryActualAllocatedBytes) ?: 0L
+            } finally {
+                if (currentFile != null) endIo()
+            }
         return stateLock.withLock {
             if (queried > peakActualDiskBytes) {
                 peakActualDiskBytes = queried
@@ -334,8 +347,8 @@ internal class AnonymousDiskBlockStore(
         bytes: ByteArray,
         entry: DiskEntry,
     ) {
-        val channel = ensureChannel()
-        if (channel == null) {
+        val file = if (ensureChannel() != null) stateLock.withLock { beginIoLocked() } else null
+        if (file == null) {
             stateLock.withLock {
                 pendingWrites.remove(blockIndex)
                 if (entries[blockIndex] === entry) {
@@ -347,12 +360,11 @@ internal class AnonymousDiskBlockStore(
             return
         }
         try {
-            val file = stateLock.withLock { diskFile } ?: throw IOException("匿名缓存文件已关闭")
             val fileOffset = entry.slotIndex.toLong() * blockBytes.toLong()
             if (!writeWithPosix(file.fd, bytes, fileOffset)) {
-                writeWithChannel(channel, bytes, fileOffset)
+                writeWithChannel(file.channel, bytes, fileOffset)
             }
-            val currentActual = stateLock.withLock { diskFile }?.let(::queryActualAllocatedBytes) ?: 0L
+            val currentActual = queryActualAllocatedBytes(file)
             stateLock.withLock {
                 pendingWrites.remove(blockIndex)
                 entry.writing = false
@@ -366,7 +378,33 @@ internal class AnonymousDiskBlockStore(
             }
         } catch (_: IOException) {
             disableDiskTier()
+        } finally {
+            endIo()
         }
+    }
+
+    /**
+     * 在 [stateLock] 内登记一次锁外文件读写，返回本次操作可使用的文件。
+     *
+     * 登记期间即使磁盘层熔断，文件也要等到 [endIo] 归零后才关闭，避免 fd 编号被复用后误读或误写其他文件。
+     *
+     * @return 可用的匿名文件；磁盘层已禁用、已关闭或尚未创建文件时返回 `null`，此时不得调用 [endIo]。
+     */
+    private fun beginIoLocked(): RandomAccessFile? {
+        if (disabled || closed) return null
+        val file = diskFile ?: return null
+        activeIoCount++
+        return file
+    }
+
+    /** 结束一次由 [beginIoLocked] 登记的读写；最后一个操作结束时关闭推迟关闭的文件。 */
+    private fun endIo() {
+        val toClose =
+            stateLock.withLock {
+                activeIoCount = (activeIoCount - 1).coerceAtLeast(0)
+                if (activeIoCount == 0) deferredCloseFile.also { deferredCloseFile = null } else null
+            }
+        runCatching { toClose?.close() }
     }
 
     @Suppress("TooGenericExceptionCaught")
@@ -448,7 +486,7 @@ internal class AnonymousDiskBlockStore(
     }
 
     private fun disableDiskTier() {
-        val toClose: RandomAccessFile?
+        var toClose: RandomAccessFile?
         stateLock.withLock {
             disabled = true
             pendingWrites.clear()
@@ -459,6 +497,11 @@ internal class AnonymousDiskBlockStore(
             diskChannel = null
             toClose = diskFile
             diskFile = null
+            if (activeIoCount > 0 && toClose != null) {
+                // 仍有锁外读写在使用该 fd，交给最后一个结束的操作关闭。
+                deferredCloseFile = toClose
+                toClose = null
+            }
             writeCondition.signalAll()
         }
         runCatching { toClose?.close() }

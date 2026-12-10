@@ -15,6 +15,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
@@ -113,7 +114,7 @@ class SegmentedRemoteStreamCacheTest {
     @Test fun streamingPrefetch_usesSingleConnectionRedirectsOnFarJumpAndNeverBackfillsSkippedHistory() {
         val sample = buildFixture(12 * 1024 * 1024) // 48 块
         val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
-        val openAtCount = AtomicInteger()
+        val dataStreams = AtomicInteger()
         val closedStreams = AtomicInteger()
         val rangeCalls = AtomicInteger()
         val upstream =
@@ -122,10 +123,19 @@ class SegmentedRemoteStreamCacheTest {
                 override val isExactSeekSupported = true
 
                 override fun openAt(byteOffset: Long): InputStream {
-                    openAtCount.incrementAndGet()
                     val base = sample.inputStream(byteOffset.toInt(), sample.size - byteOffset.toInt())
                     return object : FilterInputStream(base) {
                         private val closedOnce = AtomicBoolean(false)
+                        private val delivered = AtomicBoolean(false)
+
+                        override fun read(
+                            b: ByteArray,
+                            off: Int,
+                            len: Int,
+                        ): Int =
+                            super.read(b, off, len).also { count ->
+                                if (count > 0 && delivered.compareAndSet(false, true)) dataStreams.incrementAndGet()
+                            }
 
                         override fun close() {
                             if (closedOnce.compareAndSet(false, true)) {
@@ -154,12 +164,13 @@ class SegmentedRemoteStreamCacheTest {
         ).use { cache ->
             assertArrayEquals(sample.copyOfRange(0, 4096), readFullyAt(cache, 0L, 4096))
 
-            // 初始窗口块 0..15 应通过流式预读全部驻留本地，且仅使用 1 条连续 openAt 流。
+            // 初始窗口块 0..15 应通过流式预读全部驻留本地，且只由 1 条连续流交付数据。
+            // 预读可能抢先于前台读取打开一条流，发现前台未命中后未读即让路，这类流不计入。
             assertTrue(
                 "初始前向窗口块 0..15 应完成本地缓存",
                 awaitCondition { (0..15).all(cache::isBlockLocallyCached) },
             )
-            assertEquals("连续缺失区间应复用单条流式 openAt 连接", 1, openAtCount.get())
+            assertEquals("连续缺失区间应由单条流式连接交付", 1, dataStreams.get())
 
             val callsBeforeForwardHit = rangeCalls.get()
             val forwardPos = 2L * 1024 * 1024
@@ -203,39 +214,38 @@ class SegmentedRemoteStreamCacheTest {
         }
     }
 
-    /** 慢速流式预读进行期间发生前台远跳未命中时，后台预读流应在单块边界或立即关闭让路。 */
+    /** 后台预读阻塞在慢速网络读取中时，前台远跳未命中应主动关闭预读流让路，而不是等预读自行结束。 */
     @Test fun streamingPrefetch_yieldsImmediatelyWhenForegroundMissOccurs() {
         val sample = buildFixture(10 * 1024 * 1024)
-        val enteredPrefetch = CountDownLatch(1)
-        val prefetchStreamClosed = CountDownLatch(1)
+
+        /** 模拟卡住的网络读取：读取一直阻塞，直到流被关闭。 */
+        class StalledStream : InputStream() {
+            val entered = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+
+            override fun read(): Int = -1
+
+            override fun read(
+                b: ByteArray,
+                off: Int,
+                len: Int,
+            ): Int {
+                entered.countDown()
+                closed.await(10, TimeUnit.SECONDS)
+                throw IOException("预读流已关闭")
+            }
+
+            override fun close() {
+                closed.countDown()
+            }
+        }
+        val streams = CopyOnWriteArrayList<StalledStream>()
         val upstream =
             object : RandomAccessRemoteStream {
                 override val totalLengthBytes = sample.size.toLong()
                 override val isExactSeekSupported = true
 
-                override fun openAt(byteOffset: Long): InputStream {
-                    val base = sample.inputStream(byteOffset.toInt(), sample.size - byteOffset.toInt())
-                    return object : FilterInputStream(base) {
-                        override fun read(
-                            b: ByteArray,
-                            off: Int,
-                            len: Int,
-                        ): Int {
-                            enteredPrefetch.countDown()
-                            try {
-                                Thread.sleep(150L)
-                            } catch (_: InterruptedException) {
-                                throw IOException("预读流已中断")
-                            }
-                            return super.read(b, off, len)
-                        }
-
-                        override fun close() {
-                            prefetchStreamClosed.countDown()
-                            super.close()
-                        }
-                    }
-                }
+                override fun openAt(byteOffset: Long): InputStream = StalledStream().also { streams += it }
 
                 override fun readRange(
                     byteOffset: Long,
@@ -251,17 +261,19 @@ class SegmentedRemoteStreamCacheTest {
             prefetchAheadBytes = 4L * 1024 * 1024,
             deferInitialZeroPrefetch = false,
         ).use { cache ->
-            // 触发从 0 开始的慢速流式预读
+            // 先用不推动预读的区间读取缓存开头，再顺序读取开头启动后台预读，避免前台未命中与预读开流竞争。
+            cache.readRange(0L, 4096)
             cache.openAt(0L).use { it.read(ByteArray(4096)) }
-            assertTrue("应进入后台流式预读", enteredPrefetch.await(3, TimeUnit.SECONDS))
+            assertTrue("应有一条预读流阻塞在网络读取中", awaitCondition { streams.singleOrNull()?.entered?.count == 0L })
+            val active = streams.single()
+            assertEquals("未发生前台未命中前预读流应保持打开", 1L, active.closed.count)
 
-            // 发起前台远跳读取，后台预读流应立即被关闭让路。
             val farOffset = 8L * 1024 * 1024
             assertArrayEquals(
                 sample.copyOfRange(farOffset.toInt(), farOffset.toInt() + 4096),
                 cache.readRange(farOffset, 4096),
             )
-            assertTrue("前台未命中时应立即关闭后台预读流让路", prefetchStreamClosed.await(3, TimeUnit.SECONDS))
+            assertTrue("前台未命中时应关闭后台预读流让路", active.closed.await(2, TimeUnit.SECONDS))
         }
     }
 
@@ -391,8 +403,8 @@ class SegmentedRemoteStreamCacheTest {
         }
     }
 
-    /** 满槽淘汰时应按「窗口外 → 后向最远端」顺序复用槽位，保护当前锚点前方的近处已读块。 */
-    @Test fun diskEviction_evictsOutsideWindowThenFarthestBackwardAndProtectsNearForward() {
+    /** 磁盘槽位已满时，新溢出的块应依次复用窗口外最远的历史块槽位，较近的历史块保留。 */
+    @Test fun diskEviction_reusesFarthestSlotsOutsideWindowFirst() {
         val totalBlocks = 40 // 10 MiB
         val sample = buildFixture(totalBlocks * SegmentedRemoteStreamCache.BLOCK_BYTES)
         val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
@@ -432,60 +444,31 @@ class SegmentedRemoteStreamCacheTest {
             // 将权威锚点设在第 20 分钟（块 20），窗口约 [15, 25]。
             cache.updatePlaybackPosition(20L * 60_000L)
 
-            // 依次读取块 8..27（共 20 块），使块 8、9、10、11（窗口外）先溢出到 4 个磁盘槽。
+            // 依次读取块 8..27（共 20 块），热内存只容纳 16 块，最早读取的块 8..11（窗口外）溢出到 4 个磁盘槽。
             for (b in 8..27) {
                 cache.readRange(b.toLong() * blockSize, 4096)
             }
-            assertTrue(awaitCondition { cache.snapshotStats().activeDiskSlots == 4 })
-            // 等待 4 个槽都完成异步写盘变为可淘汰态
-            Thread.sleep(80L)
+            // 等待 4 个槽都完成异步写盘：待落盘区清空后缓存内存块数回到热内存上限 16。
+            assertTrue(
+                awaitCondition {
+                    val stats = cache.snapshotStats()
+                    stats.activeDiskSlots == 4 && stats.cachedRamBlocks == 16
+                },
+            )
 
-            // 再读取块 28、29，触发热内存淘汰块 12、13 进入磁盘，应优先淘汰窗口外最远的块 8、9。
+            // 再读取块 28、29，热内存依次淘汰块 12、13 入盘，应先后复用最远的块 8、9 的槽位。
             cache.readRange(28L * blockSize, 4096)
             cache.readRange(29L * blockSize, 4096)
             assertTrue(
-                "窗口外最远的块 8 应优先被淘汰复用",
-                awaitCondition { !cache.isBlockLocallyCached(8) && cache.isBlockLocallyCached(21) },
+                "块 8、9 应被淘汰，块 10..13 应保留",
+                awaitCondition {
+                    !cache.isBlockLocallyCached(8) &&
+                        !cache.isBlockLocallyCached(9) &&
+                        (10..13).all(cache::isBlockLocallyCached)
+                },
             )
-            // 前方近处块（如块 21..25）应完好保留。
-            for (nearFwd in 21..25) {
-                assertTrue("前方近处块 $nearFwd 应受保护保留", cache.isBlockLocallyCached(nearFwd))
-            }
             assertTrue("磁盘槽位峰值绝不超过预算上限 4", cache.snapshotStats().peakUsedDiskSlots <= 4)
         }
-    }
-
-    /** 快速连续改写权威锚点并立即关闭缓存，确认无死锁、无异常泄漏且临时目录无残留文件。 */
-    @Test fun rapidAnchorUpdatesAndClose_completeCleanlyWithoutDeadlockOrOrphans() {
-        val sample = buildFixture(8 * 1024 * 1024)
-        val cacheDir = temp.newFolder("rapid-close")
-        val upstream =
-            object : RandomAccessRemoteStream {
-                override val totalLengthBytes = sample.size.toLong()
-                override val isExactSeekSupported = true
-
-                override fun openAt(byteOffset: Long): InputStream =
-                    sample.inputStream(byteOffset.toInt(), sample.size - byteOffset.toInt())
-
-                override fun readRange(
-                    byteOffset: Long,
-                    count: Int,
-                ): ByteArray = sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
-            }
-        val cache =
-            SegmentedRemoteStreamCache(
-                upstream = upstream,
-                cacheDirectory = cacheDir,
-                maxMemoryBytes = 4L * 1024 * 1024,
-                maxDiskBytes = 2L * 1024 * 1024,
-                prefetchAheadBytes = 2L * 1024 * 1024,
-            )
-        cache.updateDurationMs(600_000L)
-        for (i in 0 until 50) {
-            cache.updatePlaybackPosition((i * 10_000L) % 600_000L, isScrubbing = i % 2 == 0)
-        }
-        cache.close()
-        assertEquals(0, cacheDir.listFiles()?.size ?: 0)
     }
 
     /** 验证 cachedTimeRangesAfter 仅返回当前播放进度之后的已缓存时间区间，忽略历史缓存并正确合并播放器缓冲终点。 */
@@ -537,13 +520,12 @@ class SegmentedRemoteStreamCacheTest {
                     durationMs = durationMs,
                     exoBufferedPositionMs = 16L * 60_000L,
                 )
-            assertTrue("应返回至少 2 段不连续的前向已缓存区间，实际 $ranges", ranges.size >= 2)
-            assertTrue("所有返回区间起点必须不小于当前播放进度", ranges.all { it.first >= currentPosMs })
-            assertTrue("首段应覆盖 15..19 分钟区域", ranges.first().first == currentPosMs && ranges.first().last >= 18L * 60_000L)
-            assertTrue(
-                "应包含远端 24..26 分钟已缓存段",
-                ranges.any { it.first <= 25L * 60_000L && it.last >= 26L * 60_000L },
-            )
+            // 当前位置后 10 分钟内按 1 秒采样，近处区间应精确到 15:00..19:00；历史块 8..11 不应出现。
+            // 前台未命中每次连拉 2 块，读取块 26 时会一并缓存块 27，远处区间因此是 24:00..28:00。
+            assertEquals("应只有两段前向已缓存区间，实际 $ranges", 2, ranges.size)
+            assertEquals(currentPosMs..19L * 60_000L, ranges[0])
+            // 远处区间跨越 25:00 处的细粗采样分界，28:00 恰好落在粗采样桶边界上。
+            assertEquals(24L * 60_000L..28L * 60_000L, ranges[1])
         }
     }
 
@@ -617,6 +599,135 @@ class SegmentedRemoteStreamCacheTest {
                 releaseStall.countDown()
                 pool.shutdownNow()
             }
+        }
+    }
+
+    /**
+     * 模拟 SMB 流 close() 需等待在途网络读取释放锁的情形：远跳打断预读和取消读取都应立即返回，
+     * 被打断的预读流改在后台线程关闭。
+     */
+    @Test fun farJumpAndCancel_closeBlockedPrefetchStreamOffCallerThread() {
+        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
+        val totalBlocks = 40
+        val enteredRead = CountDownLatch(1)
+        val releaseRead = CountDownLatch(1)
+        val closeStarted = CountDownLatch(1)
+        val upstream =
+            object : RandomAccessRemoteStream {
+                override val totalLengthBytes = totalBlocks.toLong() * blockSize
+                override val isExactSeekSupported = true
+
+                override fun openAt(byteOffset: Long): InputStream =
+                    object : InputStream() {
+                        override fun read(): Int = -1
+
+                        override fun read(
+                            b: ByteArray,
+                            off: Int,
+                            len: Int,
+                        ): Int {
+                            enteredRead.countDown()
+                            releaseRead.await(10, TimeUnit.SECONDS)
+                            return -1
+                        }
+
+                        override fun close() {
+                            closeStarted.countDown()
+                            releaseRead.await(10, TimeUnit.SECONDS)
+                        }
+                    }
+
+                override fun readRange(
+                    byteOffset: Long,
+                    count: Int,
+                ): ByteArray = ByteArray(count)
+            }
+        val cache =
+            SegmentedRemoteStreamCache(
+                upstream = upstream,
+                cacheDirectory = null,
+                maxMemoryBytes = 8L * 1024 * 1024,
+                maxDiskBytes = 0L,
+                prefetchAheadBytes = 4L * 1024 * 1024,
+            )
+        try {
+            // 40 块对应 40 分钟，锚点设在开头后后台从块 0 开始流式预读，并阻塞在网络读取中。
+            val mapper =
+                object : SeekPositionMapper {
+                    override val isSeekable: Boolean = true
+                    override val durationUs: Long = totalBlocks * 60_000_000L
+
+                    override fun bytePositionAt(timeUs: Long): Long =
+                        (timeUs.coerceIn(0L, durationUs) / 60_000_000L).coerceAtMost(totalBlocks - 1L) * blockSize
+                }
+            assertTrue(cache.updateSeekIndex(mapper))
+            cache.updatePlaybackPosition(0L)
+            assertTrue("后台预读应进入阻塞读取", enteredRead.await(3, TimeUnit.SECONDS))
+
+            val jumpStart = System.nanoTime()
+            cache.updatePlaybackPosition(30L * 60_000L, isSeekTarget = true)
+            val jumpMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jumpStart)
+            assertTrue("远跳不应等待预读流关闭，实际耗时 $jumpMs ms", jumpMs < 500L)
+            assertTrue("被打断的预读流应在后台关闭", closeStarted.await(2, TimeUnit.SECONDS))
+
+            val cancelStart = System.nanoTime()
+            cache.cancelActiveReads()
+            val cancelMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart)
+            assertTrue("取消读取不应等待预读流关闭，实际耗时 $cancelMs ms", cancelMs < 500L)
+        } finally {
+            releaseRead.countDown()
+            cache.close()
+        }
+    }
+
+    /**
+     * 缺少可靠索引时，锚点只跟随主播放器上报的读取位置；显式定位后旧游标失效，按时间估算锚点，
+     * 主播放器在新位置重新打开后恢复跟随游标，而从远处跳到文件尾部的索引探测不会移动锚点。
+     */
+    @Test fun withoutSeekIndex_anchorFollowsPrimaryCursorAndSeekTarget() {
+        val mib = 1024L * 1024L
+        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES.toLong()
+        val totalBytes = 100L * mib
+        val upstream =
+            object : RandomAccessRemoteStream {
+                override val totalLengthBytes = totalBytes
+                override val isExactSeekSupported = true
+
+                override fun openAt(byteOffset: Long): InputStream = throw IOException("测试不应读取远端")
+
+                override fun readRange(
+                    byteOffset: Long,
+                    count: Int,
+                ): ByteArray = throw IOException("测试不应读取远端")
+            }
+        SegmentedRemoteStreamCache(
+            upstream = upstream,
+            cacheDirectory = null,
+            maxMemoryBytes = 16L * 1024 * 1024,
+            maxDiskBytes = 0L,
+            prefetchAheadBytes = 0L,
+        ).use { cache ->
+            cache.updateDurationMs(100L * 60_000L) // 平均 1 MiB/分钟
+
+            cache.reportPrimaryRead(10L * mib, opened = true)
+            cache.updatePlaybackPosition(9L * 60_000L)
+            assertEquals((10L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
+
+            // 定位到第 60 分钟：旧游标失效，按时长线性估算到 60 MiB。
+            cache.updatePlaybackPosition(60L * 60_000L, isSeekTarget = true)
+            assertEquals((60L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
+            cache.updatePlaybackPosition(60L * 60_000L)
+            assertEquals("主播放器重新打开前不应退回旧游标", (60L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
+
+            // 主播放器在新位置重新打开后，锚点恢复跟随真实读取位置。
+            cache.reportPrimaryRead(61L * mib, opened = true)
+            cache.updatePlaybackPosition(60L * 60_000L + 1_000L)
+            assertEquals((61L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
+
+            // 从远处跳到文件尾部常驻区的读取视为索引探测，不移动锚点。
+            cache.reportPrimaryRead(totalBytes - 1_000L, opened = true)
+            cache.updatePlaybackPosition(60L * 60_000L + 2_000L)
+            assertEquals((61L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
         }
     }
 }

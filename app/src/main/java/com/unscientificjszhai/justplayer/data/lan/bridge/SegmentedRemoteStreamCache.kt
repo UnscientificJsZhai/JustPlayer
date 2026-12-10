@@ -8,6 +8,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -17,6 +19,30 @@ import kotlin.math.min
 
 private const val STOP_JOIN_TIMEOUT_MS = 250L
 private const val TAIL_PROBE_HEADROOM_BLOCKS = 4
+private const val SEEK_CURSOR_GRACE_NS = 2_000_000_000L
+private const val CACHED_RANGE_DETAIL_HORIZON_MS = 10L * 60L * 1000L
+private const val CACHED_RANGE_DETAIL_STEP_MS = 1_000L
+
+/**
+ * 在独立守护线程上关闭被打断的远端输入流。
+ *
+ * SMB 流的 `close()` 要等待正在进行的网络读取释放句柄锁，FTP 流的 `close()` 还会读取控制连接响应，
+ * 均不能在主线程或前台加载线程上同步执行。
+ */
+private val streamCloser: Executor =
+    Executors.newCachedThreadPool { task ->
+        Thread(task, "JustPlayer-StreamCloser").apply { isDaemon = true }
+    }
+
+/**
+ * 异步关闭输入流，调用方立即返回。
+ *
+ * @param stream 待关闭的输入流，为空时不做任何事。
+ */
+private fun closeStreamAsync(stream: InputStream?) {
+    if (stream == null) return
+    streamCloser.execute { runCatching { stream.close() } }
+}
 
 /**
  * 记录分块缓存的前台读取命中分类统计与匿名临时磁盘高水位。
@@ -81,6 +107,19 @@ class SegmentedRemoteStreamCache(
         val generation: Long,
     )
 
+    /**
+     * 描述进度条已缓存区间采样中的一段时间范围。
+     *
+     * @property startMs 采样段起点，单位毫秒。
+     * @property endMs 采样段终点，单位毫秒。
+     * @property buckets 将该段均分后的采样桶数，至少为 1。
+     */
+    private data class SampleSegment(
+        val startMs: Long,
+        val endMs: Long,
+        val buckets: Int,
+    )
+
     init {
         require(upstream.isExactSeekSupported && upstream.totalLengthBytes > 0L) {
             "分块缓存仅支持可精确定位且长度已知的远端流"
@@ -135,7 +174,6 @@ class SegmentedRemoteStreamCache(
     private var windowBackwardStart: Int = 0
     private var windowForwardEnd: Int = (fallbackPrefetchBlocks - 1).coerceIn(0, totalBlocks - 1)
     private var authorityAnchorActive: Boolean = false
-    private var lastForegroundByteOffset: Long = 0L
     private var prefetchEnabled: Boolean = false
     private var prefetchGeneration: Long = 0L
     private var activeForegroundMisses: Int = 0
@@ -148,6 +186,18 @@ class SegmentedRemoteStreamCache(
 
     @Volatile
     private var activePrefetchStream: InputStream? = null
+
+    /** 主播放器数据源最近一次上报的读取偏移，未上报时为 `-1`。 */
+    @Volatile
+    private var primaryReadOffset: Long = -1L
+
+    /** 显式定位或横滑后、主播放器重新打开数据源前，旧读取游标是否失效。 */
+    @Volatile
+    private var seekCursorStale: Boolean = false
+
+    /** 最近一次显式定位或横滑的时刻（`System.nanoTime`），失效状态最多持续 [SEEK_CURSOR_GRACE_NS]。 */
+    @Volatile
+    private var seekCursorStaleAtNs: Long = 0L
 
     @Volatile
     private var stopped: Boolean = false
@@ -191,21 +241,58 @@ class SegmentedRemoteStreamCache(
     }
 
     /**
+     * 记录主播放器数据源的读取位置，供缺少可靠容器索引时确定缓存锚点和估算局部码率。
+     *
+     * 只应由主播放器的数据源调用；逐帧探针、字体提取等旁路读取不得上报，以免锚点被拉到无关位置。
+     * 从远处跳到文件尾部常驻区的读取视为容器索引探测，不更新游标。
+     *
+     * @param byteOffset 当前读取位置相对文件起点的字节偏移。
+     * @param opened 是否为数据源刚刚在该偏移重新打开，重新打开时结束定位后的游标失效期。
+     */
+    fun reportPrimaryRead(
+        byteOffset: Long,
+        opened: Boolean,
+    ) {
+        if (byteOffset !in 0L..totalLengthBytes) return
+        val block = (byteOffset / BLOCK_BYTES.toLong()).toInt().coerceAtMost(totalBlocks - 1)
+        val previous = primaryReadOffset
+        val previousBlock = if (previous >= 0L) (previous / BLOCK_BYTES.toLong()).toInt() else -1
+        val tailProbe =
+            totalBlocks > PINNED_HEAD_BLOCKS + PINNED_TAIL_BLOCKS &&
+                isPinnedTail(block) &&
+                previousBlock < totalBlocks - PINNED_TAIL_BLOCKS - TAIL_PROBE_HEADROOM_BLOCKS
+        if (tailProbe) return
+        primaryReadOffset = byteOffset
+        if (opened) seekCursorStale = false
+    }
+
+    /**
      * 由播放引擎根据当前权威播放时间（或横滑预览目标时间）更新主锚点与双侧缓存窗口。
      *
      * 启用权威锚点后，后台预读只从新锚点向前推进，绝不回补新位置之前的未读历史；
      * 若新锚点相对旧位置发生远跳，立即中断当前在途预读流并转向新目标。
+     * 显式定位与横滑会让旧读取游标暂时失效，此时缺少可靠索引的流按时间估算锚点。
      *
      * @param positionMs 当前播放或拖动预览的目标时间，单位毫秒。
      * @param isScrubbing 是否处于手指横滑预览态。
+     * @param isSeekTarget 是否为用户显式定位的目标时间，而非顺序播放中的周期性进度。
      */
     fun updatePlaybackPosition(
         positionMs: Long,
         isScrubbing: Boolean = false,
+        isSeekTarget: Boolean = false,
     ) {
         if (stopped || closed) return
-        val cursorSnapshot = stateLock.withLock { lastForegroundByteOffset }
-        if (!isScrubbing && cursorSnapshot >= 0L) {
+        val now = System.nanoTime()
+        val explicitTarget = isScrubbing || isSeekTarget
+        if (explicitTarget) {
+            seekCursorStaleAtNs = now
+            seekCursorStale = true
+            windowPlanner.resetObservation()
+        }
+        val cursorStale = seekCursorStale && now - seekCursorStaleAtNs < SEEK_CURSOR_GRACE_NS
+        val cursorSnapshot = if (cursorStale) -1L else primaryReadOffset
+        if (!explicitTarget && cursorSnapshot >= 0L) {
             windowPlanner.recordObservedRead(positionMs, cursorSnapshot)
         }
         val planned = windowPlanner.planWindow(positionMs, fallbackCursorByte = cursorSnapshot)
@@ -232,7 +319,7 @@ class SegmentedRemoteStreamCache(
             }
             prefetchCondition.signalAll()
         }
-        streamToInterrupt?.let { runCatching { it.close() } }
+        closeStreamAsync(streamToInterrupt)
     }
 
     /**
@@ -292,6 +379,8 @@ class SegmentedRemoteStreamCache(
     /**
      * 计算当前播放时间之后已经驻留在本地缓存中的有序时间区间列表（不包含小于 [positionMs] 的历史区间与在途块）。
      *
+     * 当前位置之后 10 分钟内按 1 秒精度采样，更远的部分均分为 200 段粗略采样。
+     *
      * @param positionMs 当前播放位置，单位毫秒。
      * @param durationMs 媒体总时长，单位毫秒。
      * @param exoBufferedPositionMs 播放器解码队列已缓冲到的最远时间，单位毫秒，会与分块缓存区间合并。
@@ -312,50 +401,66 @@ class SegmentedRemoteStreamCache(
             rawRanges += startMs..exoEnd
         }
 
-        val remainingMs = durationMs - startMs
-        val bucketCount = min(CACHED_RANGE_SAMPLE_BUCKETS.toLong(), remainingMs).toInt().coerceAtLeast(1)
-        val sampledBlocks = IntArray(bucketCount)
-        var hasValidMapping = false
-        for (i in 0 until bucketCount) {
-            val midMs = startMs + ((remainingMs * (2L * i + 1L)) / (2L * bucketCount))
-            val block = windowPlanner.estimateBlockAtTimeMs(midMs, fallbackDurationMs = durationMs)
-            if (block == null) {
-                sampledBlocks[i] = -1
-            } else {
-                sampledBlocks[i] = block
-                hasValidMapping = true
-            }
-        }
-
-        if (hasValidMapping) {
-            val cachedFlags = BooleanArray(bucketCount)
-            stateLock.withLock {
-                for (i in 0 until bucketCount) {
-                    val block = sampledBlocks[i]
-                    if (block in 0 until totalBlocks) {
-                        cachedFlags[i] =
-                            block in pinnedBlocks ||
-                            block in ramBlocks ||
-                            diskStore.isLocallyCachedLocked(block)
-                    }
+        val detailEndMs = min(durationMs, startMs + CACHED_RANGE_DETAIL_HORIZON_MS)
+        val segments =
+            buildList {
+                val detailSpan = detailEndMs - startMs
+                val detailBuckets = ((detailSpan + CACHED_RANGE_DETAIL_STEP_MS - 1L) / CACHED_RANGE_DETAIL_STEP_MS).coerceIn(1L, detailSpan)
+                add(SampleSegment(startMs, detailEndMs, detailBuckets.toInt()))
+                val coarseSpan = durationMs - detailEndMs
+                if (coarseSpan > 0L) {
+                    add(SampleSegment(detailEndMs, durationMs, min(CACHED_RANGE_SAMPLE_BUCKETS.toLong(), coarseSpan).toInt()))
                 }
             }
-            var runStart = -1
-            for (i in 0..bucketCount) {
-                val cached = i < bucketCount && cachedFlags[i]
-                if (cached && runStart < 0) {
-                    runStart = i
-                } else if (!cached && runStart >= 0) {
-                    val rangeStart = startMs + (remainingMs * runStart) / bucketCount
-                    val rangeEnd = startMs + (remainingMs * i) / bucketCount
-                    if (rangeEnd > rangeStart) {
-                        rawRanges += rangeStart..rangeEnd
+        val sampledBlocks = segments.map { segment -> sampleSegmentBlocks(segment, durationMs) }
+        if (sampledBlocks.any { blocks -> blocks.any { it >= 0 } }) {
+            val cachedFlags =
+                stateLock.withLock {
+                    sampledBlocks.map { blocks ->
+                        BooleanArray(blocks.size) { i ->
+                            val block = blocks[i]
+                            block in 0 until totalBlocks &&
+                                (block in pinnedBlocks || block in ramBlocks || diskStore.isLocallyCachedLocked(block))
+                        }
                     }
-                    runStart = -1
                 }
-            }
+            segments.forEachIndexed { index, segment -> appendCachedRuns(segment, cachedFlags[index], rawRanges) }
         }
         return mergeTimeRanges(rawRanges)
+    }
+
+    private fun sampleSegmentBlocks(
+        segment: SampleSegment,
+        durationMs: Long,
+    ): IntArray {
+        val span = segment.endMs - segment.startMs
+        return IntArray(segment.buckets) { i ->
+            val midMs = segment.startMs + ((span * (2L * i + 1L)) / (2L * segment.buckets))
+            windowPlanner.estimateBlockAtTimeMs(midMs, fallbackDurationMs = durationMs) ?: -1
+        }
+    }
+
+    private fun appendCachedRuns(
+        segment: SampleSegment,
+        cachedFlags: BooleanArray,
+        output: MutableList<LongRange>,
+    ) {
+        val span = segment.endMs - segment.startMs
+        val bucketCount = segment.buckets
+        var runStart = -1
+        for (i in 0..bucketCount) {
+            val cached = i < bucketCount && cachedFlags[i]
+            if (cached && runStart < 0) {
+                runStart = i
+            } else if (!cached && runStart >= 0) {
+                val rangeStart = segment.startMs + (span * runStart) / bucketCount
+                val rangeEnd = segment.startMs + (span * i) / bucketCount
+                if (rangeEnd > rangeStart) {
+                    output += rangeStart..rangeEnd
+                }
+                runStart = -1
+            }
+        }
     }
 
     private fun mergeTimeRanges(ranges: List<LongRange>): List<LongRange> {
@@ -388,7 +493,6 @@ class SegmentedRemoteStreamCache(
             val startBlock = (byteOffset / BLOCK_BYTES.toLong()).toInt()
             onForegroundCursor(
                 blockIndex = startBlock,
-                byteOffset = byteOffset,
                 allowStartPrefetch = !deferInitialZeroPrefetch || startBlock > 0,
             )
         }
@@ -411,7 +515,7 @@ class SegmentedRemoteStreamCache(
                 if (position >= totalLengthBytes) return -1
                 val blockIndex = (position / BLOCK_BYTES.toLong()).toInt()
                 val inBlockOffset = (position % BLOCK_BYTES.toLong()).toInt()
-                val data = readBlock(blockIndex, byteOffset = position, updateAnchor = true)
+                val data = readBlock(blockIndex, updateAnchor = true)
                 val available = data.size - inBlockOffset
                 if (available <= 0) return -1
                 val count = minOf(length, available)
@@ -420,7 +524,7 @@ class SegmentedRemoteStreamCache(
                 if (position < totalLengthBytes) {
                     val nextBlock = (position / BLOCK_BYTES.toLong()).toInt()
                     if (nextBlock != blockIndex) {
-                        onForegroundCursor(nextBlock, byteOffset = position, allowStartPrefetch = true)
+                        onForegroundCursor(nextBlock, allowStartPrefetch = true)
                     }
                 }
                 return count
@@ -451,7 +555,7 @@ class SegmentedRemoteStreamCache(
             checkRunning()
             val blockIndex = (cursor / BLOCK_BYTES.toLong()).toInt()
             val inBlockOffset = (cursor % BLOCK_BYTES.toLong()).toInt()
-            val data = readBlock(blockIndex, byteOffset = cursor, updateAnchor = false)
+            val data = readBlock(blockIndex, updateAnchor = false)
             val copyCount = minOf(count - written, data.size - inBlockOffset)
             if (copyCount <= 0) throw IOException("缓存块读取提前结束")
             data.copyInto(result, written, inBlockOffset, inBlockOffset + copyCount)
@@ -473,7 +577,7 @@ class SegmentedRemoteStreamCache(
             prefetchCondition.signalAll()
             diskStore.signalStopLocked()
         }
-        streamToClose?.let { runCatching { it.close() } }
+        closeStreamAsync(streamToClose)
         val failure = IOException("流缓存已关闭")
         pending.forEach { it.completeExceptionally(failure) }
         prefetchThread?.interrupt()
@@ -534,7 +638,6 @@ class SegmentedRemoteStreamCache(
 
     private fun onForegroundCursor(
         blockIndex: Int,
-        byteOffset: Long,
         allowStartPrefetch: Boolean,
     ) {
         if (stopped) return
@@ -542,9 +645,6 @@ class SegmentedRemoteStreamCache(
         stateLock.withLock {
             if (stopped) return
             val tailProbe = isTailMetadataProbeLocked(blockIndex)
-            if (!tailProbe) {
-                lastForegroundByteOffset = byteOffset
-            }
             if (!prefetchCapable || authorityAnchorActive || tailProbe) return
             if (!deferInitialZeroPrefetch || allowStartPrefetch || blockIndex > 0) {
                 val previousAnchor = anchorBlock
@@ -565,19 +665,17 @@ class SegmentedRemoteStreamCache(
                 prefetchCondition.signalAll()
             }
         }
-        streamToInterrupt?.let { runCatching { it.close() } }
+        closeStreamAsync(streamToInterrupt)
     }
 
     private fun readBlock(
         blockIndex: Int,
-        byteOffset: Long,
         updateAnchor: Boolean,
     ): ByteArray {
         if (stopped) throw IOException("流缓存已关闭")
         if (updateAnchor) {
             onForegroundCursor(
                 blockIndex = blockIndex,
-                byteOffset = byteOffset,
                 allowStartPrefetch = !deferInitialZeroPrefetch || blockIndex > 0,
             )
         }
@@ -625,7 +723,7 @@ class SegmentedRemoteStreamCache(
                 continue
             }
 
-            streamToInterrupt?.let { runCatching { it.close() } }
+            closeStreamAsync(streamToInterrupt)
             return fetchForegroundBatch(blockIndex, checkNotNull(batchFutures))
         }
     }

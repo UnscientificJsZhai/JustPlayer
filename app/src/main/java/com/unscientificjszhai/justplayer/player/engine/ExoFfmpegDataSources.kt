@@ -132,14 +132,17 @@ internal class PreadFileDescriptorDataSource(
  * 时的本机 TCP 建连/断连毛刺；回环地址仍保留供 `MediaExtractor` 逐帧探针复用。
  *
  * @param stream 支持按偏移打开输入流的远程或分块缓存媒体流。
+ * @param onReadPosition 主播放器读取位置变化时的回调，参数为字节偏移和是否刚重新打开；旁路读取传空。
  */
 @OptIn(UnstableApi::class)
 internal class RemoteStreamDataSource(
     private val stream: RandomAccessRemoteStream,
+    private val onReadPosition: ((Long, Boolean) -> Unit)? = null,
 ) : BaseDataSource(true) {
     private var uri: Uri? = null
     private var input: InputStream? = null
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var position: Long = 0L
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
@@ -159,6 +162,8 @@ internal class RemoteStreamDataSource(
                 0L
             }
         input = stream.openAt(startOffset)
+        position = startOffset
+        onReadPosition?.invoke(startOffset, true)
         bytesRemaining =
             when {
                 dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
@@ -189,6 +194,8 @@ internal class RemoteStreamDataSource(
         if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
             bytesRemaining -= read
         }
+        position += read
+        onReadPosition?.invoke(position, false)
         bytesTransferred(read)
         return read
     }
@@ -206,11 +213,17 @@ internal class RemoteStreamDataSource(
         }
     }
 
-    /** 为 [RemoteStreamDataSource] 提供 Media3 数据源工厂包装。 */
+    /**
+     * 为 [RemoteStreamDataSource] 提供 Media3 数据源工厂包装。
+     *
+     * @param stream 所有数据源共用的远程或分块缓存媒体流。
+     * @param onReadPosition 主播放器读取位置变化时的回调，旁路读取传空。
+     */
     class Factory(
         private val stream: RandomAccessRemoteStream,
+        private val onReadPosition: ((Long, Boolean) -> Unit)? = null,
     ) : DataSource.Factory {
-        override fun createDataSource(): DataSource = RemoteStreamDataSource(stream)
+        override fun createDataSource(): DataSource = RemoteStreamDataSource(stream, onReadPosition)
     }
 }
 

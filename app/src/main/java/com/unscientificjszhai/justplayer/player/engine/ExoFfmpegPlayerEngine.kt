@@ -43,13 +43,11 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.SeekMap
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.core.withOperationFailure
-import com.unscientificjszhai.justplayer.data.lan.bridge.CacheStats
 import com.unscientificjszhai.justplayer.data.lan.bridge.SegmentedRemoteStreamCache
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -109,6 +107,26 @@ private const val MIN_VIDEO_ZOOM = 0.25f
 private const val MAX_VIDEO_ZOOM = 4.0f
 private const val SCRUB_SEEK_THROTTLE_MS = 50L
 private const val EXTERNAL_AUDIO_WAIT_MS = 4_000L
+private const val CACHE_ANCHOR_UPDATE_INTERVAL_MS = 250L
+private const val BUFFERED_RANGES_REFRESH_MS = 500L
+private const val BUFFERED_RANGES_POSITION_TOLERANCE_MS = 1_000L
+
+/**
+ * 记录最近一次进度条已缓存区间的计算结果，供 50 ms 进度轮询节流复用。
+ *
+ * @property cache 计算时使用的分块缓存实例，顺序流或无缓存时为空。
+ * @property positionMs 计算时的播放位置，单位毫秒。
+ * @property durationMs 计算时的媒体总时长，单位毫秒。
+ * @property computedAtMs 计算时刻，取自 `SystemClock.elapsedRealtime()`。
+ * @property ranges 计算得到的已缓存时间区间。
+ */
+private data class BufferedRangesSnapshot(
+    val cache: SegmentedRemoteStreamCache?,
+    val positionMs: Long,
+    val durationMs: Long,
+    val computedAtMs: Long,
+    val ranges: List<LongRange>,
+)
 
 /** 软件音量基准百分比，100 表示不额外放大也不衰减。 */
 internal const val UNITY_VOLUME_PERCENT = 100
@@ -419,26 +437,8 @@ class ExoFfmpegPlayerEngine
                 }
             }
 
-        @Volatile
-        internal var lastRenderedFramePresentationUs: Long = C.TIME_UNSET
-            private set
-
-        @Volatile
-        internal var lastRenderedFrameMonotonicNs: Long = 0L
-            private set
-
-        @SuppressLint("SyntheticAccessor")
-        private val videoFrameMetadataListener =
-            VideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
-                lastRenderedFramePresentationUs = presentationTimeUs
-                lastRenderedFrameMonotonicNs = if (releaseTimeNs > 0L) releaseTimeNs else System.nanoTime()
-            }
-
-        /** 返回当前局域网分块缓存的命中统计与磁盘峰值快照；本地播放或顺序流为空。 */
-        internal fun remoteCacheSnapshot(): CacheStats? = input?.remoteCache?.snapshotStats()
-
-        /** 返回当前局域网分块缓存实例，供插桩验收检查块驻留覆盖率。 */
-        internal fun activeRemoteCache(): SegmentedRemoteStreamCache? = input?.remoteCache
+        private var lastCacheAnchorUpdateMs: Long = 0L
+        private var bufferedRangesSnapshot: BufferedRangesSnapshot? = null
 
         override suspend fun open(
             source: MediaSource,
@@ -601,7 +601,6 @@ class ExoFfmpegPlayerEngine
             exoPlayer = session
             session.addListener(playerListener)
             session.addAnalyticsListener(analyticsListener)
-            session.setVideoFrameMetadataListener(videoFrameMetadataListener)
             session.setSeekParameters(if (options.fastSeek) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
             session.playbackParameters = PlaybackParameters(speed, if (desiredStretch) 1f else speed)
             if (audioOnly) {
@@ -640,13 +639,6 @@ class ExoFfmpegPlayerEngine
         }
 
         private fun buildMediaSource(sourceInput: PlaybackInput): androidx.media3.exoplayer.source.MediaSource {
-            val cache = sourceInput.remoteCache
-            val seekMapCallback: ((SeekMap) -> Unit)? =
-                if (cache != null) {
-                    { seekMap -> cache.updateSeekIndex(Media3SeekMapAdapter(seekMap)) }
-                } else {
-                    null
-                }
             val primarySource =
                 buildProgressiveSource(
                     fd = sourceInput.fd,
@@ -654,7 +646,7 @@ class ExoFfmpegPlayerEngine
                     directStream = sourceInput.directStream,
                     exactSeekable = sourceInput.exact,
                     fileNameHint = openedSource?.displayName,
-                    onSeekMap = seekMapCallback,
+                    remoteCache = sourceInput.remoteCache,
                 )
             val extEntries = externalAudios.all()
             if (extEntries.isEmpty()) return primarySource
@@ -666,7 +658,7 @@ class ExoFfmpegPlayerEngine
                         directStream = null,
                         exactSeekable = entry.exactSeekable,
                         fileNameHint = entry.displayName,
-                        onSeekMap = null,
+                        remoteCache = null,
                     )
                 }
             val allSources =
@@ -678,14 +670,22 @@ class ExoFfmpegPlayerEngine
             return MergingMediaSource(true, false, *allSources)
         }
 
+        /**
+         * 构建单个渐进式媒体源。
+         *
+         * [remoteCache] 非空时表示这是局域网视频的主媒体源：数据源上报读取位置，提取器上报容器定位索引。
+         */
         private fun buildProgressiveSource(
             fd: ParcelFileDescriptor?,
             location: Uri?,
             directStream: RandomAccessRemoteStream?,
             exactSeekable: Boolean,
             fileNameHint: String?,
-            onSeekMap: ((SeekMap) -> Unit)?,
+            remoteCache: SegmentedRemoteStreamCache?,
         ): androidx.media3.exoplayer.source.MediaSource {
+            val onSeekMap: ((SeekMap) -> Unit)? =
+                remoteCache?.let { cache -> { seekMap -> cache.updateSeekIndex(Media3SeekMapAdapter(seekMap)) } }
+            val onReadPosition: ((Long, Boolean) -> Unit)? = remoteCache?.let { cache -> cache::reportPrimaryRead }
             val defaultFactory = DefaultExtractorsFactory().experimentalSetTextTrackTranscodingEnabled(false)
             val (uri, dataSourceFactory, seekable) =
                 when {
@@ -698,7 +698,7 @@ class ExoFfmpegPlayerEngine
                     directStream != null ->
                         Triple(
                             location ?: "justplayer://remote/stream".toUri(),
-                            RemoteStreamDataSource.Factory(directStream),
+                            RemoteStreamDataSource.Factory(directStream, onReadPosition),
                             exactSeekable,
                         )
                     else -> {
@@ -1613,7 +1613,11 @@ class ExoFfmpegPlayerEngine
                 input?.remoteCache?.updateDurationMs(durationMs)
             }
             if (!scrubbingActive) {
-                input?.remoteCache?.updatePlaybackPosition(posMs, isScrubbing = false)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastCacheAnchorUpdateMs >= CACHE_ANCHOR_UPDATE_INTERVAL_MS) {
+                    lastCacheAnchorUpdateMs = now
+                    input?.remoteCache?.updatePlaybackPosition(posMs)
+                }
             }
             val seekable = session.isCurrentMediaItemSeekable && input?.exact == true
             val preview = pausedSeekMs
@@ -1639,13 +1643,26 @@ class ExoFfmpegPlayerEngine
             if (clampedPos >= durationMs) return emptyList()
             val exoBuffered = session.bufferedPosition.takeIf { it != C.TIME_UNSET }?.coerceIn(0L, durationMs) ?: 0L
             val cache = input?.remoteCache
-            return if (cache != null) {
-                cache.cachedTimeRangesAfter(clampedPos, durationMs, exoBuffered)
-            } else if (exoBuffered > clampedPos) {
-                listOf(clampedPos..exoBuffered)
-            } else {
-                emptyList()
+            val now = SystemClock.elapsedRealtime()
+            bufferedRangesSnapshot?.let { snapshot ->
+                val reusable =
+                    snapshot.cache === cache &&
+                        snapshot.durationMs == durationMs &&
+                        now - snapshot.computedAtMs in 0L until BUFFERED_RANGES_REFRESH_MS &&
+                        abs(clampedPos - snapshot.positionMs) < BUFFERED_RANGES_POSITION_TOLERANCE_MS
+                // 界面会把区间裁剪到当前进度之后，短时间内复用上次结果即可。
+                if (reusable) return snapshot.ranges
             }
+            val ranges =
+                if (cache != null) {
+                    cache.cachedTimeRangesAfter(clampedPos, durationMs, exoBuffered)
+                } else if (exoBuffered > clampedPos) {
+                    listOf(clampedPos..exoBuffered)
+                } else {
+                    emptyList()
+                }
+            bufferedRangesSnapshot = BufferedRangesSnapshot(cache, clampedPos, durationMs, now, ranges)
+            return ranges
         }
 
         private fun pollPausedSeekProgress(
@@ -2118,7 +2135,7 @@ class ExoFfmpegPlayerEngine
             }
             if (session != null) {
                 refreshOutputBaseline()
-                input?.remoteCache?.updatePlaybackPosition(time, isScrubbing = false)
+                input?.remoteCache?.updatePlaybackPosition(time, isSeekTarget = true)
                 val seekParam =
                     if (playRequested && !precise && settings.playback.fastSeekEnabled) {
                         SeekParameters.CLOSEST_SYNC

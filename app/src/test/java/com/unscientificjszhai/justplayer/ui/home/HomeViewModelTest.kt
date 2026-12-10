@@ -52,17 +52,19 @@ class HomeViewModelTest {
         Dispatchers.resetMain()
     }
 
-    /** 首页已有索引时，自动扫描和较慢的手动重扫都保留目录；即使结果未变化，扫描结束也会清除刷新状态。 */
+    /** 首页已有索引时，刷新状态完全跟随本地扫描：手动重扫较慢也不会超时清除，期间保留目录，扫描结束即清除。 */
     @Test
     fun rescanningCachedIndex_tracksScanUntilItFinishesWithoutNewResults() =
         runTest {
             val folder = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
             val library = FakeLibrary(LocalLibrary(homeContents = LocalBrowserContents(folders = listOf(folder))))
             val model = HomeViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), FakeThumbnails())
+            assertFalse(model.uiState.value.refreshing)
 
+            model.dispatch(HomeIntent.Refresh)
+            assertEquals(1, library.refreshCount)
             library.scanning.value = true
             assertTrue(model.uiState.value.refreshing)
-            model.dispatch(HomeIntent.Refresh)
             testScheduler.advanceTimeBy(10_000)
             assertTrue(model.uiState.value.refreshing)
             assertEquals(listOf(folder), model.uiState.value.folders)
