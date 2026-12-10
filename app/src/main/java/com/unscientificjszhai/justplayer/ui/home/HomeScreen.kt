@@ -72,6 +72,7 @@ import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
+import com.unscientificjszhai.justplayer.ui.components.rememberFileListRefresh
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.lan.lanServerItems
@@ -190,6 +191,7 @@ fun HomeScreen(
     val listState = rememberLazyListState()
     val showBottomPermissionNotice = state.permission != MediaPermissionState.ALL_FILES
     val isEmptyContent = !hasServers && state.folders.isEmpty() && state.videos.isEmpty()
+    val refresh = rememberFileListRefresh(state.loading || state.refreshing || refreshingServers, onRefresh = onRefresh)
 
     ObserveSortScrollReset(
         listState = listState,
@@ -230,8 +232,8 @@ fun HomeScreen(
         },
     ) {
         PullToRefreshBox(
-            isRefreshing = state.loading || state.refreshing || refreshingServers,
-            onRefresh = onRefresh,
+            isRefreshing = refresh.isRefreshing,
+            onRefresh = refresh.onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(

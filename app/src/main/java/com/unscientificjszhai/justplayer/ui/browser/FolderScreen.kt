@@ -30,9 +30,11 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.FileListRefresh
 import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
+import com.unscientificjszhai.justplayer.ui.components.rememberFileListRefresh
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 
 /**
@@ -65,7 +67,7 @@ data class BrowserEntry(
  * @property refreshing 正在扫描本地索引或刷新共享目录时为真。
  * @property isNomedia 当前目录是否因包含 `.nomedia` 而未扫描内部。
  * @property sortOption 当前生效的文件列表排序字段与方向。
- * @property showRefreshIndicator 首次读取目录或后续刷新期间显示列表顶部的下拉刷新指示器。
+ * @property isLoadingOrRefreshing 目录首批数据尚未到达或后续刷新仍在进行时为真。
  */
 @Immutable
 data class FolderState(
@@ -76,7 +78,7 @@ data class FolderState(
     val isNomedia: Boolean = false,
     val sortOption: FileSortOption = FileSortOption(),
 ) : UiState {
-    val showRefreshIndicator: Boolean get() = loading || refreshing
+    val isLoadingOrRefreshing: Boolean get() = loading || refreshing
 }
 
 /** 表示用户在文件夹浏览页发起的导航、排序与刷新操作。 */
@@ -117,17 +119,20 @@ sealed interface FolderIntent : UiIntent {
  * @param leadingContent 绘制在各行名称之前的缩略图或目录图标。
  * @param loadingMessage 等待目录数据时显示的提示资源。
  * @param onLongPressEntry 长按支持管理操作的条目时触发的回调，为空时禁用长按菜单。
+ * @param refresh 共享目录可传入与错误页共用的刷新反馈，未传入时按当前目录状态处理。
  * @param onIntent 接收用户返回、下拉刷新或打开项目的操作。
  */
 @Composable
-fun FolderScreen(
+internal fun FolderScreen(
     state: FolderState,
     listState: LazyListState = rememberLazyListState(),
     leadingContent: @Composable (BrowserEntry) -> Unit = {},
     @StringRes loadingMessage: Int = R.string.scanning_local,
     onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
+    refresh: FileListRefresh? = null,
     onIntent: (FolderIntent) -> Unit,
 ) {
+    val listRefresh = refresh ?: rememberFileListRefresh(state.isLoadingOrRefreshing) { onIntent(FolderIntent.Refresh) }
     ObserveSortScrollReset(
         listState = listState,
         loading = state.loading,
@@ -145,8 +150,8 @@ fun FolderScreen(
         },
     ) {
         PullToRefreshBox(
-            isRefreshing = state.showRefreshIndicator,
-            onRefresh = { onIntent(FolderIntent.Refresh) },
+            isRefreshing = listRefresh.isRefreshing,
+            onRefresh = listRefresh.onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(

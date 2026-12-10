@@ -43,7 +43,7 @@ class LanFolderConnectionTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 首次读取共享子目录、重试离线连接和下拉刷新时保留当前提示或条目，同时显示指示器，操作完成后收起。 */
+    /** 共享子目录首读的前半秒只显示空态提示，继续等待读取才显示指示器，手动重试和刷新则立即反馈。 */
     @Test fun currentServerOffline_centersFailureAndRetryReloadsDirectory() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (Build.VERSION.SDK_INT >= 37) {
@@ -109,9 +109,14 @@ class LanFolderConnectionTest {
         val retry = compose.onNodeWithText("重试连接")
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
+            compose.mainClock.autoAdvance = false
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
+            compose.mainClock.advanceTimeBy(499, ignoreFrameDuration = true)
             compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(96)
             indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
 
             compose.runOnIdle {
                 probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))

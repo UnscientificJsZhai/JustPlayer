@@ -4,8 +4,11 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -27,7 +30,7 @@ class LocalFolderPermissionRefreshTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    /** 从权限设置返回已有内容的目录时，保留视频并显示扫描指示器，扫描结束后移除不再可见的视频和指示器。 */
+    /** 首次扫描时手动下拉会立即显示指示器，返回目录后重扫也保持反馈，扫描结束后移除不再可见的视频。 */
     @Test fun returningToOpenFolderRefreshesLimitedSelection() {
         val folder = LocalFolderId("primary", "Movies")
         val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
@@ -56,9 +59,17 @@ class LocalFolderPermissionRefreshTest {
         val model = LocalFolderViewModel(saved, repository, thumbnails)
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
+            compose.mainClock.autoAdvance = false
             compose.setContent { LocalFolderDestination({}, {}, model) }
+            compose.mainClock.advanceTimeByFrame()
             compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
+            compose.mainClock.advanceTimeBy(96)
             indicator.assertIsDisplayed()
+            compose.mainClock.advanceTimeBy(600)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
             compose.runOnIdle { repository.scanning.value = false }
             indicator.assertDoesNotExist()
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)

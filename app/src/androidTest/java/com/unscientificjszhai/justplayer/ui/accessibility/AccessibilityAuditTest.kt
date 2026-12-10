@@ -106,21 +106,33 @@ class AccessibilityAuditTest {
 
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
-    /** 首页首次扫描时空态提示与进度指示器同时可见，后续重扫期间保留目录行，扫描结束后收起指示器。 */
-    @Test fun homeLoading_keepsEmptyHintOrCachedRowsVisibleWithProgress() {
-        var home by mutableStateOf(HomeState(permission = MediaPermissionState.ALL_FILES))
-        compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}) }
+    /** 首次本地扫描与服务器探测在半秒内完成时，空态和目录行正常更新且不闪现指示器，后续重扫仍立即反馈。 */
+    @Test fun homeLoading_fastInitialScanAndProbeDoNotFlashProgress() {
+        var home by mutableStateOf(HomeState(permission = MediaPermissionState.ALL_FILES, refreshing = true))
+        var checkingServers by mutableStateOf(false)
+        compose.mainClock.autoAdvance = false
+        compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}, refreshingServers = checkingServers) }
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+        compose.mainClock.advanceTimeBy(96)
         compose.onNodeWithText("正在读取本地视频…").assertIsDisplayed()
-        indicator.assertIsDisplayed()
+        indicator.assertDoesNotExist()
 
         val movies = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
-        compose.runOnIdle { home = home.copy(loading = false, folders = listOf(movies)) }
+        compose.runOnIdle { home = home.copy(loading = false, refreshing = false, folders = listOf(movies)) }
+        compose.mainClock.advanceTimeBy(64)
         compose.onNodeWithText("影片").assertIsDisplayed()
+        compose.runOnIdle { checkingServers = true }
+        compose.mainClock.advanceTimeBy(200)
         indicator.assertDoesNotExist()
+        compose.runOnIdle { checkingServers = false }
+        compose.mainClock.advanceTimeBy(400)
+        indicator.assertDoesNotExist()
+
         compose.runOnIdle { home = home.copy(refreshing = true) }
+        compose.mainClock.advanceTimeBy(96)
         compose.onNodeWithText("影片").assertIsDisplayed()
         indicator.assertIsDisplayed()
+        compose.mainClock.autoAdvance = true
         compose.runOnIdle { home = home.copy(refreshing = false) }
         indicator.assertDoesNotExist()
     }
