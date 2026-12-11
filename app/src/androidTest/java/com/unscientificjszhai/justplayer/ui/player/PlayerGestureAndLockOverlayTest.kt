@@ -301,11 +301,15 @@ class PlayerGestureAndLockOverlayTest {
         }
     }
 
-    /** 验证解锁态下双击（含极短间隔快速双击与第二击滑出取消）绝不误触单击，单击则在双击超时后正常切换控制层。 */
+    /**
+     * 验证解锁态下两侧双击（含极短间隔快速双击与第二击滑出取消）绝不误触单击；两侧单击在双击超时后才切换控制层，
+     * 中央单击则立即呼出控制层，中央双击保留首击呼出的控制层并切换播放状态。
+     */
     @Test
-    fun doubleTap_neverTriggersSingleTapWhileSingleTapTogglesAfterTimeout() {
+    fun sideDoubleTap_neverTriggersSingleTapWhileCenterSingleTapTogglesImmediately() {
         val seeks = mutableListOf<Long>()
         val toggleVisibleEvents = mutableListOf<Boolean>()
+        var togglePlayCount = 0
         val engineState =
             MutableStateFlow(
                 PlaybackSessionState(
@@ -417,7 +421,13 @@ class PlayerGestureAndLockOverlayTest {
                                 stubEngine.seek(intent.position)
                             }
 
-                            else -> Unit
+                            PlayerIntent.TogglePlay -> {
+                                togglePlayCount++
+                            }
+
+                            else -> {
+                                Unit
+                            }
                         }
                     },
                 ) {}
@@ -465,16 +475,43 @@ class PlayerGestureAndLockOverlayTest {
             assertTrue("第二击滑出取消后也不应误触发单击", toggleVisibleEvents.isEmpty())
             assertFalse(checkNotNull(fixture).controls.state.value.visible)
 
-            // 单击屏幕：超时前不提前闪烁，超过双击窗口后正常呼出控制层。
+            // 单击右侧：需等待双击窗口确认不是快进，超时前不提前闪烁，超时后回退为单击呼出控制层。
+            compose.mainClock.advanceTimeBy(650)
+            compose.waitForIdle()
+            canvas.performTouchInput { click(Offset(width * 0.85f, centerY)) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertFalse("两侧单击在双击超时前不应提前切出控制层", checkNotNull(fixture).controls.state.value.visible)
+            compose.mainClock.advanceTimeBy(350)
+            compose.waitForIdle()
+            assertTrue("两侧单击满双击超时后应显示控制层", checkNotNull(fixture).controls.state.value.visible)
+
+            // 直接收起控制层复位，避免点击落在控制层按钮上。
+            compose.runOnUiThread { checkNotNull(fixture).controls.dispatch(ControlAction.SetVisible(false)) }
+            compose.mainClock.advanceTimeBy(650)
+            compose.waitForIdle()
+            assertFalse(checkNotNull(fixture).controls.state.value.visible)
+
+            // 单击中央：无需等待双击超时，下一帧即呼出控制层。
             canvas.performTouchInput { click(Offset(centerX, centerY)) }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
-            assertFalse("单击在双击超时前不应提前切出控制层", checkNotNull(fixture).controls.state.value.visible)
-            compose.mainClock.advanceTimeBy(350)
-            compose.waitForIdle()
-            assertTrue("单击满双击超时后应显示控制层", checkNotNull(fixture).controls.state.value.visible)
+            assertTrue("中央单击应立即显示控制层", checkNotNull(fixture).controls.state.value.visible)
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
             compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed()
+
+            // 控制层隐藏时双击中央：首击立即呼出控制层且第二击不再收起，并只切换一次播放状态。
+            compose.mainClock.advanceTimeBy(650)
+            compose.runOnUiThread { checkNotNull(fixture).controls.dispatch(ControlAction.SetVisible(false)) }
+            compose.mainClock.advanceTimeBy(650)
+            compose.waitForIdle()
+            assertFalse(checkNotNull(fixture).controls.state.value.visible)
+            assertEquals(0, togglePlayCount)
+            canvas.performTouchInput { doubleClick(Offset(centerX, centerY)) }
+            compose.mainClock.advanceTimeBy(120)
+            compose.waitForIdle()
+            assertTrue("中央双击应保留首击呼出的控制层", checkNotNull(fixture).controls.state.value.visible)
+            assertEquals("中央双击应切换一次播放状态", 1, togglePlayCount)
         } finally {
             compose.mainClock.autoAdvance = true
             compose.runOnUiThread { fixture?.close() }
