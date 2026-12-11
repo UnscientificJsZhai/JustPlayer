@@ -72,6 +72,7 @@ import com.unscientificjszhai.justplayer.ui.components.AppPage
 import com.unscientificjszhai.justplayer.ui.components.FileSortMenuButton
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
 import com.unscientificjszhai.justplayer.ui.components.ObserveSortScrollReset
+import com.unscientificjszhai.justplayer.ui.components.rememberFileListRefresh
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
 import com.unscientificjszhai.justplayer.ui.lan.lanServerItems
@@ -140,9 +141,7 @@ fun HomeDestination(
         HomeScreen(
             state = state,
             onIntent = model::dispatch,
-            refreshing =
-                state.refreshing ||
-                    (servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null }),
+            refreshingServers = servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null },
             onRefresh = {
                 model.dispatch(HomeIntent.Refresh)
                 dispatch(ServersIntent.Refresh)
@@ -168,8 +167,8 @@ fun HomeDestination(
  *
  * @param state 本地目录列表、根目录直属视频、加载进度及媒体授权状态。
  * @param onIntent 接收本地权限、目录或设置操作。
- * @param refreshing 是否显示下拉刷新指示。
  * @param onRefresh 请求重新扫描本地目录并探测服务器状态。
+ * @param refreshingServers 是否仍在探测首页中的局域网服务器。
  * @param onAddServer 点击右下角新增局域网服务器按钮的回调。
  * @param hasServers 当前是否已添加至少一台局域网服务器，用于判断是否处于完全空列表状态。
  * @param videoThumbnail 为首页根目录直属视频提供缩略图。
@@ -180,8 +179,8 @@ fun HomeDestination(
 fun HomeScreen(
     state: HomeState,
     onIntent: (HomeIntent) -> Unit,
-    refreshing: Boolean,
     onRefresh: () -> Unit,
+    refreshingServers: Boolean = false,
     onAddServer: () -> Unit = {},
     hasServers: Boolean = false,
     videoThumbnail: @Composable (MediaSource.LocalVideo) -> Bitmap? = { null },
@@ -192,6 +191,7 @@ fun HomeScreen(
     val listState = rememberLazyListState()
     val showBottomPermissionNotice = state.permission != MediaPermissionState.ALL_FILES
     val isEmptyContent = !hasServers && state.folders.isEmpty() && state.videos.isEmpty()
+    val refresh = rememberFileListRefresh(state.loading || state.refreshing || refreshingServers, onRefresh = onRefresh)
 
     ObserveSortScrollReset(
         listState = listState,
@@ -232,8 +232,8 @@ fun HomeScreen(
         },
     ) {
         PullToRefreshBox(
-            isRefreshing = refreshing,
-            onRefresh = onRefresh,
+            isRefreshing = refresh.isRefreshing,
+            onRefresh = refresh.onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(

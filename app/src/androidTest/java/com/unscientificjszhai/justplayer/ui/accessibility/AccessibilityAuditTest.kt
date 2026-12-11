@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -15,6 +16,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -24,6 +26,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -104,6 +108,50 @@ class AccessibilityAuditTest {
 
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
+    /** 自动扫描与服务器探测在半秒内完成时不闪现指示器，较慢的自动重扫超过半秒才显示，手动下拉则立即显示直到扫描结束。 */
+    @Test fun homeLoading_fastInitialScanAndProbeDoNotFlashProgress() {
+        var home by mutableStateOf(HomeState(permission = MediaPermissionState.ALL_FILES, refreshing = true))
+        var checkingServers by mutableStateOf(false)
+        compose.mainClock.autoAdvance = false
+        compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}, refreshingServers = checkingServers) }
+        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+        compose.mainClock.advanceTimeBy(96)
+        compose.onNodeWithText("正在读取本地视频…").assertIsDisplayed()
+        indicator.assertDoesNotExist()
+
+        val movies = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
+        compose.runOnIdle { home = home.copy(loading = false, refreshing = false, folders = listOf(movies)) }
+        compose.mainClock.advanceTimeBy(64)
+        compose.onNodeWithText("影片").assertIsDisplayed()
+        compose.runOnIdle { checkingServers = true }
+        compose.mainClock.advanceTimeBy(200)
+        indicator.assertDoesNotExist()
+        compose.runOnIdle { checkingServers = false }
+        compose.mainClock.advanceTimeBy(400)
+        indicator.assertDoesNotExist()
+
+        compose.runOnIdle { home = home.copy(refreshing = true) }
+        compose.mainClock.advanceTimeBy(96)
+        compose.onNodeWithText("影片").assertIsDisplayed()
+        indicator.assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(500)
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { home = home.copy(refreshing = false) }
+        // 等待指示器收起动画结束。
+        compose.mainClock.advanceTimeBy(1_000)
+        indicator.assertDoesNotExist()
+
+        compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
+        compose.mainClock.advanceTimeBy(96)
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { home = home.copy(refreshing = true) }
+        compose.mainClock.advanceTimeBy(64)
+        indicator.assertIsDisplayed()
+        compose.mainClock.autoAdvance = true
+        compose.runOnIdle { home = home.copy(refreshing = false) }
+        indicator.assertDoesNotExist()
+    }
+
     /** 依次模拟所有文件、所有媒体、部分媒体、高/低版本未授权及首次引导弹窗状态与局域网权限，检查首页底部常驻提醒与交互语义。 */
     @Test fun homePermissionsAndOfflineFoldExposeAllStates() {
         val offline =
@@ -130,7 +178,6 @@ class AccessibilityAuditTest {
                         loading = false,
                     ),
                 onIntent = { request = it },
-                refreshing = false,
                 onRefresh = {},
                 hasServers = true,
                 serverItems = { expanded, toggle ->
@@ -224,7 +271,6 @@ class AccessibilityAuditTest {
                         loading = false,
                     ),
                 onIntent = {},
-                refreshing = false,
                 onRefresh = {},
             )
         }

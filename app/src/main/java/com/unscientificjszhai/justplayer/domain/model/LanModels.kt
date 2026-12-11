@@ -154,18 +154,26 @@ sealed interface LanAccessIssue {
         /**
          * 将权限或凭据异常关联到发生错误的共享请求。
          *
-         * @param failure 访问期间捕获的异常。
+         * 播放器等框架会把底层异常包装后再抛出，因此会沿 `cause` 链查找第一个可识别的异常。
+         *
+         * @param failure 访问期间捕获的异常，可能是包装了原始异常的外层异常。
          * @param target 需要再次验证的目录或文件。
-         * @return 可恢复的共享错误，其他异常返回空。
+         * @return 可恢复的共享错误，cause 链中没有权限或凭据异常时返回空。
          */
         fun from(
-            failure: Exception?,
+            failure: Throwable?,
             target: LanLoginTarget,
-        ): LanAccessIssue? =
-            when (failure) {
-                is SecurityException -> Permission
-                is AuthenticationRequired -> Login(failure.target ?: target)
-                else -> null
+        ): LanAccessIssue? {
+            val visited = HashSet<Throwable>()
+            var current = failure
+            while (current != null && visited.add(current)) {
+                when (current) {
+                    is SecurityException -> return Permission
+                    is AuthenticationRequired -> return Login(current.target ?: target)
+                }
+                current = current.cause
             }
+            return null
+        }
     }
 }

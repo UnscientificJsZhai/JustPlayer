@@ -54,6 +54,7 @@ data class EngineTrack(
  * @property lanAccessIssue 当前共享读取失败时可用的授权或登录操作。
  * @property preparingPausedFrame 正在定位并合成暂停帧，播放可以立即恢复，逐帧按钮需等待画面就绪。
  * @property ioBuffering 底层解复用或网络读取正在缓冲等待数据，滑动预览或播放卡顿时用于提示加载。
+ * @property bufferedRangesMs 仅网络视频播放时当前播放进度时间之后已驻留缓存的有序时间区间列表，单位毫秒。
  */
 @Immutable
 data class PlaybackSessionState(
@@ -72,6 +73,7 @@ data class PlaybackSessionState(
     val lanAccessIssue: LanAccessIssue? = null,
     val preparingPausedFrame: Boolean = false,
     val ioBuffering: Boolean = false,
+    val bufferedRangesMs: List<LongRange> = emptyList(),
 )
 
 /** 管理媒体会话、播放时钟、定位与逐帧操作。 */

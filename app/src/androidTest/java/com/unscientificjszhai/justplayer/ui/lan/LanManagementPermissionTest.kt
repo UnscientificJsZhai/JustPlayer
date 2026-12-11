@@ -86,7 +86,6 @@ class LanManagementPermissionTest {
             HomeScreen(
                 state = HomeState(permission = MediaPermissionState.ALL_FILES, loading = false),
                 onIntent = {},
-                refreshing = false,
                 onRefresh = {},
                 hasServers = true,
                 serverItems = { expanded, toggle ->

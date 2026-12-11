@@ -20,16 +20,11 @@ import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
-import kotlin.time.Duration.Companion.milliseconds
 
 /** 表示目录视图模型要求导航层执行的一次性跳转。 */
 sealed interface FolderEffect : UiEffect {
@@ -66,8 +61,6 @@ class LocalFolderViewModel internal constructor(
         FolderState(savedState.toRoute<LocalFolderRoute>().title, loading = true),
     ) {
     private var persistenceScope: CoroutineScope? = null
-    private var emissions = 0L
-    private var refreshJob: Job? = null
 
     /**
      * 供 Hilt 注入真实仓库与应用级持久化作用域的构造入口。
@@ -96,8 +89,11 @@ class LocalFolderViewModel internal constructor(
         val folderId = LocalFolderId(route.bucketKey, route.currentRelativePath)
         val sortFlow = settings.settings.map { it.appearance.fileSort }.distinctUntilChanged()
         viewModelScope.launch {
+            repository.scanning.collect { scanning -> updateState { it.copy(refreshing = scanning) } }
+        }
+        viewModelScope.launch {
             combine(
-                repository.library.onEach { emissions += 1 },
+                repository.library,
                 sortFlow,
                 watchHistory.activeProgress,
             ) { library, sort, progress -> Triple(library, sort, progress) }
@@ -160,25 +156,8 @@ class LocalFolderViewModel internal constructor(
                 sendEffect(FolderEffect.Back)
             }
 
-            FolderIntent.EnsureLoaded -> {
+            FolderIntent.EnsureLoaded, FolderIntent.Refresh -> {
                 repository.refresh()
-            }
-
-            FolderIntent.Refresh -> {
-                refreshJob?.cancel()
-                refreshJob =
-                    viewModelScope.launch {
-                        val baseline = emissions
-                        updateState { it.copy(refreshing = true) }
-                        repository.refresh()
-                        withTimeoutOrNull(5_000L.milliseconds) {
-                            repository.scanning.first { it }
-                            repository.scanning.first { !it }
-                        } ?: withTimeoutOrNull(1_500L.milliseconds) {
-                            repository.library.first { emissions > baseline }
-                        }
-                        updateState { it.copy(refreshing = false) }
-                    }
             }
 
             is FolderIntent.ChangeSort -> {

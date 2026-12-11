@@ -40,7 +40,9 @@ import com.unscientificjszhai.justplayer.ui.browser.FolderIntent
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.VideoThumbnail
 import com.unscientificjszhai.justplayer.ui.components.AppPage
+import com.unscientificjszhai.justplayer.ui.components.FileListRefresh
 import com.unscientificjszhai.justplayer.ui.components.LocalBottomSystemInset
+import com.unscientificjszhai.justplayer.ui.components.rememberFileListRefresh
 import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 
@@ -89,17 +91,20 @@ fun LanFolderDestination(
             } else {
                 state.error
             }
-        if (!hasPermission || error != null) {
-            val retry = {
-                handleServer(ServersIntent.Retry(serverId))
+        val checkingServer = error != null && servers.servers.any { it.config.serverId == serverId && it.status == null }
+        val refresh =
+            rememberFileListRefresh(
+                loading = hasPermission && (state.folder.isLoadingOrRefreshing || checkingServer),
+                manuallyRefreshing = state.folder.refreshing,
+            ) {
+                if (error != null) handleServer(ServersIntent.Retry(serverId))
                 model.dispatch(FolderIntent.Refresh)
             }
+        if (!hasPermission || error != null) {
             AppPage(state.folder.title, onBack) {
                 PullToRefreshBox(
-                    isRefreshing = state.folder.refreshing,
-                    onRefresh = {
-                        if (hasPermission) retry() else handleServer(ServersIntent.Refresh)
-                    },
+                    isRefreshing = refresh.isRefreshing,
+                    onRefresh = { if (hasPermission) refresh.onRefresh() else handleServer(ServersIntent.Refresh) },
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     Box(
@@ -130,7 +135,9 @@ fun LanFolderDestination(
                                     stringResource(error ?: R.string.lan_connection_failed),
                                     textAlign = TextAlign.Center,
                                 )
-                                Button(onClick = retry, enabled = !state.folder.refreshing) { Text(stringResource(R.string.retry_lan)) }
+                                Button(onClick = refresh.onRefresh, enabled = !state.folder.refreshing) {
+                                    Text(stringResource(R.string.retry_lan))
+                                }
                                 if (state.error == R.string.lan_login_failed) {
                                     servers.servers.find { it.config.serverId == serverId }?.let { server ->
                                         val loginTarget = LanLoginTarget(model.route.remotePath)
@@ -145,7 +152,7 @@ fun LanFolderDestination(
                 }
             }
         } else {
-            LanFolderGrid(state, listState, model::thumbnail, model::dispatch, onLongPressEntry)
+            LanFolderGrid(state, listState, model::thumbnail, model::dispatch, onLongPressEntry, refresh)
         }
     }
 }
@@ -158,6 +165,7 @@ fun LanFolderDestination(
  * @param thumbnail 按当前可见性加载缩略图。
  * @param onIntent 处理目录刷新及导航操作。
  * @param onLongPressEntry 长按远程视频条目时触发的回调，为空时禁用长按菜单。
+ * @param refresh 目录与连接错误页共用的刷新反馈。
  */
 @Composable
 internal fun LanFolderGrid(
@@ -166,6 +174,7 @@ internal fun LanFolderGrid(
     thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap?,
     onIntent: (FolderIntent) -> Unit,
     onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
+    refresh: FileListRefresh? = null,
 ) {
     val visible by remember(listState, state.files) {
         derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapNotNull { state.files[it.key] } }
@@ -205,6 +214,7 @@ internal fun LanFolderGrid(
         },
         loadingMessage = R.string.lan_loading_folder,
         onLongPressEntry = onLongPressEntry,
+        refresh = refresh,
         onIntent = onIntent,
     )
 }

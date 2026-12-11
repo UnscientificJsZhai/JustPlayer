@@ -1,8 +1,14 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -24,19 +30,20 @@ class LocalFolderPermissionRefreshTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    /** 模拟离开目录修改部分授权后直接返回，原目录移除应用已看不到的视频。 */
+    /** 手动下拉会立即显示指示器，返回目录后的自动重扫超过半秒才显示，扫描结束后移除不再可见的视频。 */
     @Test fun returningToOpenFolderRefreshesLimitedSelection() {
         val folder = LocalFolderId("primary", "Movies")
         val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
-        var available = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
+        val cached = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
         val repository =
             object : LocalMediaRepository {
-                override val library = MutableStateFlow(available)
+                override val library = MutableStateFlow(cached)
+                override val scanning = MutableStateFlow(false)
 
                 override suspend fun resolveVideo(mediaKey: String) = library.value.video(mediaKey)
 
                 override fun refresh() {
-                    library.value = available
+                    scanning.value = true
                 }
             }
         val thumbnails =
@@ -50,13 +57,37 @@ class LocalFolderPermissionRefreshTest {
             }
         val saved = SavedStateHandle(mapOf("bucketKey" to folder.bucketKey, "currentRelativePath" to folder.relativePath, "title" to "影片"))
         val model = LocalFolderViewModel(saved, repository, thumbnails)
+        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
+            compose.mainClock.autoAdvance = false
             compose.setContent { LocalFolderDestination({}, {}, model) }
-            compose.onNodeWithText(video.displayName).assertExists()
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
+            compose.mainClock.advanceTimeBy(96)
+            indicator.assertIsDisplayed()
+            compose.mainClock.advanceTimeBy(600)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
+            compose.runOnIdle { repository.scanning.value = false }
+            indicator.assertDoesNotExist()
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-            compose.activityRule.scenario.onActivity { available = LocalLibrary() }
+            compose.mainClock.autoAdvance = false
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.mainClock.advanceTimeBy(96)
+            compose.onNodeWithText(video.displayName).assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(500)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
+            compose.runOnIdle {
+                repository.library.value = LocalLibrary()
+                repository.scanning.value = false
+            }
             compose.onNodeWithText(video.displayName).assertDoesNotExist()
+            compose.onNodeWithText("目录为空").assertIsDisplayed()
+            indicator.assertDoesNotExist()
         } finally {
             model.viewModelScope.cancel()
         }

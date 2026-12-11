@@ -2,10 +2,15 @@ package com.unscientificjszhai.justplayer.ui.lan
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
@@ -38,7 +43,10 @@ class LanFolderConnectionTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 等待共享目录时显示远程加载提示，只有当前服务器离线才居中显示失败，重试后重新加载目录。 */
+    /**
+     * 只有当前服务器离线才居中显示失败，重试后重新加载目录。首读的前半秒只显示加载提示，继续等待才显示指示器；
+     * 点击重试和下拉刷新立即显示指示器，直到目录读取和服务器探测都结束才收起。
+     */
     @Test fun currentServerOffline_centersFailureAndRetryReloadsDirectory() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (Build.VERSION.SDK_INT >= 37) {
@@ -67,13 +75,14 @@ class LanFolderConnectionTest {
             }
         val firstListing = CompletableDeferred<List<LanRemoteNode>>()
         val retryListing = CompletableDeferred<List<LanRemoteNode>>()
-        var listings = 0
+        val refreshedListing = CompletableDeferred<List<LanRemoteNode>>()
+        val listings = ArrayDeque(listOf(firstListing, retryListing, refreshedListing))
         val browser =
             object : LanFileBrowserRepository {
                 override suspend fun list(
                     serverId: String,
                     relativePath: String,
-                ): List<LanRemoteNode> = if (++listings == 1) firstListing.await() else retryListing.await()
+                ): List<LanRemoteNode> = listings.removeFirst().await()
 
                 override suspend fun open(
                     serverId: String,
@@ -94,22 +103,30 @@ class LanFolderConnectionTest {
         val serversModel = LanServersViewModel(monitor, repository, permissions)
         val folderModel =
             LanFolderViewModel(
-                SavedStateHandle(mapOf("serverId" to server.serverId, "remotePath" to "", "title" to server.displayName)),
+                SavedStateHandle(mapOf("serverId" to server.serverId, "remotePath" to "Movies", "title" to "影片")),
                 browser,
                 permissions,
                 thumbnails,
             )
         val failure = compose.onNodeWithText("无法连接服务器，请检查网络、地址和共享路径后重试。")
         val retry = compose.onNodeWithText("重试连接")
+        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
+            compose.mainClock.autoAdvance = false
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
+            compose.mainClock.advanceTimeBy(499, ignoreFrameDuration = true)
             compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(96)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
 
             compose.runOnIdle {
                 probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))
-                firstListing.complete(listOf(LanRemoteNode("old.mp4", "old.mp4", false, 1, 0)))
+                firstListing.complete(listOf(LanRemoteNode("Movies/old.mp4", "old.mp4", false, 1, 0)))
             }
             compose.onNodeWithText("old.mp4").assertIsDisplayed()
+            indicator.assertDoesNotExist()
             failure.assertDoesNotExist()
 
             compose.runOnIdle {
@@ -118,17 +135,29 @@ class LanFolderConnectionTest {
             compose.onNodeWithText("old.mp4").assertDoesNotExist()
             failure.assertIsDisplayed()
             retry.assertIsDisplayed()
+            indicator.assertDoesNotExist()
 
             retry.performClick()
             failure.assertIsDisplayed()
+            indicator.assertIsDisplayed()
             compose.onNodeWithText("old.mp4").assertDoesNotExist()
             compose.runOnIdle {
                 assertEquals(listOf(server.serverId), retried)
-                probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))
-                retryListing.complete(listOf(LanRemoteNode("new.mp4", "new.mp4", false, 1, 0)))
+                retryListing.complete(listOf(LanRemoteNode("Movies/new.mp4", "new.mp4", false, 1, 0)))
             }
+            failure.assertIsDisplayed()
+            indicator.assertIsDisplayed()
+            compose.runOnIdle { probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline)) }
             compose.onNodeWithText("new.mp4").assertIsDisplayed()
             failure.assertDoesNotExist()
+            indicator.assertDoesNotExist()
+
+            compose.onNode(hasScrollAction()).performTouchInput { swipeDown() }
+            compose.onNodeWithText("new.mp4").assertIsDisplayed()
+            indicator.assertIsDisplayed()
+            compose.runOnIdle { refreshedListing.complete(emptyList()) }
+            compose.onNodeWithText("目录为空").assertIsDisplayed()
+            indicator.assertDoesNotExist()
         } finally {
             folderModel.viewModelScope.cancel()
             serversModel.viewModelScope.cancel()

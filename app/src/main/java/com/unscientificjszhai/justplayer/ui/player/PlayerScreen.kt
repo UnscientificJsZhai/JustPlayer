@@ -75,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -114,6 +115,7 @@ import com.unscientificjszhai.justplayer.core.permissions.launchAllFilesAccessSe
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
+import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
@@ -896,6 +898,13 @@ private fun PlaybackProgressSection(
     val shown = drag?.let { (it * duration).toLong() } ?: control.scrubPreviewMs ?: playback.positionMs
     val enabled = playback.seekable && duration > 0
     val sliderValue = drag ?: if (duration > 0) (shown.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val cachedRanges =
+        resolveForwardCachedFractions(
+            isNetworkVideo = state.source is MediaSource.LanVideo,
+            positionMs = playback.positionMs,
+            durationMs = duration,
+            bufferedRangesMs = playback.bufferedRangesMs,
+        )
     val timeStyle = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
     val fixedTimeWidth =
         rememberFixedClockWidth(
@@ -911,7 +920,6 @@ private fun PlaybackProgressSection(
             modifier = Modifier.padding(bottom = 2.dp),
         )
     }
-    val progress = stringResource(R.string.video_progress)
     Row(
         modifier = Modifier.fillMaxWidth().testTag("player-progress-row"),
         verticalAlignment = Alignment.CenterVertically,
@@ -929,7 +937,7 @@ private fun PlaybackProgressSection(
             value = sliderValue,
             enabled = enabled,
             dragging = drag != null,
-            contentDescription = progress,
+            cachedRanges = cachedRanges,
             modifier = Modifier.weight(1f),
             onValueChange = {
                 drag = it
@@ -981,21 +989,55 @@ private fun rememberScrubHudTextWidth(
     }
 }
 
+/**
+ * 计算进度条上应以已缓存颜色高亮的归一化比例区间列表。
+ *
+ * 仅在网络视频播放时生效，且严格裁剪掉小于当前播放进度 [positionMs] 的部分，只保留当前播放进度之后的已缓存段。
+ *
+ * @param isNetworkVideo 当前播放来源是否为网络视频。
+ * @param positionMs 当前播放进度，单位毫秒。
+ * @param durationMs 媒体总时长，单位毫秒。
+ * @param bufferedRangesMs 引擎上报的已缓存时间区间列表，单位毫秒。
+ * @return 归一化到 `0f..1f` 且起点不小于当前播放进度比例的有序区间列表。
+ */
+internal fun resolveForwardCachedFractions(
+    isNetworkVideo: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    bufferedRangesMs: List<LongRange>,
+): List<ClosedFloatingPointRange<Float>> {
+    if (!isNetworkVideo || durationMs <= 0L || bufferedRangesMs.isEmpty()) return emptyList()
+    val floorMs = positionMs.coerceIn(0L, durationMs)
+    if (floorMs >= durationMs) return emptyList()
+    val durationFloat = durationMs.toFloat()
+    return buildList(bufferedRangesMs.size) {
+        for (range in bufferedRangesMs) {
+            val startMs = maxOf(range.first, floorMs)
+            val endMs = range.last.coerceIn(0L, durationMs)
+            if (endMs > startMs) {
+                add((startMs / durationFloat).coerceIn(0f, 1f)..(endMs / durationFloat).coerceIn(0f, 1f))
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ClassicProgressSlider(
     value: Float,
     enabled: Boolean,
     dragging: Boolean,
-    contentDescription: String,
+    cachedRanges: List<ClosedFloatingPointRange<Float>>,
     modifier: Modifier = Modifier,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
 ) {
+    val contentDescription = stringResource(R.string.video_progress)
     val interactionSource = remember { MutableInteractionSource() }
     val isDragged by interactionSource.collectIsDraggedAsState()
     val activeColor = MaterialTheme.colorScheme.primary
     val inactiveColor = Color.White.copy(alpha = 0.30f)
+    val cachedColor = Color.White.copy(alpha = if (enabled) 0.65f else 0.45f)
     Slider(
         modifier = modifier.testTag("player-progress-slider").semantics { this.contentDescription = contentDescription },
         value = value,
@@ -1031,6 +1073,18 @@ private fun ClassicProgressSlider(
                     size = size,
                     cornerRadius = radius,
                 )
+                for (cached in cachedRanges) {
+                    val startFraction = maxOf(cached.start, fraction).coerceIn(0f, 1f)
+                    val endFraction = cached.endInclusive.coerceIn(0f, 1f)
+                    if (endFraction > startFraction) {
+                        drawRoundRect(
+                            color = cachedColor,
+                            topLeft = Offset(size.width * startFraction, 0f),
+                            size = Size(size.width * (endFraction - startFraction), size.height),
+                            cornerRadius = radius,
+                        )
+                    }
+                }
                 val activeWidth = size.width * fraction
                 if (activeWidth > 0f) {
                     drawRoundRect(

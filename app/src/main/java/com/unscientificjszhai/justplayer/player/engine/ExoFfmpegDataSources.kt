@@ -26,11 +26,20 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.TrackOutput
+import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -114,6 +123,173 @@ internal class PreadFileDescriptorDataSource(
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource = PreadFileDescriptorDataSource(descriptor)
     }
+}
+
+/**
+ * 直连 [RandomAccessRemoteStream] 的 Media3 [BaseDataSource] 实现，供主播放器零 HTTP 开销读取局域网缓存流。
+ *
+ * 相比通过 `DefaultHttpDataSource` 经由回环 HTTP 短连接（`Connection: close`）转发，直连模式消除高频 50ms 横滑
+ * 时的本机 TCP 建连/断连毛刺；回环地址仍保留供 `MediaExtractor` 逐帧探针复用。
+ *
+ * @param stream 支持按偏移打开输入流的远程或分块缓存媒体流。
+ * @param onReadPosition 主播放器读取位置变化时的回调，参数为字节偏移和是否刚重新打开；旁路读取传空。
+ */
+@OptIn(UnstableApi::class)
+internal class RemoteStreamDataSource(
+    private val stream: RandomAccessRemoteStream,
+    private val onReadPosition: ((Long, Boolean) -> Unit)? = null,
+) : BaseDataSource(true) {
+    private var uri: Uri? = null
+    private var input: InputStream? = null
+    private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
+    private var position: Long = 0L
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        uri = dataSpec.uri
+        transferInitializing(dataSpec)
+        val totalSize = stream.totalLengthBytes
+        if (totalSize >= 0L && dataSpec.position > totalSize) {
+            throw IOException("定位超出远端流末尾：${dataSpec.position} > $totalSize")
+        }
+        val startOffset =
+            if (stream.isExactSeekSupported) {
+                dataSpec.position
+            } else {
+                if (dataSpec.position != 0L) {
+                    throw IOException("顺序远端流不支持非零偏移定位：${dataSpec.position}")
+                }
+                0L
+            }
+        input = stream.openAt(startOffset)
+        position = startOffset
+        onReadPosition?.invoke(startOffset, true)
+        bytesRemaining =
+            when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                totalSize >= 0L -> (totalSize - startOffset).coerceAtLeast(0L)
+                else -> C.LENGTH_UNSET.toLong()
+            }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        val activeInput = input ?: return C.RESULT_END_OF_INPUT
+        val toRead =
+            if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                length
+            } else {
+                minOf(length.toLong(), bytesRemaining).toInt()
+            }
+        val read = activeInput.read(buffer, offset, toRead)
+        if (read < 0) return C.RESULT_END_OF_INPUT
+        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+            bytesRemaining -= read
+        }
+        position += read
+        onReadPosition?.invoke(position, false)
+        bytesTransferred(read)
+        return read
+    }
+
+    override fun getUri(): Uri? = uri
+
+    override fun close() {
+        uri = null
+        val activeInput = input
+        input = null
+        runCatching { activeInput?.close() }
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+
+    /**
+     * 为 [RemoteStreamDataSource] 提供 Media3 数据源工厂包装。
+     *
+     * @param stream 所有数据源共用的远程或分块缓存媒体流。
+     * @param onReadPosition 主播放器读取位置变化时的回调，旁路读取传空。
+     */
+    class Factory(
+        private val stream: RandomAccessRemoteStream,
+        private val onReadPosition: ((Long, Boolean) -> Unit)? = null,
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource = RemoteStreamDataSource(stream, onReadPosition)
+    }
+}
+
+/**
+ * 将 Media3 容器原生 [SeekMap] 适配为 [SeekPositionMapper]，供双侧缓存窗口规划器零重复解析地获取时间到字节偏移映射。
+ *
+ * @param seekMap 容器提取器输出的原始定位表。
+ */
+@OptIn(UnstableApi::class)
+internal class Media3SeekMapAdapter(
+    private val seekMap: SeekMap,
+) : SeekPositionMapper {
+    override val isSeekable: Boolean
+        get() = seekMap.isSeekable
+
+    override val durationUs: Long
+        get() = seekMap.durationUs.takeIf { it != C.TIME_UNSET } ?: 0L
+
+    override fun bytePositionAt(timeUs: Long): Long = seekMap.getSeekPoints(timeUs).first.position
+}
+
+/**
+ * 轻量包装 Media3 [Extractor]，在初始化时拦截 [ExtractorOutput.seekMap] 回调并通知外部缓存控制器，
+ * 不改变原始提取器的任何解复用行为。
+ *
+ * @param delegate 被包装的真实容器提取器。
+ * @param onSeekMap 捕获到容器定位索引时的回调。
+ */
+@OptIn(UnstableApi::class)
+internal class SeekMapCapturingExtractor(
+    private val delegate: Extractor,
+    private val onSeekMap: (SeekMap) -> Unit,
+) : Extractor {
+    override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
+
+    override fun init(output: ExtractorOutput) {
+        delegate.init(
+            object : ExtractorOutput {
+                override fun track(
+                    id: Int,
+                    type: Int,
+                ): TrackOutput = output.track(id, type)
+
+                override fun endTracks() = output.endTracks()
+
+                override fun seekMap(seekMap: SeekMap) {
+                    onSeekMap(seekMap)
+                    output.seekMap(seekMap)
+                }
+            },
+        )
+    }
+
+    override fun read(
+        input: ExtractorInput,
+        seekPosition: PositionHolder,
+    ): Int = delegate.read(input, seekPosition)
+
+    override fun seek(
+        position: Long,
+        timeUs: Long,
+    ) = delegate.seek(position, timeUs)
+
+    override fun release() = delegate.release()
+
+    override fun getUnderlyingImplementation(): Extractor = delegate.underlyingImplementation
 }
 
 /**
