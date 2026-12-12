@@ -65,6 +65,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -137,7 +138,7 @@ private const val MINUTES_PER_HOUR = 60L
 private const val SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR
 
 internal const val DEFAULT_CONTROLS_AUTO_HIDE_MS = 4_000
-private const val LOADING_INDICATOR_DEBOUNCE_MS = 120L
+private const val LOADING_INDICATOR_DELAY_MS = 250L
 private const val PERCENT_SCALE = 100f
 
 /** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
@@ -562,24 +563,6 @@ private fun BoxScope.PlayerFeedbackOverlay(
     }
     val hudStyle = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
     val scrubHudWidth = rememberScrubHudTextWidth(lastScrubHasHours, hudStyle)
-    val rawLoading =
-        !calibrating &&
-            (
-                playback.ioBuffering ||
-                    playback.status == PlaybackStatus.OPENING ||
-                    playback.status == PlaybackStatus.BUFFERING
-            )
-    var showLoading by remember { mutableStateOf(rawLoading && playback.status == PlaybackStatus.OPENING) }
-    LaunchedEffect(rawLoading, playback.status) {
-        if (!rawLoading) {
-            showLoading = false
-        } else if (playback.status == PlaybackStatus.OPENING) {
-            showLoading = true
-        } else {
-            delay(LOADING_INDICATOR_DEBOUNCE_MS.milliseconds)
-            showLoading = true
-        }
-    }
     // HUD 固定在中央偏上位置，加载动画固定在正中央，双方显隐互不挤压位移。
     FadeOverlay(
         visible = activeHud != null,
@@ -603,15 +586,9 @@ private fun BoxScope.PlayerFeedbackOverlay(
             }
         }
     }
-    if (showLoading) {
-        AndroidView(
-            factory = { ctx ->
-                ProgressBar(ctx).apply {
-                    isIndeterminate = true
-                }
-            },
-            modifier = Modifier.align(Alignment.Center).size(48.dp).testTag("player-loading-indicator"),
-        )
+    val loading = playback.ioBuffering || playback.status == PlaybackStatus.OPENING || playback.status == PlaybackStatus.BUFFERING
+    if (!calibrating && loading) {
+        DelayedLoadingIndicator()
     }
     val unlockVisible = !calibrating && control.locked && control.visible
     FadeOverlay(
@@ -634,6 +611,20 @@ private fun BoxScope.PlayerFeedbackOverlay(
     ) {
         UnlockBackdropButton("player-unlock-right") { onIntent(PlayerIntent.Control(ControlAction.ToggleLock)) }
     }
+}
+
+@Composable
+private fun BoxScope.DelayedLoadingIndicator() {
+    // 连续加载期间只计时一次，提前结束时随组件移除自动取消等待。
+    val visible by produceState(false) {
+        delay(LOADING_INDICATOR_DELAY_MS.milliseconds)
+        value = true
+    }
+    if (!visible) return
+    AndroidView(
+        factory = { ctx -> ProgressBar(ctx).apply { isIndeterminate = true } },
+        modifier = Modifier.align(Alignment.Center).size(48.dp).testTag("player-loading-indicator"),
+    )
 }
 
 @Composable

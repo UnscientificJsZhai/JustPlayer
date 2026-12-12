@@ -196,7 +196,34 @@ class PlayerNewControlsAndTracksTest {
         }
     }
 
-    /** 验证 IO 缓冲加载动画与滑动预览 HUD 各自固定位置互不位移，且进度条两侧时间与滑块在跨位数切换时宽度稳定不抖动。 */
+    /** 打开视频转为缓冲时，连续加载满 250 ms 才显示动画，恢复播放时立即隐藏。 */
+    @Test
+    fun loadingIndicator_keepsWaitingTimeAcrossOpeningAndBuffering() {
+        var playback by mutableStateOf(PlaybackSessionState(PlaybackStatus.OPENING))
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent {
+                PlayerScreen(PlayerUiState(playback = playback), ControlState(), false, {}, {}) {}
+            }
+            val indicator = compose.onNodeWithTag("player-loading-indicator")
+            compose.mainClock.advanceTimeBy(96L)
+            indicator.assertDoesNotExist()
+
+            compose.runOnIdle { playback = playback.copy(status = PlaybackStatus.BUFFERING) }
+            compose.mainClock.advanceTimeBy(144L)
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(32L)
+            indicator.assertIsDisplayed()
+
+            compose.runOnIdle { playback = playback.copy(status = PlaybackStatus.PLAYING) }
+            compose.mainClock.advanceTimeByFrame()
+            indicator.assertDoesNotExist()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    /** 验证短暂的 IO 缓冲不闪现动画，持续缓冲时加载动画与滑动预览 HUD 互不遮挡，进度行布局保持稳定。 */
     @Test
     fun ioBuffering_showsNativeLoadingIndicatorWithoutOverlappingHud() {
         var playback by mutableStateOf(
@@ -218,16 +245,25 @@ class PlayerNewControlsAndTracksTest {
             }
             compose.mainClock.advanceTimeBy(200L)
             compose.waitForIdle()
-            compose.onNodeWithTag("player-loading-indicator").assertDoesNotExist()
+            val indicator = compose.onNodeWithTag("player-loading-indicator")
+            indicator.assertDoesNotExist()
             val hudBeforeLoading = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val currentBefore = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val sliderBefore = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
 
+            // 快速定位后又开始缓冲，第二次等待应从头计时。
             compose.runOnIdle { playback = playback.copy(ioBuffering = true) }
-            compose.mainClock.advanceTimeBy(150L)
+            compose.mainClock.advanceTimeBy(240L)
+            indicator.assertDoesNotExist()
+            compose.runOnIdle { playback = playback.copy(ioBuffering = false) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.runOnIdle { playback = playback.copy(ioBuffering = true) }
+            compose.mainClock.advanceTimeBy(240L)
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(48L)
             compose.waitForIdle()
             val hudDuringLoading = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val loadingBounds = compose.onNodeWithTag("player-loading-indicator").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+            val loadingBounds = indicator.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             assertFalse("原生加载动画不应与中央预览 HUD 重叠", hudDuringLoading.overlaps(loadingBounds))
             assertEquals("加载动画出现不应导致 HUD 纵向位移", hudBeforeLoading.top, hudDuringLoading.top, 1f)
             assertEquals("加载动画出现不应导致 HUD 底部抖动", hudBeforeLoading.bottom, hudDuringLoading.bottom, 1f)
@@ -239,7 +275,7 @@ class PlayerNewControlsAndTracksTest {
             }
             compose.mainClock.advanceTimeBy(50L)
             compose.waitForIdle()
-            compose.onNodeWithTag("player-loading-indicator").assertDoesNotExist()
+            indicator.assertDoesNotExist()
             val hudAfterScrub = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val currentAfter = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
             val sliderAfter = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
