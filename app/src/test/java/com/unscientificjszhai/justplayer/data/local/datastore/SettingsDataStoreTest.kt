@@ -61,7 +61,6 @@ class SettingsDataStoreTest {
                             backgroundAction = BackgroundPlayAction.BACKGROUND_AUDIO,
                             resumePolicy = ResumePolicy.ASK_ON_OPEN,
                             fastSeekEnabled = true,
-                            playlistTransitionToastEnabled = false,
                             rememberAudioDelayPerMedia = true,
                             rememberPlaybackSpeedPerMedia = true,
                             recentBrightness = RecentPlaybackBrightness(.7f, 1_800_000_000_000L),
@@ -102,6 +101,19 @@ class SettingsDataStoreTest {
             }
 
             assertEquals(expected, createStore(backgroundScope).settings.first())
+        }
+
+    /** 旧版设置含有已移除的换片提示开关，升级后仍应保留其他播放偏好。 */
+    @Test
+    fun legacyTransitionToastSetting_preservesOtherPlaybackPreferences() =
+        runTest {
+            val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+            data.edit {
+                it[stringPreferencesKey("global_settings")] =
+                    """{"playback":{"playlistTransitionToastEnabled":true,"defaultOrientation":"LANDSCAPE"}}"""
+            }
+            val store = SettingsDataStore(data)
+            assertEquals(DefaultScreenOrientation.LANDSCAPE, store.settings.first().playback.defaultOrientation)
         }
 
     /** 用调整时间前后及过期边界查询记忆亮度，确认仅在 30 分钟有效期内恢复。 */

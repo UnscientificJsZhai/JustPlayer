@@ -71,6 +71,7 @@ import kotlin.time.Duration.Companion.seconds
  * @property source 当前已解析的媒体来源，打开前为空。
  * @property settings 打开当前媒体时采用的全局偏好。
  * @property playback 引擎发布的状态、进度、时长及轨道。
+ * @property awaitingPlaybackAfterSwitch 已切换到队列或同目录中的另一项，仍在等待目标视频起播。
  * @property error 阻止正常播放的错误提示资源，无错误时为空。
  * @property notice 不阻断视频播放的提示资源。
  * @property askResumeMs 等待用户确认的上次位置，单位为毫秒，无需询问时为空。
@@ -89,6 +90,7 @@ data class PlayerUiState(
     val source: MediaSource? = null,
     val settings: AppSettings = AppSettings(),
     val playback: PlaybackSessionState = PlaybackSessionState(),
+    val awaitingPlaybackAfterSwitch: Boolean = false,
     val error: Int? = null,
     val notice: Int? = null,
     val askResumeMs: Long? = null,
@@ -251,15 +253,6 @@ sealed interface PlayerEffect : UiEffect {
     data object OpenSettings : PlayerEffect
 
     /**
-     * 提示本次列表切换已成功打开目标视频。
-     *
-     * @property title 新视频的显示名称。
-     */
-    data class PlaylistChanged(
-        val title: String,
-    ) : PlayerEffect
-
-    /**
      * 在控制层或选择面板已关闭时仍能向用户说明字幕操作失败的原因。
      *
      * @property reason 本次失败的提示文字资源。
@@ -369,7 +362,6 @@ class PlayerViewModel
         private var writeJob: Job? = null
         private var openJob: Job? = null
         private var audioJob: Job? = null
-        private var announceSwitch = false
         private var hasObservedSettings = false
 
         private val commands =
@@ -380,10 +372,9 @@ class PlayerViewModel
                 equalizers,
                 viewModelScope,
                 callbacks = PlaybackControlCallbacks(
-                    mediaChanged = { media, announce ->
+                    mediaChanged = { media ->
                         save()
                         record = null
-                        announceSwitch = announce
                         mediaKey = media.mediaKey
                         savedState["activeMedia"] = mediaKey
                         updateState {
@@ -391,6 +382,7 @@ class PlayerViewModel
                                 source = media,
                                 settings = it.settings,
                                 playback = PlaybackSessionState(PlaybackStatus.OPENING),
+                                awaitingPlaybackAfterSwitch = true,
                             )
                         }
                         engine.stop()
@@ -461,7 +453,6 @@ class PlayerViewModel
             if (sameMedia && uiState.value.error == null) return
             save()
             record = null
-            announceSwitch = false
             mediaKey = nextMediaKey
             savedState["activeMedia"] = mediaKey
             savedState["activeQueueId"] = playlistId
@@ -642,6 +633,7 @@ class PlayerViewModel
                                 source = next.source,
                                 settings = settings,
                                 playback = PlaybackSessionState(status = PlaybackStatus.OPENING, ioBuffering = true),
+                                awaitingPlaybackAfterSwitch = it.awaitingPlaybackAfterSwitch,
                                 askResumeMs = ask,
                             )
                         }
@@ -660,11 +652,6 @@ class PlayerViewModel
             val previousPlayback = uiState.value.playback
             val previous = previousPlayback.status
             if (previous != playback.status) backgroundAudio.changed(this)
-            val ready = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED
-            if (ready && announceSwitch) {
-                announceSwitch = false
-                if (!inBackground) sendEffect(PlayerEffect.PlaylistChanged(mediaTitle))
-            }
             if (playback.status == PlaybackStatus.ERROR) backgroundAudio.stop(this)
             val confirmed = playback.confirmedPositionMs
             if (confirmed != null && uiState.value.askResumeMs == null) {
@@ -674,7 +661,12 @@ class PlayerViewModel
             if (playback.status == PlaybackStatus.ERROR) {
                 reportPlaybackError(playback, R.string.player_network_or_file_error)
             } else {
-                updateState { it.copy(playback = playback) }
+                updateState {
+                    it.copy(
+                        playback = playback,
+                        awaitingPlaybackAfterSwitch = it.awaitingPlaybackAfterSwitch && playback.status != PlaybackStatus.PLAYING,
+                    )
+                }
             }
             val newlyCompleted = playback.status == PlaybackStatus.COMPLETED && !completed
             if (newlyCompleted) {
@@ -682,7 +674,9 @@ class PlayerViewModel
             } else if (shouldSavePlayback(playback, previousPlayback)) {
                 save()
             }
-            if (ready) restoreSubtitleSelection(playback)
+            if (playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED) {
+                restoreSubtitleSelection(playback)
+            }
         }
 
         private fun finishPlayback(playback: PlaybackSessionState): Boolean {

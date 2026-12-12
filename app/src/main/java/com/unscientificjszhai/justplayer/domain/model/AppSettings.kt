@@ -53,7 +53,6 @@ data class AppearanceSettings(
  * @property backgroundAction 离开前台时的播放行为。
  * @property resumePolicy 存在历史进度时的起播策略。
  * @property fastSeekEnabled 是否优先按关键帧快速定位。
- * @property playlistTransitionToastEnabled 切换播放列表项目时是否显示提示。
  * @property rememberAudioDelayPerMedia 是否为单个视频记住音轨延迟。
  * @property rememberPlaybackSpeedPerMedia 是否为单个视频记住播放速度。
  * @property recentBrightness 最近使用的应用内播放亮度。
@@ -65,7 +64,6 @@ data class PlaybackSettings(
     val backgroundAction: BackgroundPlayAction = BackgroundPlayAction.PAUSE_AND_SAVE,
     val resumePolicy: ResumePolicy = ResumePolicy.DIRECT_RESUME,
     val fastSeekEnabled: Boolean = false,
-    val playlistTransitionToastEnabled: Boolean = true,
     val rememberAudioDelayPerMedia: Boolean = false,
     val rememberPlaybackSpeedPerMedia: Boolean = false,
     val recentBrightness: RecentPlaybackBrightness? = null,

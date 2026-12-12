@@ -82,7 +82,6 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -158,7 +157,6 @@ fun PlayerDestination(
     val state by model.uiState.collectAsStateWithLifecycle()
     val back by rememberUpdatedState(onBack)
     val context = LocalContext.current
-    val resources = LocalResources.current
     val localFile =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -200,7 +198,7 @@ fun PlayerDestination(
         }
     val controls by model.controlState.collectAsStateWithLifecycle()
     val window = rememberPlayerWindow(activity, model, state, controls)
-    LaunchedEffect(model, resources) {
+    LaunchedEffect(model, context) {
         model.effect.collect { effect ->
             when (effect) {
                 PlayerEffect.Leave -> {
@@ -211,10 +209,6 @@ fun PlayerDestination(
                 PlayerEffect.OpenSettings -> {
                     window.clearPipParams()
                     settings.launch(Intent(context, SettingsActivity::class.java))
-                }
-
-                is PlayerEffect.PlaylistChanged -> {
-                    Toast.makeText(context, resources.getString(R.string.playlist_switched, effect.title), Toast.LENGTH_SHORT).show()
                 }
 
                 is PlayerEffect.SubtitleFailed -> {

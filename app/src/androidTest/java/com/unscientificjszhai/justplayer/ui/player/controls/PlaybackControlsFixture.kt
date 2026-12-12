@@ -56,7 +56,7 @@ internal class PlaybackControlsFixture(
             equalizers,
             child,
             PlaybackControlCallbacks(
-                mediaChanged = { source, _ -> switchedMedia.add(source) },
+                mediaChanged = { source -> switchedMedia.add(source) },
                 reopenForLoop = { loopReopens++ },
                 pauseAndSave = {},
                 rememberAudio = {},
