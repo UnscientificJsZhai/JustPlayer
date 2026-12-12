@@ -21,12 +21,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -57,10 +63,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -75,6 +83,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.center
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -92,6 +101,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -139,6 +149,10 @@ private const val SECONDS_PER_HOUR = SECONDS_PER_MINUTE * MINUTES_PER_HOUR
 internal const val DEFAULT_CONTROLS_AUTO_HIDE_MS = 4_000
 private const val LOADING_INDICATOR_DELAY_MS = 250L
 private const val PERCENT_SCALE = 100f
+private const val PROGRESS_THUMB_ANIMATION_MS = 140
+private val ProgressThumbRadius = 6.dp
+private val ExpandedProgressThumbRadius = 8.dp
+private val ProgressThumbRippleRadius = ExpandedProgressThumbRadius * 1.5f
 
 /** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
 internal val LocalPlayerSafeDrawingInsets = compositionLocalOf<WindowInsets?> { null }
@@ -1017,15 +1031,20 @@ private fun ClassicProgressSlider(
         enabled = enabled,
         interactionSource = interactionSource,
         thumb = {
-            val thumbSize = if (isDragged || dragging) 16.dp else 12.dp
-            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                Box(
-                    Modifier
-                        .size(thumbSize)
-                        .background(
-                            color = if (enabled) activeColor else activeColor.copy(alpha = 0.38f),
-                            shape = CircleShape,
-                        ),
+            val thumbInteractions = remember { MutableInteractionSource() }
+            val isPressed by thumbInteractions.collectIsPressedAsState()
+            val expanded = enabled && (isPressed || isDragged || dragging)
+            val radius =
+                animateDpAsState(
+                    targetValue = if (expanded) ExpandedProgressThumbRadius else ProgressThumbRadius,
+                    animationSpec = tween(durationMillis = PROGRESS_THUMB_ANIMATION_MS, easing = EaseInOut),
+                    label = "ProgressThumbRadius",
+                )
+            // 固定滑块布局，只在绘制时改变半径，避免缩放影响进度定位。
+            Canvas(Modifier.size(20.dp).progressThumbRipple(enabled, thumbInteractions, radius)) {
+                drawCircle(
+                    color = if (enabled) activeColor else activeColor.copy(alpha = 0.38f),
+                    radius = radius.value.toPx(),
                 )
             }
         },
@@ -1067,6 +1086,34 @@ private fun ClassicProgressSlider(
             }
         },
     )
+}
+
+private fun Modifier.progressThumbRipple(
+    enabled: Boolean,
+    interactions: MutableInteractionSource,
+    radius: State<Dp>,
+): Modifier {
+    if (!enabled) return this
+    return indication(interactions, ripple(bounded = false, radius = ProgressThumbRippleRadius))
+        .pointerInput(interactions) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                // Compose 会扩大触摸目标，只按首次落点与可见圆形判断，后续拖动仍由 Slider 处理。
+                if ((down.position - size.toSize().center).getDistance() > radius.value.toPx()) return@awaitEachGesture
+
+                val press = PressInteraction.Press(down.position)
+                interactions.tryEmit(press)
+                var released = false
+                try {
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                    } while (event.changes.any { it.id == down.id && it.pressed })
+                    released = true
+                } finally {
+                    interactions.tryEmit(if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+                }
+            }
+        }
 }
 
 private fun resolveControlsTimeoutMs(context: Context): Long {

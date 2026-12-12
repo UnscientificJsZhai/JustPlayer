@@ -10,11 +10,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -24,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -56,6 +61,84 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlayerControlInteractionsTest {
     @get:Rule val compose = createComposeRule()
+
+    private fun showProgressAtMidpoint(onSeek: (Long) -> Unit = {}): SemanticsNodeInteraction {
+        compose.setContent {
+            PlayerScreen(
+                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED, 30_000L, 60_000L, true)),
+                ControlState(),
+                false,
+                {},
+                { if (it is PlayerIntent.Seek) onSeek(it.position) },
+            ) {}
+        }
+        return compose.onNodeWithTag("player-progress-slider")
+    }
+
+    /** 按住与松开时都应经过中间尺寸，松手后恢复原来的大小。 */
+    @Test
+    fun progressThumbAnimatesOnPressAndRelease() {
+        val slider = showProgressAtMidpoint()
+
+        fun diameterAfter(millis: Long): Int {
+            compose.mainClock.advanceTimeBy(millis)
+            val pixels = slider.captureToImage().toPixelMap()
+            // 沿光标中心竖线测量实心部分，排除外围的半透明波纹。
+            val x = pixels.width / 2
+            val threshold = pixels[x, pixels.height / 2].luminance() / 2
+            return (0 until pixels.height).count { pixels[x, it].luminance() > threshold }
+        }
+
+        compose.mainClock.autoAdvance = false
+        try {
+            val initial = diameterAfter(200L)
+            slider.performTouchInput { down(center) }
+            val growing = diameterAfter(96L)
+            val held = diameterAfter(200L)
+            slider.performTouchInput { up() }
+            val shrinking = diameterAfter(96L)
+            val released = diameterAfter(200L)
+            assertTrue("按下时应逐渐放大", initial < growing && growing < held)
+            assertTrue("松手时应逐渐缩小", held > shrinking && shrinking > released)
+            assertEquals(initial, released)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    /** 只有从圆形光标起手才出现波纹，按住拖动时波纹跟随光标，点击轨道仍能跳转。 */
+    @Test
+    fun progressRippleRequiresInitialThumbHit() {
+        val seeks = mutableListOf<Long>()
+        val slider = showProgressAtMidpoint { seeks += it }
+
+        fun hasRipple(fromFraction: Float = 0f): Boolean {
+            val pixels = slider.captureToImage().toPixelMap()
+            // 在放大后的光标与波纹外缘之间取样，避开光标边缘的抗锯齿像素。
+            val y = (pixels.height / 2 - with(compose.density) { 10.dp.roundToPx() }).coerceAtLeast(0)
+            val start = (pixels.width * fromFraction).toInt()
+            return (start until pixels.width).any { pixels[it, y] != pixels[0, y] }
+        }
+
+        slider.performTouchInput { down(center) }
+        compose.waitUntil(2_000) { hasRipple() }
+        slider.performTouchInput { moveTo(Offset(width * .8f, centerY)) }
+        compose.waitUntil(2_000) { hasRipple(fromFraction = .6f) }
+        slider.performTouchInput { up() }
+        compose.waitUntil(2_000) { !hasRipple() }
+        compose.runOnIdle { assertTrue(seeks.single() > 30_000L) }
+
+        slider.performTouchInput { down(center + Offset(5.dp.toPx(), 5.dp.toPx())) }
+        assertFalse("落在光标外接正方形的角上不应触发波纹", hasRipple())
+        slider.performTouchInput { moveTo(Offset(width * .8f, centerY)) }
+        assertFalse("从圆外开始拖动不应触发波纹", hasRipple())
+        slider.performTouchInput { cancel() }
+
+        slider.performTouchInput { down(Offset(width * .25f, centerY)) }
+        assertFalse("直接按下轨道不应触发波纹", hasRipple())
+        slider.performTouchInput { up() }
+        compose.runOnIdle { assertTrue(seeks.last() < 30_000L) }
+    }
 
     /** 多视频轨时从播放控件打开轨道面板，并根据引擎确认的状态更新选中项。 */
     @Test
