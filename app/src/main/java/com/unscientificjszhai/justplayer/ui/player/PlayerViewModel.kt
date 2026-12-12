@@ -71,6 +71,7 @@ import kotlin.time.Duration.Companion.seconds
  * @property source 当前已解析的媒体来源，打开前为空。
  * @property settings 打开当前媒体时采用的全局偏好。
  * @property playback 引擎发布的状态、进度、时长及轨道。
+ * @property awaitingPlaybackAfterSwitch 已切换到队列或同目录中的另一项，仍在等待目标视频起播。
  * @property error 阻止正常播放的错误提示资源，无错误时为空。
  * @property notice 不阻断视频播放的提示资源。
  * @property askResumeMs 等待用户确认的上次位置，单位为毫秒，无需询问时为空。
@@ -89,6 +90,7 @@ data class PlayerUiState(
     val source: MediaSource? = null,
     val settings: AppSettings = AppSettings(),
     val playback: PlaybackSessionState = PlaybackSessionState(),
+    val awaitingPlaybackAfterSwitch: Boolean = false,
     val error: Int? = null,
     val notice: Int? = null,
     val askResumeMs: Long? = null,
@@ -391,6 +393,7 @@ class PlayerViewModel
                                 source = media,
                                 settings = it.settings,
                                 playback = PlaybackSessionState(PlaybackStatus.OPENING),
+                                awaitingPlaybackAfterSwitch = true,
                             )
                         }
                         engine.stop()
@@ -642,6 +645,7 @@ class PlayerViewModel
                                 source = next.source,
                                 settings = settings,
                                 playback = PlaybackSessionState(status = PlaybackStatus.OPENING, ioBuffering = true),
+                                awaitingPlaybackAfterSwitch = it.awaitingPlaybackAfterSwitch,
                                 askResumeMs = ask,
                             )
                         }
@@ -674,7 +678,12 @@ class PlayerViewModel
             if (playback.status == PlaybackStatus.ERROR) {
                 reportPlaybackError(playback, R.string.player_network_or_file_error)
             } else {
-                updateState { it.copy(playback = playback) }
+                updateState {
+                    it.copy(
+                        playback = playback,
+                        awaitingPlaybackAfterSwitch = it.awaitingPlaybackAfterSwitch && playback.status != PlaybackStatus.PLAYING,
+                    )
+                }
             }
             val newlyCompleted = playback.status == PlaybackStatus.COMPLETED && !completed
             if (newlyCompleted) {

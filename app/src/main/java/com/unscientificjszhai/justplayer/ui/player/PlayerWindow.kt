@@ -425,7 +425,7 @@ fun rememberPlayerWindow(
         windowSize,
         yieldsToDisplay,
     ) {
-        if (activity.isInPictureInPictureMode) return@LaunchedEffect
+        if (activity.isInPictureInPictureMode || desiredOrientation == null) return@LaunchedEffect
         val requestedOrientation = if (yieldsToDisplay) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else desiredOrientation
         if (activity.requestedOrientation != requestedOrientation) activity.requestedOrientation = requestedOrientation
         if (activity.isWindowLetterboxedFor(requestedOrientation)) {
@@ -447,7 +447,7 @@ fun rememberPlayerWindow(
 }
 
 @Composable
-private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlState): Int {
+private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlState): Int? {
     val allowOrientation = canRequestPlayerOrientation()
     val allowLock = canRequestPlayerOrientation(lockCurrent = true)
     val orientation = state.settings.playback.defaultOrientation
@@ -482,8 +482,10 @@ private fun resolvePlayerOrientation(state: PlayerUiState, controls: ControlStat
                     }
 
                     DefaultScreenOrientation.MATCH_VIDEO -> {
+                        // 换片时引擎可能提前上报尺寸。起播前保留窗口原有的请求，交还系统会导致短暂回到竖屏。
                         when {
-                            state.playback.videoWidth <= 0 || state.playback.videoHeight <= 0 -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            state.awaitingPlaybackAfterSwitch -> null
+                            state.playback.videoWidth <= 0 || state.playback.videoHeight <= 0 -> null
                             state.playback.videoWidth >= state.playback.videoHeight -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                         }

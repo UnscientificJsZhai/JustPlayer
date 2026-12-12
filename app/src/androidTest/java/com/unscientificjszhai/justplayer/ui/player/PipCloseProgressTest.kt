@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.SurfaceView
 import androidx.activity.compose.setContent
@@ -17,6 +18,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
+import androidx.window.core.layout.WindowSizeClass
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.data.local.db.JustPlayerDatabase
 import com.unscientificjszhai.justplayer.data.local.db.PlaylistRepositoryImpl
@@ -45,7 +47,6 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,7 +69,7 @@ import java.nio.file.Files
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * 端到端验证关闭系统画中画小窗时结束播放器并持久化观看进度，覆盖先停生命周期与先退画中画两种系统回调顺序。
+ * 验证播放器窗口的画中画退出、进度保存及队列切换行为。
  */
 @RunWith(AndroidJUnit4::class)
 class PipCloseProgressTest {
@@ -82,8 +83,13 @@ class PipCloseProgressTest {
     ) : PlayerEngine {
         private val mutable = MutableStateFlow(PlaybackSessionState())
         override val state = mutable.asStateFlow()
+        var openingState: PlaybackSessionState? = null
         var stopCalls = 0
             private set
+
+        fun report(playback: PlaybackSessionState) {
+            mutable.value = playback
+        }
 
         override suspend fun open(
             source: MediaSource,
@@ -91,6 +97,7 @@ class PipCloseProgressTest {
             positionMs: Long,
             startPaused: Boolean,
         ) {
+            openingState?.let { return report(it) }
             mutable.value =
                 PlaybackSessionState(
                     status = if (startPaused) PlaybackStatus.PAUSED else PlaybackStatus.PLAYING,
@@ -216,6 +223,57 @@ class PipCloseProgressTest {
         assertEquals(positionMs, (reopened.decision as ResumeDecision.AutoResume).positionMs)
     }
 
+    /** 手机全屏切换上下项时，无论先收到视频尺寸还是起播通知，窗口都要等两者就绪后才旋转。 */
+    @Test
+    fun adjacentVideos_keepOrientationUntilPlaybackStarts() =
+        withPipPlayer(2_000L, BackgroundPlayAction.PAUSE_AND_SAVE) {
+            scenario.onActivity {
+                val compact = it.resources.configuration.smallestScreenWidthDp < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND
+                assumeTrue(compact && !it.isInMultiWindowMode)
+            }
+            val landscape = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val portrait = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            val id = library.createAndAdd("方向切换", source)
+            library.add(id, source.copy(mediaKey = "local://primary/portrait.mp4"))
+            scenario.onActivity { model.dispatch(PlayerIntent.Control(ControlAction.Queue(id))) }
+            withTimeout(8_000.milliseconds) { model.controlState.first { it.queue.size == 2 && it.itemId == it.queue.first().itemId } }
+
+            val opening = PlaybackSessionState(PlaybackStatus.OPENING, ioBuffering = true)
+
+            suspend fun move(step: Int) {
+                scenario.onActivity {
+                    engine.openingState = opening
+                    model.dispatch(PlayerIntent.Control(ControlAction.Move(step)))
+                }
+                withTimeout(8_000.milliseconds) { engine.state.first { it == opening } }
+            }
+
+            suspend fun assertOrientation(expected: Int) {
+                val playback = engine.state.value
+                withTimeout(8_000.milliseconds) { windowPlayback.first { it == playback } }
+                scenario.onActivity { assertEquals("播放状态为 ${playback.status}", expected, it.requestedOrientation) }
+            }
+
+            val wide = engine.state.value
+            val tall = opening.copy(videoWidth = wide.videoHeight, videoHeight = wide.videoWidth)
+            assertOrientation(landscape)
+            move(1)
+            assertOrientation(landscape)
+            scenario.onActivity { engine.report(tall) }
+            assertOrientation(landscape)
+            scenario.onActivity { engine.report(tall.copy(status = PlaybackStatus.PAUSED, ioBuffering = false)) }
+            assertOrientation(landscape)
+            scenario.onActivity { engine.play() }
+            assertOrientation(portrait)
+
+            move(-1)
+            assertOrientation(portrait)
+            scenario.onActivity { engine.play() }
+            assertOrientation(portrait)
+            scenario.onActivity { engine.report(wide) }
+            assertOrientation(landscape)
+        }
+
     /** 在重复条目间发送系统小窗动作，验证画中画动作栏切换与续播确认状态同步。 */
     @Test
     @SdkSuppress(minSdkVersion = 33)
@@ -272,11 +330,13 @@ class PipCloseProgressTest {
         val scenario: ActivityScenario<PlayerActivity>,
         val model: PlayerViewModel,
         val library: PlaylistRepositoryImpl,
-        val source: MediaSource,
+        val source: MediaSource.LocalVideo,
         val history: WatchProgressRepository,
         val engine: FakePipEngine,
         val backgroundAudio: BackgroundAudioSession,
-    )
+    ) {
+        val windowPlayback = MutableStateFlow<PlaybackSessionState?>(null)
+    }
 
     private fun withPipPlayer(
         positionMs: Long,
@@ -311,7 +371,7 @@ class PipCloseProgressTest {
             }
         val resolver =
             object : MediaSourceResolver {
-                override suspend fun resolve(mediaKey: String): MediaSource = source
+                override suspend fun resolve(mediaKey: String): MediaSource = source.copy(mediaKey = mediaKey)
             }
         val subtitlesRepo =
             object : ExternalSubtitleRepository {
@@ -338,11 +398,10 @@ class PipCloseProgressTest {
         try {
             val hostIntent = Intent(context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
             ActivityScenario.launch<PlayerActivity>(hostIntent).use { scenario ->
-                lateinit var model: PlayerViewModel
+                lateinit var fixture: PipFixture
                 val library = PlaylistRepositoryImpl(db)
-                val windowMounted = CompletableDeferred<Unit>()
                 scenario.onActivity { host ->
-                    model =
+                    val model =
                         PlayerViewModel(
                             SavedStateHandle(mapOf("activeMedia" to source.mediaKey)),
                             context,
@@ -357,28 +416,28 @@ class PipCloseProgressTest {
                             directoriesRepo,
                             appScope,
                         )
+                    fixture = PipFixture(scenario, model, library, source, history, engine, backgroundAudio)
                     host.setContent {
                         val state by model.uiState.collectAsState()
                         val controls by model.controlState.collectAsState()
                         val window = rememberPlayerWindow(host, model, state, controls)
-                        LaunchedEffect(window) { windowMounted.complete(Unit) }
+                        LaunchedEffect(window, state.playback) { fixture.windowPlayback.value = state.playback }
                     }
                 }
 
                 try {
                     runBlocking {
                         withTimeout(8_000.milliseconds) {
-                            windowMounted.await()
-                            model.uiState.first {
-                                it.playback.status == PlaybackStatus.PLAYING && it.playback.confirmedPositionMs == positionMs
+                            fixture.windowPlayback.first {
+                                it?.status == PlaybackStatus.PLAYING && it.confirmedPositionMs == positionMs
                             }
                         }
-                        PipFixture(scenario, model, library, source, history, engine, backgroundAudio).verify()
+                        fixture.verify()
                     }
                 } finally {
                     scenario.onActivity {
-                        model.viewModelScope.cancel()
-                        backgroundAudio.stop(model)
+                        fixture.model.viewModelScope.cancel()
+                        backgroundAudio.stop(fixture.model)
                     }
                 }
             }
