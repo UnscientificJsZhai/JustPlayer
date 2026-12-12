@@ -227,8 +227,8 @@ class SubtitleChoiceRaceTest {
             }
         }
 
-    /** 从可播放的列表项切至已移除文件，核对标题、轨道与播放状态，再返回有效项并检查切换成功的一次性提示。 */
-    @Test fun switchingToDeletedFileClearsPreviousStateAndSuccessfulRetryNotifies() =
+    /** 切至已移除的文件时清理旧状态，返回有效项后应正常播放。 */
+    @Test fun switchingToDeletedFileClearsPreviousStateAndCanReturnToPlayableItem() =
         runBlocking {
             val remote =
                 object : LanFileBrowserRepository {
@@ -257,7 +257,6 @@ class SubtitleChoiceRaceTest {
                 assertEquals(null, failed.chosenSubtitle)
                 withContext(Dispatchers.Main) { player.dispatch(PlayerIntent.Control(ControlAction.Move(-1))) }
                 player.uiState.first { it.source?.mediaKey == video.mediaKey && it.playback.status == PlaybackStatus.PLAYING }
-                assertEquals(PlayerEffect.PlaylistChanged(video.displayName), player.effect.first())
             }
         }
 

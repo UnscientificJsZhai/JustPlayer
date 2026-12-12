@@ -107,9 +107,6 @@ internal fun PlaybackPreferences(
     ToggleSetting(stringResource(R.string.fast_seek), playback.fastSeekEnabled) { value ->
         dispatch(SettingsIntent.Playback { it.copy(fastSeekEnabled = value) })
     }
-    ToggleSetting(stringResource(R.string.show_playlist_transition), playback.playlistTransitionToastEnabled) { value ->
-        dispatch(SettingsIntent.Playback { it.copy(playlistTransitionToastEnabled = value) })
-    }
     ToggleSetting(stringResource(R.string.remember_audio_delay), playback.rememberAudioDelayPerMedia) { value ->
         dispatch(SettingsIntent.Playback { it.copy(rememberAudioDelayPerMedia = value) })
     }

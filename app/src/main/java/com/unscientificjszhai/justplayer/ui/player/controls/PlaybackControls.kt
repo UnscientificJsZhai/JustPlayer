@@ -533,7 +533,7 @@ sealed interface ControlAction {
  * @property showToast 请求以系统 Toast 展示一次性提示文案资源。
  */
 data class PlaybackControlCallbacks(
-    val mediaChanged: (MediaSource, Boolean) -> Unit,
+    val mediaChanged: (MediaSource) -> Unit,
     val reopenForLoop: () -> Unit,
     val pauseAndSave: () -> Unit,
     val rememberAudio: (Long) -> Unit,
@@ -1401,7 +1401,7 @@ class PlaybackControls(
         ab.clear()
         hideHud?.cancel()
         change(nextState)
-        callbacks.mediaChanged(media, settings.playback.playlistTransitionToastEnabled)
+        callbacks.mediaChanged(media)
     }
 
     private fun move(step: Int): Boolean {

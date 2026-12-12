@@ -253,15 +253,6 @@ sealed interface PlayerEffect : UiEffect {
     data object OpenSettings : PlayerEffect
 
     /**
-     * 提示本次列表切换已成功打开目标视频。
-     *
-     * @property title 新视频的显示名称。
-     */
-    data class PlaylistChanged(
-        val title: String,
-    ) : PlayerEffect
-
-    /**
      * 在控制层或选择面板已关闭时仍能向用户说明字幕操作失败的原因。
      *
      * @property reason 本次失败的提示文字资源。
@@ -371,7 +362,6 @@ class PlayerViewModel
         private var writeJob: Job? = null
         private var openJob: Job? = null
         private var audioJob: Job? = null
-        private var announceSwitch = false
         private var hasObservedSettings = false
 
         private val commands =
@@ -382,10 +372,9 @@ class PlayerViewModel
                 equalizers,
                 viewModelScope,
                 callbacks = PlaybackControlCallbacks(
-                    mediaChanged = { media, announce ->
+                    mediaChanged = { media ->
                         save()
                         record = null
-                        announceSwitch = announce
                         mediaKey = media.mediaKey
                         savedState["activeMedia"] = mediaKey
                         updateState {
@@ -464,7 +453,6 @@ class PlayerViewModel
             if (sameMedia && uiState.value.error == null) return
             save()
             record = null
-            announceSwitch = false
             mediaKey = nextMediaKey
             savedState["activeMedia"] = mediaKey
             savedState["activeQueueId"] = playlistId
@@ -664,11 +652,6 @@ class PlayerViewModel
             val previousPlayback = uiState.value.playback
             val previous = previousPlayback.status
             if (previous != playback.status) backgroundAudio.changed(this)
-            val ready = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED
-            if (ready && announceSwitch) {
-                announceSwitch = false
-                if (!inBackground) sendEffect(PlayerEffect.PlaylistChanged(mediaTitle))
-            }
             if (playback.status == PlaybackStatus.ERROR) backgroundAudio.stop(this)
             val confirmed = playback.confirmedPositionMs
             if (confirmed != null && uiState.value.askResumeMs == null) {
@@ -691,7 +674,9 @@ class PlayerViewModel
             } else if (shouldSavePlayback(playback, previousPlayback)) {
                 save()
             }
-            if (ready) restoreSubtitleSelection(playback)
+            if (playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.PAUSED) {
+                restoreSubtitleSelection(playback)
+            }
         }
 
         private fun finishPlayback(playback: PlaybackSessionState): Boolean {

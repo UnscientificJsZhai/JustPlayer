@@ -64,7 +64,6 @@
     <string name="playlist_name">列表名称</string>
     <string name="create_and_add">新建列表并加入</string>
     <string name="add_current">加入当前视频</string>
-    <string name="playlist_switched">已切换至「%1$s」</string>
     <string name="no_playlists">暂无已保存的播放列表。</string>
     <string name="empty_playlist">此列表暂无视频。</string>
     <string name="play_playlist">播放此列表</string>

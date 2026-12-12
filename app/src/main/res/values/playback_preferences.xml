@@ -4,7 +4,6 @@
     <string name="automatic_pip">自动进入画中画</string>
     <string name="continue_audio">继续播放音频</string>
     <string name="fast_seek">快速定位到关键帧</string>
-    <string name="show_playlist_transition">切换播放列表视频时显示提示</string>
     <string name="remember_audio_delay">按视频记忆音轨延迟</string>
     <string name="remember_playback_speed">按视频记忆播放速度</string>
     <string name="playback_gestures">播放手势</string>
