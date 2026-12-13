@@ -2,6 +2,7 @@ package com.unscientificjszhai.justplayer.data.lan
 
 import com.unscientificjszhai.justplayer.data.lan.bridge.LoopbackRangeMediaServer
 import com.unscientificjszhai.justplayer.data.lan.bridge.SegmentedRemoteStreamCache
+import com.unscientificjszhai.justplayer.data.lan.bridge.loopbackRequest
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -22,14 +23,17 @@ import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 /** 通过本机协议端点检查服务器状态、WebDAV 目录认证和播放器实际收到的字节范围。 */
 class LanProtocolBehaviorTest {
@@ -38,29 +42,40 @@ class LanProtocolBehaviorTest {
         protocol: LanProtocol = LanProtocol.WEBDAV_HTTP,
     ) = LanServerConfig(displayName = "共享", protocol = protocol, host = "127.0.0.1", port = port, shareOrBasePath = "media")
 
-    /** 使用没有监听进程的本机端口和没有已存密码的 SMB 账号探测，确认无法握手时归入离线区。 */
+    private fun probeWithResponder(
+        respond: (Socket) -> Unit,
+        probe: (Int) -> ProbeResult,
+    ): ProbeResult =
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 5_000
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val responder = executor.submit { listener.accept().use(respond) }
+                val result = probe(listener.localPort)
+                responder.get(5, TimeUnit.SECONDS)
+                result
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
+    /** 使用没有已存密码的 SMB 账号探测，服务端接入后立即断开，确认无法握手时归入离线区。 */
     @Test fun smbWithoutPasswordMustReachServerBeforeReportingLoginRequired() {
-        val port = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
-        val config = endpoint(port, LanProtocol.SMB).copy(anonymousAccess = false, username = "reader")
-        assertTrue(SmbProtocolClient().probe(config, null) is ProbeResult.Offline)
+        val result =
+            probeWithResponder(respond = {}) { port ->
+                val config = endpoint(port, LanProtocol.SMB).copy(anonymousAccess = false, username = "reader")
+                SmbProtocolClient().probe(config, null)
+            }
+        assertTrue(result is ProbeResult.Offline)
     }
 
     /** FTP 服务明确返回暂不可用时，探测保留为已收到协议响应，并与需要口令区分。 */
     @Test fun ftpServiceUnavailableResponseStillIdentifiesAnOnlineServer() {
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
-            val responder =
-                Thread {
-                    listener.accept().use { socket ->
-                        socket.getOutputStream().write("421 Service unavailable\r\n".toByteArray())
-                    }
-                }.apply { isDaemon = true }
-            responder.start()
-            assertEquals(
-                ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE),
-                FtpProtocolClient().probe(endpoint(listener.localPort, LanProtocol.FTP), null),
-            )
-            responder.join(5_000)
-        }
+        val result =
+            probeWithResponder(respond = { it.getOutputStream().write("421 Service unavailable\r\n".toByteArray()) }) { port ->
+                FtpProtocolClient().probe(endpoint(port, LanProtocol.FTP), null)
+            }
+        assertEquals(ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE), result)
     }
 
     /** 探测缺失的 WebDAV 共享与要求凭据的共享，确认两台均在线且显示不同的访问状态。 */
@@ -71,9 +86,8 @@ class LanProtocolBehaviorTest {
             server.start()
             val client = WebDavProtocolClient()
             assertEquals(ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE), client.probe(endpoint(server.port), null))
-            assertEquals("0", server.takeRequest().getHeader("Depth"))
             assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), client.probe(endpoint(server.port), null))
-            assertEquals("0", server.takeRequest().getHeader("Depth"))
+            server.recordedRequests(2).forEach { assertEquals("0", it.getHeader("Depth")) }
         }
     }
 
@@ -92,15 +106,11 @@ class LanProtocolBehaviorTest {
             client.list(config, credentials, "")
             client.list(config, credentials, "movies")
 
-            val firstChallenge = server.takeRequest()
+            val (firstChallenge, firstAuthed, cachedHit) = server.recordedRequests(3)
             assertNull(firstChallenge.getHeader("Authorization"))
-            val firstAuthed = server.takeRequest()
             assertTrue(firstAuthed.getHeader("Authorization")!!.startsWith("Basic "))
-
-            val cachedHit = server.takeRequest()
             assertTrue(cachedHit.getHeader("Authorization")!!.startsWith("Basic "))
             assertEquals("/media/movies/", cachedHit.path)
-            assertEquals(3, server.requestCount)
         }
     }
 
@@ -117,11 +127,10 @@ class LanProtocolBehaviorTest {
             val credentials = LanCredentials("reader", "fixture")
             assertThrows(IOException::class.java) { client.verify(config, credentials) }
             client.verify(config, credentials, "season/private")
-            assertEquals("/media/", server.takeRequest().path)
-            val challenge = server.takeRequest()
+            val (publicDirectory, challenge, authenticated) = server.recordedRequests(3)
+            assertEquals("/media/", publicDirectory.path)
             assertEquals("/media/season/private/", challenge.path)
             assertNull(challenge.getHeader("Authorization"))
-            val authenticated = server.takeRequest()
             assertEquals(challenge.path, authenticated.path)
             assertTrue(authenticated.getHeader("Authorization")!!.startsWith("Basic "))
         }
@@ -138,9 +147,8 @@ class LanProtocolBehaviorTest {
             client.open(endpoint(server.port), null, file).use { remote ->
                 LoopbackRangeMediaServer().use { bridge ->
                     val url = bridge.registerSession { remote }.loopbackUrl
-                    val request = URI(url).toURL().openConnection() as HttpURLConnection
+                    val request = loopbackRequest(url, "bytes=5-")
                     try {
-                        request.setRequestProperty("Range", "bytes=5-")
                         assertEquals(206, request.responseCode)
                         assertEquals("bytes 5-7/8", request.getHeaderField("Content-Range"))
                         assertArrayEquals("fgh".toByteArray(), request.inputStream.use { it.readBytes() })
@@ -154,7 +162,7 @@ class LanProtocolBehaviorTest {
 
     /** 将 WebDAV 流接入分块缓存与回环桥，确认多次有界区间定位复用同一条 Keep-Alive 连接且回退直接命中本地缓存。 */
     @Test fun webDavWithSegmentedCache_reusesKeepAliveConnectionAndServesRewindFromCache() {
-        val sample = ByteArray(1024 * 1024) { index -> ((index * 17) and 0xff).toByte() }
+        val sample = Random(42).nextBytes(1024 * 1024)
         val sequenceNumbers = CopyOnWriteArrayList<Int>()
         val requestCount = AtomicInteger()
         MockWebServer().use { server ->
@@ -213,9 +221,8 @@ class LanProtocolBehaviorTest {
         start: Int,
         end: Int,
     ): ByteArray {
-        val connection = URI(url).toURL().openConnection() as HttpURLConnection
+        val connection = loopbackRequest(url, "bytes=$start-$end")
         try {
-            connection.setRequestProperty("Range", "bytes=$start-$end")
             assertEquals(206, connection.responseCode)
             return connection.inputStream.use { it.readBytes() }
         } finally {
@@ -225,14 +232,16 @@ class LanProtocolBehaviorTest {
 
     /** 搭建本机模拟 FTP 服务验证 open 阶段登录后的控制连接在连续多次随机 readRange 与 openAt 定位中仅认证一次，并能吸收 426 与 226 双响应后继续复用会话。 */
     @Test fun ftpOpen_reusesControlSessionAcrossMultipleRandomReads() {
-        val sample = ByteArray(512 * 1024) { index -> ((index * 13 + 7) and 0xff).toByte() }
+        val sample = Random(42).nextBytes(512 * 1024)
         val userCommands = AtomicInteger()
-        val sessionThreads = CopyOnWriteArrayList<Thread>()
-        var serverThread: Thread? = null
+        val restartOffsets = CopyOnWriteArrayList<Long>()
+        val sessions = CopyOnWriteArrayList<Future<*>>()
+        val workers = Executors.newCachedThreadPool()
+        val server: Future<*>
         try {
             ServerSocket(0, 8, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).use { controlListener ->
-                val acceptThread =
-                    Thread {
+                server =
+                    workers.submit {
                         while (!controlListener.isClosed) {
                             val socket =
                                 try {
@@ -240,16 +249,9 @@ class LanProtocolBehaviorTest {
                                 } catch (_: IOException) {
                                     break
                                 }
-                            val worker =
-                                Thread { serveFtpControlSession(socket, sample, userCommands) }.apply {
-                                    isDaemon = true
-                                }
-                            sessionThreads += worker
-                            worker.start()
+                            sessions += workers.submit { serveFtpControlSession(socket, sample, userCommands, restartOffsets) }
                         }
-                    }.apply { isDaemon = true }
-                serverThread = acceptThread
-                acceptThread.start()
+                    }
 
                 val config = endpoint(controlListener.localPort, LanProtocol.FTP)
                 val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
@@ -264,11 +266,14 @@ class LanProtocolBehaviorTest {
                         }
                     assertArrayEquals(sample.copyOfRange(400_000, 404_096), fromOpenAt)
                 }
-                assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
             }
+            server.get(5, TimeUnit.SECONDS)
+            sessions.forEach { it.get(5, TimeUnit.SECONDS) }
+            assertEquals("连续多次随机区间定位应复用初始已认证 FTP 控制会话", 1, userCommands.get())
+            assertEquals(listOf(262_144L, 1024L, 400_000L), restartOffsets.filter { it != 0L })
         } finally {
-            serverThread?.join(5_000)
-            sessionThreads.forEach { it.join(5_000) }
+            workers.shutdownNow()
+            assertTrue("FTP 服务线程未退出", workers.awaitTermination(5, TimeUnit.SECONDS))
         }
     }
 
@@ -276,8 +281,10 @@ class LanProtocolBehaviorTest {
         socket: Socket,
         sample: ByteArray,
         userCommands: AtomicInteger,
+        restartOffsets: MutableList<Long>,
     ) {
         socket.use { clientSocket ->
+            clientSocket.soTimeout = 5_000
             val reader = BufferedReader(InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8))
             val writer = OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8)
 
@@ -332,23 +339,14 @@ class LanProtocolBehaviorTest {
 
                         "REST" -> {
                             restartOffset = arg.toLongOrNull() ?: 0L
+                            restartOffsets += restartOffset
                             reply("350 Restarting at $restartOffset")
                         }
 
                         "RETR" -> {
-                            val listener = dataListener ?: continue
-                            val offset = restartOffset.toInt().coerceIn(0, sample.size)
-                            restartOffset = 0L
-                            retrCount++
-                            reply("150 Opening binary data connection")
+                            retrCount = handleMockFtpRetr(dataListener, sample, restartOffset, retrCount, ::reply)
                             dataListener = null
-                            sendFtpTransferResult(
-                                listener = listener,
-                                sample = sample,
-                                offset = offset,
-                                forceAbortThenComplete = retrCount == 1,
-                                reply = ::reply,
-                            )
+                            restartOffset = 0L
                         }
 
                         else -> {
@@ -362,39 +360,48 @@ class LanProtocolBehaviorTest {
         }
     }
 
+    private fun handleMockFtpRetr(
+        listener: ServerSocket?,
+        sample: ByteArray,
+        restartOffset: Long,
+        previousRetrCount: Int,
+        reply: (String) -> Unit,
+    ): Int {
+        if (listener == null) {
+            reply("425 Use PASV first")
+            return previousRetrCount
+        }
+        val retrCount = previousRetrCount + 1
+        val offset = restartOffset.toInt().coerceIn(0, sample.size)
+        reply("150 Opening binary data connection")
+        listener.use { server ->
+            server.accept().use { dataSocket ->
+                val length = minOf(8192, sample.size - offset)
+                dataSocket.getOutputStream().write(sample, offset, length)
+                dataSocket.getOutputStream().flush()
+            }
+        }
+        // 依次模拟提前断流的 426+226 双响应、单独 426 以及标准 226 完成响应。
+        if (retrCount <= 2) reply("426 Transfer aborted")
+        if (retrCount != 2) reply("226 Transfer complete")
+        return retrCount
+    }
+
     private fun openPassiveFtpListener(): ServerSocket =
         ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))).apply {
             soTimeout = 5_000
         }
 
-    private fun sendFtpTransferResult(
-        listener: ServerSocket,
-        sample: ByteArray,
-        offset: Int,
-        forceAbortThenComplete: Boolean,
-        reply: (String) -> Unit,
-    ) {
-        val aborted = fixtureFtpTransferAborted(listener, sample, offset)
-        if (forceAbortThenComplete || aborted) {
-            reply("426 Transfer aborted")
-        }
-        reply("226 Transfer complete")
-    }
+    /** 验证 FTP MLSx 原始条目中 RFC 3659 的 create 时间戳解析及缺失时返回空的回退行为。 */
+    @Test fun parseFtpMlsxCreateTime_parsesUtcTimestampAndReturnsNullWhenAbsent() {
+        val withMillis = parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800;create=20260501123045.125; clip.mp4")
+        assertEquals(Instant.parse("2026-05-01T12:30:45.125Z").toEpochMilli(), withMillis)
 
-    private fun fixtureFtpTransferAborted(
-        listener: ServerSocket,
-        sample: ByteArray,
-        offset: Int,
-    ): Boolean =
-        listener.use { server ->
-            try {
-                server.accept().use { socket ->
-                    socket.getOutputStream().write(sample, offset, sample.size - offset)
-                    socket.getOutputStream().flush()
-                }
-                false
-            } catch (_: IOException) {
-                true
-            }
-        }
+        val secondsOnly = parseFtpMlsxCreateTime("type=dir;Modify=20261021072800;Create=20260501123045; Movies")
+        assertEquals(Instant.parse("2026-05-01T12:30:45Z").toEpochMilli(), secondsOnly)
+
+        assertEquals(null, parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800; clip.mp4"))
+        assertEquals(null, parseFtpMlsxCreateTime("-rw-r--r-- 1 user group 1024 Oct 21 07:28 clip.mp4"))
+        assertEquals(null, parseFtpMlsxCreateTime(null))
+    }
 }

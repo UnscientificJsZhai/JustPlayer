@@ -1,9 +1,10 @@
 package com.unscientificjszhai.justplayer.data.thumbnail
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -15,14 +16,25 @@ class LanViewportPriorityQueueTest {
             val queue = LanViewportPriorityQueue()
             val gate = CompletableDeferred<Unit>()
             val order = mutableListOf<String>()
-            repeat(2) { launch { queue.run("nas-a", false) { gate.await() } } }
+            val occupied = List(2) { CompletableDeferred<Unit>() }
+            occupied.forEach { started ->
+                launch {
+                    queue.run("nas-a", false) {
+                        started.complete(Unit)
+                        gate.await()
+                    }
+                }
+            }
+            withTimeout(5_000L) { occupied.forEach { it.await() } }
             launch { queue.run("nas-a", false) { order += "prefetch" } }
             val cancelled = launch { queue.run("nas-a", true) { order += "cancelled" } }
             launch { queue.run("nas-a", true) { order += "visible" } }
             launch { queue.run("nas-a", true) { order += "latest" } }
-            launch { queue.run("nas-b", true) { order += "independent" } }
-            yield()
-            cancelled.cancel()
+            val independent = launch { queue.run("nas-b", true) { order += "independent" } }
+            testScheduler.runCurrent()
+            withTimeout(5_000L) { independent.join() }
+            assertEquals(listOf("independent"), order)
+            cancelled.cancelAndJoin()
             gate.complete(Unit)
             testScheduler.advanceUntilIdle()
             assertEquals(listOf("independent", "latest", "visible", "prefetch"), order)

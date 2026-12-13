@@ -25,6 +25,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import org.junit.Assert.assertEquals
@@ -53,7 +54,15 @@ class ServerEditorTest {
 
         compose.setContent {
             WithWindowHeight(height.intValue.dp) {
-                ServerEditor(initial, login = false, existing = false, busy = busy.value, error = null, onIntent = intents::add)
+                ServerEditor(
+                    initial,
+                    login = false,
+                    existing = false,
+                    busy = busy.value,
+                    error = null,
+                    modifier = Modifier.heightIn(max = height.intValue.dp),
+                    onIntent = intents::add,
+                )
             }
         }
 
@@ -66,6 +75,8 @@ class ServerEditorTest {
             .assertIsOff()
         compose.onNodeWithText("用户名").performScrollTo().performTextReplacement("reader")
         compose.onNodeWithText("密码").performScrollTo().performTextReplacement("fixture-password")
+        // 在模拟矮窗口前收起真实输入法，避免将竖屏键盘高度再次从 360 dp 中扣除。
+        closeSoftKeyboard()
         compose.runOnIdle { height.intValue = 360 }
         compose.onNodeWithText("连接并添加").assertIsDisplayed().performClick()
         compose.runOnIdle {

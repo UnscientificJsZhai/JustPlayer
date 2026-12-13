@@ -121,12 +121,16 @@ class AndroidLocalFileManagementRepositoryTest {
                 repo.transferVideo(videoOf("Inbox", "sample.mp4", sample), srcId, dstId, FileTransferMode.COPY),
             )
             assertTrue(sample.exists())
-            assertEquals("video-bytes", File(dstDir, "sample.mp4").readText())
+            val copied = File(dstDir, "sample.mp4")
+            assertEquals("video-bytes", copied.readText())
+            copied.writeText("existing-bytes")
 
             assertEquals(
                 FileOperationResult.Failure(FileOperationError.AlreadyExists),
                 repo.transferVideo(videoOf("Inbox", "sample.mp4", sample), srcId, dstId, FileTransferMode.COPY),
             )
+            assertEquals("existing-bytes", copied.readText())
+            assertEquals("video-bytes", sample.readText())
 
             assertEquals(
                 FileOperationResult.Success,

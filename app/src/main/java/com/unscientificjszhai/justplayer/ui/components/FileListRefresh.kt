@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
 
-private const val AUTO_LOAD_INDICATOR_DELAY_MS = 500L
+internal const val AUTO_LOAD_INDICATOR_DELAY_MS = 500L
 private const val MANUAL_REFRESH_START_TIMEOUT_MS = 2_000L
 
 /**

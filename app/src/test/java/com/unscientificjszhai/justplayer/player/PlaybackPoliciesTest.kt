@@ -3,9 +3,11 @@ package com.unscientificjszhai.justplayer.player
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.player.background.BackgroundDecision
 import com.unscientificjszhai.justplayer.player.background.PipAndBackgroundCoordinator
+import com.unscientificjszhai.justplayer.ui.player.DEFAULT_CONTROLS_AUTO_HIDE_MS
 import com.unscientificjszhai.justplayer.ui.player.controls.AbLoopController
 import com.unscientificjszhai.justplayer.ui.player.controls.LoopPoint
 import com.unscientificjszhai.justplayer.ui.player.controls.parsePlaybackTime
+import com.unscientificjszhai.justplayer.ui.player.resolveControlsTimeoutMs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -124,5 +126,14 @@ class PlaybackPoliciesTest {
         assertNull(parsePlaybackTime("3:62"))
         assertNull(parsePlaybackTime("-1"))
         assertNull(parsePlaybackTime("99999999999999999999999999"))
+    }
+
+    /** 验证无障碍控件停留时长换算：过短推荐值保底为默认时长，延长推荐值原样保留，`Int.MAX_VALUE` 映射为永久保留。 */
+    @Test
+    fun controlsTimeout_clampsShortValuesHonorsExtendedAndMapsInfinite() {
+        assertEquals(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong(), resolveControlsTimeoutMs(0))
+        assertEquals(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong(), resolveControlsTimeoutMs(DEFAULT_CONTROLS_AUTO_HIDE_MS - 500))
+        assertEquals(12_000L, resolveControlsTimeoutMs(12_000))
+        assertEquals(Long.MAX_VALUE, resolveControlsTimeoutMs(Int.MAX_VALUE))
     }
 }

@@ -20,6 +20,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
+import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -33,6 +34,7 @@ import org.junit.Test
 import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证熄屏挂起恢复、纯音频切回重绑表面、局域网暂停逐帧及直出缩放呈现。 */
@@ -50,7 +52,7 @@ class BackgroundAudioPlaybackTest {
                 playbackUri = sample.toUri().toString(),
                 canonicalIdentity = null,
                 safParentTreeUri = null,
-                durationMs = 12_000L,
+                durationMs = 8_000L,
             )
         try {
             val hostIntent = Intent(env.context, PlayerActivity::class.java).putExtra(PlayerActivity.EXTRA_HOST_ONLY, true)
@@ -71,17 +73,21 @@ class BackgroundAudioPlaybackTest {
                 }
                 try {
                     runBlocking {
-                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                         withTimeout(15_000.milliseconds) {
                             engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= 1_300L }
                         }
-                        withContext(Dispatchers.Main) {
-                            engine.setVideoOutputSuspended(true)
-                            video.visibility = View.GONE
-                            subtitles.visibility = View.GONE
-                        }
+                        val before =
+                            withContext(Dispatchers.Main) {
+                                val position = checkNotNull(engine.state.value.confirmedPositionMs)
+                                engine.setVideoOutputSuspended(true)
+                                video.visibility = View.GONE
+                                subtitles.visibility = View.GONE
+                                position
+                            }
                         val paused = engine.state.value
                         assertEquals(PlaybackStatus.PAUSED, paused.status)
+                        assertEquals(before, paused.positionMs)
                         withTimeout(5_000.milliseconds) {
                             while (withContext(Dispatchers.Main) { video.holder.surface.isValid }) delay(25.milliseconds)
                         }
@@ -94,23 +100,21 @@ class BackgroundAudioPlaybackTest {
                         val deadline = SystemClock.elapsedRealtime() + 12_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
                             if (isVideoReadyForSampling(video)) {
-                                restoredSample = sampleVideoArea(video)
-                                if (restoredSample.avgBlue > 100 && restoredSample.avgBlue > restoredSample.avgRed + 60) break
+                                restoredSample = sampleVideoArea(video, decodeFrameNumber = true)
+                                if (restoredSample.matchesPausedFrame(before)) break
                             }
                             delay(80.milliseconds)
                         }
                         assertTrue(
-                            "熄屏恢复后未呈现预期青蓝色暂停画面：litRatio=${restoredSample.litRatio}, " +
-                                "rgb=(${restoredSample.avgRed},${restoredSample.avgGreen},${restoredSample.avgBlue}), " +
-                                "state=${engine.state.value}",
-                            restoredSample.avgBlue > 100 && restoredSample.avgBlue > restoredSample.avgRed + 60,
+                            "挂起前位置 $before ms，恢复截图 $restoredSample，状态 ${engine.state.value}",
+                            restoredSample.matchesPausedFrame(before),
                         )
                         val restored = engine.state.value
                         assertEquals(PlaybackStatus.PAUSED, restored.status)
-                        assertEquals(paused.positionMs.toDouble(), restored.positionMs.toDouble(), 250.0)
+                        assertEquals(before.toDouble(), restored.positionMs.toDouble(), 50.0)
                     }
                 } finally {
-                    activity.onActivity { engine.close() }
+                    engine.closeForTest()
                 }
             }
         } finally {
@@ -131,7 +135,7 @@ class BackgroundAudioPlaybackTest {
                 playbackUri = sampleFile.toUri().toString(),
                 canonicalIdentity = null,
                 safParentTreeUri = null,
-                durationMs = 12_000L,
+                durationMs = 8_000L,
             )
         val noRemote =
             object : LanFileBrowserRepository {
@@ -165,7 +169,7 @@ class BackgroundAudioPlaybackTest {
                 }
                 try {
                     runBlocking {
-                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                         withTimeout(15_000.milliseconds) {
                             engine.state.first {
                                 it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 150
@@ -225,7 +229,7 @@ class BackgroundAudioPlaybackTest {
                         )
                     }
                 } finally {
-                    activity.onActivity { engine.close() }
+                    engine.closeForTest()
                 }
             }
         } finally {
@@ -314,7 +318,7 @@ class BackgroundAudioPlaybackTest {
                                 advanced = AdvancedPlaybackSettings(frameSkipEnabled = true),
                             )
                         withContext(Dispatchers.Main) {
-                            engine.open(lanSource, settings, positionMs = 1_000L, startPaused = true)
+                            engine.openForTest(lanSource, settings, positionMs = 1_000L, startPaused = true)
                         }
                         withTimeout(15_000.milliseconds) {
                             engine.state.first {
@@ -322,6 +326,7 @@ class BackgroundAudioPlaybackTest {
                             }
                         }
 
+                        video.awaitViewport()
                         val result = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                         assertTrue("期望步进成功，实际返回 $result", result is FrameStepResult.Success)
                         val success = result as FrameStepResult.Success
@@ -334,18 +339,18 @@ class BackgroundAudioPlaybackTest {
                         val deadline = SystemClock.elapsedRealtime() + 4_000L
                         while (SystemClock.elapsedRealtime() < deadline) {
                             if (isVideoReadyForSampling(video)) {
-                                sample = sampleVideoArea(video)
-                                if (sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
+                                sample = sampleVideoArea(video, decodeFrameNumber = true)
+                                if (sample.frameNumber == 31 && sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100) break
                             }
                             delay(50.milliseconds)
                         }
                         assertTrue(
-                            "第 31 帧应呈现亮青蓝色画面，实际 rgb=(${sample.avgRed},${sample.avgGreen},${sample.avgBlue})",
-                            sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100,
+                            "第 31 帧应呈现亮青蓝色画面，实际 $sample",
+                            sample.frameNumber == 31 && sample.avgBlue > sample.avgRed + 60 && sample.avgBlue > 100,
                         )
                     }
                 } finally {
-                    activity.onActivity { engine.close() }
+                    engine.closeForTest()
                 }
             }
         } finally {
@@ -354,7 +359,7 @@ class BackgroundAudioPlaybackTest {
     }
 
     /**
-     * 在较窄视口下以 Android Surface 直出模式播放 1280×720 外红内白测试样片，
+     * 在较窄视口下以 Android Surface 直出模式播放 640×384 外红内白测试样片，
      * 验证 `SurfaceControl.Transaction.setGeometry` 按完整缓冲区源区域缩放到目标矩形，视口中央呈现亮白而非左上红角。
      */
     @Test
@@ -374,7 +379,7 @@ class BackgroundAudioPlaybackTest {
                 playbackUri = sample.toUri().toString(),
                 canonicalIdentity = null,
                 safParentTreeUri = null,
-                durationMs = 2_000L,
+                durationMs = 3_000L,
             )
         val settings =
             AppSettings(
@@ -390,7 +395,7 @@ class BackgroundAudioPlaybackTest {
                     val root = FrameLayout(host)
                     video = SurfaceView(host)
                     val subtitles = SurfaceView(host)
-                    // 使用小于视频原始 1280×720 分辨率的 320×180 视口，缺失 sourceCrop 时中心会落入左上纯红区。
+                    // 使用小于视频原始 640×384 分辨率的 320×180 视口，缺失 sourceCrop 时中心会落入左上纯红区。
                     root.addView(video, FrameLayout.LayoutParams(320, 180, Gravity.CENTER))
                     root.addView(subtitles, FrameLayout.LayoutParams(320, 180, Gravity.CENTER))
                     host.setContentView(root)
@@ -399,7 +404,7 @@ class BackgroundAudioPlaybackTest {
                 }
                 try {
                     runBlocking {
-                        withContext(Dispatchers.Main) { engine.open(source, settings) }
+                        withContext(Dispatchers.Main) { engine.openForTest(source, settings) }
                         withTimeout(15_000.milliseconds) {
                             engine.state.first { it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) > 150L }
                         }
@@ -418,7 +423,7 @@ class BackgroundAudioPlaybackTest {
                         )
                     }
                 } finally {
-                    activity.onActivity { engine.close() }
+                    engine.closeForTest()
                 }
             }
         } finally {
@@ -433,18 +438,26 @@ class BackgroundAudioPlaybackTest {
      * @property avgRed 采样区域平均红色分量。
      * @property avgGreen 采样区域平均绿色分量。
      * @property avgBlue 采样区域平均蓝色分量。
+     * @property frameNumber 带帧号样片上读取的帧序号，未截图时为 -1。
      */
     private data class VideoAreaSample(
         val litRatio: Float,
         val avgRed: Int,
         val avgGreen: Int,
         val avgBlue: Int,
+        val frameNumber: Int = -1,
     )
+
+    private fun VideoAreaSample.matchesPausedFrame(positionMs: Long): Boolean =
+        avgBlue > avgRed + 60 && avgBlue > 100 && abs(frameNumber * 1_000L / 30 - positionMs) <= 50L
 
     private suspend fun isVideoReadyForSampling(video: SurfaceView): Boolean =
         withContext(Dispatchers.Main) { video.holder.surface.isValid && video.width > 0 && video.height > 0 }
 
-    private suspend fun sampleVideoArea(video: SurfaceView): VideoAreaSample {
+    private suspend fun sampleVideoArea(
+        video: SurfaceView,
+        decodeFrameNumber: Boolean = false,
+    ): VideoAreaSample {
         val point = IntArray(2)
         val size = IntArray(2)
         withContext(Dispatchers.Main) {
@@ -456,6 +469,11 @@ class BackgroundAudioPlaybackTest {
             InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
                 ?: return VideoAreaSample(0f, 0, 0, 0)
         return try {
+            val content = GlVideoSurfaceManager.computeDestinationBounds(size[0], size[1], 320, 192, VideoScaleMode.BEST_FIT)
+            val contentLeft = point[0] + content.left
+            val contentTop = point[1] + content.top
+            val contentWidth = (content.right - content.left).coerceAtLeast(1)
+            val contentHeight = (content.bottom - content.top).coerceAtLeast(1)
             val left = (point[0] + size[0] * 3 / 8).coerceIn(0, screenshot.width - 1)
             val top = (point[1] + size[1] * 3 / 8).coerceIn(0, screenshot.height - 1)
             val right = (point[0] + size[0] * 5 / 8).coerceIn(left + 1, screenshot.width)
@@ -487,7 +505,14 @@ class BackgroundAudioPlaybackTest {
             if (total == 0) {
                 VideoAreaSample(0f, 0, 0, 0)
             } else {
+                val frameNumber =
+                    if (decodeFrameNumber) {
+                        decodeFrameBarcode(screenshot, contentLeft, contentTop, contentWidth, contentHeight)
+                    } else {
+                        -1
+                    }
                 VideoAreaSample(
+                    frameNumber = frameNumber,
                     litRatio = lit.toFloat() / total,
                     avgRed = (sumR / total).toInt(),
                     avgGreen = (sumG / total).toInt(),
@@ -497,5 +522,27 @@ class BackgroundAudioPlaybackTest {
         } finally {
             screenshot.recycle()
         }
+    }
+
+    private fun decodeFrameBarcode(
+        screenshot: android.graphics.Bitmap,
+        contentLeft: Int,
+        contentTop: Int,
+        contentWidth: Int,
+        contentHeight: Int,
+    ): Int {
+        var decoded = 0
+        val row = (contentTop + contentHeight * 3 / 16).coerceIn(0, screenshot.height - 1)
+        for (bit in 0 until 8) {
+            val centerCol = contentLeft + contentWidth * (2 * bit + 1) / 16
+            val brightVotes =
+                listOf(-2, 0, 2).count { dx ->
+                    val col = (centerCol + dx).coerceIn(0, screenshot.width - 1)
+                    val pixel = screenshot.getPixel(col, row)
+                    Color.red(pixel) + Color.green(pixel) + Color.blue(pixel) > 3 * 128
+                }
+            if (brightVotes >= 2) decoded = decoded or (1 shl bit)
+        }
+        return decoded
     }
 }

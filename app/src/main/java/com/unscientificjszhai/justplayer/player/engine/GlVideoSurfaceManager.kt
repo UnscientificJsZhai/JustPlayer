@@ -814,15 +814,35 @@ internal class GlVideoSurfaceManager(
             videoHeight: Int,
             mode: VideoScaleMode,
             zoom: Float = 1f,
-        ): Rect {
-            if (viewportWidth <= 0 || viewportHeight <= 0) return Rect(0, 0, 1, 1)
+        ): Rect = computeDestinationBounds(viewportWidth, viewportHeight, videoWidth, videoHeight, mode, zoom).toRect()
+
+        /**
+         * 计算视频在给定视口尺寸、缩放模式与缩放倍率下的目标像素边界。
+         *
+         * @param viewportWidth 视口像素宽度。
+         * @param viewportHeight 视口像素高度。
+         * @param videoWidth 计入旋转与像素宽高比后的视频显示宽度。
+         * @param videoHeight 计入旋转与像素宽高比后的视频显示高度。
+         * @param mode 当前画面缩放模式。
+         * @param zoom 额外画面缩放倍率，默认 `1f`。
+         * @return 视频在表面内的目标绘制边界。
+         */
+        internal fun computeDestinationBounds(
+            viewportWidth: Int,
+            viewportHeight: Int,
+            videoWidth: Int,
+            videoHeight: Int,
+            mode: VideoScaleMode,
+            zoom: Float = 1f,
+        ): PixelBounds {
+            if (viewportWidth <= 0 || viewportHeight <= 0) return PixelBounds(0, 0, 1, 1)
             val clampedZoom = zoom.coerceIn(MIN_VIDEO_ZOOM, MAX_VIDEO_ZOOM)
             if (videoWidth <= 0 || videoHeight <= 0) {
                 val targetW = (viewportWidth * clampedZoom).roundToInt().coerceAtLeast(1)
                 val targetH = (viewportHeight * clampedZoom).roundToInt().coerceAtLeast(1)
                 val left = (viewportWidth - targetW) / 2
                 val top = (viewportHeight - targetH) / 2
-                return Rect(left, top, left + targetW, top + targetH)
+                return PixelBounds(left, top, left + targetW, top + targetH)
             }
             val ratio =
                 when (mode) {
@@ -843,7 +863,7 @@ internal class GlVideoSurfaceManager(
             val targetHeight = (displayHeight * clampedZoom).roundToInt().coerceAtLeast(1)
             val left = (viewportWidth - targetWidth) / 2
             val top = (viewportHeight - targetHeight) / 2
-            return Rect(left, top, left + targetWidth, top + targetHeight)
+            return PixelBounds(left, top, left + targetWidth, top + targetHeight)
         }
 
         /**
@@ -861,8 +881,33 @@ internal class GlVideoSurfaceManager(
             viewportWidth: Int,
             viewportHeight: Int,
         ): Pair<Rect?, Rect> {
-            val dstW = dst.width()
-            val dstH = dst.height()
+            val (clippedSrc, clippedDst) =
+                clipBoundsToViewport(
+                    src = src?.let { PixelBounds(it.left, it.top, it.right, it.bottom) },
+                    dst = PixelBounds(dst.left, dst.top, dst.right, dst.bottom),
+                    viewportWidth = viewportWidth,
+                    viewportHeight = viewportHeight,
+                )
+            return clippedSrc?.toRect() to clippedDst.toRect()
+        }
+
+        /**
+         * 将可能超出视口的目标边界裁剪至视口内，并按对应比例同步裁剪源缓冲边界。
+         *
+         * @param src 原始源缓冲边界，可为空。
+         * @param dst 原始目标绘制边界。
+         * @param viewportWidth 视口像素宽度。
+         * @param viewportHeight 视口像素高度。
+         * @return 裁剪后的源边界与目标边界对。
+         */
+        internal fun clipBoundsToViewport(
+            src: PixelBounds?,
+            dst: PixelBounds,
+            viewportWidth: Int,
+            viewportHeight: Int,
+        ): Pair<PixelBounds?, PixelBounds> {
+            val dstW = dst.right - dst.left
+            val dstH = dst.bottom - dst.top
             if (dstW <= 0 || dstH <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return src to dst
             val clippedLeft = dst.left.coerceIn(0, viewportWidth)
             val clippedTop = dst.top.coerceIn(0, viewportHeight)
@@ -874,21 +919,28 @@ internal class GlVideoSurfaceManager(
                 return src to dst
             }
             val clippedDst =
-                Rect(clippedLeft, clippedTop, clippedRight.coerceAtLeast(clippedLeft + 1), clippedBottom.coerceAtLeast(clippedTop + 1))
-            if (src == null || src.width() <= 0 || src.height() <= 0) return src to clippedDst
-            val srcW = src.width().toFloat()
-            val srcH = src.height().toFloat()
-            val cropLeft = (src.left + (clippedDst.left - dst.left) * srcW / dstW).roundToInt().coerceIn(src.left, src.right - 1)
-            val cropTop = (src.top + (clippedDst.top - dst.top) * srcH / dstH).roundToInt().coerceIn(src.top, src.bottom - 1)
+                PixelBounds(
+                    clippedLeft,
+                    clippedTop,
+                    clippedRight.coerceAtLeast(clippedLeft + 1),
+                    clippedBottom.coerceAtLeast(clippedTop + 1),
+                )
+            val srcW = (src?.right ?: 0) - (src?.left ?: 0)
+            val srcH = (src?.bottom ?: 0) - (src?.top ?: 0)
+            if (src == null || srcW <= 0 || srcH <= 0) return src to clippedDst
+            val cropLeft = (src.left + (clippedDst.left - dst.left) * srcW.toFloat() / dstW).roundToInt().coerceIn(src.left, src.right - 1)
+            val cropTop = (src.top + (clippedDst.top - dst.top) * srcH.toFloat() / dstH).roundToInt().coerceIn(src.top, src.bottom - 1)
             val cropRight =
-                (src.left + (clippedDst.right - dst.left) * srcW / dstW)
+                (src.left + (clippedDst.right - dst.left) * srcW.toFloat() / dstW)
                     .roundToInt()
                     .coerceIn(cropLeft + 1, src.right)
             val cropBottom =
-                (src.top + (clippedDst.bottom - dst.top) * srcH / dstH)
+                (src.top + (clippedDst.bottom - dst.top) * srcH.toFloat() / dstH)
                     .roundToInt()
                     .coerceIn(cropTop + 1, src.bottom)
-            return Rect(cropLeft, cropTop, cropRight, cropBottom) to clippedDst
+            return PixelBounds(cropLeft, cropTop, cropRight, cropBottom) to clippedDst
         }
+
+        private fun PixelBounds.toRect(): Rect = Rect(left, top, right, bottom)
     }
 }

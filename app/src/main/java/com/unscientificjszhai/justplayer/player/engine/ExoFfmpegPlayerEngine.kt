@@ -223,6 +223,10 @@ class ExoFfmpegPlayerEngine
         private val current = MutableStateFlow(PlaybackSessionState())
         override val state = current.asStateFlow()
 
+        /** 在 IO 线程读到首个样本时间戳后通知设备测试，可在此期间恢复正常播放。 */
+        @Volatile
+        internal var onReadingSamplesForTest: (() -> Unit)? = null
+
         private val mainHandler = Handler(Looper.getMainLooper())
         private val previewScope = CoroutineScope(Dispatchers.Main.immediate)
         private val audioEffectsProcessor = AudioEffectsProcessor()
@@ -1559,6 +1563,12 @@ class ExoFfmpegPlayerEngine
             windowPts = emptyList()
         }
 
+        /** 主线程读取底层播放器当前位置，供设备测试核对定位请求，避免应用层进度保护遮蔽错位。 */
+        internal val playerPositionForTest: Long? get() = exoPlayer?.currentPosition
+
+        /** 视频输出计数，供设备测试区分新画面提交与仅音频时钟推进。 */
+        internal val videoFramesForTest: Long get() = videoDisplayedPictures()
+
         private fun videoDisplayedPictures(): Long {
             val glCount = surfaceManager?.renderedFrameCount ?: 0L
             if (currentOptions?.useOpenGlRenderer == true) return glCount
@@ -2494,6 +2504,7 @@ class ExoFfmpegPlayerEngine
                         extractor.seekTo(lower, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                         val pts = mutableListOf<Long>()
                         var trailing = 0
+                        onReadingSamplesForTest?.let { if (extractor.sampleTime >= 0L) it() }
                         while (extractor.sampleTime >= 0L) {
                             val time = extractor.sampleTime
                             if (time in lower until upper) pts.add(time)
@@ -2620,7 +2631,13 @@ class ExoFfmpegPlayerEngine
 
         /** 等待当前暂停帧的异步字幕采样任务结束，仅供设备验收测试在截图前同步图层。 */
         internal suspend fun awaitPausedCaptionForTest() {
-            captionCapture?.join()
+            withContext(Dispatchers.Main.immediate) {
+                while (true) {
+                    val job = captionCapture ?: break
+                    job.join()
+                    if (captionCapture === job) break
+                }
+            }
         }
 
         override suspend fun enterFrameStepMode(): FrameStepResult =

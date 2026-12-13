@@ -20,6 +20,7 @@ import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassSystemFontConfig
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
@@ -80,11 +81,13 @@ internal data class SubtitleRenderPayload(
  * 画幅几何严格与 [PausedVideoLayer] 及 [FrameAnchorCalibrator] 保持一致。
  *
  * @param context 应用上下文，用于准备 `libass` 精选系统字体符号链接目录，单元测试时可为空。
+ * @param systemFonts 获取当前会话可用的系统字体，设备测试可限制字体来源以验证附件。
  */
 @OptIn(UnstableApi::class)
 @Suppress("TooManyFunctions") // 统筹原生 libass 会话管理、普通文本与图形字幕渲染及几何对齐辅助方法。
 internal class SubtitleOverlayRenderer(
-    private val context: Context? = null,
+    context: Context? = null,
+    systemFonts: () -> LibassSystemFontConfig = { LibassBridge.prepareSystemFonts(context) },
 ) : Closeable {
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint =
@@ -99,8 +102,8 @@ internal class SubtitleOverlayRenderer(
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val fallbackAssDrawer = FallbackCanvasAssDrawer(fillPaint, strokePaint, boxPaint)
 
-    private val surfaceSession = LibassSessionHolder(context)
-    private val bitmapSession = LibassSessionHolder(context)
+    private val surfaceSession = LibassSessionHolder(systemFonts)
+    private val bitmapSession = LibassSessionHolder(systemFonts)
     private val fontsVersion = AtomicLong(0L)
 
     @Volatile
@@ -977,10 +980,10 @@ private class LibassRenderResult(
 /**
  * 管理单个原生 `libass` 会话的轨道增量同步、容器内封字体同步与可复用离屏位图生命周期。
  *
- * @param context 应用上下文，用于初始化精选系统字体符号链接目录。
+ * @param systemFonts 获取当前会话可用的系统字体。
  */
 private class LibassSessionHolder(
-    private val context: Context?,
+    private val systemFonts: () -> LibassSystemFontConfig,
 ) : Closeable {
     private var handle: Long = 0L
     private var loadedFontsGen: Long = -1L
@@ -1112,8 +1115,7 @@ private class LibassSessionHolder(
 
     private fun ensureSessionLocked(): Long {
         if (handle != 0L) return handle
-        val systemFonts = LibassBridge.prepareSystemFonts(context)
-        handle = LibassBridge.createSession(systemFonts)
+        handle = LibassBridge.createSession(systemFonts())
         return handle
     }
 

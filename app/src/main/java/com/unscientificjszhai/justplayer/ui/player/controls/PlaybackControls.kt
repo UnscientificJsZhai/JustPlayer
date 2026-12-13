@@ -551,6 +551,7 @@ data class PlaybackControlCallbacks(
  * @param equalizers 管理原生及自定义均衡器预设。
  * @param scope 绑定当前播放会话的异步任务与定时器。
  * @param callbacks 交给播放会话处理的媒体切换、保存和记忆操作。
+ * @param elapsedRealtime 睡眠定时器使用的单调时钟，返回自开机以来的毫秒数。
  */
 @Suppress("LargeClass") // 集中维护单次播放会话的手势、循环、睡眠定时与队列状态机。
 class PlaybackControls(
@@ -560,6 +561,7 @@ class PlaybackControls(
     private val equalizers: EqualizerManager,
     private val scope: CoroutineScope,
     private val callbacks: PlaybackControlCallbacks,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val audio = context.getSystemService(AudioManager::class.java)
     private val accessibility = context.getSystemService(AccessibilityManager::class.java)
@@ -1059,7 +1061,7 @@ class PlaybackControls(
 
     private fun scheduleSleep(action: ControlAction.Sleep) {
         sleep?.cancel()
-        val until = if (action.minutes > 0) SystemClock.elapsedRealtime() + action.minutes * 60_000L else null
+        val until = if (action.minutes > 0) elapsedRealtime() + action.minutes * 60_000L else null
         change { it.copy(stopAfterCurrent = false, sleepUntil = until, sleepMinutes = action.minutes.coerceAtLeast(0)) }
         if (until != null) {
             sleep =
@@ -1072,7 +1074,7 @@ class PlaybackControls(
 
     private fun expireSleepTimer(): Boolean {
         val deadline = state.value.sleepUntil ?: return false
-        if (SystemClock.elapsedRealtime() < deadline) return false
+        if (elapsedRealtime() < deadline) return false
         sleep?.cancel()
         sleep = null
         // 到期与片尾重合时，阻止同一回调继续循环或切换到下一个条目。

@@ -13,26 +13,25 @@ import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
 import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
+import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
-import kotlinx.coroutines.Dispatchers
+import com.unscientificjszhai.justplayer.ui.ViewModelTestRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 
 /** 验证首页的分级权限引导、本地索引刷新及根目录内容。 */
@@ -40,25 +39,23 @@ import org.junit.Test
 class HomeViewModelTest {
     private val mainDispatcher = UnconfinedTestDispatcher()
 
-    /** 将主协程调度器替换为即时测试调度器以便同步收集状态与一次性副作用。 */
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(mainDispatcher)
-    }
+    @get:Rule
+    val models = ViewModelTestRule(mainDispatcher)
 
-    /** 测试结束后恢复默认主协程调度器。 */
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    private fun createViewModel(
+        library: FakeLibrary,
+        permissions: FakePermissions,
+        settings: SettingsRepository = SettingsRepository.inMemory(),
+        watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
+    ) = HomeViewModel(library, permissions, FakeThumbnails(), settings, watchHistory).also(models::track)
 
     /** 首页已有索引时，刷新状态完全跟随本地扫描：手动重扫较慢也不会超时清除，期间保留目录，扫描结束即清除。 */
     @Test
     fun rescanningCachedIndex_tracksScanUntilItFinishesWithoutNewResults() =
-        runTest {
+        runTest(mainDispatcher) {
             val folder = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
             val library = FakeLibrary(LocalLibrary(homeContents = LocalBrowserContents(folders = listOf(folder))))
-            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), FakeThumbnails())
+            val model = createViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES))
             assertFalse(model.uiState.value.refreshing)
 
             model.dispatch(HomeIntent.Refresh)
@@ -75,7 +72,7 @@ class HomeViewModelTest {
     /** Android 11+ 首次未授权启动时先弹出应用内所有文件权限说明框，确认前往设置且未开启返回后自动降级请求媒体权限。 */
     @Test
     fun android11FirstLaunch_showsAllFilesRationaleAndFallsBackToMediaWhenNotGranted() =
-        runTest {
+        runTest(mainDispatcher) {
             val mediaPerms = listOf("android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
             val permissions =
                 FakePermissions(
@@ -84,7 +81,7 @@ class HomeViewModelTest {
                     requested = mediaPerms,
                 )
             val library = FakeLibrary()
-            val model = HomeViewModel(library, permissions, FakeThumbnails())
+            val model = createViewModel(library, permissions)
             val effects = mutableListOf<HomeEffect>()
             val collector = launch(mainDispatcher) { model.effect.collect { effects += it } }
 
@@ -111,7 +108,7 @@ class HomeViewModelTest {
     /** Android 11+ 从所有文件权限设置页开启权限返回后，同步为 ALL_FILES 且不再降级弹出媒体权限框。 */
     @Test
     fun allFilesSettingsReturned_skipsMediaFallbackWhenAllFilesGranted() =
-        runTest {
+        runTest(mainDispatcher) {
             val permissions =
                 FakePermissions(
                     state = MediaPermissionState.DENIED,
@@ -119,7 +116,7 @@ class HomeViewModelTest {
                     requested = listOf("android.permission.READ_MEDIA_VIDEO"),
                 )
             val library = FakeLibrary()
-            val model = HomeViewModel(library, permissions, FakeThumbnails())
+            val model = createViewModel(library, permissions)
             val effects = mutableListOf<HomeEffect>()
             val collector = launch(mainDispatcher) { model.effect.collect { effects += it } }
 
@@ -133,10 +130,30 @@ class HomeViewModelTest {
             collector.cancel()
         }
 
+    /** 从设置返回时已获部分媒体授权，虽然仍可弹窗调整授权范围，也不应自动再次请求权限。 */
+    @Test
+    fun allFilesSettingsReturned_skipsMediaFallbackWhenPartialMediaGranted() =
+        runTest(mainDispatcher) {
+            val permissions = FakePermissions(MediaPermissionState.DENIED, requested = listOf("android.permission.READ_MEDIA_VIDEO"))
+            val model = createViewModel(FakeLibrary(), permissions)
+            val effects = mutableListOf<HomeEffect>()
+            backgroundScope.launch(mainDispatcher) { model.effect.collect { effects += it } }
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = true))
+            model.dispatch(HomeIntent.ConfirmAllFilesAccess)
+            permissions.state = MediaPermissionState.PARTIAL_MEDIA
+            model.dispatch(HomeIntent.AllFilesSettingsReturned(canRequestDialog = true))
+            testScheduler.runCurrent()
+
+            assertEquals(MediaPermissionState.PARTIAL_MEDIA, model.uiState.value.permission)
+            assertTrue(model.uiState.value.canRequestDialog)
+            assertFalse(permissions.hasRequestedBefore())
+            assertEquals(listOf(HomeEffect.OpenAllFilesAccessSettings), effects)
+        }
+
     /** Android 11+ 在引导框选择仅授权读取视频时，关闭引导框并立即降级拉起系统媒体权限弹窗。 */
     @Test
     fun rationaleFallbackButton_requestsMediaPermissionImmediately() =
-        runTest {
+        runTest(mainDispatcher) {
             val mediaPerms = listOf("android.permission.READ_MEDIA_VIDEO")
             val permissions =
                 FakePermissions(
@@ -144,7 +161,7 @@ class HomeViewModelTest {
                     supportsAllFiles = true,
                     requested = mediaPerms,
                 )
-            val model = HomeViewModel(FakeLibrary(), permissions, FakeThumbnails())
+            val model = createViewModel(FakeLibrary(), permissions)
             val effects = mutableListOf<HomeEffect>()
             val collector = launch(mainDispatcher) { model.effect.collect { effects += it } }
 
@@ -160,7 +177,7 @@ class HomeViewModelTest {
     /** Android 11+ 次回启动仍未授权且此前已引导过所有文件权限时，若允许弹窗则自动尝试一次运行时媒体权限，不可弹窗则保持静默。 */
     @Test
     fun subsequentDeniedLaunch_promptsRuntimeMediaOnlyWhenDialogAllowed() =
-        runTest {
+        runTest(mainDispatcher) {
             val mediaPerms = listOf("android.permission.READ_MEDIA_VIDEO")
             val promptable =
                 FakePermissions(
@@ -169,7 +186,7 @@ class HomeViewModelTest {
                     requested = mediaPerms,
                     requestedAllFilesBefore = true,
                 )
-            val modelPromptable = HomeViewModel(FakeLibrary(), promptable, FakeThumbnails())
+            val modelPromptable = createViewModel(FakeLibrary(), promptable)
             val promptEffects = mutableListOf<HomeEffect>()
             val c1 = launch(mainDispatcher) { modelPromptable.effect.collect { promptEffects += it } }
 
@@ -186,7 +203,7 @@ class HomeViewModelTest {
                     requestedAllFilesBefore = true,
                     requestedBefore = true,
                 )
-            val modelBlocked = HomeViewModel(FakeLibrary(), blocked, FakeThumbnails())
+            val modelBlocked = createViewModel(FakeLibrary(), blocked)
             val blockedEffects = mutableListOf<HomeEffect>()
             val c2 = launch(mainDispatcher) { modelBlocked.effect.collect { blockedEffects += it } }
 
@@ -200,7 +217,7 @@ class HomeViewModelTest {
     /** Android 10（不支持特殊所有文件权限页）首次未授权启动时直接拉起存储运行时权限弹窗，同会话再次刷新不再重复申请。 */
     @Test
     fun android10StartupEnsureLoaded_requestsLegacyStoragePermissionDirectlyOnce() =
-        runTest {
+        runTest(mainDispatcher) {
             val storagePerms = listOf("android.permission.READ_EXTERNAL_STORAGE")
             val permissions =
                 FakePermissions(
@@ -209,7 +226,7 @@ class HomeViewModelTest {
                     requested = storagePerms,
                 )
             val library = FakeLibrary()
-            val model = HomeViewModel(library, permissions, FakeThumbnails())
+            val model = createViewModel(library, permissions)
             val effects = mutableListOf<HomeEffect>()
             val collector = launch(mainDispatcher) { model.effect.collect { effects += it } }
 
@@ -228,7 +245,7 @@ class HomeViewModelTest {
     /** 已处于 ALL_MEDIA 或 PARTIAL_MEDIA 时启动不自动弹窗，且从底栏升级所有文件权限未开启返回时不重复拉起媒体弹窗。 */
     @Test
     fun degradedMediaStates_doNotAutoPromptOnStartupOrRefallbackAfterUpgradeCancel() =
-        runTest {
+        runTest(mainDispatcher) {
             for (tier in listOf(MediaPermissionState.ALL_MEDIA, MediaPermissionState.PARTIAL_MEDIA)) {
                 val permissions =
                     FakePermissions(
@@ -237,7 +254,7 @@ class HomeViewModelTest {
                         requested = listOf("android.permission.READ_MEDIA_VIDEO"),
                     )
                 val library = FakeLibrary()
-                val model = HomeViewModel(library, permissions, FakeThumbnails())
+                val model = createViewModel(library, permissions)
                 val effects = mutableListOf<HomeEffect>()
                 val collector = launch(mainDispatcher) { model.effect.collect { effects += it } }
 
@@ -257,7 +274,7 @@ class HomeViewModelTest {
     /** 在首页切换排序方式后，全局设置同步更新，首页目录按规则重排（按大小时保持名称正序）且直属视频按所选字段与方向重排。 */
     @Test
     fun changeSort_updatesSettingsAndReordersHomeFoldersAndVideosWithoutRescanning() =
-        runTest {
+        runTest(mainDispatcher) {
             val folders =
                 listOf(
                     LocalFolderSummary(LocalFolderId("primary", "Alpha"), "Alpha", "1 个视频", createdAtEpochMs = 100L),
@@ -270,7 +287,7 @@ class HomeViewModelTest {
                 )
             val library = FakeLibrary(LocalLibrary(homeContents = LocalBrowserContents(folders = folders, videos = videos)))
             val settings = SettingsRepository.inMemory()
-            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), FakeThumbnails(), settings)
+            val model = createViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), settings)
 
             assertEquals(listOf("Alpha", "Zulu"), model.uiState.value.folders.map { it.title })
             assertEquals(listOf("a.mp4", "z.mp4"), model.uiState.value.videos.map { it.displayName })
@@ -289,10 +306,10 @@ class HomeViewModelTest {
             assertEquals(listOf("a.mp4", "z.mp4"), model.uiState.value.videos.map { it.displayName })
         }
 
-    /** 验证首页直属视频实时同步观看中途进度，并在播完、文件签名被替换及清空观看历史后自动隐藏进度条。 */
+    /** 验证首页直属视频实时同步观看中途进度，并在收到已完成标记、文件签名不匹配或清空映射时自动隐藏进度条。 */
     @Test
     fun watchProgress_tracksInProgressVideosAndHidesCompletedReplacedOrClearedEntries() =
-        runTest {
+        runTest(mainDispatcher) {
             val activeVideo = localVideo("active.mp4", size = 500L, created = 2_000L)
             val replacedVideo = localVideo("replaced.mp4", size = 800L, created = 3_000L)
             val unwatchedVideo = localVideo("unwatched.mp4", size = 300L, created = 1_000L)
@@ -302,8 +319,8 @@ class HomeViewModelTest {
                         homeContents = LocalBrowserContents(videos = listOf(activeVideo, replacedVideo, unwatchedVideo)),
                     ),
                 )
-            val history =
-                WatchHistoryRepository.inMemory(
+            val activeProgressFlow =
+                MutableStateFlow(
                     mapOf(
                         activeVideo.mediaKey to
                             StoredWatchProgress(
@@ -319,24 +336,53 @@ class HomeViewModelTest {
                             ),
                     ),
                 )
-            val model = HomeViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), FakeThumbnails(), watchHistory = history)
+            val history =
+                object : WatchHistoryRepository {
+                    override val activeProgress = activeProgressFlow
+
+                    override suspend fun open(
+                        source: MediaSource,
+                        policy: ResumePolicy,
+                    ): PlaybackSessionRecord = throw AssertionError("首页不应打开播放记录")
+
+                    override suspend fun save(
+                        record: PlaybackSessionRecord,
+                        positionMs: Long,
+                        durationMs: Long,
+                        completed: Boolean,
+                    ): Unit = throw AssertionError("首页不应写入播放进度")
+
+                    override suspend fun remember(
+                        record: PlaybackSessionRecord,
+                        transform: (PerMediaMemory) -> PerMediaMemory,
+                    ): Unit = throw AssertionError("首页不应修改逐媒体记忆")
+
+                    override suspend fun clearProgress(): Unit = throw AssertionError("首页不应主动清空历史")
+                }
+            val model = createViewModel(library, FakePermissions(MediaPermissionState.ALL_FILES), watchHistory = history)
 
             assertEquals(0.25f, model.uiState.value.watchProgress[activeVideo.mediaKey]!!, 0.0001f)
             assertFalse(replacedVideo.mediaKey in model.uiState.value.watchProgress)
             assertFalse(unwatchedVideo.mediaKey in model.uiState.value.watchProgress)
 
-            val activeSession = history.open(activeVideo, ResumePolicy.DIRECT_RESUME)
-            history.save(activeSession, positionMs = 600L, durationMs = 1_000L)
+            activeProgressFlow.value =
+                mapOf(
+                    activeVideo.mediaKey to StoredWatchProgress(600L, 1_000L, activeVideo.signature, completed = false),
+                    unwatchedVideo.mediaKey to StoredWatchProgress(500L, 1_000L, unwatchedVideo.signature, completed = false),
+                )
             assertEquals(0.6f, model.uiState.value.watchProgress[activeVideo.mediaKey]!!, 0.0001f)
-
-            history.save(activeSession, positionMs = 1_000L, durationMs = 1_000L, completed = true)
-            assertFalse(activeVideo.mediaKey in model.uiState.value.watchProgress)
-
-            val unwatchedSession = history.open(unwatchedVideo, ResumePolicy.DIRECT_RESUME)
-            history.save(unwatchedSession, positionMs = 500L, durationMs = 1_000L)
             assertEquals(0.5f, model.uiState.value.watchProgress[unwatchedVideo.mediaKey]!!, 0.0001f)
 
-            history.clearProgress()
+            // 直接向视图模型推送 completed = true 的进度项，验证视图模型自身过滤已完成条目。
+            activeProgressFlow.value =
+                mapOf(
+                    activeVideo.mediaKey to StoredWatchProgress(900L, 1_000L, activeVideo.signature, completed = true),
+                    unwatchedVideo.mediaKey to StoredWatchProgress(500L, 1_000L, unwatchedVideo.signature, completed = false),
+                )
+            assertFalse(activeVideo.mediaKey in model.uiState.value.watchProgress)
+            assertEquals(0.5f, model.uiState.value.watchProgress[unwatchedVideo.mediaKey]!!, 0.0001f)
+
+            activeProgressFlow.value = emptyMap()
             assertTrue(model.uiState.value.watchProgress.isEmpty())
         }
 

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -112,14 +113,8 @@ class LanFolderConnectionTest {
         val retry = compose.onNodeWithText("重试连接")
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
-            compose.mainClock.autoAdvance = false
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
-            compose.mainClock.advanceTimeBy(499, ignoreFrameDuration = true)
             compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
-            indicator.assertDoesNotExist()
-            compose.mainClock.advanceTimeBy(96)
-            indicator.assertIsDisplayed()
-            compose.mainClock.autoAdvance = true
 
             compose.runOnIdle {
                 probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))
@@ -135,6 +130,10 @@ class LanFolderConnectionTest {
             compose.onNodeWithText("old.mp4").assertDoesNotExist()
             failure.assertIsDisplayed()
             retry.assertIsDisplayed()
+            val area = compose.onNodeWithTag("lan-folder-error-area").fetchSemanticsNode().boundsInRoot
+            val message = compose.onNode(hasScrollAction()).fetchSemanticsNode().boundsInRoot
+            assertEquals(area.center.x, message.center.x, 1f)
+            assertEquals(area.center.y, message.center.y, 1f)
             indicator.assertDoesNotExist()
 
             retry.performClick()

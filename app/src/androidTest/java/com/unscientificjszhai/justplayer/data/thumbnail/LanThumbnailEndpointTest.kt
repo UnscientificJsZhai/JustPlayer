@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
-import com.unscientificjszhai.justplayer.data.lan.WebDavProtocolClient
+import com.unscientificjszhai.justplayer.data.lan.testWebDavClient
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -38,7 +38,7 @@ class LanThumbnailEndpointTest {
                     shareOrBasePath = "/",
                 )
             val credentials = LanCredentials(args.getString("thumbnailUser")!!, args.getString("thumbnailPassword")!!)
-            val client = WebDavProtocolClient()
+            val client = testWebDavClient()
             val calls = AtomicInteger()
             val browser =
                 object : LanFileBrowserRepository {

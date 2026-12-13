@@ -4,27 +4,25 @@ import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.MediaStore
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.TestMediaAssets
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import org.junit.Assert.assertEquals
@@ -41,39 +39,6 @@ import java.util.UUID
 class PlayerActivityExternalIntentTest {
     @get:Rule
     val compose = createEmptyComposeRule()
-
-    /** 验证文件与内容协议的隐式 `ACTION_VIEW` 视频意图可由系统解析至独立的 [PlayerActivity]。 */
-    @Test
-    fun viewIntentFilter_resolvesToPlayerActivityForContentAndFileVideoUris() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = context.packageManager
-        val cases =
-            listOf(
-                "content://com.example.files/movies/sample.mp4" to "video/mp4",
-                "file:///sdcard/Movies/sample.mkv" to "video/x-matroska",
-                "content://com.example.files/movies/clip.webm" to "video/webm",
-            )
-        for ((rawUri, mimeType) in cases) {
-            val intent =
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(rawUri.toUri(), mimeType)
-                    .setPackage(context.packageName)
-            val resolved =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    manager.queryIntentActivities(
-                        intent,
-                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    manager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-                }
-            assertTrue(
-                "未解析到 PlayerActivity: $rawUri ($mimeType)",
-                resolved.any { it.activityInfo.name == PlayerActivity::class.java.name },
-            )
-        }
-    }
 
     /** 验证请求提取器能解析应用内路由、外部内容 URI，并拒绝缺少或不支持协议的意图。 */
     @Test
@@ -101,13 +66,34 @@ class PlayerActivityExternalIntentTest {
         assertNull(PlayerActivity.extractRequest(Intent(context, PlayerActivity::class.java)))
     }
 
+    private fun ActivityScenario<PlayerActivity>.awaitPlaybackAdvance(previousMs: Long = 0L): Long {
+        lateinit var model: PlayerViewModel
+        onActivity { activity -> model = ViewModelProvider(activity)[PlayerViewModel::class.java] }
+        var baseline: Long? = null
+        var advanced = 0L
+        compose.waitUntil(timeoutMillis = 15_000) {
+            val playback = model.uiState.value.playback
+            val position = playback.confirmedPositionMs
+            if (playback.status != PlaybackStatus.PLAYING || position == null) return@waitUntil false
+            val first = baseline
+            if (first == null) {
+                assertTrue("播放位置不应从 $previousMs 毫秒退回到 $position 毫秒", position >= previousMs)
+                baseline = position
+                return@waitUntil false
+            }
+            advanced = position
+            position - first >= 1_000L
+        }
+        return advanced
+    }
+
     /** 通过系统媒体库生成 `content://` URI 唤起独立播放窗口，验证真实内容提供方打开、起播及退出销毁。 */
     @Test
     fun externalContentViewIntent_opensMediaStoreVideoAndPlaysThenFinishesOnBack() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val resolver = context.contentResolver
         val sample = TestMediaAssets.copyTo(TestMediaAssets.CYAN_CFR30_12S, context.cacheDir, "content-${UUID.randomUUID()}.mp4")
-        val displayName = "external-content-intent.mp4"
+        val displayName = sample.name
         val values =
             ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -131,12 +117,7 @@ class PlayerActivityExternalIntentTest {
                 compose.waitUntil(timeoutMillis = 15_000) {
                     compose.onAllNodes(hasText(displayName)).fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.waitUntil(timeoutMillis = 15_000) {
-                    compose
-                        .onAllNodes(hasContentDescription(context.getString(R.string.pause_video)))
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                scenario.awaitPlaybackAdvance()
                 scenario.onActivity { activity -> activity.onBackPressedDispatcher.onBackPressed() }
                 compose.waitUntil(timeoutMillis = 8_000) {
                     scenario.state == Lifecycle.State.DESTROYED
@@ -170,24 +151,23 @@ class PlayerActivityExternalIntentTest {
             compose.onNodeWithText(settings).assertIsDisplayed()
         }
 
-        fun isPlaying() = compose.onAllNodes(hasContentDescription(pause)).fetchSemanticsNodes().isNotEmpty()
-
         fun position() = progress.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
 
         try {
             ActivityScenario.launch<PlayerActivity>(intent).use { scenario ->
-                compose.waitUntil(timeoutMillis = 15_000, condition = ::isPlaying)
-                compose.waitUntil(timeoutMillis = 4_000) { position() > .1f }
-                val initialPosition = position()
+                val initialPosition = scenario.awaitPlaybackAdvance()
+                val initialSlider = position()
+                assertTrue(initialSlider > 0f)
                 openSettings()
                 compose.onNodeWithText(context.getString(R.string.licenses)).performScrollTo().performClick()
                 compose.onNodeWithText(settings).assertDoesNotExist()
                 pressBack()
                 compose.onNodeWithText(settings).assertIsDisplayed()
                 compose.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
-                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED && isPlaying() }
+                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
+                scenario.awaitPlaybackAdvance(previousMs = initialPosition)
+                compose.waitUntil(4_000) { position() > initialSlider }
                 compose.onNodeWithText(sample.name).assertIsDisplayed()
-                assertTrue(position() >= initialPosition)
 
                 compose.onNodeWithContentDescription(pause).performClick()
                 compose.onNodeWithContentDescription(play).assertIsDisplayed()

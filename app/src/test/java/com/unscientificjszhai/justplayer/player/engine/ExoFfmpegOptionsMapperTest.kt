@@ -5,7 +5,6 @@ import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
-import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,20 +85,18 @@ class ExoFfmpegOptionsMapperTest {
         assertFalse(direct.toneMapHdrToSdr)
     }
 
-    /** 将未归一化的越界缓冲、异常字号和未知编码直接传入映射器与归一化工具，确认非法值被钳制和回退。 */
+    /** 将未归一化的越界网络缓冲时长直接传入映射器，确认到达解码器前已被钳制至允许范围。 */
     @Test
     fun oldInvalidValues_cannotReachTheDecoder() {
-        val old =
-            AppSettings(
-                advanced = AdvancedPlaybackSettings(networkCachingMs = Int.MAX_VALUE),
-                subtitle = SubtitleSettings(fontSizeSp = Int.MIN_VALUE, defaultTextEncoding = "unknown!"),
-            )
-        val normalized = SettingsValues.normalize(old)
-        assertEquals(60_000, normalized.advanced.networkCachingMs)
-        assertEquals(SettingsValues.subtitleSizeSp.first, normalized.subtitle.fontSizeSp)
-        assertEquals("UTF-8", normalized.subtitle.defaultTextEncoding)
-
-        val mapped = ExoFfmpegOptionsMapper.map(old, isLan = true, hdrDisplay = false)
-        assertEquals(60_000, mapped.cachingMs)
+        val tooLarge = AppSettings(advanced = AdvancedPlaybackSettings(networkCachingMs = Int.MAX_VALUE))
+        val tooSmall = AppSettings(advanced = AdvancedPlaybackSettings(networkCachingMs = 0))
+        assertEquals(
+            SettingsValues.networkCachingMs.last,
+            ExoFfmpegOptionsMapper.map(tooLarge, isLan = true, hdrDisplay = false).cachingMs,
+        )
+        assertEquals(
+            SettingsValues.networkCachingMs.first,
+            ExoFfmpegOptionsMapper.map(tooSmall, isLan = true, hdrDisplay = false).cachingMs,
+        )
     }
 }

@@ -24,7 +24,7 @@ class MediaResolverSiblingsTest {
     @Test
     fun resolveWithSiblings_listsLanDirectoryOnceAndFiltersSortedVideos() =
         runTest {
-            var listCalls = 0
+            val listCalls = mutableListOf<Pair<String, String>>()
             val local =
                 object : LocalMediaRepository {
                     override val library = emptyFlow<LocalLibrary>()
@@ -39,12 +39,12 @@ class MediaResolverSiblingsTest {
                         serverId: String,
                         relativePath: String,
                     ): List<LanRemoteNode> {
-                        listCalls++
+                        listCalls += serverId to relativePath
                         return listOf(
-                            LanRemoteNode("Movies/sub", "sub", directory = true, sizeBytes = 0, lastModifiedEpochMs = 0),
+                            LanRemoteNode("Movies/sub.mp4", "sub.mp4", directory = true, sizeBytes = 0, lastModifiedEpochMs = 0),
                             LanRemoteNode("Movies/b.srt", "b.srt", directory = false, sizeBytes = 12, lastModifiedEpochMs = 0),
-                            LanRemoteNode("Movies/c.mkv", "c.mkv", directory = false, sizeBytes = 30, lastModifiedEpochMs = 3),
-                            LanRemoteNode("Movies/A.mp4", "A.mp4", directory = false, sizeBytes = 10, lastModifiedEpochMs = 1),
+                            LanRemoteNode("Movies/Z.mkv", "Z.mkv", directory = false, sizeBytes = 10, lastModifiedEpochMs = 1),
+                            LanRemoteNode("Movies/a.mp4", "a.mp4", directory = false, sizeBytes = 30, lastModifiedEpochMs = 3),
                             LanRemoteNode("Movies/b.mp4", "b.mp4", directory = false, sizeBytes = 20, lastModifiedEpochMs = 2),
                         )
                     }
@@ -57,9 +57,9 @@ class MediaResolverSiblingsTest {
 
             val key = LanMediaKey("srv-1", "Movies/b.mp4").encode()
             val resolved = MediaResolver(local, remote).resolveWithSiblings(key)
-            assertEquals(1, listCalls)
+            assertEquals(listOf("srv-1" to "Movies"), listCalls)
             assertEquals("b.mp4", resolved.source.displayName)
-            assertEquals(listOf("A.mp4", "b.mp4", "c.mkv"), resolved.siblings.map { it.displayName })
+            assertEquals(listOf("a.mp4", "b.mp4", "Z.mkv"), resolved.siblings.map { it.displayName })
         }
 
     /** 配置按大小倒序和按创建时间倒序时，解析局域网视频返回的同目录相邻视频顺序同步遵循全局排序偏好。 */

@@ -4,17 +4,38 @@ import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+/**
+ * 创建有连接和读取时限的回环 HTTP 请求。
+ *
+ * @param url 测试会话地址。
+ * @param range 可选的 Range 请求头。
+ * @return 配置好超时的连接，由调用方关闭。
+ */
+internal fun loopbackRequest(
+    url: String,
+    range: String? = null,
+): HttpURLConnection =
+    (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+        connectTimeout = 5_000
+        readTimeout = 10_000
+        if (range != null) setRequestProperty("Range", range)
+    }
 
 /** 通过真实回环 HTTP 连接验证媒体桥的字节范围响应、短读恢复与会话撤销。 */
 class LoopbackRangeMediaServerTest {
-    private val sample = ByteArray(257_123) { index -> (index xor (index ushr 8)).toByte() }
+    private val sample = Random(42).nextBytes(257_123)
 
     private fun stream(
         seekable: Boolean = true,
@@ -25,16 +46,6 @@ class LoopbackRangeMediaServerTest {
 
         override fun openAt(byteOffset: Long) = sample.inputStream(byteOffset.toInt(), sample.size - byteOffset.toInt()).also { onOpen() }
     }
-
-    private fun request(
-        url: String,
-        range: String? = null,
-    ): HttpURLConnection =
-        (URI(url).toURL().openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5_000
-            readTimeout = 10_000
-            if (range != null) setRequestProperty("Range", range)
-        }
 
     /** 让两个范围请求同时读取同一样片，检查各自收到 206、正确的 Content-Range 和与请求区间一致的字节。 */
     @Test fun concurrentRanges_returnIndependentBytesAndMetadata() {
@@ -48,7 +59,7 @@ class LoopbackRangeMediaServerTest {
                     ranges.map { (start, end) ->
                         Callable {
                             val range = if (start == 0) "bytes=0-" else "bytes=$start-$end"
-                            val connection = request(url, range)
+                            val connection = loopbackRequest(url, range)
                             try {
                                 assertEquals(206, connection.responseCode)
                                 assertEquals("bytes $start-$end/${sample.size}", connection.getHeaderField("Content-Range"))
@@ -67,8 +78,10 @@ class LoopbackRangeMediaServerTest {
 
     /** 从偏移 1000 开始读取并在交付 300 字节后模拟短读，确认桥接服务从 1300 续读，响应内容连续完整。 */
     @Test fun interruptedRange_resumesFromFirstUndeliveredByte() {
-        val offsets = java.util.concurrent.CopyOnWriteArrayList<Long>()
-        LoopbackRangeMediaServer { throw AssertionError("可恢复的短读不应结束会话") }.use { bridge ->
+        val offsets = CopyOnWriteArrayList<Long>()
+        val failures = CopyOnWriteArrayList<Exception>()
+        val streamClosed = CountDownLatch(1)
+        LoopbackRangeMediaServer { failures += it }.use { bridge ->
             val url =
                 bridge
                     .registerSession {
@@ -81,12 +94,16 @@ class LoopbackRangeMediaServerTest {
                                 val length = if (offsets.size == 1) 300 else sample.size - byteOffset.toInt()
                                 return sample.inputStream(byteOffset.toInt(), length)
                             }
+
+                            override fun close() = streamClosed.countDown()
                         }
                     }.loopbackUrl
-            val connection = request(url, "bytes=1000-3000")
+            val connection = loopbackRequest(url, "bytes=1000-3000")
             try {
                 assertEquals(206, connection.responseCode)
                 assertArrayEquals(sample.copyOfRange(1000, 3001), connection.inputStream.use { it.readBytes() })
+                assertTrue("服务端未关闭远端流", streamClosed.await(5, TimeUnit.SECONDS))
+                assertEquals("可恢复的短读不应上报读取失败", emptyList<Exception>(), failures)
                 assertEquals(listOf(1000L, 1300L), offsets)
             } finally {
                 connection.disconnect()
@@ -98,7 +115,7 @@ class LoopbackRangeMediaServerTest {
     @Test fun invalidAndRevokedSessions_areDeniedAndNonSeekableStreamsAdvertiseNoRanges() {
         LoopbackRangeMediaServer().use { bridge ->
             val session = bridge.registerSession { stream(seekable = false) }
-            val connection = request(session.loopbackUrl, "bytes=100-101")
+            val connection = loopbackRequest(session.loopbackUrl, "bytes=100-101")
             try {
                 assertEquals(200, connection.responseCode)
                 assertNull(connection.getHeaderField("Accept-Ranges"))
@@ -108,7 +125,7 @@ class LoopbackRangeMediaServerTest {
             }
             bridge.revokeSession(session.sessionToken)
             listOf(session.loopbackUrl, session.loopbackUrl.replace(session.sessionToken, "invalid")).forEach { url ->
-                val denied = request(url)
+                val denied = loopbackRequest(url)
                 try {
                     assertEquals(403, denied.responseCode)
                 } finally {

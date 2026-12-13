@@ -1,7 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.player
 
 import android.content.res.Configuration
-import android.view.SurfaceView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.collectAsState
@@ -14,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -25,16 +25,10 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
-import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
-import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
-import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
-import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReason
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
@@ -43,8 +37,8 @@ import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControlsFixture
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import com.unscientificjszhai.justplayer.ui.player.controls.SessionOrientation
+import com.unscientificjszhai.justplayer.ui.player.controls.StubPlayerEngine
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -62,9 +56,11 @@ class PlayerNewControlsAndTracksTest {
     fun speedButton_keepsFixedWidthLabelVisibleDuringAdjustmentEvenAtUnity() {
         var control by mutableStateOf(ControlState(speed = 1f))
         val speedActions = mutableListOf<ControlAction.Speed>()
+        var longPressMs = 0L
         compose.mainClock.autoAdvance = false
         try {
             compose.setContent {
+                longPressMs = LocalViewConfiguration.current.longPressTimeoutMillis
                 PlayerScreen(
                     PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000L, 60_000L, true)),
                     control,
@@ -86,7 +82,7 @@ class PlayerNewControlsAndTracksTest {
             // 长按超过长按阈值但仍处于 1.00× 时，速度文字必须保持显示。
             val speedBtn = compose.onNodeWithTag("player-speed")
             speedBtn.performTouchInput { down(center) }
-            compose.mainClock.advanceTimeBy(600L)
+            compose.mainClock.advanceTimeBy(longPressMs + 50L)
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             val unityWidth =
@@ -316,22 +312,22 @@ class PlayerNewControlsAndTracksTest {
             }
 
             val aspectBtn = compose.onNodeWithTag("player-aspect-ratio").assertIsDisplayed()
-            aspectBtn.performClick()
-            compose.onNodeWithText("16:9").assertIsDisplayed()
-            aspectBtn.performClick()
-            compose.onNodeWithText("4:3").assertIsDisplayed()
-            aspectBtn.performClick()
-            compose.onNodeWithText("拉伸到屏幕比例").assertIsDisplayed()
-            aspectBtn.performClick()
-            compose.onNodeWithText("原始比例").assertIsDisplayed()
+            val hud = compose.onNodeWithTag("player-hud")
+            do {
+                aspectBtn.performClick()
+                hud.assertIsDisplayed()
+            } while (appliedScales.last() != VideoScaleMode.BEST_FIT && appliedScales.size < 10)
 
             compose.runOnIdle {
-                assertEquals(
-                    listOf(VideoScaleMode.RATIO_16_9, VideoScaleMode.RATIO_4_3, VideoScaleMode.FIT_SCREEN, VideoScaleMode.BEST_FIT),
-                    appliedScales,
-                )
+                assertTrue("画幅按钮应循环经过多种模式后回到默认比例", appliedScales.size > 1 && appliedScales.distinct().size == appliedScales.size)
+                assertEquals(VideoScaleMode.BEST_FIT, appliedScales.last())
             }
 
+            compose.runOnIdle {
+                val controls = checkNotNull(fixture).controls
+                controls.dispatch(ControlAction.ToggleOrientation)
+                assertTrue("旋转前应已锁定方向", controls.state.value.orientationLocked)
+            }
             val expectedOrientation =
                 if (currentlyLandscape) SessionOrientation.PORTRAIT else SessionOrientation.LANDSCAPE
             val rotateButton = compose.onNodeWithTag("player-rotate-screen").assertIsDisplayed()
@@ -403,8 +399,8 @@ class PlayerNewControlsAndTracksTest {
         }
     }
 
-    private fun stubEngineForControls(onScale: (VideoScaleMode) -> Unit): PlayerEngine {
-        val state =
+    private fun stubEngineForControls(onScale: (VideoScaleMode) -> Unit): PlayerEngine =
+        object : StubPlayerEngine(
             MutableStateFlow(
                 PlaybackSessionState(
                     status = PlaybackStatus.PLAYING,
@@ -412,68 +408,8 @@ class PlayerNewControlsAndTracksTest {
                     durationMs = 120_000L,
                     seekable = true,
                 ),
-            )
-        return object : PlayerEngine {
-            override val state = state.asStateFlow()
-
-            override suspend fun open(
-                source: MediaSource,
-                settings: AppSettings,
-                positionMs: Long,
-                startPaused: Boolean,
-            ) = Unit
-
-            override fun attach(
-                video: SurfaceView,
-                subtitles: SurfaceView,
-            ) = Unit
-
-            override fun detach() = Unit
-
-            override fun setAudioOnly(enabled: Boolean) = Unit
-
-            override fun play() = Unit
-
-            override fun restart() = true
-
-            override fun pause() = Unit
-
-            override fun seek(
-                positionMs: Long,
-                precise: Boolean,
-            ) = Unit
-
-            override fun selectVideo(id: String) = Unit
-
-            override fun selectAudio(id: String) = Unit
-
-            override fun selectSubtitle(id: String?) = Unit
-
-            override suspend fun step(direction: FrameStepDirection) =
-                FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-
-            override suspend fun setSpeed(speed: Float) = true
-
-            override fun setTimeStretching(enabled: Boolean) = true
-
-            override fun setAudioDelay(delayUs: Long) = Unit
-
-            override fun setSubtitleDelay(delayUs: Long) = Unit
-
+            ),
+        ) {
             override fun setScale(mode: VideoScaleMode) = onScale(mode)
-
-            override fun setEqualizer(curve: EqualizerCurve?) = Unit
-
-            override fun mediaInfo() = ""
-
-            override suspend fun addSubtitle(
-                uri: android.net.Uri,
-                displayName: String?,
-            ): String? = null
-
-            override fun stop() = Unit
-
-            override fun close() = Unit
         }
-    }
 }

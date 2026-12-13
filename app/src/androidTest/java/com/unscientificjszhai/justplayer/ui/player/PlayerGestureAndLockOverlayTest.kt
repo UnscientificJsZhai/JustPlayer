@@ -220,22 +220,31 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("double-tap-seek-ripple-right").assertDoesNotExist()
             assertTrue(PlayerIntent.TogglePlay in sent)
 
-            compose.runOnIdle { preferences = ControlSettings(doubleTapGestureEnabled = false) }
+            val fallback = listOf(PlayerIntent.Control(ControlAction.ToggleVisible), PlayerIntent.TogglePlay)
+            compose.runOnIdle {
+                preferences = ControlSettings(doubleTapGestureEnabled = false)
+                sent.clear()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
             canvas.performTouchInput { doubleClick(Offset(width * 0.85f, centerY)) }
             compose.mainClock.advanceTimeBy(120)
             compose.waitForIdle()
             compose.onNodeWithTag("double-tap-seek-ripple-right").assertDoesNotExist()
 
             compose.runOnIdle {
+                assertEquals(fallback, sent)
                 preferences = ControlSettings(doubleTapGestureEnabled = true)
                 seekable = false
                 sent.clear()
             }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
             canvas.performTouchInput { doubleClick(Offset(width * 0.15f, centerY)) }
             compose.mainClock.advanceTimeBy(120)
             compose.waitForIdle()
             compose.onNodeWithTag("double-tap-seek-ripple-left").assertDoesNotExist()
-            assertFalse(sent.any { it is PlayerIntent.Seek })
+            compose.runOnIdle { assertEquals(fallback, sent) }
         } finally {
             compose.mainClock.autoAdvance = true
         }

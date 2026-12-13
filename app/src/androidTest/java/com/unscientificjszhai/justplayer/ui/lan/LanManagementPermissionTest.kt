@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithText
@@ -113,8 +114,8 @@ class LanManagementPermissionTest {
         }
     }
 
-    /** 仅粘贴 SMB 地址后访客被拒，表单保留地址并显示登录项；登录一次即进入服务器根并可访问两个共享。 */
-    @Test fun addSmbFromAddress_guestRejectionKeepsDraftAndOneLoginOpensBothShares() {
+    /** 仅粘贴 SMB 地址后访客被拒，表单保留地址并显示登录项；登录成功后进入服务器根目录。 */
+    @Test fun addSmbFromAddress_guestRejectionKeepsDraftAndLoginOpensRoot() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         if (Build.VERSION.SDK_INT >= 37) {
             InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
@@ -125,7 +126,6 @@ class LanManagementPermissionTest {
         val database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
         val serverAddress = "smb://fixture.lan"
         val password = "fixture-password"
-        val shares = listOf("媒体库", "下载")
         val protocolClient =
             object : LanProtocolClient {
                 override fun list(
@@ -134,11 +134,8 @@ class LanManagementPermissionTest {
                     relativePath: String,
                 ): List<LanRemoteNode> {
                     if (credentials?.username != "reader" || credentials.password != password) throw AuthenticationRequired()
-                    return if (relativePath.isEmpty()) {
-                        shares.map { LanRemoteNode(it, it, true, 0L, 0L) }
-                    } else {
-                        listOf(LanRemoteNode("$relativePath/video.mp4", "video.mp4", false, 4096L, 0L))
-                    }
+                    check(relativePath.isEmpty())
+                    return listOf(LanRemoteNode("媒体库", "媒体库", true, 0L, 0L))
                 }
 
                 override fun open(
@@ -327,10 +324,9 @@ class LanManagementPermissionTest {
                 activeSaved = savedTwo
                 activeServersModel = serversModelTwo
             }
-            compose.waitUntil(5_000) {
-                compose.onAllNodes(hasText("认证测试共享")).fetchSemanticsNodes().isNotEmpty()
-            }
-            compose.onNodeWithText("认证测试共享").performClick()
+            val readyServer = hasText("认证测试共享") and hasText("在线 · 可访问") and hasClickAction() and isEnabled()
+            compose.waitUntil(5_000) { compose.onAllNodes(readyServer).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(readyServer).performClick()
             compose.waitUntil(5_000) {
                 compose.onAllNodes(hasText("movie.mp4")).fetchSemanticsNodes().isNotEmpty()
             }

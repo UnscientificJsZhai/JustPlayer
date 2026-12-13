@@ -20,21 +20,20 @@ import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import com.unscientificjszhai.justplayer.domain.repository.LocalFileManagementRepository
 import com.unscientificjszhai.justplayer.domain.repository.MediaInfoRepository
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
-import kotlinx.coroutines.Dispatchers
+import com.unscientificjszhai.justplayer.ui.ViewModelTestRule
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.setMain
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 
 /** 验证文件浏览长按管理视图模型的权限拦截、二次确认删除、重命名、媒体信息、播放列表及目录选择状态机。 */
@@ -42,17 +41,8 @@ import org.junit.Test
 class FileBrowserActionsViewModelTest {
     private val dispatcher = StandardTestDispatcher()
 
-    /** 在每项测试前接管主协程调度器。 */
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(dispatcher)
-    }
-
-    /** 在每项测试后恢复主协程调度器。 */
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    @get:Rule
+    val models = ViewModelTestRule(dispatcher)
 
     /** 验证点击删除只打开二次确认对话框且取消不删除，确认后才执行底层删除并关闭弹窗。 */
     @Test
@@ -83,19 +73,37 @@ class FileBrowserActionsViewModelTest {
             assertNull(model.uiState.value.dialog)
         }
 
-    /** 验证缺少写权限时点击重命名、删除、移动或复制会弹出文件管理权限引导对话框。 */
+    /** 验证缺少写权限时点击重命名、删除、移动或复制会弹出权限引导对话框，并在确认后按权限模型发出对应授权请求副作用。 */
     @Test
     fun writeActions_withoutPermissionPromptWritePermissionDialog() =
         runTest(dispatcher) {
-            val fileManager = FakeFileManager(writable = false, roots = emptyList())
-            val model = createViewModel(fileManager = fileManager, legacyWrite = false)
-            val target = BrowserActionTarget.LocalVideoItem(sampleLocalVideo(), LocalFolderId("primary", "Movies"))
+            for (legacyWrite in listOf(false, true)) {
+                val fileManager = FakeFileManager(writable = false, roots = emptyList())
+                val model = createViewModel(fileManager = fileManager, writable = false, legacyWrite = legacyWrite)
+                val effects = mutableListOf<BrowserActionsEffect>()
+                backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.effect.collect { effects += it } }
+                val target = BrowserActionTarget.LocalVideoItem(sampleLocalVideo(), LocalFolderId("primary", "Movies"))
 
-            for (action in listOf(BrowserMenuAction.RENAME, BrowserMenuAction.DELETE, BrowserMenuAction.MOVE, BrowserMenuAction.COPY)) {
-                model.dispatch(BrowserActionsIntent.OpenMenu(target))
-                model.dispatch(BrowserActionsIntent.SelectMenuAction(action))
+                for (action in listOf(BrowserMenuAction.RENAME, BrowserMenuAction.DELETE, BrowserMenuAction.MOVE, BrowserMenuAction.COPY)) {
+                    model.dispatch(BrowserActionsIntent.OpenMenu(target))
+                    model.dispatch(BrowserActionsIntent.SelectMenuAction(action))
+                    advanceUntilIdle()
+                    assertEquals(
+                        BrowserActiveDialog.PermissionRequired(usesLegacyWritePermission = legacyWrite),
+                        model.uiState.value.dialog,
+                    )
+                }
+
+                model.dispatch(BrowserActionsIntent.RequestWritePermission)
                 advanceUntilIdle()
-                assertEquals(BrowserActiveDialog.PermissionRequired(usesLegacyWritePermission = false), model.uiState.value.dialog)
+                assertNull(model.uiState.value.dialog)
+                val expectedEffect =
+                    if (legacyWrite) {
+                        BrowserActionsEffect.RequestLegacyWritePermission
+                    } else {
+                        BrowserActionsEffect.RequestAllFilesAccess
+                    }
+                assertEquals(listOf(expectedEffect), effects)
             }
         }
 
@@ -234,6 +242,7 @@ class FileBrowserActionsViewModelTest {
         fileManager: LocalFileManagementRepository = FakeFileManager(writable = true),
         mediaInfo: MediaInfoRepository = FakeMediaInfoRepository(),
         playlists: PlaylistRepository = FakePlaylistRepository(),
+        writable: Boolean = true,
         legacyWrite: Boolean = false,
         serverNameProvider: suspend (String) -> String? = { null },
     ): FileBrowserActionsViewModel {
@@ -241,9 +250,10 @@ class FileBrowserActionsViewModelTest {
             object : MediaPermissionGateway {
                 override fun supportsSpecialAllFilesAccess(): Boolean = !legacyWrite
 
-                override fun currentState(): MediaPermissionState = MediaPermissionState.ALL_FILES
+                override fun currentState(): MediaPermissionState =
+                    if (writable) MediaPermissionState.ALL_FILES else MediaPermissionState.ALL_MEDIA
 
-                override fun hasWriteFilesAccess(): Boolean = true
+                override fun hasWriteFilesAccess(): Boolean = writable
 
                 override fun usesLegacyWritePermission(): Boolean = legacyWrite
 
@@ -255,7 +265,7 @@ class FileBrowserActionsViewModelTest {
 
                 override fun canRequestDialog(activity: Activity?): Boolean = true
             }
-        return FileBrowserActionsViewModel(fileManager, mediaInfo, playlists, permissions, serverNameProvider)
+        return FileBrowserActionsViewModel(fileManager, mediaInfo, playlists, permissions, serverNameProvider).also(models::track)
     }
 
     private fun sampleLocalVideo(): MediaSource.LocalVideo {

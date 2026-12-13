@@ -6,6 +6,8 @@ import android.content.pm.ActivityInfo
 import android.os.Build
 import android.view.View
 import androidx.activity.BackEventCompat
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -13,6 +15,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
@@ -28,6 +31,7 @@ import com.unscientificjszhai.justplayer.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -56,9 +60,12 @@ class NavigationAndThemeTest {
     @get:Rule(order = 1)
     val compose = createAndroidComposeRule<MainActivity>()
 
-    private fun awaitDarkSelection() {
-        compose.waitUntil(timeoutMillis = 5_000) {
-            compose.onAllNodes(hasText("深色") and isSelected()).fetchSemanticsNodes().isNotEmpty()
+    /** 等设置流完成首次加载且首页操作已挂载，再开始导航和手动计时。 */
+    @Before
+    fun awaitHome() {
+        val settings = hasContentDescription(compose.activity.getString(R.string.settings))
+        compose.waitUntil(8_000) {
+            compose.onAllNodes(settings).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
         }
     }
 
@@ -193,6 +200,7 @@ class NavigationAndThemeTest {
         val settingsLabel = activity.getString(R.string.settings)
         val homeTitle = compose.onNodeWithText(activity.getString(R.string.app_name))
         val settingsTitle = compose.onNodeWithText(settingsLabel)
+        val homeHeight = homeTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
         val dispatcher = compose.runOnIdle { activity.onBackPressedDispatcher }
         val edge = BackEventCompat.EDGE_LEFT
 
@@ -204,12 +212,14 @@ class NavigationAndThemeTest {
             dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.5f, edge))
         }
         compose.mainClock.advanceTimeBy(64L)
-        homeTitle.assertIsDisplayed()
-        settingsTitle.assertIsDisplayed()
+        val previewHomeHeight = homeTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+        val previewSettingsHeight = settingsTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+        assertTrue("预测返回应使首页缩小", previewHomeHeight < homeHeight)
 
         compose.runOnUiThread { dispatcher.dispatchOnBackCancelled() }
         compose.mainClock.autoAdvance = true
-        settingsTitle.assertIsDisplayed()
+        val restoredHeight = settingsTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+        assertTrue("取消后设置页应恢复原有缩放", restoredHeight > previewSettingsHeight)
         homeTitle.assertDoesNotExist()
     }
 
@@ -257,34 +267,46 @@ class NavigationAndThemeTest {
         }
     }
 
-    /** 在设置中选择深色主题并重建 Activity，检查主题得以保留，并按系统版本验证动态颜色开关的可用性和状态。 */
+    /** 在设置中切换主题并重建 Activity，检查主题得以保留，并按系统版本验证动态颜色开关的可用性和状态。 */
     @Test
     fun appearanceSelection_survivesActivityRecreation() {
         compose.onNodeWithContentDescription("设置").performClick()
         compose.onNode(hasClickAction() and hasText("外观与媒体来源")).performClick()
-        compose.onNodeWithText("深色").performClick()
-        awaitDarkSelection()
+        fun selected(theme: String) = compose.onAllNodes(hasText(theme) and isSelected())
+            .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+
+        fun awaitTheme(theme: String) {
+            compose.waitUntil(5_000) { selected(theme) }
+        }
+
+        val original = listOf("跟随系统", "浅色", "深色").single(::selected)
+        val target = if (original == "深色") "浅色" else "深色"
         val dynamic = compose.onNodeWithText("使用设备动态颜色")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            dynamic.assertIsEnabled()
-            val wasOn =
-                dynamic.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ToggleableState] ==
-                    androidx.compose.ui.state.ToggleableState.On
-            dynamic.performClick()
-            compose.waitUntil(timeoutMillis = 5_000) {
-                val toggled = dynamic.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ToggleableState]
-                (toggled == androidx.compose.ui.state.ToggleableState.On) != wasOn
+        val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+        fun isDynamic() = dynamic.fetchSemanticsNode().config[SemanticsProperties.ToggleableState] == ToggleableState.On
+
+        val wasOn = isDynamic()
+        try {
+            compose.onNodeWithText(target).performClick()
+            awaitTheme(target)
+            if (supported) {
+                dynamic.assertIsEnabled().performClick()
+                compose.waitUntil(5_000) { isDynamic() != wasOn }
+            } else {
+                dynamic.assertIsNotEnabled().assertIsOff()
+                compose.onNodeWithText("Android 12 及以上可用，当前使用应用配色。").assertExists()
             }
             compose.activityRule.scenario.recreate()
-            awaitDarkSelection()
-            if (wasOn) dynamic.assertIsOff() else dynamic.assertIsOn()
-            dynamic.performClick()
-        } else {
-            dynamic.assertIsNotEnabled().assertIsOff()
-            compose.onNodeWithText("Android 12 及以上可用，当前使用应用配色。").assertExists()
-            compose.activityRule.scenario.recreate()
-            awaitDarkSelection()
+            awaitTheme(target)
+            if (supported && !wasOn) dynamic.assertIsOn() else dynamic.assertIsOff()
+        } finally {
+            if (supported && isDynamic() != wasOn) {
+                dynamic.performClick()
+                compose.waitUntil(5_000) { isDynamic() == wasOn }
+            }
+            compose.onNodeWithText(original).performClick()
+            awaitTheme(original)
         }
-        compose.onNodeWithText("跟随系统").performClick()
     }
 }

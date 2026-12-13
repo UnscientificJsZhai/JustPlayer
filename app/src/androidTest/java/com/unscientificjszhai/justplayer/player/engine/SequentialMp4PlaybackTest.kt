@@ -51,15 +51,15 @@ class SequentialMp4PlaybackTest {
                 }
             val hdrFile = env.args.getString("tailMp4")?.takeIf { it.isNotBlank() }
             val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
-            withContext(Dispatchers.Main) {
-                engine.use { engine ->
+            try {
+                withContext(Dispatchers.Main) {
                     engine.setAudioOnly(true)
                     for (name in listOfNotNull("h264_1080p_multi_audio.mp4", hdrFile)) {
                         assertTrue("缺少含片尾索引的大文件 $name", File(directory, name).length() > 1024 * 1024)
                         val source = MediaSource.LanVideo("test", name, name, ContentSignature(-1, 1_000))
                         for (position in listOf(0L, 4_000L)) {
                             opens.set(0)
-                            engine.open(source, AppSettings(), position)
+                            engine.openForTest(source, AppSettings(), position)
                             val state =
                                 withTimeout(20_000.milliseconds) {
                                     engine.state.first { it.confirmedPositionMs != null || it.status == PlaybackStatus.ERROR }
@@ -81,6 +81,8 @@ class SequentialMp4PlaybackTest {
                         }
                     }
                 }
+            } finally {
+                engine.closeForTest()
             }
         }
 }

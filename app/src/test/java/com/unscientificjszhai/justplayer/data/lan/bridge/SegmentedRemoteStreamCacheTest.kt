@@ -5,6 +5,7 @@ import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -15,22 +16,22 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.Callable
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 
 /** 验证分块双层缓存的首尾常驻、流式可中断预读、不补读跳过历史、单飞合并、异步落盘有序淘汰与统计口径。 */
 class SegmentedRemoteStreamCacheTest {
     @get:Rule
     val temp = TemporaryFolder()
 
-    private fun buildFixture(sizeBytes: Int): ByteArray =
-        ByteArray(sizeBytes) { index -> ((index * 31 + (index ushr 8)) and 0xff).toByte() }
+    // 固定种子让数据可重现，同时让整块错位、块内错位都能通过字节比较识别。
+    private fun buildFixture(sizeBytes: Int): ByteArray = Random(42).nextBytes(sizeBytes)
 
     private fun readFullyAt(
         stream: RandomAccessRemoteStream,
@@ -52,9 +53,10 @@ class SegmentedRemoteStreamCacheTest {
         return condition()
     }
 
-    /** 读取首尾容器元数据区及中间区间后再次快退与重读，确认字节完全一致且不再触发底层远端拉取。 */
+    /** 先验证首尾和中间区间的重复命中，再挤满热内存，确认只有普通块需要重新回源。 */
     @Test fun pinnedHeadTailAndCachedRange_hitWithoutExtraUpstreamReads() {
-        val sample = buildFixture(6 * 1024 * 1024 + 137)
+        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
+        val sample = buildFixture(40 * blockSize + 137)
         val rangeCalls = AtomicInteger()
         val upstream =
             object : RandomAccessRemoteStream {
@@ -74,14 +76,13 @@ class SegmentedRemoteStreamCacheTest {
             }
         SegmentedRemoteStreamCache(
             upstream = upstream,
-            cacheDirectory = temp.root,
-            maxMemoryBytes = 4L * 1024 * 1024,
-            maxDiskBytes = 4L * 1024 * 1024,
+            maxMemoryBytes = 16L * blockSize,
+            maxDiskBytes = 0L,
             prefetchAheadBytes = 0L,
         ).use { cache ->
             val headOffset = 0L
             val tailOffset = sample.size.toLong() - 128 * 1024L
-            val midOffset = 3L * 1024 * 1024 + 4096L
+            val midOffset = 8L * blockSize + 4096L
 
             assertArrayEquals(sample.copyOfRange(0, 128 * 1024), readFullyAt(cache, headOffset, 128 * 1024))
             assertArrayEquals(
@@ -107,6 +108,15 @@ class SegmentedRemoteStreamCacheTest {
             )
             assertEquals(callsAfterWarmup, rangeCalls.get())
             assertTrue(cache.snapshotStats().ramHits >= 3L)
+
+            // 以 18 个新的普通块冲刷容量为 16 块的热内存。
+            for (block in 10..27) cache.readRange(block.toLong() * blockSize, 1)
+            val callsAfterEviction = rangeCalls.get()
+            assertArrayEquals(sample.copyOfRange(0, 4096), cache.readRange(headOffset, 4096))
+            assertArrayEquals(sample.copyOfRange(tailOffset.toInt(), sample.size), cache.readRange(tailOffset, 128 * 1024))
+            assertEquals(callsAfterEviction, rangeCalls.get())
+            assertArrayEquals(sample.copyOfRange(midOffset.toInt(), midOffset.toInt() + 4096), cache.readRange(midOffset, 4096))
+            assertTrue(rangeCalls.get() > callsAfterEviction)
         }
     }
 
@@ -214,66 +224,75 @@ class SegmentedRemoteStreamCacheTest {
         }
     }
 
-    /** 后台预读阻塞在慢速网络读取中时，前台远跳未命中应主动关闭预读流让路，而不是等预读自行结束。 */
-    @Test fun streamingPrefetch_yieldsImmediatelyWhenForegroundMissOccurs() {
-        val sample = buildFixture(10 * 1024 * 1024)
+    /** 模拟底层无法靠线程中断解除的网络读取，在测试主动放行前，读取和关闭都保持阻塞。 */
+    private class StalledStream : InputStream() {
+        val enteredRead = CountDownLatch(1)
+        val closingThread = CompletableFuture<Thread>()
+        val release = CompletableFuture<Unit>()
 
-        /** 模拟卡住的网络读取：读取一直阻塞，直到流被关闭。 */
-        class StalledStream : InputStream() {
-            val entered = CountDownLatch(1)
-            val closed = CountDownLatch(1)
-
-            override fun read(): Int = -1
-
-            override fun read(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ): Int {
-                entered.countDown()
-                closed.await(10, TimeUnit.SECONDS)
-                throw IOException("预读流已关闭")
-            }
-
-            override fun close() {
-                closed.countDown()
-            }
+        override fun read(): Int {
+            enteredRead.countDown()
+            release.join()
+            return -1
         }
-        val streams = CopyOnWriteArrayList<StalledStream>()
+
+        override fun close() {
+            closingThread.complete(Thread.currentThread())
+            release.join()
+        }
+    }
+
+    private fun withBlockedPrefetch(action: (SegmentedRemoteStreamCache, ByteArray) -> Unit) {
+        val sample = buildFixture(10 * 1024 * 1024)
+        val stream = StalledStream()
         val upstream =
             object : RandomAccessRemoteStream {
                 override val totalLengthBytes = sample.size.toLong()
                 override val isExactSeekSupported = true
 
-                override fun openAt(byteOffset: Long): InputStream = StalledStream().also { streams += it }
+                override fun openAt(byteOffset: Long): InputStream = stream
 
                 override fun readRange(
                     byteOffset: Long,
                     count: Int,
                 ): ByteArray = sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
             }
-
         SegmentedRemoteStreamCache(
             upstream = upstream,
             cacheDirectory = null,
             maxMemoryBytes = 8L * 1024 * 1024,
             maxDiskBytes = 0L,
             prefetchAheadBytes = 4L * 1024 * 1024,
-            deferInitialZeroPrefetch = false,
         ).use { cache ->
-            // 先用不推动预读的区间读取缓存开头，再顺序读取开头启动后台预读，避免前台未命中与预读开流竞争。
-            cache.readRange(0L, 4096)
-            cache.openAt(0L).use { it.read(ByteArray(4096)) }
-            assertTrue("应有一条预读流阻塞在网络读取中", awaitCondition { streams.singleOrNull()?.entered?.count == 0L })
-            val active = streams.single()
-            assertEquals("未发生前台未命中前预读流应保持打开", 1L, active.closed.count)
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                // 先预热首块，避免前台未命中与启动预读争用同一块。
+                cache.readRange(0L, 4096)
+                cache.openAt(0L).use { it.read(ByteArray(4096)) }
+                assertTrue("后台预读应进入阻塞读取", stream.enteredRead.await(3, TimeUnit.SECONDS))
+                assertFalse(stream.closingThread.isDone)
+                val caller =
+                    pool.submit(
+                        Callable {
+                            action(cache, sample)
+                            Thread.currentThread()
+                        },
+                    )
+                val closer = stream.closingThread.get(2, TimeUnit.SECONDS)
+                assertNotSame("调用方必须在关闭完成前返回，且不能同步关闭预读流", caller.get(2, TimeUnit.SECONDS), closer)
+            } finally {
+                stream.release.complete(Unit)
+                pool.shutdownNow()
+            }
+        }
+    }
 
-            val farOffset = 8L * 1024 * 1024
-            assertArrayEquals(
-                sample.copyOfRange(farOffset.toInt(), farOffset.toInt() + 4096),
-                cache.readRange(farOffset, 4096),
-            )
-            assertTrue("前台未命中时应关闭后台预读流让路", active.closed.await(2, TimeUnit.SECONDS))
+    /** 后台预读阻塞在慢速网络读取中时，前台未命中应主动关闭预读流让路，并在关闭完成前返回正确字节。 */
+    @Test fun streamingPrefetch_yieldsImmediatelyWhenForegroundMissOccurs() {
+        withBlockedPrefetch { cache, sample ->
+            val farOffset = 8 * 1024 * 1024
+            val expected = sample.copyOfRange(farOffset, farOffset + 4096)
+            assertArrayEquals(expected, cache.readRange(farOffset.toLong(), 4096))
         }
     }
 
@@ -300,7 +319,7 @@ class SegmentedRemoteStreamCacheTest {
                     if (byteOffset <= blockStart && byteOffset + count > blockStart) {
                         callsForTargetBlock.incrementAndGet()
                         enteredFetch.countDown()
-                        releaseFetch.await(5, TimeUnit.SECONDS)
+                        assertTrue("测试未放行回源读取", releaseFetch.await(15, TimeUnit.SECONDS))
                     }
                     return sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
                 }
@@ -386,11 +405,12 @@ class SegmentedRemoteStreamCacheTest {
                 val data = cache.readRange(offset, 8192)
                 assertArrayEquals(sample.copyOfRange(offset.toInt(), offset.toInt() + 8192), data)
             }
-            // 等待后台写盘线程完成落盘
-            assertTrue(awaitCondition { cache.snapshotStats().peakUsedDiskSlots >= 4 })
-            assertEquals("匿名临时缓存文件打开后应立即 unlink 不在目录留痕", 0, cacheDir.listFiles()?.size ?: 0)
+            // 分配槽位时就会更新峰值，只有待写内存也清空后才能验证磁盘读取。
+            awaitFourCompletedSpills(cache)
+            assertEquals("匿名临时缓存文件打开后应立即 unlink 不在目录留痕", 0, checkNotNull(cacheDir.listFiles()).size)
 
             val callsAfterFill = calls.get()
+            val hitsBeforeRead = cache.snapshotStats().diskHits
             val spilledOffset = 8L * blockSize
             assertArrayEquals(
                 sample.copyOfRange(spilledOffset.toInt(), spilledOffset.toInt() + blockSize),
@@ -398,9 +418,20 @@ class SegmentedRemoteStreamCacheTest {
             )
             assertEquals("命中二级磁盘槽位不应触发新的远端请求", callsAfterFill, calls.get())
             val stats = cache.snapshotStats()
+            assertEquals(hitsBeforeRead + 1L, stats.diskHits)
             assertTrue("磁盘槽位峰值应至少为 4", stats.peakUsedDiskSlots >= 4)
             assertTrue("逻辑磁盘峰值应与槽位峰值一致", stats.peakLogicalDiskBytes >= 4L * blockSize)
         }
+    }
+
+    private fun awaitFourCompletedSpills(cache: SegmentedRemoteStreamCache) {
+        assertTrue(
+            "4 个槽位应完成写盘，内存只剩 16 个热缓存块",
+            awaitCondition {
+                val stats = cache.snapshotStats()
+                stats.activeDiskSlots == 4 && stats.cachedRamBlocks == 16
+            },
+        )
     }
 
     /** 磁盘槽位已满时，新溢出的块应依次复用窗口外最远的历史块槽位，较近的历史块保留。 */
@@ -448,26 +479,23 @@ class SegmentedRemoteStreamCacheTest {
             for (b in 8..27) {
                 cache.readRange(b.toLong() * blockSize, 4096)
             }
-            // 等待 4 个槽都完成异步写盘：待落盘区清空后缓存内存块数回到热内存上限 16。
-            assertTrue(
-                awaitCondition {
-                    val stats = cache.snapshotStats()
-                    stats.activeDiskSlots == 4 && stats.cachedRamBlocks == 16
-                },
-            )
+            awaitFourCompletedSpills(cache)
 
             // 再读取块 28、29，热内存依次淘汰块 12、13 入盘，应先后复用最远的块 8、9 的槽位。
             cache.readRange(28L * blockSize, 4096)
             cache.readRange(29L * blockSize, 4096)
-            assertTrue(
-                "块 8、9 应被淘汰，块 10..13 应保留",
-                awaitCondition {
-                    !cache.isBlockLocallyCached(8) &&
-                        !cache.isBlockLocallyCached(9) &&
-                        (10..13).all(cache::isBlockLocallyCached)
-                },
-            )
-            assertTrue("磁盘槽位峰值绝不超过预算上限 4", cache.snapshotStats().peakUsedDiskSlots <= 4)
+            awaitFourCompletedSpills(cache)
+            assertFalse(cache.isBlockLocallyCached(8))
+            assertFalse(cache.isBlockLocallyCached(9))
+            assertTrue((10..13).all(cache::isBlockLocallyCached))
+
+            val before = cache.snapshotStats()
+            val restored = cache.readRange(12L * blockSize, 2 * blockSize)
+            assertArrayEquals(sample.copyOfRange(12 * blockSize, 14 * blockSize), restored)
+            val after = cache.snapshotStats()
+            assertEquals(before.diskHits + 2, after.diskHits)
+            assertEquals(before.remoteMisses, after.remoteMisses)
+            assertTrue("磁盘槽位峰值绝不超过预算上限 4", after.peakUsedDiskSlots <= 4)
         }
     }
 
@@ -514,16 +542,18 @@ class SegmentedRemoteStreamCacheTest {
             }
 
             val currentPosMs = 15L * 60_000L
+            val cachedOnly = cache.cachedTimeRangesAfter(currentPosMs, durationMs)
+            assertEquals(currentPosMs..19L * 60_000L, cachedOnly.first())
             val ranges =
                 cache.cachedTimeRangesAfter(
                     positionMs = currentPosMs,
                     durationMs = durationMs,
-                    exoBufferedPositionMs = 16L * 60_000L,
+                    exoBufferedPositionMs = 20L * 60_000L,
                 )
-            // 当前位置后 10 分钟内按 1 秒采样，近处区间应精确到 15:00..19:00；历史块 8..11 不应出现。
+            // Exo 缓冲将近处的 15:00..19:00 延伸到 20:00，历史块 8..11 不应出现。
             // 前台未命中每次连拉 2 块，读取块 26 时会一并缓存块 27，远处区间因此是 24:00..28:00。
             assertEquals("应只有两段前向已缓存区间，实际 $ranges", 2, ranges.size)
-            assertEquals(currentPosMs..19L * 60_000L, ranges[0])
+            assertEquals(currentPosMs..20L * 60_000L, ranges[0])
             // 远处区间跨越 25:00 处的细粗采样分界，28:00 恰好落在粗采样桶边界上。
             assertEquals(24L * 60_000L..28L * 60_000L, ranges[1])
         }
@@ -551,7 +581,7 @@ class SegmentedRemoteStreamCacheTest {
                     if (shouldFailAuth.get()) throw AuthenticationRequired()
                     if (stallReads.get()) {
                         enteredStall.countDown()
-                        releaseStall.await(5, TimeUnit.SECONDS)
+                        assertTrue("测试未放行在途读取", releaseStall.await(15, TimeUnit.SECONDS))
                     }
                     return sample.copyOfRange(byteOffset.toInt(), byteOffset.toInt() + count)
                 }
@@ -573,28 +603,24 @@ class SegmentedRemoteStreamCacheTest {
             val targetOffset = 3L * SegmentedRemoteStreamCache.BLOCK_BYTES
             val pool = Executors.newFixedThreadPool(2)
             try {
-                val first = pool.submit(Callable { cache.readRange(targetOffset, 4096) })
+                val first = pool.submit(Callable { assertThrows(IOException::class.java) { cache.readRange(targetOffset, 4096) } })
                 assertTrue(enteredStall.await(3, TimeUnit.SECONDS))
-                val secondThread = AtomicReference<Thread>()
+                val waitsBefore = cache.snapshotStats().inFlightWaits
                 val second =
                     pool.submit(
                         Callable {
-                            secondThread.set(Thread.currentThread())
-                            runCatching { cache.readRange(targetOffset + 1024, 4096) }.exceptionOrNull()
+                            assertThrows(IOException::class.java) { cache.readRange(targetOffset + 1024, 4096) }
                         },
                     )
                 assertTrue(
-                    awaitCondition(timeoutSec = 2L) {
-                        !second.isDone &&
-                            secondThread.get()?.state in setOf(Thread.State.WAITING, Thread.State.TIMED_WAITING)
-                    },
+                    "第二次读取应等待同一在途块",
+                    awaitCondition(timeoutSec = 2L) { cache.snapshotStats().inFlightWaits == waitsBefore + 1 },
                 )
                 assertFalse("并发等待者在取消前不应提前结束", second.isDone)
                 cache.cancelActiveReads()
-                val secondError = second.get(2, TimeUnit.SECONDS)
-                assertTrue("取消后等待者应立即以 IOException 退出，实际 $secondError", secondError is IOException)
+                second.get(2, TimeUnit.SECONDS)
                 releaseStall.countDown()
-                runCatching { first.get(2, TimeUnit.SECONDS) }
+                first.get(2, TimeUnit.SECONDS)
             } finally {
                 releaseStall.countDown()
                 pool.shutdownNow()
@@ -602,82 +628,14 @@ class SegmentedRemoteStreamCacheTest {
         }
     }
 
-    /**
-     * 模拟 SMB 流 close() 需等待在途网络读取释放锁的情形：远跳打断预读和取消读取都应立即返回，
-     * 被打断的预读流改在后台线程关闭。
-     */
+    /** 分别让远跳和取消打断正在阻塞的预读，验证两种操作都能在后台关闭完成前返回。 */
     @Test fun farJumpAndCancel_closeBlockedPrefetchStreamOffCallerThread() {
-        val blockSize = SegmentedRemoteStreamCache.BLOCK_BYTES
-        val totalBlocks = 40
-        val enteredRead = CountDownLatch(1)
-        val releaseRead = CountDownLatch(1)
-        val closeStarted = CountDownLatch(1)
-        val upstream =
-            object : RandomAccessRemoteStream {
-                override val totalLengthBytes = totalBlocks.toLong() * blockSize
-                override val isExactSeekSupported = true
-
-                override fun openAt(byteOffset: Long): InputStream =
-                    object : InputStream() {
-                        override fun read(): Int = -1
-
-                        override fun read(
-                            b: ByteArray,
-                            off: Int,
-                            len: Int,
-                        ): Int {
-                            enteredRead.countDown()
-                            releaseRead.await(10, TimeUnit.SECONDS)
-                            return -1
-                        }
-
-                        override fun close() {
-                            closeStarted.countDown()
-                            releaseRead.await(10, TimeUnit.SECONDS)
-                        }
-                    }
-
-                override fun readRange(
-                    byteOffset: Long,
-                    count: Int,
-                ): ByteArray = ByteArray(count)
-            }
-        val cache =
-            SegmentedRemoteStreamCache(
-                upstream = upstream,
-                cacheDirectory = null,
-                maxMemoryBytes = 8L * 1024 * 1024,
-                maxDiskBytes = 0L,
-                prefetchAheadBytes = 4L * 1024 * 1024,
-            )
-        try {
-            // 40 块对应 40 分钟，锚点设在开头后后台从块 0 开始流式预读，并阻塞在网络读取中。
-            val mapper =
-                object : SeekPositionMapper {
-                    override val isSeekable: Boolean = true
-                    override val durationUs: Long = totalBlocks * 60_000_000L
-
-                    override fun bytePositionAt(timeUs: Long): Long =
-                        (timeUs.coerceIn(0L, durationUs) / 60_000_000L).coerceAtMost(totalBlocks - 1L) * blockSize
-                }
-            assertTrue(cache.updateSeekIndex(mapper))
-            cache.updatePlaybackPosition(0L)
-            assertTrue("后台预读应进入阻塞读取", enteredRead.await(3, TimeUnit.SECONDS))
-
-            val jumpStart = System.nanoTime()
+        withBlockedPrefetch { cache, _ ->
+            // 40 分钟对应 40 块，定位到第 30 分钟会跳出初始的 16 块窗口。
+            cache.updateDurationMs(40L * 60_000L)
             cache.updatePlaybackPosition(30L * 60_000L, isSeekTarget = true)
-            val jumpMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jumpStart)
-            assertTrue("远跳不应等待预读流关闭，实际耗时 $jumpMs ms", jumpMs < 500L)
-            assertTrue("被打断的预读流应在后台关闭", closeStarted.await(2, TimeUnit.SECONDS))
-
-            val cancelStart = System.nanoTime()
-            cache.cancelActiveReads()
-            val cancelMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart)
-            assertTrue("取消读取不应等待预读流关闭，实际耗时 $cancelMs ms", cancelMs < 500L)
-        } finally {
-            releaseRead.countDown()
-            cache.close()
         }
+        withBlockedPrefetch { cache, _ -> cache.cancelActiveReads() }
     }
 
     /**

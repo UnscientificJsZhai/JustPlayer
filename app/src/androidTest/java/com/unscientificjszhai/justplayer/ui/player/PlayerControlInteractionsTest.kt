@@ -1,8 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.player
 
-import android.os.SystemClock
-import android.view.SurfaceView
 import android.view.View
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,22 +33,16 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
-import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
-import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
-import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReason
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
-import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
 import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControlsFixture
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
+import com.unscientificjszhai.justplayer.ui.player.controls.StubPlayerEngine
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -406,6 +399,7 @@ class PlayerControlInteractionsTest {
     /** 暂停时推进超过自动隐藏时长确认菜单不收起，播放中触摸操作后重置计时，无操作满超时后菜单自动淡出并卸载。 */
     @Test
     fun playingControls_autoHideAfterTimeoutWhileInteractionAndPauseKeepThemVisible() {
+        val timeoutMs = DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong()
         val engineState =
             MutableStateFlow(
                 PlaybackSessionState(
@@ -425,29 +419,31 @@ class PlayerControlInteractionsTest {
                 val holder = remember { PlaybackControlsFixture(context, stubEngine, scope).also { fixture = it } }
                 val control by holder.controls.state.collectAsState()
                 val playback by stubEngine.state.collectAsState()
-                PlayerScreen(
-                    PlayerUiState(
-                        settings = AppSettings(control = ControlSettings(showSeekStepButtons = true)),
-                        playback = playback,
-                    ),
-                    control,
-                    false,
-                    {},
-                    { intent ->
-                        when (intent) {
-                            is PlayerIntent.Control -> holder.controls.dispatch(intent.action)
-                            is PlayerIntent.Seek -> stubEngine.seek(intent.position)
-                            else -> Unit
-                        }
-                    },
-                ) {}
+                CompositionLocalProvider(LocalControlsTimeoutMs provides { timeoutMs }) {
+                    PlayerScreen(
+                        PlayerUiState(
+                            settings = AppSettings(control = ControlSettings(showSeekStepButtons = true)),
+                            playback = playback,
+                        ),
+                        control,
+                        false,
+                        {},
+                        { intent ->
+                            when (intent) {
+                                is PlayerIntent.Control -> holder.controls.dispatch(intent.action)
+                                is PlayerIntent.Seek -> stubEngine.seek(intent.position)
+                                else -> Unit
+                            }
+                        },
+                    ) {}
+                }
             }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
 
             // 暂停态下超过自动隐藏时长也不应自动收起菜单。
-            compose.mainClock.advanceTimeBy(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong() + 1_000L)
+            compose.mainClock.advanceTimeBy(timeoutMs + 1_000L)
             compose.waitForIdle()
             assertTrue(
                 "暂停态不应自动隐藏控制层",
@@ -456,12 +452,12 @@ class PlayerControlInteractionsTest {
             )
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
 
-            // 切回播放态，推进 2.5 秒后点击按钮操作，验证倒计时被重置。
+            // 切回播放态，在超时前点击按钮操作，验证倒计时被重置。
             compose.runOnIdle { engineState.value = engineState.value.copy(status = PlaybackStatus.PLAYING) }
-            compose.mainClock.advanceTimeBy(2_500L)
+            compose.mainClock.advanceTimeBy(timeoutMs - 1_500L)
             compose.waitForIdle()
             compose.onNodeWithContentDescription("快进 10 秒").performTouchInput { click() }
-            compose.mainClock.advanceTimeBy(2_500L)
+            compose.mainClock.advanceTimeBy(timeoutMs - 1_500L)
             compose.waitForIdle()
             assertTrue(
                 "触摸交互后应重新计算完整自动隐藏时长",
@@ -470,7 +466,7 @@ class PlayerControlInteractionsTest {
             )
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
 
-            // 停止交互并等待超过默认自动隐藏时间及退场动画完成，控制层应自动收起卸载。
+            // 停止交互并等待超过自动隐藏时间及退场动画完成，控制层应自动收起卸载。
             compose.mainClock.advanceTimeBy(2_200L)
             compose.waitForIdle()
             assertFalse(
@@ -483,6 +479,44 @@ class PlayerControlInteractionsTest {
         } finally {
             compose.mainClock.autoAdvance = true
             compose.runOnUiThread { fixture?.close() }
+        }
+    }
+
+    /** 无障碍服务要求永久保留控件（`Long.MAX_VALUE`）时，播放中推进超过默认时长也不收起控制层。 */
+    @Test
+    fun playingControls_remainVisibleWhenAccessibilityRequestsInfiniteTimeout() {
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalControlsTimeoutMs provides { Long.MAX_VALUE }) {
+                    PlayerScreen(
+                        PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, 12_000L, 60_000L, true)),
+                        ControlState(visible = true),
+                        false,
+                        {},
+                        {},
+                    ) {}
+                }
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.mainClock.advanceTimeBy(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong() * 3)
+            compose.waitForIdle()
+            compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    private fun awaitSystemBars(
+        visible: Boolean,
+        view: () -> View?,
+    ) {
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            compose.runOnUiThread {
+                val insets = view()?.let(ViewCompat::getRootWindowInsets) ?: return@runOnUiThread false
+                insets.isVisible(WindowInsetsCompat.Type.statusBars()) == visible &&
+                    insets.isVisible(WindowInsetsCompat.Type.navigationBars()) == visible
+            }
         }
     }
 
@@ -502,33 +536,16 @@ class PlayerControlInteractionsTest {
             ) {}
         }
 
-        fun barsMatch(
-            expectStatusVisible: Boolean,
-            expectNavVisible: Boolean? = null,
-        ): Boolean {
-            val view = decorView ?: return false
-            val insets = ViewCompat.getRootWindowInsets(view) ?: return false
-            val statusVisible = insets.isVisible(WindowInsetsCompat.Type.statusBars())
-            val navVisible = insets.isVisible(WindowInsetsCompat.Type.navigationBars())
-            return statusVisible == expectStatusVisible &&
-                (expectNavVisible == null || navVisible == expectNavVisible)
-        }
-
-        compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = true) }
-
+        awaitSystemBars(visible = true) { decorView }
         compose.runOnIdle { controlState = controlState.copy(visible = false) }
-        compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = false, expectNavVisible = false) }
-
+        awaitSystemBars(visible = false) { decorView }
         compose.runOnIdle { controlState = controlState.copy(visible = true) }
-        compose.waitUntil(timeoutMillis = 5_000L) { barsMatch(expectStatusVisible = true) }
+        awaitSystemBars(visible = true) { decorView }
     }
 
-    /**
-     * 暂停测试时钟后从隐藏态展开控制层，只推进约三帧动画时间，验证系统栏与控制层同时开始淡入，
-     * 不再等到控制层淡入结束后才延迟显示。
-     */
+    /** 从隐藏态展开控制层，仅推进约三帧，验证淡入早期已请求显示系统栏。 */
     @Test
-    fun showingControls_startsSystemBarsWithControlsFade() {
+    fun showingControls_requestsSystemBarsEarlyInFade() {
         var controlState by mutableStateOf(ControlState(visible = false))
         var decorView: View? = null
         compose.setContent {
@@ -542,24 +559,13 @@ class PlayerControlInteractionsTest {
             ) {}
         }
 
-        fun statusBarVisible(): Boolean =
-            compose.runOnUiThread {
-                decorView
-                    ?.let(ViewCompat::getRootWindowInsets)
-                    ?.isVisible(WindowInsetsCompat.Type.statusBars()) == true
-            }
-
-        compose.waitUntil(timeoutMillis = 5_000L) { !statusBarVisible() }
+        awaitSystemBars(visible = false) { decorView }
         compose.mainClock.autoAdvance = false
         try {
             compose.runOnUiThread { controlState = controlState.copy(visible = true) }
             // 旧实现会在控制层淡入期间额外等待 180 ms 才请求显示系统栏。
             compose.mainClock.advanceTimeBy(48L)
-            val deadline = SystemClock.uptimeMillis() + 2_000L
-            while (!statusBarVisible() && SystemClock.uptimeMillis() < deadline) {
-                Thread.sleep(16L)
-            }
-            assertTrue("系统栏应与控制层在同一时刻开始显示", statusBarVisible())
+            awaitSystemBars(visible = true) { decorView }
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
         } finally {
             compose.mainClock.autoAdvance = true
@@ -634,77 +640,5 @@ class PlayerControlInteractionsTest {
         } finally {
             compose.runOnUiThread { fixture?.close() }
         }
-    }
-
-    /**
-     * 提供默认空实现的测试用播放器引擎桩基类，供各交互用例按需重写定位或逐帧行为。
-     *
-     * @param engineState 由测试用例驱动的可变播放状态流。
-     */
-    private open class StubPlayerEngine(
-        protected val engineState: MutableStateFlow<PlaybackSessionState>,
-    ) : PlayerEngine {
-        override val state = engineState.asStateFlow()
-
-        override suspend fun open(
-            source: MediaSource,
-            settings: AppSettings,
-            positionMs: Long,
-            startPaused: Boolean,
-        ) = Unit
-
-        override fun attach(
-            video: SurfaceView,
-            subtitles: SurfaceView,
-        ) = Unit
-
-        override fun detach() = Unit
-
-        override fun setAudioOnly(enabled: Boolean) = Unit
-
-        override fun play() = Unit
-
-        override fun restart() = true
-
-        override fun pause() = Unit
-
-        override fun seek(
-            positionMs: Long,
-            precise: Boolean,
-        ) {
-            engineState.value = engineState.value.copy(positionMs = positionMs)
-        }
-
-        override fun selectVideo(id: String) = Unit
-
-        override fun selectAudio(id: String) = Unit
-
-        override fun selectSubtitle(id: String?) = Unit
-
-        override suspend fun step(direction: FrameStepDirection): FrameStepResult =
-            FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-
-        override suspend fun setSpeed(speed: Float) = true
-
-        override fun setTimeStretching(enabled: Boolean) = true
-
-        override fun setAudioDelay(delayUs: Long) = Unit
-
-        override fun setSubtitleDelay(delayUs: Long) = Unit
-
-        override fun setScale(mode: VideoScaleMode) = Unit
-
-        override fun setEqualizer(curve: EqualizerCurve?) = Unit
-
-        override fun mediaInfo() = ""
-
-        override suspend fun addSubtitle(
-            uri: android.net.Uri,
-            displayName: String?,
-        ): String? = null
-
-        override fun stop() = Unit
-
-        override fun close() = Unit
     }
 }

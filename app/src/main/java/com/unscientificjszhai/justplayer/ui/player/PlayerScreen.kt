@@ -157,6 +157,9 @@ private val ProgressThumbRippleRadius = ExpandedProgressThumbRadius * 1.5f
 /** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
 internal val LocalPlayerSafeDrawingInsets = compositionLocalOf<WindowInsets?> { null }
 
+/** 控制层自动隐藏的等待时长，默认读取系统推荐的无障碍超时。 */
+internal val LocalControlsTimeoutMs = compositionLocalOf<(Context) -> Long> { ::resolveControlsTimeoutMs }
+
 /**
  * 绑定播放状态、视频与字幕 Surface、文档选择器以及返回导航。
  *
@@ -474,8 +477,10 @@ private fun HideIdlePlayerControls(
 ) {
     val context = LocalContext.current
     val latestOnIntent by rememberUpdatedState(onIntent)
+    val timeout = LocalControlsTimeoutMs.current
     LaunchedEffect(
         enabled,
+        timeout,
         interactionNonce,
         mediaKey,
         control.speed,
@@ -485,7 +490,7 @@ private fun HideIdlePlayerControls(
         control.b,
     ) {
         if (!enabled) return@LaunchedEffect
-        val timeoutMs = resolveControlsTimeoutMs(context)
+        val timeoutMs = timeout(context)
         if (timeoutMs == Long.MAX_VALUE) return@LaunchedEffect
         delay(timeoutMs.milliseconds)
         latestOnIntent(PlayerIntent.Control(ControlAction.SetVisible(false)))
@@ -1123,12 +1128,21 @@ private fun resolveControlsTimeoutMs(context: Context): Long {
             DEFAULT_CONTROLS_AUTO_HIDE_MS,
             AccessibilityManager.FLAG_CONTENT_CONTROLS,
         )
-    return if (recommended == Int.MAX_VALUE) {
+    return resolveControlsTimeoutMs(recommended)
+}
+
+/**
+ * 将系统无障碍服务建议的控件停留毫秒数换算为播放控制层自动隐藏时限。
+ *
+ * @param recommendedTimeoutMs `AccessibilityManager.getRecommendedTimeoutMillis` 返回的毫秒数。
+ * @return 不小于默认自动隐藏时长的毫秒数；系统建议永久保留控件时返回 [Long.MAX_VALUE]。
+ */
+internal fun resolveControlsTimeoutMs(recommendedTimeoutMs: Int): Long =
+    if (recommendedTimeoutMs == Int.MAX_VALUE) {
         Long.MAX_VALUE
     } else {
-        recommended.toLong().coerceAtLeast(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong())
+        recommendedTimeoutMs.toLong().coerceAtLeast(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong())
     }
-}
 
 @Composable
 private fun FadeOverlay(

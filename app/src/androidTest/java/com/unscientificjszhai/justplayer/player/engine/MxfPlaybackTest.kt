@@ -40,7 +40,7 @@ class MxfPlaybackTest {
     @Test
     fun localMxfVideo_playsNonBlackFramesAndReportsMxfContainerInMediaInfo() {
         val env = PlaybackTestEnvironment()
-        val sample = writeMxfSample(env.context.cacheDir, "local-sample.mxf")
+        val sample = writeMxfSample(env.context.cacheDir, "local-sample")
         val source =
             MediaSource.LocalVideo(
                 mediaKey = "test://synthetic/local-mxf",
@@ -62,7 +62,7 @@ class MxfPlaybackTest {
     @Test
     fun sequentialUnseekableLanMxfVideo_playsNonBlackFrames() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val sample = writeMxfSample(context.cacheDir, "lan-sequential-sample.mxf")
+        val sample = writeMxfSample(context.cacheDir, "lan-sequential-sample")
         val remote =
             object : LanFileBrowserRepository {
                 override suspend fun list(
@@ -123,7 +123,7 @@ class MxfPlaybackTest {
             }
             try {
                 runBlocking {
-                    withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                    withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                     val playing =
                         withTimeout(15_000.milliseconds) {
                             engine.state.first {
@@ -155,7 +155,7 @@ class MxfPlaybackTest {
                     playing
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
             }
         }
     }

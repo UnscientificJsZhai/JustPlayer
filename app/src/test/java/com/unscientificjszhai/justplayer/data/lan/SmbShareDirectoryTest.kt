@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.IOException
@@ -71,13 +72,21 @@ class SmbShareDirectoryTest {
         assertEquals(listOf("节目"), shares)
     }
 
-    /** 服务端返回空容器拒绝响应时传出认证相关错误，数据被截断时传出可恢复的 I/O 错误。 */
+    /** 服务端返回空容器拒绝响应或 DCE/RPC FAULT 拒绝时传出认证相关错误，数据被截断时传出可恢复的 I/O 错误。 */
     @Test
     fun distinguishesAccessDeniedFromTruncatedReply() {
         val denied = emptyPage(status = 5)
         assertThrows(SmbShareDirectory.AccessDenied::class.java) { readSinglePage(denied) }
+        val faultStatus = buffer(ByteArray(4)).putInt(5).array()
+        assertThrows(SmbShareDirectory.AccessDenied::class.java) {
+            SmbShareDirectory.listShares(
+                transact = { request -> if (buffer(request).getInt(12) == 1) bindAck() else packet(3, 2, faultStatus) },
+                read = { error("完整响应不应继续读管道") },
+            )
+        }
         val corrupt = emptyPage(status = 0).copyOf(13)
-        assertThrows(IOException::class.java) { readSinglePage(corrupt) }
+        val failure = assertThrows(IOException::class.java) { readSinglePage(corrupt) }
+        assertFalse(failure is SmbShareDirectory.AccessDenied)
     }
 
     private fun emptyPage(status: Int): ByteArray {
@@ -98,7 +107,8 @@ class SmbShareDirectoryTest {
         resume: Int,
         vararg shares: Triple<String, Int, String>,
     ): ByteArray {
-        val body = buffer(ByteArray(512))
+        val capacity = 128 + shares.sumOf { (name, _, remark) -> (name.length + remark.length) * 2 + 48 }
+        val body = buffer(ByteArray(capacity))
         body.putInt(1).putInt(1).putInt(0x00020000)
         body.putInt(shares.size).putInt(0x00020004).putInt(shares.size)
         shares.forEach { (_, type, _) -> body.putInt(0x00020008).putInt(type).putInt(0x0002000C) }
@@ -141,8 +151,10 @@ class SmbShareDirectoryTest {
         payload: ByteArray,
         flags: Int = 3,
     ): ByteArray {
-        val responseHeaderSize = if (type == 2) 8 else 0
+        val hasResponseHeader = type == 2 || type == 3
+        val responseHeaderSize = if (hasResponseHeader) 8 else 0
         val length = 16 + responseHeaderSize + payload.size
+        require(length <= UShort.MAX_VALUE.toInt()) { "DCE/RPC 片段长度越界: $length" }
         val packet = buffer(ByteArray(length))
         packet
             .put(5)
@@ -154,7 +166,7 @@ class SmbShareDirectoryTest {
             .putShort(length.toShort())
             .putShort(0)
             .putInt(id)
-        if (type == 2) packet.putInt(payload.size).putInt(0)
+        if (hasResponseHeader) packet.putInt(payload.size).putInt(0)
         return packet.put(payload).array()
     }
 

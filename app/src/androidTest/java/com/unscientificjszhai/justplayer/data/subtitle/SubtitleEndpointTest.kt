@@ -4,7 +4,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.data.lan.FtpProtocolClient
 import com.unscientificjszhai.justplayer.data.lan.LanClientRegistry
 import com.unscientificjszhai.justplayer.data.lan.SmbProtocolClient
-import com.unscientificjszhai.justplayer.data.lan.WebDavProtocolClient
+import com.unscientificjszhai.justplayer.data.lan.testWebDavClient
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
@@ -19,11 +19,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
-import java.io.IOException
+import java.nio.charset.CharacterCodingException
 
 /** 通过插桩参数指定实际共享，验证同目录外挂字幕的匹配、加载和格式校验。使用 subtitleMatrix=true 启用，连接参数与 LanEndpointTest 相同。 */
 class SubtitleEndpointTest {
-    /** 按不同语言扫描共享样片的字幕，检查无关文件仅供手选，损坏字幕被拒绝后仍能正确读取 SRT、ASS、WebVTT 和 GB18030 文本。 */
+    /** 按不同语言扫描共享样片的字幕，检查无关文件仅供手选，带 UTF-32 标记的损坏字幕解码失败后仍能正确读取 SRT、ASS、WebVTT 和 GB18030 文本。 */
     @Test fun configuredShare_matchesLoadsAndRejectsMalformedSubtitles() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("subtitleMatrix") == "true")
@@ -39,7 +39,7 @@ class SubtitleEndpointTest {
                 anonymousAccess = user == null,
             )
         val credentials = user?.let { LanCredentials(it, checkNotNull(args.getString("lanPassword"))) }
-        val client = LanClientRegistry(SmbProtocolClient(), FtpProtocolClient(), WebDavProtocolClient())[protocol]
+        val client = LanClientRegistry(SmbProtocolClient(), FtpProtocolClient(), testWebDavClient())[protocol]
         val remote =
             object : LanFileBrowserRepository {
                 override suspend fun list(
@@ -88,7 +88,7 @@ class SubtitleEndpointTest {
             try {
                 loader.load(malformed.key, malformed.displayName, "UTF-8")
                 fail("损坏字幕应被拒绝")
-            } catch (_: IOException) {
+            } catch (_: CharacterCodingException) {
                 // 同一共享中的其他字幕仍要能够正常读取。
             }
             val expectedText =

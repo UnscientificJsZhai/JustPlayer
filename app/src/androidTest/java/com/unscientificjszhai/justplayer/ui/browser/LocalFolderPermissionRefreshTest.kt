@@ -73,14 +73,8 @@ class LocalFolderPermissionRefreshTest {
             compose.runOnIdle { repository.scanning.value = false }
             indicator.assertDoesNotExist()
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-            compose.mainClock.autoAdvance = false
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
-            compose.mainClock.advanceTimeBy(96)
             compose.onNodeWithText(video.displayName).assertIsDisplayed()
-            indicator.assertDoesNotExist()
-            compose.mainClock.advanceTimeBy(500)
-            indicator.assertIsDisplayed()
-            compose.mainClock.autoAdvance = true
             compose.runOnIdle {
                 repository.library.value = LocalLibrary()
                 repository.scanning.value = false

@@ -5,19 +5,17 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.view.SurfaceView
 import android.widget.FrameLayout
-import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -31,7 +29,7 @@ class PlaybackMatrixTest {
         val env = PlaybackTestEnvironment()
         assumeTrue(env.args.containsKey("matrix"))
         val source = runBlocking { env.source("local/h264_1080p_multi_audio.mp4") }
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
@@ -46,7 +44,7 @@ class PlaybackMatrixTest {
             try {
                 runBlocking {
                     withContext(Dispatchers.Main) {
-                        launch(start = CoroutineStart.UNDISPATCHED) { engine.open(source, AppSettings()) }
+                        launch(start = CoroutineStart.UNDISPATCHED) { engine.openForTest(source, AppSettings()) }
                         engine.pause()
                     }
                     withTimeout(15_000.milliseconds) { engine.state.first { it.status == PlaybackStatus.PAUSED } }
@@ -77,20 +75,52 @@ class PlaybackMatrixTest {
                         }
                     assertEquals(landed.confirmedPositionMs, landed.positionMs)
                     withContext(Dispatchers.Main) { engine.play() }
-                    withTimeout(15_000.milliseconds) { engine.state.first { (it.confirmedPositionMs ?: 0L) >= target } }
+                    val resumeFrom = checkNotNull(landed.confirmedPositionMs)
+                    withTimeout(15_000.milliseconds) {
+                        engine.state.first {
+                            it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= resumeFrom + 250
+                        }
+                    }
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
             }
         }
     }
 
-    /** 从配置的来源逐一打开样片，检查起播进度、音轨或字幕轨、定位到中点以及系统合成画面的明暗变化。 */
+    private suspend fun verifyBackwardSeek(
+        engine: ExoFfmpegPlayerEngine,
+        path: String,
+    ) {
+        withContext(Dispatchers.Main) {
+            val origin = checkNotNull(engine.state.value.confirmedPositionMs)
+            val target = 650L
+            val validRange = target - 120..target + 800
+            assertTrue("$path 反向定位前的进度 $origin ms 过短", origin > validRange.last)
+            val firstChanged =
+                async(immediateCollector) {
+                    engine.state.first {
+                        it.status == PlaybackStatus.PLAYING && it.confirmedPositionMs != null && it.confirmedPositionMs != origin
+                    }
+                }
+            engine.seek(target, precise = true)
+            // ActiveSeekGuard 会暂时隐藏过早的进度，先独立核对播放器收到的目标，防止跳到零后自然播放蒙混过关。
+            val requested = checkNotNull(engine.playerPositionForTest)
+            assertTrue("$path 指定 $target ms，播放器收到 $requested ms", requested in target - 50..target + 50)
+            val first = withTimeout(20_000.milliseconds) { firstChanged.await() }
+            assertTrue(
+                "$path 从 $origin 反向定位至 $target ms，首个新确认状态为 $first",
+                checkNotNull(first.confirmedPositionMs) in validRange,
+            )
+        }
+    }
+
+    /** 从配置的来源逐一打开样片，检查起播进度、音轨或字幕轨、反向定位后的新帧输出以及系统合成画面的明暗变化。 */
     @Test fun fixtureVideos_renderAdvanceAndSeekOnSelectedTransport() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.containsKey("matrix"))
         val env = PlaybackTestEnvironment()
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
             activity.onActivity { host ->
@@ -117,26 +147,32 @@ class PlaybackMatrixTest {
                     for (path in paths) {
                         val source = env.source(path)
                         android.util.Log.i("JustPlayerMatrix", "打开 $path")
-                        withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                        withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                         val started =
                             withTimeout(30_000.milliseconds) {
                                 engine.state.first {
                                     it.status == PlaybackStatus.ERROR ||
-                                        (it.positionMs > 400 && it.durationMs > 0 && it.seekable)
+                                        (
+                                            it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= 1_600 &&
+                                                it.durationMs > 0 && it.seekable
+                                        )
                                 }
                             }
                         assertTrue("$path 起播失败：$started", started.status != PlaybackStatus.ERROR)
                         if (path.endsWith("multi_audio.mp4")) assertTrue(started.audioTracks.size >= 2)
                         if (path.endsWith("影片.mkv")) assertTrue(started.subtitleTracks.size >= 2)
-                        args.getString("linearMs")?.toLong()?.let { delay(it.milliseconds) }
-                        val target = started.durationMs / 2
-                        withContext(Dispatchers.Main) { engine.seek(target) }
-                        val reached =
-                            withTimeoutOrNull(20_000.milliseconds) {
-                                engine.state.first { (it.confirmedPositionMs ?: -1L) in target - 300..target + 2000 }
+                        args.getString("linearMs")?.toLong()?.let { requested ->
+                            val remaining = started.durationMs - checkNotNull(started.confirmedPositionMs)
+                            delay(minOf(requested, remaining - 500L).coerceAtLeast(0L).milliseconds)
+                        }
+                        verifyBackwardSeek(engine, path)
+                        video.awaitViewport()
+                        withTimeout(5_000.milliseconds) {
+                            val baseline = withContext(Dispatchers.Main) { engine.videoFramesForTest }
+                            while (withContext(Dispatchers.Main) { engine.videoFramesForTest <= baseline }) {
+                                delay(16.milliseconds)
                             }
-                        assertTrue("$path 定位 $target 毫秒失败，当前为 ${engine.state.value}", reached != null)
-                        delay(300.milliseconds)
+                        }
                         val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
                         if (diagnosticHold > 0) delay(diagnosticHold.milliseconds)
 
@@ -146,7 +182,7 @@ class PlaybackMatrixTest {
                     }
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
             }
         }
     }

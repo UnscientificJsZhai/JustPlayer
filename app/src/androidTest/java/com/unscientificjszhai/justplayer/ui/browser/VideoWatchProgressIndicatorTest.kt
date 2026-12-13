@@ -44,12 +44,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
-/** 验证缩略图底边内侧进度条的尺寸约束，以及本地目录、局域网目录和首页的进度实时展示、无障碍语义与文字对齐。 */
+/** 验证本地目录与局域网目录中的观看进度和无障碍语义。 */
 class VideoWatchProgressIndicatorTest {
     @get:Rule
     val compose = createComposeRule()
 
     private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
+
+    private fun assertProgressCleared(title: String) {
+        val row = hasText(title) and SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
+        compose.waitUntil(5_000) { compose.onAllNodes(row).fetchSemanticsNodes().size == 1 }
+        compose.onNode(row).assertIsDisplayed()
+        compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
+    }
 
     /** 在本地目录与局域网目录切换观看中途、播完与清空状态，验证进度条与无障碍语义实时同步且局域网不重拉目录。 */
     @Test
@@ -193,10 +200,7 @@ class VideoWatchProgressIndicatorTest {
                 val session = history.open(localVideo, ResumePolicy.DIRECT_RESUME)
                 history.save(session, positionMs = 60_000L, durationMs = 60_000L, completed = true)
             }
-            compose.waitUntil(5_000) {
-                compose.onAllNodes(hasText("episode.mp4") and stateDescription("已观看 50%")).fetchSemanticsNodes().isEmpty()
-            }
-            compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
+            assertProgressCleared("episode.mp4")
 
             compose.runOnIdle {
                 lanModel.dispatch(FolderIntent.EnsureLoaded)
@@ -210,12 +214,7 @@ class VideoWatchProgressIndicatorTest {
             runBlocking {
                 history.clearProgress()
             }
-            compose.waitUntil(5_000) {
-                lanModel.uiState.value.folder.entries
-                    .firstOrNull()
-                    ?.watchProgress == null
-            }
-            compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertDoesNotExist()
+            assertProgressCleared("remote.mkv")
             assertEquals("观看进度变化不应重新请求局域网目录", 1, lanListCalls)
         } finally {
             localModel.viewModelScope.cancel()

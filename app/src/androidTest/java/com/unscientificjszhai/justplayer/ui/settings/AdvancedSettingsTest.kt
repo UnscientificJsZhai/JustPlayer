@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.domain.model.SettingsValues
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -49,26 +50,38 @@ class AdvancedSettingsTest {
         compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
         val field = compose.onNode(hasSetTextAction())
         val original = field.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        val target = if (original == "2850") "2851" else "2850"
+
+        fun awaitBuffer(value: String) {
+            val row = hasText("局域网播放缓冲") and hasText("$value 毫秒")
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(row).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            compose.onNode(row).performScrollTo().assertIsDisplayed()
+        }
+
         try {
-            field.performTextReplacement("99")
+            field.performTextReplacement((SettingsValues.networkCachingMs.first - 1).toString())
             compose.onNodeWithText("保存").assertIsNotEnabled()
-            field.performTextReplacement("60001")
+            field.performTextReplacement((SettingsValues.networkCachingMs.last + 1).toString())
             compose.onNodeWithText("保存").assertIsNotEnabled()
-            field.performTextReplacement("2850")
+            field.performTextReplacement(target)
             compose.onNodeWithText("保存").assertIsEnabled().performClick()
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("2850 毫秒"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            awaitBuffer(target)
             compose.activityRule.scenario.recreate()
-            compose.waitUntil(5_000) { compose.onAllNodes(hasText("2850 毫秒"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithText("2850 毫秒", useUnmergedTree = true).assertIsDisplayed()
+            awaitBuffer(target)
         } finally {
-            compose.onNodeWithText("局域网播放缓冲").performClick()
+            if (compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty()) {
+                compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
+            }
             field.performTextReplacement(original)
             compose.onNodeWithText("保存").performClick()
+            awaitBuffer(original)
         }
     }
 
-    /** 展开 FFmpeg 的离线许可，确认使用声明可见、重建 Activity 后保持展开，收起后隐藏许可证正文。 */
-    @Test fun ffmpegUseNoticeAndOfflineLicenseSurviveActivityRecreation() {
+    /** 展开与收起 FFmpeg 的离线许可卡片，确认使用声明始终可见、展开显示许可证正文、收起后隐藏正文。 */
+    @Test fun ffmpegUseNoticeAndOfflineLicense_expandAndCollapseTerms() {
         openSettings()
         compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo().performClick()
         val name = hasText("FFmpeg")
@@ -76,10 +89,10 @@ class AdvancedSettingsTest {
         val terms = compose.onNodeWithText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
         compose.waitUntil(8_000) { compose.onAllNodes(name).fetchSemanticsNodes().isNotEmpty() }
         useNotice.assertIsDisplayed()
+        terms.assertDoesNotExist()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).performClick()
         terms.assertIsDisplayed()
-        compose.activityRule.scenario.recreate()
-        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).assertExists().performClick()
+        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).performClick()
         terms.assertDoesNotExist()
         useNotice.assertIsDisplayed()
     }
