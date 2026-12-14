@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 用片尾 moov 的实际音视频检查顺序共享首播、索引识别及续播。 */
+@RequiresVideoPlayback
 class SequentialMp4PlaybackTest {
     /**
      * 总长未知的共享仅允许从零偏移读取。验证默认 SDR 样片（以及通过 `tailMp4` 参数可选传入的 HDR10 片尾索引样片）

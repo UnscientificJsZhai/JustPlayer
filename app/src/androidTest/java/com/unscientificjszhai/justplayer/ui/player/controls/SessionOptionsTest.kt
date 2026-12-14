@@ -9,12 +9,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -357,7 +360,18 @@ class SessionOptionsTest {
                 {},
             )
         }
-        compose.onNodeWithText("定位与同步").performClick()
+        // 两侧各留 16 dp，实际可用宽度达到 480 dp 后首两个入口应并排。
+        val sheet = compose.onNode(isDialog()).getUnclippedBoundsInRoot()
+        val picture = compose.onNodeWithText("画面、亮度与音量").getUnclippedBoundsInRoot()
+        val equalizer = compose.onNodeWithText("均衡器").getUnclippedBoundsInRoot()
+        if (sheet.right - sheet.left >= 512.dp) {
+            assertEquals(picture.top.value, equalizer.top.value, 1f)
+            assertTrue(picture.right <= equalizer.left)
+        } else {
+            assertTrue(picture.bottom <= equalizer.top)
+            assertEquals(picture.left.value, equalizer.left.value, 1f)
+        }
+        compose.onNodeWithText("定位与同步").performScrollTo().performClick()
         compose.onNodeWithText("倍速播放时保持音调").performScrollTo().performClick()
         compose.onNodeWithContentDescription("返回").performClick()
         compose.onNodeWithText("均衡器").performScrollTo().performClick()

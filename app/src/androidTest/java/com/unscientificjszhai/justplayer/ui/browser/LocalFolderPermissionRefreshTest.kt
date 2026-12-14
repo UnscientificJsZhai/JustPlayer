@@ -22,6 +22,7 @@ import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailReposit
 import com.unscientificjszhai.justplayer.domain.usecase.ScanLocalFoldersUseCase
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -35,6 +36,7 @@ class LocalFolderPermissionRefreshTest {
         val folder = LocalFolderId("primary", "Movies")
         val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
         val cached = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
+        var refreshes = 0
         val repository =
             object : LocalMediaRepository {
                 override val library = MutableStateFlow(cached)
@@ -43,6 +45,7 @@ class LocalFolderPermissionRefreshTest {
                 override suspend fun resolveVideo(mediaKey: String) = library.value.video(mediaKey)
 
                 override fun refresh() {
+                    refreshes++
                     scanning.value = true
                 }
             }
@@ -72,8 +75,16 @@ class LocalFolderPermissionRefreshTest {
             compose.mainClock.autoAdvance = true
             compose.runOnIdle { repository.scanning.value = false }
             indicator.assertDoesNotExist()
+            val beforeResume = compose.runOnIdle { refreshes }
+            compose.mainClock.autoAdvance = false
             compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
             compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            compose.mainClock.advanceTimeBy(448)
+            compose.runOnIdle { assertEquals(beforeResume + 1, refreshes) }
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(128)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
             compose.onNodeWithText(video.displayName).assertIsDisplayed()
             compose.runOnIdle {
                 repository.library.value = LocalLibrary()
@@ -83,6 +94,7 @@ class LocalFolderPermissionRefreshTest {
             compose.onNodeWithText("目录为空").assertIsDisplayed()
             indicator.assertDoesNotExist()
         } finally {
+            compose.mainClock.autoAdvance = true
             model.viewModelScope.cancel()
         }
     }

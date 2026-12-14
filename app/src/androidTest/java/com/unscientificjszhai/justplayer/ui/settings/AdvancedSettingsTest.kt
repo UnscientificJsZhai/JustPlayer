@@ -9,12 +9,14 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
@@ -86,13 +88,18 @@ class AdvancedSettingsTest {
         compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo().performClick()
         val name = hasText("FFmpeg")
         val useNotice = compose.onNodeWithText("JustPlayer 动态链接以严格 LGPL-2.1 模式编译的 FFmpeg", substring = true, useUnmergedTree = true)
-        val terms = compose.onNodeWithText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
+        val heading = hasText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
+        val terms = compose.onNode(heading)
+        val list = compose.onNode(hasScrollToNodeAction())
         compose.waitUntil(8_000) { compose.onAllNodes(name).fetchSemanticsNodes().isNotEmpty() }
         useNotice.assertIsDisplayed()
         terms.assertDoesNotExist()
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).performClick()
+        list.performScrollToNode(heading)
         terms.assertIsDisplayed()
+        list.performScrollToNode(name)
         compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).performClick()
+        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).assertIsDisplayed()
         terms.assertDoesNotExist()
         useNotice.assertIsDisplayed()
     }

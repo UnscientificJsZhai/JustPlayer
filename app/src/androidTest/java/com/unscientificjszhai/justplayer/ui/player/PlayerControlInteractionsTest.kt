@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -79,7 +81,9 @@ class PlayerControlInteractionsTest {
             // 沿光标中心竖线测量实心部分，排除外围的半透明波纹。
             val x = pixels.width / 2
             val threshold = pixels[x, pixels.height / 2].luminance() / 2
-            return (0 until pixels.height).count { pixels[x, it].luminance() > threshold }
+            return (x - 1..x + 1).map { column ->
+                (0 until pixels.height).count { pixels[column, it].luminance() > threshold }
+            }.sorted()[1]
         }
 
         compose.mainClock.autoAdvance = false
@@ -110,7 +114,8 @@ class PlayerControlInteractionsTest {
             // 在放大后的光标与波纹外缘之间取样，避开光标边缘的抗锯齿像素。
             val y = (pixels.height / 2 - with(compose.density) { 10.dp.roundToPx() }).coerceAtLeast(0)
             val start = (pixels.width * fromFraction).toInt()
-            return (start until pixels.width).any { pixels[it, y] != pixels[0, y] }
+            val background = pixels[0, y]
+            return (start until pixels.width).count { pixels[it, y] != background } >= 3
         }
 
         slider.performTouchInput { down(center) }
@@ -217,6 +222,10 @@ class PlayerControlInteractionsTest {
         compose.setContent {
             PlayerGestures(ControlSettings(tapPlaybackEnabled = true), ControlState(), 20000, 120000, true, sent::add)
         }
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasTestTag("player-gestures"))
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).any { it.size.width > 0 && it.size.height > 0 }
+        }
         val canvas = compose.onNodeWithTag("player-gestures")
         canvas.performTouchInput {
             doubleClick(Offset(centerX, centerY))
@@ -255,7 +264,9 @@ class PlayerControlInteractionsTest {
     fun horizontalScrubShowsPreviewHudAndSubSlopJitterDoesNotSeek() {
         val sent = mutableListOf<PlayerIntent>()
         var status by mutableStateOf(PlaybackStatus.PLAYING)
+        var touchSlop = 0f
         compose.setContent {
+            touchSlop = LocalViewConfiguration.current.touchSlop
             var controls by remember { mutableStateOf(ControlState(visible = false)) }
             PlayerScreen(
                 PlayerUiState(
@@ -278,7 +289,7 @@ class PlayerControlInteractionsTest {
         val canvas = compose.onNodeWithTag("player-gestures")
         canvas.performTouchInput {
             down(Offset(centerX, centerY))
-            moveBy(Offset(1.5f, 0f))
+            moveBy(Offset(touchSlop / 2, 0f))
             up()
         }
         compose.runOnIdle {
@@ -287,37 +298,33 @@ class PlayerControlInteractionsTest {
             sent.clear()
         }
 
-        canvas.performTouchInput {
-            down(Offset(width * .2f, centerY))
-            moveBy(Offset(width * .4f, 0f))
-        }
-        compose.onNodeWithText("/", substring = true).assertIsDisplayed()
-        compose.runOnIdle {
-            assertTrue(
-                sent.any { ((it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview)?.targetMs != null },
-            )
-            assertTrue(sent.none { it is PlayerIntent.Seek })
+        fun drag(fraction: Float, expectedMs: Long, resume: Boolean) {
+            canvas.performTouchInput {
+                down(center)
+                // 越过系统触摸阈值后，剩余的位移才计入定位距离。
+                val slop = if (fraction > 0) touchSlop else -touchSlop
+                moveBy(Offset(width * fraction + slop, 0f))
+            }
+            compose.onNodeWithText("/", substring = true).assertIsDisplayed()
+            fun previews() = sent.mapNotNull { (it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview }
+            val preview = compose.runOnIdle {
+                assertTrue(sent.none { it is PlayerIntent.Seek })
+                checkNotNull(previews().last().targetMs)
+            }
+            assertEquals("拖动应按视口比例定位", expectedMs.toDouble(), preview.toDouble(), 2.0)
+            canvas.performTouchInput { up() }
+            compose.runOnIdle {
+                assertEquals(null, previews().last().targetMs)
+                val seek = sent.filterIsInstance<PlayerIntent.Seek>().single()
+                assertEquals(preview, seek.position)
+                assertEquals(resume, seek.resumePlayback)
+                sent.clear()
+            }
         }
 
-        canvas.performTouchInput { up() }
-        compose.runOnIdle {
-            val previews = sent.mapNotNull { (it as? PlayerIntent.Control)?.action as? ControlAction.ScrubPreview }
-            assertEquals(null, previews.last().targetMs)
-            val seekIntent = sent.filterIsInstance<PlayerIntent.Seek>().single()
-            assertTrue("播放态横向拖动松手后应继续从目标位置播放", seekIntent.resumePlayback)
-            sent.clear()
-            status = PlaybackStatus.PAUSED
-        }
-
-        canvas.performTouchInput {
-            down(Offset(width * .2f, centerY))
-            moveBy(Offset(width * .3f, 0f))
-            up()
-        }
-        compose.runOnIdle {
-            val pausedSeek = sent.filterIsInstance<PlayerIntent.Seek>().single()
-            assertFalse("暂停态横向拖动松手后应保持暂停，不得自动继续播放", pausedSeek.resumePlayback)
-        }
+        drag(.4f, 78_000L, resume = true)
+        compose.runOnIdle { status = PlaybackStatus.PAUSED }
+        drag(-.2f, 6_000L, resume = false)
     }
 
     /** 接入真实控制层状态机锁定界面，验证仅显示解锁入口；解锁后快进和快退 10 秒按钮立即恢复并提交精确的定位目标。 */
@@ -485,6 +492,7 @@ class PlayerControlInteractionsTest {
     /** 无障碍服务要求永久保留控件（`Long.MAX_VALUE`）时，播放中推进超过默认时长也不收起控制层。 */
     @Test
     fun playingControls_remainVisibleWhenAccessibilityRequestsInfiniteTimeout() {
+        val sent = mutableListOf<PlayerIntent>()
         compose.mainClock.autoAdvance = false
         try {
             compose.setContent {
@@ -494,13 +502,14 @@ class PlayerControlInteractionsTest {
                         ControlState(visible = true),
                         false,
                         {},
-                        {},
+                        sent::add,
                     ) {}
                 }
             }
             compose.mainClock.advanceTimeByFrame()
             compose.mainClock.advanceTimeBy(DEFAULT_CONTROLS_AUTO_HIDE_MS.toLong() * 3)
             compose.waitForIdle()
+            assertFalse(PlayerIntent.Control(ControlAction.SetVisible(false)) in sent)
             compose.onNodeWithTag("player-top-scrim").assertIsDisplayed()
         } finally {
             compose.mainClock.autoAdvance = true

@@ -59,10 +59,18 @@ class FileSortMenuTest {
 
     private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
-    private fun assertLocalOrder(vararg videos: String) {
+    private fun assertLocalOrder(model: LocalFolderViewModel, vararg videos: String) {
         val titles = listOf("Alpha", "Beta") + videos
-        val tops = titles.map { compose.onNodeWithText(it).getUnclippedBoundsInRoot().top }
-        assertTrue("应按顺序显示 $titles，实际纵坐标为 $tops", tops.zipWithNext().all { (first, second) -> first < second })
+        compose.waitUntil(5_000) { model.uiState.value.entries.map { it.title } == titles }
+        // 矮窗口只组合可见行，每次在同一滚动位置比较相邻两行。
+        val list = compose.onNode(hasScrollAction())
+        titles.zipWithNext().forEachIndexed { index, (first, second) ->
+            list.performScrollToIndex(index)
+            val top = compose.onNodeWithText(first).assertIsDisplayed().getUnclippedBoundsInRoot().top
+            val next = compose.onNodeWithText(second).assertIsDisplayed().getUnclippedBoundsInRoot().top
+            assertTrue("$first 应在 $second 上方，实际纵坐标为 $top、$next", top < next)
+        }
+        list.performScrollToIndex(0)
     }
 
     /** 在本地目录切换排序后验证列表重排与无障碍状态更新，切换到共享同一设置仓库的局域网目录后再切换排序且不重复请求网络。 */
@@ -187,7 +195,7 @@ class FileSortMenuTest {
                 }
             }
 
-            assertLocalOrder("average.mp4", "large.mp4", "small.mp4")
+            assertLocalOrder(localModel, "average.mp4", "large.mp4", "small.mp4")
             compose.onNode(hasContentDescription("排序方式") and stateDescription("名称，正序")).assertIsDisplayed().performClick()
             compose.onNode(hasText("名称")).assertIsDisplayed().assertIsSelected()
             compose.onNode(hasText("大小")).assertIsDisplayed().assertIsNotSelected()
@@ -196,11 +204,11 @@ class FileSortMenuTest {
             compose.onNode(hasText("倒序")).assertIsDisplayed().assertIsNotSelected()
 
             compose.onNodeWithText("大小").performClick()
-            assertLocalOrder("small.mp4", "average.mp4", "large.mp4")
+            assertLocalOrder(localModel, "small.mp4", "average.mp4", "large.mp4")
             compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，正序")).assertIsDisplayed().performClick()
             compose.onNodeWithText("倒序").performClick()
             compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，倒序")).assertIsDisplayed()
-            assertLocalOrder("large.mp4", "average.mp4", "small.mp4")
+            assertLocalOrder(localModel, "large.mp4", "average.mp4", "small.mp4")
 
             compose.runOnIdle {
                 lanModel.dispatch(FolderIntent.EnsureLoaded)

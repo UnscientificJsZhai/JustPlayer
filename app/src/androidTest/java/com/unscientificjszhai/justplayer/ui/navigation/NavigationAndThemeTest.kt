@@ -22,6 +22,7 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
@@ -287,11 +288,20 @@ class NavigationAndThemeTest {
         fun isDynamic() = dynamic.fetchSemanticsNode().config[SemanticsProperties.ToggleableState] == ToggleableState.On
 
         val wasOn = isDynamic()
-        try {
-            compose.onNodeWithText(target).performClick()
+        // use 会保留原始断言错误，同时将清理异常附加到该错误。
+        val restoreAppearance = AutoCloseable {
+            if (supported && isDynamic() != wasOn) {
+                dynamic.performScrollTo().assertIsDisplayed().performClick()
+                compose.waitUntil(5_000) { isDynamic() == wasOn }
+            }
+            compose.onNodeWithText(original).performScrollTo().assertIsDisplayed().performClick()
+            awaitTheme(original)
+        }
+        restoreAppearance.use {
+            compose.onNodeWithText(target).performScrollTo().assertIsDisplayed().performClick()
             awaitTheme(target)
             if (supported) {
-                dynamic.assertIsEnabled().performClick()
+                dynamic.performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
                 compose.waitUntil(5_000) { isDynamic() != wasOn }
             } else {
                 dynamic.assertIsNotEnabled().assertIsOff()
@@ -300,13 +310,6 @@ class NavigationAndThemeTest {
             compose.activityRule.scenario.recreate()
             awaitTheme(target)
             if (supported && !wasOn) dynamic.assertIsOn() else dynamic.assertIsOff()
-        } finally {
-            if (supported && isDynamic() != wasOn) {
-                dynamic.performClick()
-                compose.waitUntil(5_000) { isDynamic() == wasOn }
-            }
-            compose.onNodeWithText(original).performClick()
-            awaitTheme(original)
         }
     }
 }

@@ -2,10 +2,9 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.view.Gravity
 import android.view.SurfaceView
 import android.widget.FrameLayout
-import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
@@ -31,6 +30,7 @@ import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 将设备合成画面与 FFmpeg 参考帧逐一比对，验证步进、边界提示与恢复播放。 */
+@RequiresVideoPlayback
 class FramePresentationTest {
     /** 暂停起播并在首次步进读取时间戳期间立即恢复播放，确认未完成的步进被取消，引擎继续播放并呈现后续画面。 */
     @Test fun resumeWhileFirstStepReadsSamples_keepsContinuousPlayback() {
@@ -44,7 +44,7 @@ class FramePresentationTest {
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(576, 324, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
@@ -127,7 +127,7 @@ class FramePresentationTest {
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(576, 324, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
@@ -187,9 +187,7 @@ class FramePresentationTest {
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { layer ->
-                    root.addView(layer, FrameLayout.LayoutParams(576, 324, Gravity.CENTER))
-                }
+                root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
@@ -316,32 +314,11 @@ class FramePresentationTest {
         video: SurfaceView,
         reference: ByteArray,
     ): Int {
-        val point = IntArray(2)
-        val size = IntArray(2)
-        withContext(Dispatchers.Main) {
-            video.getLocationOnScreen(point)
-            size[0] = video.width
-            size[1] = video.height
-        }
-        val videoWidth = size[0]
-        val videoHeight = size[1]
-        if (videoWidth <= 0 || videoHeight <= 0) return -1
-        val screen = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return -1
-        var crop: Bitmap? = null
-        var view: Bitmap? = null
+        val frame = video.captureVideoFrame(96, 54) ?: return -1
         return try {
-            val left = point[0]
-            val top = point[1]
-            if (left < 0 || top < 0 || left + videoWidth > screen.width || top + videoHeight > screen.height) {
-                return -1
-            }
-            crop = Bitmap.createBitmap(screen, left, top, videoWidth, videoHeight)
-            view = Bitmap.createScaledBitmap(crop, 96, 54, true)
-            findBestMatchingFrameIndex(view, reference)
+            findBestMatchingFrameIndex(frame, reference)
         } finally {
-            if (view != null && view !== crop) view.recycle()
-            if (crop != null && crop !== screen) crop.recycle()
-            screen.recycle()
+            frame.recycle()
         }
     }
 

@@ -1,10 +1,10 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.net.Uri
-import android.view.Gravity
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
@@ -25,6 +25,7 @@ import kotlin.time.Duration.Companion.milliseconds
 
 /** 使用预编码轻量本地视频端到端验证播放中滑动定位不回跳、逐帧查看正反向步进精确往返及恢复播放无进度抖动。 */
 @RunWith(AndroidJUnit4::class)
+@RequiresVideoPlayback
 class FrameStepPreloadAndSeekTest {
     /** 播放中从起播位置定位至 4.2 秒目标点，采集过渡期间全部状态快照，确认进度不再回跳至起播旧时间。 */
     @Test fun playingSeek_keepsTargetPositionWithoutBouncingBackToOrigin() {
@@ -46,7 +47,7 @@ class FrameStepPreloadAndSeekTest {
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
@@ -102,7 +103,7 @@ class FrameStepPreloadAndSeekTest {
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)

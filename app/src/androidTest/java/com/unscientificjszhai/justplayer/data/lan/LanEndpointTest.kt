@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresLanEndpoint
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
@@ -34,6 +35,7 @@ internal fun testWebDavClient(): WebDavProtocolClient =
     )
 
 /** 使用插桩参数指定的真实共享端点验证认证、目录枚举与随机读取。未提供端点参数时跳过这些用例。 */
+@RequiresLanEndpoint
 class LanEndpointTest {
     /** 探测指定共享、列出样片并比较两个偏移读取的重叠字节，检查认证成功和错误密码状态；拒绝证书时确认失败来自证书校验。 */
     @Test fun configuredServer_listsDirectoryAuthenticatesAndReadsAtOffset() {

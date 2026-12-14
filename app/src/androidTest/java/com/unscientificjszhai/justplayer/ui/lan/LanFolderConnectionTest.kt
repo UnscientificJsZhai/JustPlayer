@@ -113,8 +113,14 @@ class LanFolderConnectionTest {
         val retry = compose.onNodeWithText("重试连接")
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
         try {
+            compose.mainClock.autoAdvance = false
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
+            compose.mainClock.advanceTimeBy(448)
             compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(128)
+            indicator.assertIsDisplayed()
+            compose.mainClock.autoAdvance = true
 
             compose.runOnIdle {
                 probeResults.value = listOf(MonitoredServer(server, online), MonitoredServer(other, offline))
@@ -158,6 +164,7 @@ class LanFolderConnectionTest {
             compose.onNodeWithText("目录为空").assertIsDisplayed()
             indicator.assertDoesNotExist()
         } finally {
+            compose.mainClock.autoAdvance = true
             folderModel.viewModelScope.cancel()
             serversModel.viewModelScope.cancel()
             database.close()

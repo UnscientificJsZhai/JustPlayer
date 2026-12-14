@@ -3,11 +3,13 @@ package com.unscientificjszhai.justplayer.ui.playlist
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
@@ -78,29 +80,30 @@ class PlaylistsScreenTest {
 
         val list = compose.onNode(hasScrollToNodeAction())
         list.performScrollToNode(hasText("第一集.mp4"))
-        compose.onAllNodesWithContentDescription("上移")[0].assertIsNotEnabled()
-        compose.onAllNodesWithContentDescription("下移")[0].assertIsEnabled().performClick()
+        val first = hasAnyAncestor(hasText("第一集.mp4"))
+        compose.onNode(hasContentDescription("上移") and first).assertIsDisplayed().assertIsNotEnabled()
+        compose.onNode(hasContentDescription("下移") and first).assertIsDisplayed().assertIsEnabled().performClick()
 
         list.performScrollToNode(hasText("第二集.mp4"))
-        val downButtons = compose.onAllNodesWithContentDescription("下移")
-        downButtons[downButtons.fetchSemanticsNodes().lastIndex].assertIsNotEnabled()
+        compose.onNode(hasContentDescription("下移") and hasAnyAncestor(hasText("第二集.mp4"))).assertIsDisplayed().assertIsNotEnabled()
 
         list.performScrollToIndex(0)
-        compose.onAllNodesWithText("重命名")[0].performClick()
+        val favorites = hasAnyAncestor(hasText("收藏清单"))
+        val delete = compose.onNode(hasText("删除列表") and favorites)
+        compose.onNode(hasText("重命名") and favorites).assertIsDisplayed().performClick()
         compose.onNodeWithText("列表名称").performTextReplacement("   ")
         compose.onNodeWithText("保存").assertIsNotEnabled()
         compose.onNodeWithText("列表名称").performTextReplacement("周末片单")
         compose.onNodeWithText("保存").assertIsEnabled().performClick()
 
         list.performScrollToIndex(0)
-        compose.onAllNodesWithText("删除列表")[0].performClick()
+        delete.assertIsDisplayed().performClick()
         compose.onNodeWithText("确定删除播放列表「收藏清单」及其所有条目？").assertIsDisplayed()
         compose.onNodeWithText("取消").performClick()
         compose.runOnIdle { assertTrue(intents.none { it is PlaylistsIntent.Delete }) }
 
-        compose.onAllNodesWithText("删除列表")[0].performClick()
-        val deleteButtons = compose.onAllNodesWithText("删除列表")
-        deleteButtons[deleteButtons.fetchSemanticsNodes().lastIndex].performClick()
+        delete.assertIsDisplayed().performClick()
+        compose.onNode(hasText("删除列表") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
 
         compose.runOnIdle {
             assertEquals(

@@ -1,11 +1,11 @@
 package com.unscientificjszhai.justplayer.player.engine
 
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.SystemClock
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -20,9 +20,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 用设备上的 ExoPlayer + FFmpeg 引擎与实际输出画面验证指定媒体来源的起播、暂停和定位。样片可来自应用私有目录或插桩参数指定的只读共享。 */
+@RequiresVideoPlayback
 class PlaybackMatrixTest {
     /** 准备期间暂停并等待起播，再于暂停状态定位到中点。检查界面先显示目标位置，解码输出确认后回报实际落点，恢复播放时进度继续推进。 */
     @Test fun pauseDuringPreparation_isRetainedAndSeekWaitsForDecoderOutput() {
@@ -176,7 +178,7 @@ class PlaybackMatrixTest {
                         val diagnosticHold = args.getString("delayBeforeCopy")?.toLong() ?: 0
                         if (diagnosticHold > 0) delay(diagnosticHold.milliseconds)
 
-                        assertRenderedLuminance(path, video)
+                        assertRenderedPicture(path, video, started)
                         val hold = args.getString("holdMs")?.toLong() ?: 0
                         if (hold > 0) delay(hold.milliseconds)
                     }
@@ -188,64 +190,44 @@ class PlaybackMatrixTest {
     }
 }
 
-private suspend fun assertRenderedLuminance(
+private suspend fun assertRenderedPicture(
     path: String,
     video: SurfaceView,
+    started: PlaybackSessionState,
 ) {
-    // SurfaceControl 直出时 PixelCopy(video) 不能读取子图层，使用系统合成画面按视频视口裁剪核对实际显示。
-    var levels = emptySet<Int>()
+    check(started.videoWidth > 0 && started.videoHeight > 0) { "$path 缺少视频尺寸：$started" }
+    // 标准 HDR10 样片是静态色条，只有脚本生成的运动样片才应比较前后帧。
+    val moving = path.substringAfterLast('/') in setOf("h264_1080p_multi_audio.mp4", "影片.mkv", "1080p_av1_sdr.mp4", "4k_av1_sdr.mkv")
+    val deadline = SystemClock.elapsedRealtime() + 5_000L
+    var baseline: IntArray? = null
     var range = 0
-    val deadline = SystemClock.elapsedRealtime() + 1_500L
-    while (true) {
-        levels = sampleLuminanceLevels(video)
-        range = if (levels.isEmpty()) 0 else levels.max() - levels.min()
-        if ((levels.size >= 4 && range > 45) || (levels.size >= 2 && range > 180)) {
-            return
-        }
-        if (SystemClock.elapsedRealtime() >= deadline) break
-        delay(80.milliseconds)
-    }
-    assertTrue(
-        "$path 渲染区域无有效明暗范围，亮度等级个数 ${levels.size}，极差 $range",
-        (levels.size >= 4 && range > 45) || (levels.size >= 2 && range > 180),
-    )
-}
-
-private suspend fun sampleLuminanceLevels(video: SurfaceView): Set<Int> {
-    val point = IntArray(2)
-    val size = IntArray(2)
-    var ready = false
-    withContext(Dispatchers.Main) {
-        ready = video.holder.surface.isValid && video.width > 0 && video.height > 0
-        if (ready) {
-            video.getLocationOnScreen(point)
-            size[0] = video.width
-            size[1] = video.height
-        }
-    }
-    if (!ready) return emptySet()
-    val capture = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return emptySet()
-    var crop: Bitmap? = null
-    var bitmap: Bitmap? = null
-    return try {
-        val left = point[0].coerceIn(0, capture.width - 1)
-        val top = point[1].coerceIn(0, capture.height - 1)
-        val cropWidth = size[0].coerceAtMost(capture.width - left)
-        val cropHeight = size[1].coerceAtMost(capture.height - top)
-        if (cropWidth <= 0 || cropHeight <= 0) return emptySet()
-        crop = Bitmap.createBitmap(capture, left, top, cropWidth, cropHeight)
-        bitmap = Bitmap.createScaledBitmap(crop, 120, 100, true)
-        buildSet {
-            for (y in 30..70) {
-                for (x in 10..110) {
-                    val pixel = bitmap.getPixel(x, y)
-                    add(Color.red(pixel) + Color.green(pixel) + Color.blue(pixel))
-                }
+    var changed = 0
+    while (SystemClock.elapsedRealtime() < deadline) {
+        val pixels = video.samplePicture(started)
+        if (pixels != null) {
+            val levels = pixels.map { Color.red(it) + Color.green(it) + Color.blue(it) }.toSet()
+            range = levels.max() - levels.min()
+            if ((levels.size >= 4 && range > 45) || range > 180) {
+                if (!moving) return
+                val first = baseline ?: pixels.also { baseline = it }
+                changed = pixels.indices.count { colorDifference(pixels[it], first[it]) > 45 }
+                if (changed > pixels.size / 200) return
             }
         }
+        delay(100.milliseconds)
+    }
+    throw AssertionError("$path 有效画面明暗或运动不足，RGB 总和极差 $range，变化像素数 $changed")
+}
+
+private suspend fun SurfaceView.samplePicture(started: PlaybackSessionState): IntArray? {
+    val frame = captureVideoFrame(120, 68, started.videoWidth, started.videoHeight) ?: return null
+    return try {
+        // 只取有效视频的内部区域，排除黑边、边缘插值及底部字幕。
+        IntArray(100 * 40).also { frame.getPixels(it, 0, 100, 10, 10, 100, 40) }
     } finally {
-        if (bitmap != null && bitmap !== crop) bitmap.recycle()
-        if (crop != null && crop !== capture) crop.recycle()
-        capture.recycle()
+        frame.recycle()
     }
 }
+
+private fun colorDifference(a: Int, b: Int): Int =
+    abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))

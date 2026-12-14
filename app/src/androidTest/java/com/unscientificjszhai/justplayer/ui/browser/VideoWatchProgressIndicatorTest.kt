@@ -51,6 +51,15 @@ class VideoWatchProgressIndicatorTest {
 
     private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
+    private fun assertWatched(title: String, percent: Int) {
+        compose.onNode(hasText(title) and stateDescription("已观看 $percent%")).assertIsDisplayed()
+        fun bounds(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val track = bounds(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG)
+        val fill = bounds(VIDEO_THUMBNAIL_PROGRESS_INDICATOR_TAG)
+        assertEquals("$title 的已观看色条应填充轨道的 $percent%", track.width * percent / 100f, fill.width, 1f)
+        assertEquals(track.height, fill.height, 1f)
+    }
+
     private fun assertProgressCleared(title: String) {
         val row = hasText(title) and SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
         compose.waitUntil(5_000) { compose.onAllNodes(row).fetchSemanticsNodes().size == 1 }
@@ -97,7 +106,7 @@ class VideoWatchProgressIndicatorTest {
                         ),
                     lanKey to
                         StoredWatchProgress(
-                            positionMs = 50_000L,
+                            positionMs = 25_000L,
                             durationMs = 100_000L,
                             signature = lanVideo.signature,
                         ),
@@ -193,8 +202,7 @@ class VideoWatchProgressIndicatorTest {
                 }
             }
 
-            compose.onNode(hasText("episode.mp4") and stateDescription("已观看 50%")).assertIsDisplayed()
-            compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertIsDisplayed()
+            assertWatched("episode.mp4", 50)
 
             runBlocking {
                 val session = history.open(localVideo, ResumePolicy.DIRECT_RESUME)
@@ -208,8 +216,7 @@ class VideoWatchProgressIndicatorTest {
             }
             compose.waitUntil(5_000) { lanModel.uiState.value.folder.entries.size == 1 }
             assertEquals(1, lanListCalls)
-            compose.onNode(hasText("remote.mkv") and stateDescription("已观看 50%")).assertIsDisplayed()
-            compose.onNodeWithTag(VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG, useUnmergedTree = true).assertIsDisplayed()
+            assertWatched("remote.mkv", 25)
 
             runBlocking {
                 history.clearProgress()

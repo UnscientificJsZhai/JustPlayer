@@ -22,6 +22,7 @@ import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.PlayerActivity
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.TestMediaAssets
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
@@ -88,6 +89,7 @@ class PlayerActivityExternalIntentTest {
     }
 
     /** 通过系统媒体库生成 `content://` URI 唤起独立播放窗口，验证真实内容提供方打开、起播及退出销毁。 */
+    @RequiresVideoPlayback
     @Test
     fun externalContentViewIntent_opensMediaStoreVideoAndPlaysThenFinishesOnBack() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -130,6 +132,7 @@ class PlayerActivityExternalIntentTest {
     }
 
     /** 从外部视频的更多菜单进入设置，验证两种返回方式都保留原视频、进度和进入前的播放状态。 */
+    @RequiresVideoPlayback
     @Test
     fun playbackSettings_returnsToSameVideoWithPreviousPlaybackState() {
         val context = ApplicationProvider.getApplicationContext<Context>()

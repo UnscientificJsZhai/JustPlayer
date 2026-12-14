@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -94,10 +95,10 @@ class PlayerNewControlsAndTracksTest {
                     .width
 
             // 向右拖动改变倍速后，确认倍速实际升高且文字宽度与 1.00× 时一致以杜绝横向抖动。
-            speedBtn.performTouchInput { moveBy(Offset(80f, 0f)) }
+            speedBtn.performTouchInput { moveBy(Offset(40.dp.toPx(), 0f)) }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
-            assertTrue("向右拖动应实际提高倍速，当前=${control.speed}", control.speed > 1f)
+            assertEquals("向右拖动 40 dp 应提高 0.50×", 1.5f, control.speed, 0.001f)
             assertTrue("拖动应发出预览调速命令", speedActions.any { !it.persist && it.value > 1f })
             val fasterWidth =
                 compose
@@ -109,7 +110,7 @@ class PlayerNewControlsAndTracksTest {
             assertEquals("不同倍速文字应保持固定宽度避免抖动", unityWidth, fasterWidth, 1f)
 
             // 拖回 1.00× 且未松手时，文字依然保持可见；松手后回到 1.00× 隐藏且不误触单击跳预设。
-            speedBtn.performTouchInput { moveBy(Offset(-80f, 0f)) }
+            speedBtn.performTouchInput { moveBy(Offset(-40.dp.toPx(), 0f)) }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             compose.onNodeWithTag("player-speed-label", useUnmergedTree = true).assertIsDisplayed()
@@ -174,15 +175,15 @@ class PlayerNewControlsAndTracksTest {
             SubtitleSelectionSheet(state, intents::add) {}
         }
 
-        compose.onNodeWithText("加载本地音轨").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("加载本地音轨").performScrollTo().assertIsDisplayed().performTouchInput { click() }
         compose.onNodeWithText("从局域网共享选择音轨").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("手动选择本地字幕").performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("手动选择本地字幕").performScrollTo().assertIsDisplayed().performTouchInput { click() }
         compose.onNodeWithText("从局域网共享选择字幕").performScrollTo().assertIsDisplayed()
 
         compose.onNode(hasContentDescription("取消加载 日语原声")).assertDoesNotExist()
         compose.onNode(hasContentDescription("取消加载 简中特效")).assertDoesNotExist()
-        compose.onNode(hasContentDescription("取消加载 commentary.flac")).performScrollTo().assertIsDisplayed().performClick()
-        compose.onNode(hasContentDescription("取消加载 custom.srt")).performScrollTo().assertIsDisplayed().performClick()
+        compose.onNode(hasContentDescription("取消加载 commentary.flac")).performScrollTo().assertIsDisplayed().performTouchInput { click() }
+        compose.onNode(hasContentDescription("取消加载 custom.srt")).performScrollTo().assertIsDisplayed().performTouchInput { click() }
 
         compose.runOnIdle {
             assertTrue(PlayerIntent.PickAudioFile in intents)

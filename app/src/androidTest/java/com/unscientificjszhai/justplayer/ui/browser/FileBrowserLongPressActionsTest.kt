@@ -8,12 +8,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionGateway
@@ -48,6 +51,29 @@ import org.junit.Test
 class FileBrowserLongPressActionsTest {
     @get:Rule
     val compose = createComposeRule()
+
+    /** 选择目标目录时滚动长列表到末尾，确认无需收起面板就能点击移动和取消操作。 */
+    @Test
+    fun folderPicker_longDirectoryKeepsActionsReachable() {
+        val parent = LocalFolderId("primary", "Movies")
+        val children = (1..30).map { LocalDirectoryNode(LocalFolderId("primary", "Archive/$it"), "目录 $it") }
+        val dialog =
+            BrowserActiveDialog.FolderPicker(
+                target = BrowserActionTarget.LocalVideoItem(sampleLocalVideo("clip.mp4", "Movies"), parent),
+                mode = FileTransferMode.MOVE,
+                roots = emptyList(),
+                currentFolder = LocalFolderId("primary", "Archive"),
+                currentTitle = "Archive",
+                subdirectories = children,
+            )
+        val actions = mutableListOf<BrowserActionsIntent>()
+        compose.setContent { BrowserFolderPickerSheet(dialog, actions::add) }
+        compose.onNode(hasScrollToNodeAction()).performScrollToIndex(children.lastIndex)
+        compose.onNodeWithText("目录 30").assertIsDisplayed()
+        compose.onNodeWithText("移动到此处").assertIsDisplayed().performTouchInput { click() }
+        compose.onNodeWithText("取消").assertIsDisplayed().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(BrowserActionsIntent.ConfirmTransfer, BrowserActionsIntent.Dismiss), actions) }
+    }
 
     /** 在本地目录页长按视频和文件夹，分别验证 6 项与 4 项操作菜单、无障碍可读命名以及删除强制二次确认弹窗。 */
     @Test

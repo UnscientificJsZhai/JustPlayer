@@ -3,13 +3,11 @@ package com.unscientificjszhai.justplayer.player.engine
 import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
 import android.net.Uri
 import android.provider.MediaStore
-import android.view.Gravity
 import android.view.SurfaceView
 import android.widget.FrameLayout
-import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
@@ -31,6 +29,7 @@ import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 从系统合成画面检查暂停逐帧时的字幕和画幅。 */
+@RequiresVideoPlayback
 class PausedVideoOutputTest {
     /** 用错扩展名打开 MP4，启用 GLES 与 ASS 后步进，并在暂停时切画幅、关闭字幕，验证实际容器、字幕像素及黑边。 */
     @Test fun pausedFramePreservesCaptionsAndRespondsToScale() {
@@ -66,7 +65,7 @@ class PausedVideoOutputTest {
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val captions = SurfaceView(host)
-                listOf(video, captions).forEach { root.addView(it, FrameLayout.LayoutParams(480, 360, Gravity.CENTER)) }
+                root.addVideoLayers(video, captions, 480, 360)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, captions)
@@ -261,7 +260,7 @@ class PausedVideoOutputTest {
                         }
                         engine.awaitPausedCaptionForTest()
                     }
-                    val current = takeFrame(video)
+                    val current = video.captureVideoFrame(480, 360)
                     val last = previous
                     if (current != null && hasPicture(current) && matches(current)) {
                         if (last != null && (targetUs == null || changedPixels(current, last).let { it.first + it.second < 100 })) {
@@ -280,23 +279,6 @@ class PausedVideoOutputTest {
         checkNotNull(frame) { "未连续取得符合条件的 $name 画面，当前状态 ${engine.state.value}" }
         File(evidence, "$name.png").outputStream().use { frame.compress(Bitmap.CompressFormat.PNG, 100, it) }
         return frame
-    }
-
-    private suspend fun takeFrame(view: SurfaceView): Bitmap? {
-        val bounds =
-            withContext(Dispatchers.Main) {
-                val xy = IntArray(2)
-                view.getLocationOnScreen(xy)
-                Rect(xy[0], xy[1], xy[0] + view.width, xy[1] + view.height)
-            }
-        val full = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return null
-        if (bounds.isEmpty || !Rect(0, 0, full.width, full.height).contains(bounds)) {
-            full.recycle()
-            return null
-        }
-        val crop = Bitmap.createBitmap(full, bounds.left, bounds.top, bounds.width(), bounds.height())
-        if (crop !== full) full.recycle()
-        return crop
     }
 
     private fun hasPicture(frame: Bitmap): Boolean {
@@ -338,13 +320,18 @@ class PausedVideoOutputTest {
         return lower to upper
     }
 
-    private fun captionPixels(image: Bitmap): Int =
-        (0 until image.height).sumOf { y ->
-            (0 until image.width).count { x ->
+    private fun captionPixels(image: Bitmap): Int {
+        // ASS 在 640×360 画布上绘制 (180, 170) 到 (360, 210) 的矩形。
+        // 等比适配时上下黑边使矩形向画面中心收缩，仍在此范围内。排除样片其他位置的同色运动图案。
+        val left = image.width * 180 / 640
+        val right = image.width * 360 / 640
+        return (image.height * 170 / 360 until image.height * 210 / 360).sumOf { y ->
+            (left until right).count { x ->
                 val rgb = image.getPixel(x, y)
                 Color.red(rgb) in 155..195 && Color.green(rgb) in 14..57 && Color.blue(rgb) > 214
             }
         }
+    }
 
     private fun topLightPixels(image: Bitmap): Int =
         (8..25).sumOf { y ->

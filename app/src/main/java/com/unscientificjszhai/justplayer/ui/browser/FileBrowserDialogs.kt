@@ -446,7 +446,8 @@ internal fun BrowserFolderPickerSheet(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
-            FolderPickerList(dialog = dialog, onIntent = onIntent)
+            // 短横屏也先给底部操作栏留出空间，子目录只占剩余高度。
+            FolderPickerList(dialog = dialog, onIntent = onIntent, modifier = Modifier.weight(1f, fill = false))
             HorizontalDivider()
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -512,6 +513,7 @@ private fun FolderPickerHeader(
 private fun FolderPickerList(
     dialog: BrowserActiveDialog.FolderPicker,
     onIntent: (BrowserActionsIntent) -> Unit,
+    modifier: Modifier,
 ) {
     val entries = if (dialog.currentFolder == null) dialog.roots else dialog.subdirectories
     val movingFolderId = (dialog.target as? BrowserActionTarget.LocalFolderItem)?.folder?.id
@@ -520,11 +522,11 @@ private fun FolderPickerList(
             text = stringResource(R.string.browser_no_subfolders),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+            modifier = modifier.padding(horizontal = 24.dp, vertical = 20.dp),
         )
         return
     }
-    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+    LazyColumn(modifier = modifier.fillMaxWidth().heightIn(max = 320.dp)) {
         items(entries, key = { "${it.id.bucketKey}:${it.id.relativePath}" }) { node ->
             val blockedSelf = movingFolderId != null && node.id.isSelfOrDescendantOf(movingFolderId)
             val enabled = !blockedSelf && !dialog.transferring

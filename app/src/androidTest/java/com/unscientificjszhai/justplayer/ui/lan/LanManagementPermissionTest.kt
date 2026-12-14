@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
@@ -101,13 +102,17 @@ class LanManagementPermissionTest {
         }
         compose.onNodeWithText("卧室 NAS").assertIsDisplayed()
         compose.onNodeWithText("需要局域网访问权限 · 点击授权").assertIsDisplayed()
-        compose.onNodeWithText("卧室 NAS").performClick()
-        compose.onNodeWithText("卧室 NAS").performTouchInput { longClick() }
+        // 合并后的整行中心可能位于尾部的设置按钮内，按标题实际位置注入触摸。
+        val title = compose.onNodeWithText("卧室 NAS", useUnmergedTree = true).assertIsDisplayed()
+        title.performTouchInput { click() }
+        title.performTouchInput { longClick() }
+        compose.onNodeWithText("打开系统应用设置").assertIsDisplayed().performTouchInput { click() }
         compose.runOnIdle {
             assertEquals(
                 listOf(
                     ServersIntent.Authorize,
                     ServersIntent.Edit(server),
+                    ServersIntent.OpenSettings,
                 ),
                 intents,
             )

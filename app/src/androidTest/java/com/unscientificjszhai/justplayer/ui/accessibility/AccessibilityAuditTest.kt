@@ -20,6 +20,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -29,6 +30,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.test.core.app.ApplicationProvider
@@ -57,7 +60,6 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.browser.BrowserEntry
 import com.unscientificjszhai.justplayer.ui.browser.FolderScreen
 import com.unscientificjszhai.justplayer.ui.browser.FolderState
-import com.unscientificjszhai.justplayer.ui.components.AUTO_LOAD_INDICATOR_DELAY_MS
 import com.unscientificjszhai.justplayer.ui.home.HomeIntent
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
@@ -112,6 +114,29 @@ class AccessibilityAuditTest {
         }
     }
 
+    // LazyColumn 只组合当前视口附近的行。按视口高度分段向前滚动并保留重叠区，避免矮窗口或高尾项触发下标越界。
+    private fun auditListActions(page: String) {
+        val scrollFraction = 0.75f
+        val lists = compose.onAllNodes(hasScrollToNodeAction())
+        for (index in lists.fetchSemanticsNodes().indices) {
+            val list = lists[index]
+            var steps = 0
+            while (true) {
+                val node = list.fetchSemanticsNode()
+                val range = node.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) ?: break
+                val before = compose.runOnIdle { range.value() }
+                if (compose.runOnIdle { before >= range.maxValue() }) break
+                val step = (node.size.height * scrollFraction).coerceAtLeast(1f)
+                val delta = if (range.reverseScrolling) -step else step
+                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, delta) }
+                steps++
+                audit("$page 第 ${steps + 1} 屏")
+                assertTrue("$page 排查第 ${steps + 1} 屏时未滚动", compose.runOnIdle { range.value() > before })
+            }
+            if (steps > 0) list.performScrollToIndex(0)
+        }
+    }
+
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
     /** 自动扫描与服务器探测在半秒内完成时不闪现指示器，较慢的自动重扫超过半秒才显示，手动下拉则立即显示直到扫描结束。 */
@@ -137,10 +162,10 @@ class AccessibilityAuditTest {
         indicator.assertDoesNotExist()
 
         compose.runOnIdle { home = home.copy(refreshing = true) }
-        compose.mainClock.advanceTimeBy(96)
+        compose.mainClock.advanceTimeBy(448)
         compose.onNodeWithText("影片").assertIsDisplayed()
         indicator.assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(AUTO_LOAD_INDICATOR_DELAY_MS)
+        compose.mainClock.advanceTimeBy(128)
         indicator.assertIsDisplayed()
         compose.runOnIdle { home = home.copy(refreshing = false) }
         // 等待指示器收起动画结束。
@@ -399,9 +424,15 @@ class AccessibilityAuditTest {
             compose.runOnIdle { screen = page }
             if (page == "licenses") {
                 compose.waitUntil(5_000) { compose.onAllNodes(hasText("FFmpeg")).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithText("FFmpeg").performClick()
             }
             audit(page)
+            auditListActions(page)
+            if (page == "licenses") {
+                val ffmpeg = hasText("FFmpeg")
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(ffmpeg)
+                compose.onNode(ffmpeg).performClick()
+                audit("展开的许可")
+            }
             if (page == "local") {
                 compose.onNodeWithContentDescription("排序方式").performClick()
                 audit("排序菜单")

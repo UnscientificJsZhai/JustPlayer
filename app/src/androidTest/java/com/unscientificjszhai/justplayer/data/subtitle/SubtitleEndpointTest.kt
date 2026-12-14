@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.subtitle
 
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresLanEndpoint
 import com.unscientificjszhai.justplayer.data.lan.FtpProtocolClient
 import com.unscientificjszhai.justplayer.data.lan.LanClientRegistry
 import com.unscientificjszhai.justplayer.data.lan.SmbProtocolClient
@@ -22,6 +23,7 @@ import org.junit.Test
 import java.nio.charset.CharacterCodingException
 
 /** 通过插桩参数指定实际共享，验证同目录外挂字幕的匹配、加载和格式校验。使用 subtitleMatrix=true 启用，连接参数与 LanEndpointTest 相同。 */
+@RequiresLanEndpoint
 class SubtitleEndpointTest {
     /** 按不同语言扫描共享样片的字幕，检查无关文件仅供手选，带 UTF-32 标记的损坏字幕解码失败后仍能正确读取 SRT、ASS、WebVTT 和 GB18030 文本。 */
     @Test fun configuredShare_matchesLoadsAndRejectsMalformedSubtitles() {
