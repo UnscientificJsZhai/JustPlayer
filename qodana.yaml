@@ -1,0 +1,19 @@
+version: "1.0"
+linter: qodana-jvm-android
+withinDocker: true
+
+profile:
+  name: qodana.recommended
+
+bootstrap: |
+  set -eu
+  platform_jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
+  build_tools_metadata="$ANDROID_HOME/build-tools/36.0.0/source.properties"
+  if [ ! -f "$platform_jar" ] || [ ! -f "$build_tools_metadata" ]; then
+    (yes 2>/dev/null || true) | "$ANDROID_SDK_TOOLS/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
+      'platforms;android-37.0' 'build-tools;36.0.0'
+  fi
+  if [ ! -f "$platform_jar" ] || [ ! -f "$build_tools_metadata" ]; then
+    echo 'Could not install Android SDK Platform 37.0 and Build Tools 36.0.0' >&2
+    exit 1
+  fi

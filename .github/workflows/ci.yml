@@ -140,6 +140,9 @@ jobs:
             install-sdk: 'true'
             reports: app/build/reports/lint-results-debug.*
             sarif: app/build/reports/lint-results-debug.sarif
+          - check: qodana
+            artifact: qodana-sarif
+            sarif: build/qodana/results/qodana.sarif.json
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -147,11 +150,13 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-android
+        if: matrix.task
         with:
           install-sdk: ${{ matrix.install-sdk }}
           install-ndk: 'false'
 
       - name: Run Gradle analysis
+        if: matrix.task
         env:
           GRADLE_TASK: ${{ matrix.task }}
           SARIF_FILE: ${{ matrix.sarif }}
@@ -159,20 +164,36 @@ jobs:
           ./gradlew --no-daemon --console=plain --stacktrace "$GRADLE_TASK"
           test -s "$SARIF_FILE"
 
+      - name: Run Qodana scan
+        if: matrix.check == 'qodana'
+        id: qodana-scan
+        uses: JetBrains/qodana-action@v2026.3
+        with:
+          # Qodana Android 2026.3 requires this option to import AGP 9.5.
+          args: >-
+            --image jetbrains/qodana-jvm-android:2026.3
+            --property=gradle.ide.support.future.agp.versions=true
+          results-dir: ${{ github.workspace }}/build/qodana/results
+          pr-mode: false
+          use-annotations: false
+          post-pr-comment: false
+          cache-default-branch-only: true
+
       - name: Upload reports
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (matrix.check != 'qodana' || steps.qodana-scan.outcome == 'success') }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ matrix.check }}-reports
-          path: ${{ matrix.reports }}
+          name: ${{ matrix.artifact || format('{0}-reports', matrix.check) }}
+          path: ${{ matrix.reports || matrix.sarif }}
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: ${{ matrix.check == 'qodana' && 'error' || 'ignore' }}
 
       # 私有或内部仓库启用 GitHub Code Security 后，将 ENABLE_CODE_SCANNING 设为 true。
       # GitHub 官方建议 codeql-action 追踪 v4 大版本以持续获取最新 CodeQL bundle 与安全更新。
       - name: Upload SARIF to GitHub code scanning
         if: >-
           ${{ !cancelled() && hashFiles(matrix.sarif) != '' &&
+              (matrix.check != 'qodana' || steps.qodana-scan.outcome == 'success') &&
               (github.event.repository.visibility == 'public' || vars.ENABLE_CODE_SCANNING == 'true') }}
         uses: github/codeql-action/upload-sarif@v4
         with:
