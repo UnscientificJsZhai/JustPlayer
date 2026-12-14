@@ -55,13 +55,6 @@ object FfmpegLibrary {
     fun license(): String = if (loaded) nativeGetLicense() else ""
 
     /**
-     * 读取 `libavformat` 编译期写入的许可证标识文本。
-     *
-     * @return 许可证描述，严格 LGPL-2.1 模式下应为 `LGPL version 2.1 or later`。
-     */
-    fun avformatLicense(): String = if (loaded) nativeGetAvformatLicense() else ""
-
-    /**
      * 读取 FFmpeg 编译配置参数，供运行期合规审计验证未开启 GPL 或非自由组件。
      *
      * @return `avcodec_configuration()` 返回的原始参数字符串。
@@ -253,8 +246,6 @@ object FfmpegLibrary {
     private external fun nativeGetVersion(): String
 
     private external fun nativeGetLicense(): String
-
-    private external fun nativeGetAvformatLicense(): String
 
     private external fun nativeGetConfiguration(): String
 

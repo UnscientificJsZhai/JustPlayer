@@ -687,23 +687,6 @@ internal class SubtitleOverlayRenderer(
                 }
             }
         }
-
-    /** 保留与旧测试和截帧逻辑一致的整型矩形边界换算辅助方法。 */
-    internal companion object {
-        /**
-         * 将浮点内容矩形取整为整型 [Rect]。
-         *
-         * @param rect 浮点内容矩形。
-         * @return 取整后的矩形。
-         */
-        fun toRoundedRect(rect: RectF): Rect =
-            Rect(
-                rect.left.roundToInt(),
-                rect.top.roundToInt(),
-                rect.right.roundToInt(),
-                rect.bottom.roundToInt(),
-            )
-    }
 }
 
 /**
