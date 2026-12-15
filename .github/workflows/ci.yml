@@ -59,7 +59,7 @@ jobs:
           EXCLUDED_GROUPS: com.unscientificjszhai.justplayer.RequiresVideoPlayback,com.unscientificjszhai.justplayer.RequiresLanEndpoint
           UI: com.unscientificjszhai.justplayer.ui
         with:
-          reports: phone:2 landscape:6
+          reports: phone:3 landscape:6
           script: |
             adb shell wm size 320x640
             adb shell wm density 160
@@ -75,7 +75,7 @@ jobs:
             adb shell settings put system font_scale 1.3
             for _ in $(seq 20); do adb shell dumpsys window | grep -q 'cur=1080x2400' && break; sleep 0.5; done
             adb shell dumpsys window | grep 'cur=1080x2400'
-            adb shell -T am instrument -w -r -e notAnnotation "$EXCLUDED_GROUPS" -e class "$UI.lan.LanManagementPermissionTest#homeLanSection_promptsPermissionOnRevokedServers,$UI.player.PlayerControlInteractionsTest#horizontalScrubShowsPreviewHudAndSubSlopJitterDoesNotSeek" "$TEST_RUNNER" | tee app/build/reports/screens/phone.txt
+            adb shell -T am instrument -w -r -e notAnnotation "$EXCLUDED_GROUPS" -e class "$UI.lan.LanManagementPermissionTest#homeLanSection_promptsPermissionOnRevokedServers,$UI.navigation.NavigationAndThemeTest#settingsCategory_adaptsToWideWindowAndKeepsSelectionWhenNarrowed,$UI.player.PlayerControlInteractionsTest#horizontalScrubShowsPreviewHudAndSubSlopJitterDoesNotSeek" "$TEST_RUNNER" | tee app/build/reports/screens/phone.txt
             adb shell settings put system font_scale 1.0
             adb shell wm size 2400x1080
             for _ in $(seq 20); do adb shell dumpsys window | grep -q 'cur=2400x1080' && break; sleep 0.5; done

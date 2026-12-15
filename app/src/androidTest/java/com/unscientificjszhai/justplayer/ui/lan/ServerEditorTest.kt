@@ -73,6 +73,8 @@ class ServerEditorTest {
         }
 
         compose.onNodeWithText("服务器地址").performTextReplacement("smb://nas.local")
+        // 先收起输入法，避免键盘改变表单位置后，点击仍落在开关原来的坐标。
+        closeSoftKeyboard()
         compose
             .onNode(hasText("匿名或访客访问") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
             .performScrollTo()

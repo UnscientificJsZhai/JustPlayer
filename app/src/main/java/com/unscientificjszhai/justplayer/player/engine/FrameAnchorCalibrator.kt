@@ -21,17 +21,6 @@ internal data class PixelBounds(
 )
 
 /**
- * 记录屏幕缩略图与候选解码帧在整体与局部高差异区域上的像素偏差得分。
- *
- * @property meanAbsDiff 经过通道线性仿射对齐后的有效区域每通道平均绝对误差。
- * @property topPatchDiff 将有效区域分块后差异最大的若干网格块的平均每通道误差。
- */
-internal data class FrameSimilarityScore(
-    val meanAbsDiff: Double,
-    val topPatchDiff: Double,
-)
-
-/**
  * 记录单个候选帧在扣除跨候选静态基线误差后的残差与干净区域匹配得分。
  *
  * @property ptsUs 候选帧呈现时间戳，单位为微秒。
@@ -184,7 +173,7 @@ internal object FrameAnchorCalibrator {
      * @param height 图像高度，单位为像素。
      * @return 各网格块的每通道平均绝对误差数组；输入尺寸无效时返回空数组。
      */
-    fun computePatchErrors(
+    private fun computePatchErrors(
         screenPixels: IntArray,
         candidatePixels: IntArray,
         width: Int,

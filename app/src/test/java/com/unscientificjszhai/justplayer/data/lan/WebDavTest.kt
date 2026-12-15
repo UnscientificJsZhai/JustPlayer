@@ -21,11 +21,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.security.cert.CertificateException
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLHandshakeException
 
 /**
  * 在同步操作返回后核对请求总数，并限时取出当前场景的全部记录。
@@ -40,7 +42,7 @@ internal fun MockWebServer.recordedRequests(expected: Int): List<RecordedRequest
     }
 }
 
-/** 使用本地 WebDAV 模拟服务验证认证挑战、摘要计数与多状态目录解析。 */
+/** 使用本地 WebDAV 模拟服务验证认证挑战、摘要计数、未受信任 TLS 证书拦截与多状态目录解析。 */
 class WebDavTest {
     private val xml = """<D:multistatus xmlns:D="DAV:">
         <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
@@ -136,6 +138,34 @@ class WebDavTest {
             client.list(endpoint, credentials, "")
             assertEquals(listOf("00000001", "00000002", "00000003", "00000004"), counts["first"])
             assertEquals(listOf("00000001"), counts["second"])
+        }
+    }
+
+    /** 默认客户端连接使用未受信任自签名证书的 HTTPS 端点时，应在 TLS 握手阶段拒绝连接且不发送应用层请求。 */
+    @Test fun defaultClient_rejectsUntrustedSelfSignedHttpsCertificate() {
+        val host = "127.0.0.1"
+        val cert =
+            HeldCertificate
+                .Builder()
+                .commonName(host)
+                .addSubjectAlternativeName(host)
+                .build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(cert).build()
+        MockWebServer().use { server ->
+            server.useHttps(serverCertificates.sslSocketFactory(), false)
+            server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+            server.start(InetAddress.getByName(host), 0)
+            val endpoint = config(server, tls = true).copy(host = host)
+            val credentials = LanCredentials("reader", "secret")
+            val client = WebDavProtocolClient()
+
+            val failure =
+                assertThrows(SSLHandshakeException::class.java) {
+                    client.list(endpoint, credentials, "")
+                }
+            assertTrue(generateSequence<Throwable>(failure) { it.cause }.any { it is CertificateException })
+            assertEquals(ProbeResult.Offline("证书不受信任或主机名不匹配"), client.probe(endpoint, credentials))
+            assertEquals(0, server.requestCount)
         }
     }
 
