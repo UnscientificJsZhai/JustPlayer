@@ -11,8 +11,9 @@ import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,7 +45,9 @@ class WatchProgressRepositoryTest {
                 val replacement = repo.open(replaced, policy)
                 assertEquals(ResumeDecision.StartFromZero, replacement.decision)
                 assertEquals(PerMediaMemory(), replacement.memory)
+                val fresh = requireNotNull(db.watchHistory().progress(replaced.mediaKey))
                 repo.save(reopened, 4310, 4410)
+                assertEquals(fresh, db.watchHistory().progress(replaced.mediaKey))
                 repo.save(replacement, 1700, 4000)
                 repo.save(replacement, 4000, 4000, completed = true)
                 repo.save(replacement, 3900, 4000)
@@ -83,34 +86,29 @@ class WatchProgressRepositoryTest {
                 val firstVideo = MediaSource.LanVideo("srv-1", "Movies/one.mkv", "one.mkv", ContentSignature(500L, 1_000L))
                 val secondVideo = MediaSource.LanVideo("srv-1", "Movies/two.mkv", "two.mkv", ContentSignature(900L, 2_000L))
 
-                assertTrue(repo.activeProgress.first().isEmpty())
-
                 val firstSession = repo.open(firstVideo, ResumePolicy.DIRECT_RESUME)
-                assertTrue(repo.activeProgress.first().isEmpty())
-
-                repo.save(firstSession, positionMs = 1_500L, durationMs = 6_000L)
-                assertEquals(
-                    mapOf(
-                        firstVideo.mediaKey to
-                            StoredWatchProgress(
-                                positionMs = 1_500L,
-                                durationMs = 6_000L,
-                                signature = firstVideo.signature,
-                                completed = false,
-                            ),
-                    ),
-                    repo.activeProgress.first(),
-                )
-
                 val secondSession = repo.open(secondVideo, ResumePolicy.DIRECT_RESUME)
-                repo.save(secondSession, positionMs = 2_000L, durationMs = 4_000L)
-                assertEquals(setOf(firstVideo.mediaKey, secondVideo.mediaKey), repo.activeProgress.first().keys)
+                // 只有同一个订阅者持续收到新值，才能证明界面会跟随数据库变化。
+                withTimeout(10_000L) {
+                    val updates = repo.activeProgress.produceIn(this)
+                    try {
+                        assertTrue(updates.receive().isEmpty())
+                        repo.save(firstSession, positionMs = 1_500L, durationMs = 6_000L)
+                        val first = StoredWatchProgress(1_500L, 6_000L, firstVideo.signature, completed = false)
+                        assertEquals(mapOf(firstVideo.mediaKey to first), updates.receive())
 
-                repo.save(firstSession, positionMs = 6_000L, durationMs = 6_000L, completed = true)
-                assertEquals(setOf(secondVideo.mediaKey), repo.activeProgress.first().keys)
+                        repo.save(secondSession, positionMs = 2_000L, durationMs = 4_000L)
+                        assertEquals(setOf(firstVideo.mediaKey, secondVideo.mediaKey), updates.receive().keys)
 
-                repo.clearProgress()
-                assertTrue(repo.activeProgress.first().isEmpty())
+                        repo.save(firstSession, positionMs = 6_000L, durationMs = 6_000L, completed = true)
+                        assertEquals(setOf(secondVideo.mediaKey), updates.receive().keys)
+
+                        repo.clearProgress()
+                        assertTrue(updates.receive().isEmpty())
+                    } finally {
+                        updates.cancel()
+                    }
+                }
             } finally {
                 db.close()
             }

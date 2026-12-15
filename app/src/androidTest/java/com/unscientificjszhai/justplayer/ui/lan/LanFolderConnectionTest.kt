@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -114,10 +115,10 @@ class LanFolderConnectionTest {
         try {
             compose.mainClock.autoAdvance = false
             compose.setContent { LanFolderDestination({}, {}, folderModel, serversModel) }
-            compose.mainClock.advanceTimeBy(499, ignoreFrameDuration = true)
+            compose.mainClock.advanceTimeBy(448)
             compose.onNodeWithText("正在读取共享目录…").assertIsDisplayed()
             indicator.assertDoesNotExist()
-            compose.mainClock.advanceTimeBy(96)
+            compose.mainClock.advanceTimeBy(128)
             indicator.assertIsDisplayed()
             compose.mainClock.autoAdvance = true
 
@@ -135,6 +136,10 @@ class LanFolderConnectionTest {
             compose.onNodeWithText("old.mp4").assertDoesNotExist()
             failure.assertIsDisplayed()
             retry.assertIsDisplayed()
+            val area = compose.onNodeWithTag("lan-folder-error-area").fetchSemanticsNode().boundsInRoot
+            val message = compose.onNode(hasScrollAction()).fetchSemanticsNode().boundsInRoot
+            assertEquals(area.center.x, message.center.x, 1f)
+            assertEquals(area.center.y, message.center.y, 1f)
             indicator.assertDoesNotExist()
 
             retry.performClick()
@@ -159,6 +164,7 @@ class LanFolderConnectionTest {
             compose.onNodeWithText("目录为空").assertIsDisplayed()
             indicator.assertDoesNotExist()
         } finally {
+            compose.mainClock.autoAdvance = true
             folderModel.viewModelScope.cancel()
             serversModel.viewModelScope.cancel()
             database.close()

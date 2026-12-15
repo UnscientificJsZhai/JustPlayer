@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -57,6 +58,10 @@ import kotlin.math.roundToInt
 
 private val PlaybackSpeedPresets = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 private val PlaybackSpeedRange = PlaybackSpeedPresets.first()..PlaybackSpeedPresets.last()
+
+/** 睡眠倒计时使用的单调时钟，与控制层的定时截止时间采用相同的毫秒时间基准。 */
+internal val LocalSleepTimerClock = compositionLocalOf<() -> Long> { SystemClock::elapsedRealtime }
+
 private val SleepMinutes = listOf(0, 5, 15, 30, 60, 120, 240)
 private val MarkedLoopPointColor = Color(0xFFB9DEFF)
 private const val SPEED_DRAG_STEP = .05f
@@ -182,11 +187,12 @@ private fun SleepButton(control: ControlState, select: (Int) -> Unit) {
     val until = control.sleepUntil
     val minutes = control.sleepMinutes
     val next = SleepMinutes.getOrElse(SleepMinutes.indexOf(minutes) + 1) { 0 }
-    val now by produceState(SystemClock.elapsedRealtime(), until) {
-        value = SystemClock.elapsedRealtime()
+    val elapsedRealtime = LocalSleepTimerClock.current
+    val now by produceState(elapsedRealtime(), until, elapsedRealtime) {
+        value = elapsedRealtime()
         while (until != null && value < until) {
             delay(250)
-            value = SystemClock.elapsedRealtime()
+            value = elapsedRealtime()
         }
     }
     val state = until?.let { playbackTime((it - now + 999).coerceAtLeast(0L)) } ?: stringResource(R.string.sleep_timer_off)

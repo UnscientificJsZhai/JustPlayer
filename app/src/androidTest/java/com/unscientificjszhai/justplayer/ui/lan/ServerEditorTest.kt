@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
@@ -16,19 +17,25 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -53,7 +60,15 @@ class ServerEditorTest {
 
         compose.setContent {
             WithWindowHeight(height.intValue.dp) {
-                ServerEditor(initial, login = false, existing = false, busy = busy.value, error = null, onIntent = intents::add)
+                ServerEditor(
+                    initial,
+                    login = false,
+                    existing = false,
+                    busy = busy.value,
+                    error = null,
+                    modifier = Modifier.heightIn(max = height.intValue.dp),
+                    onIntent = intents::add,
+                )
             }
         }
 
@@ -66,6 +81,8 @@ class ServerEditorTest {
             .assertIsOff()
         compose.onNodeWithText("用户名").performScrollTo().performTextReplacement("reader")
         compose.onNodeWithText("密码").performScrollTo().performTextReplacement("fixture-password")
+        // 在模拟矮窗口前收起真实输入法，避免将竖屏键盘高度再次从 360 dp 中扣除。
+        closeSoftKeyboard()
         compose.runOnIdle { height.intValue = 360 }
         compose.onNodeWithText("连接并添加").assertIsDisplayed().performClick()
         compose.runOnIdle {
@@ -78,6 +95,39 @@ class ServerEditorTest {
         compose.onNodeWithText("正在连接…").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithText("取消").assertIsDisplayed().performClick()
         compose.runOnIdle { assertSame(ServersIntent.Dismiss, intents.last()) }
+    }
+
+    /** 模拟键盘弹出后仅剩 152 dp 高度，确认表单可以滚动，右侧两个操作都能通过触摸触发。 */
+    @Test
+    fun compactWindow_keepsActionsBesideScrollableFields() {
+        val initial = LanServerConfig(displayName = "", protocol = LanProtocol.SMB, host = "nas.local", shareOrBasePath = "")
+        val intents = mutableListOf<ServersIntent>()
+        compose.setContent {
+            WithWindowHeight(152.dp) {
+                ServerEditor(
+                    initial,
+                    login = false,
+                    existing = false,
+                    busy = false,
+                    error = null,
+                    modifier = Modifier.widthIn(max = 320.dp).heightIn(max = 152.dp),
+                    onIntent = intents::add,
+                )
+            }
+        }
+        compose.onNodeWithText("更多选项").performScrollTo().assertIsDisplayed()
+        val fields = compose.onNode(hasScrollAction()).fetchSemanticsNode().boundsInRoot
+        val cancel = compose.onNodeWithContentDescription("取消").assertIsDisplayed()
+        val connect = compose.onNodeWithContentDescription("连接并添加").assertIsDisplayed()
+        val left = cancel.fetchSemanticsNode().touchBoundsInRoot
+        val right = connect.fetchSemanticsNode().touchBoundsInRoot
+        assertTrue("操作应在表单右侧并排显示", fields.right <= left.left && left.right <= right.left + 1f)
+        connect.performTouchInput { click() }
+        cancel.performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals("nas.local", (intents.first() as ServersIntent.Save).config.host)
+            assertSame(ServersIntent.Dismiss, intents.last())
+        }
     }
 
     /** 在较矮的账号表单中展开更多选项，首个字段自动滚到可见区域，再点一次可收起。 */

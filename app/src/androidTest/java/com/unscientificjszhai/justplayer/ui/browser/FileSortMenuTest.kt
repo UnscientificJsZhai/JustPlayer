@@ -59,6 +59,20 @@ class FileSortMenuTest {
 
     private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
+    private fun assertLocalOrder(model: LocalFolderViewModel, vararg videos: String) {
+        val titles = listOf("Alpha", "Beta") + videos
+        compose.waitUntil(5_000) { model.uiState.value.entries.map { it.title } == titles }
+        // 矮窗口只组合可见行，每次在同一滚动位置比较相邻两行。
+        val list = compose.onNode(hasScrollAction())
+        titles.zipWithNext().forEachIndexed { index, (first, second) ->
+            list.performScrollToIndex(index)
+            val top = compose.onNodeWithText(first).assertIsDisplayed().getUnclippedBoundsInRoot().top
+            val next = compose.onNodeWithText(second).assertIsDisplayed().getUnclippedBoundsInRoot().top
+            assertTrue("$first 应在 $second 上方，实际纵坐标为 $top、$next", top < next)
+        }
+        list.performScrollToIndex(0)
+    }
+
     /** 在本地目录切换排序后验证列表重排与无障碍状态更新，切换到共享同一设置仓库的局域网目录后再切换排序且不重复请求网络。 */
     @Test
     fun sortMenu_reordersLocalAndLanFoldersAndSharesGlobalSettingWithoutRefetching() {
@@ -80,6 +94,7 @@ class FileSortMenuTest {
                     ),
                 videos =
                     listOf(
+                        localVideo("average.mp4", size = 500L, created = 200L),
                         localVideo("small.mp4", size = 100L, created = 300L),
                         localVideo("large.mp4", size = 900L, created = 100L),
                     ),
@@ -120,6 +135,14 @@ class FileSortMenuTest {
                     return listOf(
                         LanRemoteNode("SubB", "SubB", directory = true, sizeBytes = 0L, lastModifiedEpochMs = 10L, createdAtEpochMs = 100L),
                         LanRemoteNode("SubA", "SubA", directory = true, sizeBytes = 0L, lastModifiedEpochMs = 20L, createdAtEpochMs = 300L),
+                        LanRemoteNode(
+                            relativePath = "lan-average.mp4",
+                            name = "lan-average.mp4",
+                            directory = false,
+                            sizeBytes = 400L,
+                            lastModifiedEpochMs = 30L,
+                            createdAtEpochMs = 400L,
+                        ),
                         LanRemoteNode(
                             relativePath = "lan-small.mp4",
                             name = "lan-small.mp4",
@@ -172,6 +195,7 @@ class FileSortMenuTest {
                 }
             }
 
+            assertLocalOrder(localModel, "average.mp4", "large.mp4", "small.mp4")
             compose.onNode(hasContentDescription("排序方式") and stateDescription("名称，正序")).assertIsDisplayed().performClick()
             compose.onNode(hasText("名称")).assertIsDisplayed().assertIsSelected()
             compose.onNode(hasText("大小")).assertIsDisplayed().assertIsNotSelected()
@@ -180,26 +204,20 @@ class FileSortMenuTest {
             compose.onNode(hasText("倒序")).assertIsDisplayed().assertIsNotSelected()
 
             compose.onNodeWithText("大小").performClick()
+            assertLocalOrder(localModel, "small.mp4", "average.mp4", "large.mp4")
             compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，正序")).assertIsDisplayed().performClick()
             compose.onNodeWithText("倒序").performClick()
             compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，倒序")).assertIsDisplayed()
-
-            val alphaTop = compose.onNodeWithText("Alpha").getUnclippedBoundsInRoot().top
-            val betaTop = compose.onNodeWithText("Beta").getUnclippedBoundsInRoot().top
-            val largeTop = compose.onNodeWithText("large.mp4").getUnclippedBoundsInRoot().top
-            val smallTop = compose.onNodeWithText("small.mp4").getUnclippedBoundsInRoot().top
-            assertTrue("按大小倒序时文件夹仍保持名称正序", alphaTop < betaTop)
-            assertTrue("文件夹应始终排在视频之前", betaTop < largeTop)
-            assertTrue("视频应按大小倒序排列", largeTop < smallTop)
+            assertLocalOrder(localModel, "large.mp4", "average.mp4", "small.mp4")
 
             compose.runOnIdle {
                 lanModel.dispatch(FolderIntent.EnsureLoaded)
                 showLan = true
             }
-            compose.waitUntil(5_000) { lanModel.uiState.value.folder.entries.size == 4 }
+            compose.waitUntil(5_000) { lanModel.uiState.value.folder.entries.size == 5 }
             assertEquals(1, lanListCalls)
             assertEquals(
-                listOf("SubA", "SubB", "lan-big.mp4", "lan-small.mp4"),
+                listOf("SubA", "SubB", "lan-big.mp4", "lan-average.mp4", "lan-small.mp4"),
                 lanModel.uiState.value.folder.entries.map { it.title },
             )
 
@@ -210,7 +228,7 @@ class FileSortMenuTest {
             }
             assertEquals("切换排序不应重新拉取局域网目录", 1, lanListCalls)
             assertEquals(
-                listOf("SubA", "SubB", "lan-small.mp4", "lan-big.mp4"),
+                listOf("SubA", "SubB", "lan-average.mp4", "lan-small.mp4", "lan-big.mp4"),
                 lanModel.uiState.value.folder.entries.map { it.title },
             )
         } finally {

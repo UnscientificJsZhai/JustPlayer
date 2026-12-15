@@ -9,21 +9,14 @@ import org.junit.Test
 
 /** 覆盖添加表单使用的地址解析和连接选项合并行为。 */
 class LanServerAddressTest {
-    /** 裸地址在所有支持的协议中均可提交，并沿用各自的默认端口。 */
+    /** 未填写端口和路径的裸主机地址去除首尾空白后可提交，并沿用所选协议的默认端口。 */
     @Test
     fun bareAddress_usesSelectedProtocolDefaultPort() {
-        val defaults =
-            mapOf(
-                LanProtocol.SMB to 445,
-                LanProtocol.FTP to 21,
-                LanProtocol.WEBDAV_HTTP to 80,
-                LanProtocol.WEBDAV_HTTPS to 443,
-            )
-        defaults.forEach { (protocol, port) ->
+        for (protocol in LanProtocol.entries) {
             val result = requireNotNull(resolveLanServerAddress(" nas.local ", protocol, "", ""))
             assertEquals("nas.local", result.host)
             assertEquals(protocol, result.protocol)
-            assertEquals(port, result.port)
+            assertEquals(protocol.defaultPort, result.port)
             assertFalse(result.explicitPort)
             assertEquals("", result.path)
         }

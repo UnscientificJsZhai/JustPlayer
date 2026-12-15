@@ -2,7 +2,9 @@ package com.unscientificjszhai.justplayer.ui.player
 
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -100,16 +102,19 @@ class PlayerGestureAndLockOverlayTest {
         compose.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(containerWidth, 360.dp))) {
                 contentDensity = LocalDensity.current
-                PlayerScreen(
-                    PlayerUiState(
-                        playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000, 60_000, true),
-                        settings = AppSettings(control = ControlSettings(showSeekStepButtons = showSeek)),
-                    ),
-                    if (showQueue) ControlState(queue = queue, itemId = 2, queueId = 1) else ControlState(),
-                    false,
-                    {},
-                    intents::add,
-                ) {}
+                val insets = if (containerWidth == 640.dp) WindowInsets(left = 32.dp, right = 16.dp) else WindowInsets(0)
+                CompositionLocalProvider(LocalPlayerSafeDrawingInsets provides insets) {
+                    PlayerScreen(
+                        PlayerUiState(
+                            playback = PlaybackSessionState(PlaybackStatus.PLAYING, 10_000, 60_000, true),
+                            settings = AppSettings(control = ControlSettings(showSeekStepButtons = showSeek)),
+                        ),
+                        if (showQueue) ControlState(queue = queue, itemId = 2, queueId = 1) else ControlState(),
+                        false,
+                        {},
+                        intents::add,
+                    ) {}
+                }
             }
         }
 
@@ -120,9 +125,10 @@ class PlayerGestureAndLockOverlayTest {
                 .fetchSemanticsNode()
                 .boundsInWindow
 
-        for ((withQueue, withSeek) in listOf(false to true, true to false)) {
+        for ((withQueue, withSeek) in listOf(false to true, true to false, true to true)) {
             compose.runOnIdle {
                 containerWidth = 320.dp
+                intents.clear()
                 showQueue = withQueue
                 showSeek = withSeek
             }
@@ -157,6 +163,13 @@ class PlayerGestureAndLockOverlayTest {
                     compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
                     listOf(prev, pause, next)
                 }
+            val narrowButtons = listOf("锁定控制层", "上一项", "暂停", "下一项", "画面比例与缩放", "切换横竖屏") +
+                if (withSeek) listOf("快退 10 秒", "快进 10 秒") else emptyList()
+            val targets = narrowButtons.map { compose.onNodeWithContentDescription(it).fetchSemanticsNode().touchBoundsInRoot }
+            targets.forEachIndexed { index, rect ->
+                assertTrue("触摸区域过小：$rect", rect.width >= touchTarget - 1f && rect.height >= touchTarget - 1f)
+                assertTrue("窄屏触摸区域重叠：$targets", targets.drop(index + 1).none { rect.deflate(1f).overlaps(it) })
+            }
             assertTrue("两侧按钮遮挡中央播放控件", (left + right).none { side -> center.any { side.overlaps(it) } })
             if (withQueue) {
                 compose.onNodeWithContentDescription("下一项").performTouchInput { click() }
@@ -166,12 +179,23 @@ class PlayerGestureAndLockOverlayTest {
 
         compose.runOnIdle {
             containerWidth = 640.dp
-            showQueue = false
-            showSeek = false
+            showQueue = true
+            showSeek = true
         }
         val singleRowPause = bounds("暂停")
         val singleRowLock = bounds("锁定控制层")
         assertEquals(singleRowPause.center.y, singleRowLock.center.y, 1f)
+        val labels = listOf("锁定控制层", "上一项", "快退 10 秒", "暂停", "快进 10 秒", "下一项", "画面比例与缩放", "切换横竖屏")
+        val row = labels.map { compose.onNodeWithContentDescription(it).assertIsDisplayed().fetchSemanticsNode().touchBoundsInRoot }
+        val scrim = compose.onNodeWithTag("player-bottom-scrim").fetchSemanticsNode().boundsInRoot
+        assertTrue(row.first().left >= scrim.left + with(contentDensity) { 32.dp.toPx() } - 1f)
+        assertTrue(row.last().right <= scrim.right - with(contentDensity) { 16.dp.toPx() } + 1f)
+        val minSize = with(contentDensity) { 48.dp.toPx() } - 1f
+        row.forEach {
+            assertEquals("宽屏控件应在同一行", row.first().center.y, it.center.y, 1f)
+            assertTrue("触摸区域被裁切：$it", it.width >= minSize && it.height >= minSize)
+        }
+        assertTrue("宽屏按钮重叠：$row", row.zipWithNext().all { (a, b) -> a.right <= b.left + 1f })
     }
 
     /** 验证双击左右区域显示对应侧波纹与秒数并在连击时累加，动画完成后自动清除，中间双击或禁用时不显示波纹。 */
@@ -220,22 +244,31 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("double-tap-seek-ripple-right").assertDoesNotExist()
             assertTrue(PlayerIntent.TogglePlay in sent)
 
-            compose.runOnIdle { preferences = ControlSettings(doubleTapGestureEnabled = false) }
+            val fallback = listOf(PlayerIntent.Control(ControlAction.ToggleVisible), PlayerIntent.TogglePlay)
+            compose.runOnIdle {
+                preferences = ControlSettings(doubleTapGestureEnabled = false)
+                sent.clear()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
             canvas.performTouchInput { doubleClick(Offset(width * 0.85f, centerY)) }
             compose.mainClock.advanceTimeBy(120)
             compose.waitForIdle()
             compose.onNodeWithTag("double-tap-seek-ripple-right").assertDoesNotExist()
 
             compose.runOnIdle {
+                assertEquals(fallback, sent)
                 preferences = ControlSettings(doubleTapGestureEnabled = true)
                 seekable = false
                 sent.clear()
             }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
             canvas.performTouchInput { doubleClick(Offset(width * 0.15f, centerY)) }
             compose.mainClock.advanceTimeBy(120)
             compose.waitForIdle()
             compose.onNodeWithTag("double-tap-seek-ripple-left").assertDoesNotExist()
-            assertFalse(sent.any { it is PlayerIntent.Seek })
+            compose.runOnIdle { assertEquals(fallback, sent) }
         } finally {
             compose.mainClock.autoAdvance = true
         }
@@ -467,7 +500,7 @@ class PlayerGestureAndLockOverlayTest {
                 up()
                 advanceEventTime(60L)
                 down(point)
-                moveBy(Offset(0f, 120f))
+                moveBy(Offset(0f, 64.dp.toPx()))
                 up()
             }
             compose.mainClock.advanceTimeBy(400)

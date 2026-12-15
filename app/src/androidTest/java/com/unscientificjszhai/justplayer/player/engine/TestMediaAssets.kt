@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Bundle
+import android.os.SystemClock
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -16,8 +17,8 @@ import java.nio.ByteBuffer
 internal object TestMediaAssets {
     /**
      * 320×192、30fps CFR、8 秒带 440Hz AAC 音轨的彩色分段样片：
-     * 第 0..29 帧为亮红，第 30 帧（1000ms）为亮绿关键帧，第 31..239 帧为亮青蓝，
-     * 既可供逐帧/定位/外部意图测试复用，也能从截图颜色区分第 31 帧是否真正上屏。
+     * 第 0..29 帧为亮红，第 30 帧（1000ms）为亮绿关键帧，其后为亮青蓝。
+     * 上方八个亮度块由左至右按低位到高位标记帧号，供逐帧和熄屏恢复测试从截图读取。
      */
     const val CYAN_CFR30_12S = "colored_cfr30_8s.mp4"
 
@@ -36,6 +37,9 @@ internal object TestMediaAssets {
     private const val SYNC_GREEN_FRAME_INDEX = 30
 
     private val lock = Any()
+
+    // 修改帧图案或编码参数时递增版本，避免沿用历史母片。
+    private const val MASTER_PREFIX = "synthetic-master-v3"
 
     /**
      * 将指定样片复制到目标目录并返回文件对象；若进程内尚未生成该样片，则先在缓存目录动态合成。
@@ -64,7 +68,7 @@ internal object TestMediaAssets {
         cacheDir: File,
     ): File =
         synchronized(lock) {
-            val master = File(cacheDir, "synthetic-master-$assetName")
+            val master = File(cacheDir, "$MASTER_PREFIX-$assetName")
             if (master.isFile && master.length() > 0L) {
                 return master
             }
@@ -147,7 +151,7 @@ internal object TestMediaAssets {
                 if (frameIndex == SYNC_GREEN_FRAME_INDEX) {
                     codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
                 }
-                val size = fillConstantYuvInput(codec, inIndex, PixelDimensions(COLORED_WIDTH, COLORED_HEIGHT), color)
+                val size = fillNumberedYuvInput(codec, inIndex, frameIndex, color)
                 codec.queueInputBuffer(inIndex, 0, size, frameIndex * 1_000_000L / FPS, 0)
             }
         val audio = encodeAacTone()
@@ -191,7 +195,7 @@ internal object TestMediaAssets {
         when {
             frameIndex < SYNC_GREEN_FRAME_INDEX -> Triple(76, 85, 255) // 亮红
             frameIndex == SYNC_GREEN_FRAME_INDEX -> Triple(150, 44, 21) // 亮绿（第 30 帧关键帧）
-            else -> Triple(110, 215, 40) // 亮青蓝（第 31 帧及之后）
+            else -> Triple(110, 215, 40) // 亮青蓝
         }
 
     private fun encodeAvcVideo(
@@ -218,7 +222,11 @@ internal object TestMediaAssets {
             var frameIndex = 0
             var inputDone = false
             var outputDone = false
+            val deadline = SystemClock.elapsedRealtime() + 30_000L
             while (!outputDone) {
+                check(SystemClock.elapsedRealtime() < deadline) {
+                    "AVC 编码超时，输入位置 $frameIndex，已输出 ${samples.size}，输入 EOS=$inputDone，输出 EOS=$outputDone"
+                }
                 val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
                 if (inIndex >= 0) {
                     if (frameIndex >= frameCount) {
@@ -264,7 +272,11 @@ internal object TestMediaAssets {
             var sampleCursor = 0
             var inputDone = false
             var outputDone = false
+            val deadline = SystemClock.elapsedRealtime() + 30_000L
             while (!outputDone) {
+                check(SystemClock.elapsedRealtime() < deadline) {
+                    "AAC 编码超时，输入位置 $sampleCursor，已输出 ${samples.size}，输入 EOS=$inputDone，输出 EOS=$outputDone"
+                }
                 val inIndex = if (inputDone) -1 else codec.dequeueInputBuffer(10_000)
                 if (inIndex >= 0) {
                     if (sampleCursor >= totalSamples) {
@@ -320,18 +332,36 @@ internal object TestMediaAssets {
         }
     }
 
-    private fun fillConstantYuvInput(
+    private fun writeFrameNumber(
+        buffer: ByteBuffer,
+        rowStride: Int,
+        pixelStride: Int,
+        frameIndex: Int,
+    ) {
+        require(frameIndex in 0..0xFF) { "8 位视觉帧号条码超出上限 255: $frameIndex" }
+        for (row in COLORED_HEIGHT / 8 until COLORED_HEIGHT / 4) {
+            for (x in 0 until COLORED_WIDTH) {
+                val bit = x * 8 / COLORED_WIDTH
+                val luma = if (frameIndex and (1 shl bit) == 0) 16 else 235
+                buffer.put(row * rowStride + x * pixelStride, luma.toByte())
+            }
+        }
+    }
+
+    private fun fillNumberedYuvInput(
         codec: MediaCodec,
         index: Int,
-        dimensions: PixelDimensions,
+        frameIndex: Int,
         color: Triple<Int, Int, Int>,
     ): Int {
-        val (width, height) = dimensions
+        val width = COLORED_WIDTH
+        val height = COLORED_HEIGHT
         val (yVal, uVal, vVal) = color
         val image = codec.getInputImage(index)
         image?.use { img ->
             val planes = img.planes
             fillPlane(planes[0].buffer, width, height, planes[0].rowStride, planes[0].pixelStride, yVal.toByte())
+            writeFrameNumber(planes[0].buffer, planes[0].rowStride, planes[0].pixelStride, frameIndex)
             fillPlane(planes[1].buffer, width / 2, height / 2, planes[1].rowStride, planes[1].pixelStride, uVal.toByte())
             fillPlane(planes[2].buffer, width / 2, height / 2, planes[2].rowStride, planes[2].pixelStride, vVal.toByte())
             return width * height * 3 / 2
@@ -343,6 +373,7 @@ internal object TestMediaAssets {
         val uvStride = stride / 2
         val uvPlaneSize = uvStride * (sliceHeight / 2)
         fillBufferConstantPlane(buf, 0, stride, PixelDimensions(width, height), yVal.toByte())
+        writeFrameNumber(buf, stride, 1, frameIndex)
         fillBufferConstantPlane(buf, yPlaneSize, uvStride, PixelDimensions(width / 2, height / 2), uVal.toByte())
         fillBufferConstantPlane(buf, yPlaneSize + uvPlaneSize, uvStride, PixelDimensions(width / 2, height / 2), vVal.toByte())
         return (yPlaneSize + uvPlaneSize * 2).coerceAtMost(buf.capacity())

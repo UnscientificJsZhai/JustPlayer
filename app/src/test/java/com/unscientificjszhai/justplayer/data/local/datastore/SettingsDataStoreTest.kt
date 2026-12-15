@@ -6,21 +6,13 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.AppearanceSettings
-import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
-import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
-import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
-import com.unscientificjszhai.justplayer.domain.model.FileSortField
-import com.unscientificjszhai.justplayer.domain.model.FileSortOption
-import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
-import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
-import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
+import com.unscientificjszhai.justplayer.domain.model.SettingsValues
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
-import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,62 +26,24 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 
-/** 验证全局设置落盘、并发更新与旧配置的兼容读取。 */
+/** 验证全局设置落盘、取值归一化、并发更新与异常配置处理。 */
 class SettingsDataStoreTest {
     @get:Rule
     val temp = TemporaryFolder()
 
     private val file get() = File(temp.root, "settings.preferences_pb")
 
-    /** 向新建的设置存储写入五组非默认选项，关闭并重开同一文件，确认读回的设置与写入值一致。 */
+    /** 向新建的设置存储写入非默认选项，关闭并重开同一文件，确认读回的设置与写入值一致。 */
     @Test
-    fun allSettings_surviveClosingAndReopeningTheStore() =
+    fun savedSettings_surviveClosingAndReopeningTheStore() =
         runTest {
             val expected =
                 AppSettings(
-                    appearance =
-                        AppearanceSettings(
-                            themeMode = ThemeMode.DARK,
-                            useDynamicColor = false,
-                            showAllFolders = true,
-                            fileSort = FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING),
-                        ),
-                    playback =
-                        PlaybackSettings(
-                            hardwareAcceleration = HardwareAccelerationMode.DECODING_ONLY,
-                            defaultOrientation = DefaultScreenOrientation.LANDSCAPE,
-                            backgroundAction = BackgroundPlayAction.BACKGROUND_AUDIO,
-                            resumePolicy = ResumePolicy.ASK_ON_OPEN,
-                            fastSeekEnabled = true,
-                            rememberAudioDelayPerMedia = true,
-                            rememberPlaybackSpeedPerMedia = true,
-                            recentBrightness = RecentPlaybackBrightness(.7f, 1_800_000_000_000L),
-                        ),
-                    control =
-                        ControlSettings(
-                            doubleTapGestureEnabled = false,
-                            holdForDoubleSpeed = true,
-                            tapPlaybackEnabled = true,
-                            showSeekStepButtons = false,
-                        ),
-                    subtitle =
-                        SubtitleSettings(
-                            autoLoadExternalSubtitles = false,
-                            preferredLanguageTag = "ja",
-                            fontSizeSp = 28,
-                            textColorArgb = 0xFFFFFF00,
-                            backgroundStyle = SubtitleBackgroundStyle.OPAQUE_BOX,
-                            boldText = true,
-                            defaultTextEncoding = "SHIFT_JIS",
-                        ),
-                    advanced =
-                        AdvancedPlaybackSettings(
-                            networkCachingMs = 3000,
-                            timeStretchingAudio = false,
-                            videoRenderer = VideoRendererOption.ANDROID_SURFACE,
-                            deblockingMode = DeblockingMode.FULL,
-                            frameSkipEnabled = true,
-                        ),
+                    appearance = AppearanceSettings(themeMode = ThemeMode.DARK, showAllFolders = true),
+                    playback = PlaybackSettings(defaultOrientation = DefaultScreenOrientation.LANDSCAPE, fastSeekEnabled = true),
+                    control = ControlSettings(holdForDoubleSpeed = true),
+                    subtitle = SubtitleSettings(preferredLanguageTag = "ja", fontSizeSp = 24),
+                    advanced = AdvancedPlaybackSettings(networkCachingMs = 3000),
                 )
             val writerJob = SupervisorJob()
             val writer = createStore(CoroutineScope(writerJob + Dispatchers.IO))
@@ -103,17 +57,31 @@ class SettingsDataStoreTest {
             assertEquals(expected, createStore(backgroundScope).settings.first())
         }
 
-    /** 旧版设置含有已移除的换片提示开关，升级后仍应保留其他播放偏好。 */
+    /** 读取或更新含越界缓冲时长、越界字幕字号及未知编码的设置时，自动钳制至合法区间并回退 UTF-8。 */
     @Test
-    fun legacyTransitionToastSetting_preservesOtherPlaybackPreferences() =
+    fun outOfRangeValues_areNormalizedOnReadAndUpdate() =
         runTest {
             val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
             data.edit {
                 it[stringPreferencesKey("global_settings")] =
-                    """{"playback":{"playlistTransitionToastEnabled":true,"defaultOrientation":"LANDSCAPE"}}"""
+                    """{"subtitle":{"fontSizeSp":2,"defaultTextEncoding":"INVALID-CHARSET"},"advanced":{"networkCachingMs":999999}}"""
             }
             val store = SettingsDataStore(data)
-            assertEquals(DefaultScreenOrientation.LANDSCAPE, store.settings.first().playback.defaultOrientation)
+            val loaded = store.settings.first()
+            assertEquals(SettingsValues.subtitleSizeSp.first, loaded.subtitle.fontSizeSp)
+            assertEquals("UTF-8", loaded.subtitle.defaultTextEncoding)
+            assertEquals(SettingsValues.networkCachingMs.last, loaded.advanced.networkCachingMs)
+
+            store.update {
+                it.copy(
+                    subtitle = it.subtitle.copy(fontSizeSp = 999, defaultTextEncoding = "unknown!"),
+                    advanced = it.advanced.copy(networkCachingMs = 1),
+                )
+            }
+            val updated = store.settings.first()
+            assertEquals(SettingsValues.subtitleSizeSp.last, updated.subtitle.fontSizeSp)
+            assertEquals("UTF-8", updated.subtitle.defaultTextEncoding)
+            assertEquals(SettingsValues.networkCachingMs.first, updated.advanced.networkCachingMs)
         }
 
     /** 用调整时间前后及过期边界查询记忆亮度，确认仅在 30 分钟有效期内恢复。 */

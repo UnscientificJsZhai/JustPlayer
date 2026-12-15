@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 用片尾 moov 的实际音视频检查顺序共享首播、索引识别及续播。 */
+@RequiresVideoPlayback
 class SequentialMp4PlaybackTest {
     /**
      * 总长未知的共享仅允许从零偏移读取。验证默认 SDR 样片（以及通过 `tailMp4` 参数可选传入的 HDR10 片尾索引样片）
@@ -51,15 +53,15 @@ class SequentialMp4PlaybackTest {
                 }
             val hdrFile = env.args.getString("tailMp4")?.takeIf { it.isNotBlank() }
             val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, remote)
-            withContext(Dispatchers.Main) {
-                engine.use { engine ->
+            try {
+                withContext(Dispatchers.Main) {
                     engine.setAudioOnly(true)
                     for (name in listOfNotNull("h264_1080p_multi_audio.mp4", hdrFile)) {
                         assertTrue("缺少含片尾索引的大文件 $name", File(directory, name).length() > 1024 * 1024)
                         val source = MediaSource.LanVideo("test", name, name, ContentSignature(-1, 1_000))
                         for (position in listOf(0L, 4_000L)) {
                             opens.set(0)
-                            engine.open(source, AppSettings(), position)
+                            engine.openForTest(source, AppSettings(), position)
                             val state =
                                 withTimeout(20_000.milliseconds) {
                                     engine.state.first { it.confirmedPositionMs != null || it.status == PlaybackStatus.ERROR }
@@ -81,6 +83,8 @@ class SequentialMp4PlaybackTest {
                         }
                     }
                 }
+            } finally {
+                engine.closeForTest()
             }
         }
 }

@@ -7,8 +7,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassSystemFontConfig
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,20 +58,14 @@ class LibassSubtitleRenderingTest {
                     ),
                 )
             try {
-                val bands = findHorizontalInkBands(bitmap)
-                assertTrue("双语字幕应渲染出上下两个分离的文字像素带，实际检测到 ${bands.size} 个：$bands", bands.size >= 2)
-                val primaryBand = bands.first()
-                val secondaryBand = bands.last()
-                val primaryHeight = primaryBand.height()
-                val secondaryHeight = secondaryBand.height()
+                val whiteBounds = findPixelBounds(bitmap) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b > 180 }
+                val yellowBounds = findPixelBounds(bitmap) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b < 80 }
+                assertTrue("主行白字与副行黄字均应渲染：$whiteBounds / $yellowBounds", !whiteBounds.isEmpty && !yellowBounds.isEmpty)
+                assertTrue("主行与副行应上下分离：$whiteBounds / $yellowBounds", whiteBounds.bottom <= yellowBounds.top)
                 assertTrue(
-                    "主行高度($primaryHeight)应显著大于副行高度($secondaryHeight)",
-                    primaryHeight > secondaryHeight * 1.8f,
+                    "主行高度(${whiteBounds.height()})应显著大于副行高度(${yellowBounds.height()})",
+                    whiteBounds.height() > yellowBounds.height() * 1.8f,
                 )
-                val yellowPixels = countPixelsInRect(bitmap, secondaryBand) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b < 80 }
-                val whitePixels = countPixelsInRect(bitmap, primaryBand) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b > 180 }
-                assertTrue("主行应为白色像素，实际 $whitePixels", whitePixels > 200)
-                assertTrue("副行通过 \\rEng 切换后应为黄色像素，实际 $yellowPixels", yellowPixels > 80)
             } finally {
                 bitmap.recycle()
             }
@@ -83,7 +77,6 @@ class LibassSubtitleRenderingTest {
     /** 注入容器内封字体附件并在脚本中分别指定等宽字体与比例字体渲染同串窄字符，验证字体族切换真正生效。 */
     @Test
     fun renderAss_containerFontAttachmentAndFnTag_switchesActualGlyphMetrics() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         val monoFont =
             listOf(
                 File("/system/fonts/DroidSansMono.ttf"),
@@ -94,20 +87,15 @@ class LibassSubtitleRenderingTest {
                 File("/system/fonts/Roboto-Regular.ttf"),
                 File("/system/fonts/RobotoStatic-Regular.ttf"),
             ).firstOrNull(File::isFile)
-        assertNotNull("Android 系统应提供等宽字体用于验证", monoFont)
-        assertNotNull("Android 系统应提供无衬线字体用于验证", sansFont)
+        checkNotNull(monoFont) { "缺少等宽测试字体" }
+        checkNotNull(sansFont) { "缺少无衬线回退字体" }
 
-        val renderer = SubtitleOverlayRenderer(context)
+        // 本会话只允许回退到 Roboto，避免等宽字体从系统目录加载、掩盖附件注入故障。
+        val renderer = SubtitleOverlayRenderer { LibassSystemFontConfig(null, sansFont.absolutePath, "Roboto") }
         try {
-            renderer.setContainerFonts(
-                listOf(
-                    EmbeddedFontAttachment(name = monoFont!!.name, data = monoFont.readBytes()),
-                    EmbeddedFontAttachment(name = sansFont!!.name, data = sansFont.readBytes()),
-                ),
-            )
             val monoFamily = if (monoFont.name.contains("Cutive", ignoreCase = true)) "Cutive Mono" else "Droid Sans Mono"
 
-            fun renderWidthForFont(fontName: String): Int {
+            fun renderWidthForFont(fontName: String, overrideTag: String = ""): Int {
                 val script =
                     """
                     [Script Info]
@@ -119,7 +107,7 @@ class LibassSubtitleRenderingTest {
                     Style: Default,$fontName,64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,20,20,20,1
                     [Events]
                     Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-                    Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,iiiiiiiiiiiiii
+                    Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,${overrideTag}iiiiiiiiiiiiii
                     """.trimIndent()
                 val doc = SubtitleParser.parse(script, "ass")
                 val bmp =
@@ -146,12 +134,14 @@ class LibassSubtitleRenderingTest {
                 }
             }
 
-            val sansWidth = renderWidthForFont("Roboto")
+            val fallbackWidth = renderWidthForFont(monoFamily)
+            assertTrue("回退字体应能渲染窄字符", fallbackWidth > 0)
+            renderer.setContainerFonts(listOf(EmbeddedFontAttachment(name = monoFont.name, data = monoFont.readBytes())))
             val monoWidth = renderWidthForFont(monoFamily)
-            assertTrue(
-                "等宽字体 '$monoFamily' 渲染窄字符 'i' 串的宽度($monoWidth)应明显大于比例字体 Roboto($sansWidth)",
-                monoWidth > sansWidth * 1.4f,
-            )
+            assertTrue("注入等宽字体应使宽度从 $fallbackWidth 增大，实际 $monoWidth", monoWidth > fallbackWidth * 1.4f)
+            val sansWidth = renderWidthForFont("Roboto")
+            assertEquals(fallbackWidth, sansWidth)
+            assertEquals(monoWidth, renderWidthForFont("Roboto", "{\\fn$monoFamily}"))
         } finally {
             renderer.close()
         }
@@ -185,13 +175,11 @@ class LibassSubtitleRenderingTest {
                 )
             if (atStart != null) {
                 try {
-                    val opaqueAtZero = countPixelsInRect(atStart, Rect(0, 0, 640, 360)) { _, _, _, a -> a > 20 }
+                    val opaqueAtZero = countAlphaAbove(atStart, 20)
                     assertTrue("fad(500,0) 在 t=0ms 时应透明，实际不透明像素 $opaqueAtZero", opaqueAtZero == 0)
                 } finally {
                     atStart.recycle()
                 }
-            } else {
-                assertNull(atStart)
             }
             val atFull =
                 requireNotNull(
@@ -211,7 +199,7 @@ class LibassSubtitleRenderingTest {
                     ),
                 )
             try {
-                val opaqueAt700 = countPixelsInRect(atFull, Rect(0, 0, 640, 360)) { _, _, _, a -> a > 200 }
+                val opaqueAt700 = countAlphaAbove(atFull, 200)
                 assertTrue("fad(500,0) 在 t=700ms 时应完全显示，实际不透明像素 $opaqueAt700", opaqueAt700 > 200)
             } finally {
                 atFull.recycle()
@@ -231,29 +219,23 @@ class LibassSubtitleRenderingTest {
                 Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,{\fs60\t(1000,1500,\alpha&HFF&\blur2)}VISIBLE
                 """.trimIndent()
             val transformDoc = SubtitleParser.parse(transformScript, "ass")
-            val beforeTransform =
-                requireNotNull(
-                    renderer.renderToBitmap(
-                        width = 640,
-                        height = 360,
-                        payload =
-                            SubtitleRenderPayload(
-                                transformDoc,
-                                transformDoc.activeCues(100_000L),
-                                emptyList(),
-                                100_000L,
-                                SubtitleSettings(),
-                                640,
-                                360,
-                            ),
-                    ),
-                )
-            try {
-                val opaqueCount = countPixelsInRect(beforeTransform, Rect(0, 0, 640, 360)) { _, _, _, a -> a > 200 }
-                assertTrue("\\t 终态 \\alpha&HFF& 不应污染 t=100ms 初始显示，实际不透明像素 $opaqueCount", opaqueCount > 200)
-            } finally {
-                beforeTransform.recycle()
+            fun peakAlpha(timeUs: Long): Int {
+                val payload =
+                    SubtitleRenderPayload(transformDoc, transformDoc.activeCues(timeUs), emptyList(), timeUs, SubtitleSettings(), 640, 360)
+                val frame = renderer.renderToBitmap(640, 360, payload) ?: return 0
+                return try {
+                    val pixels = IntArray(frame.width * frame.height)
+                    frame.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
+                    pixels.maxOf { Color.alpha(it) }
+                } finally {
+                    frame.recycle()
+                }
             }
+
+            assertTrue("动画前应完全显示", peakAlpha(100_000L) > 200)
+            assertTrue("动画中点应半透明", peakAlpha(1_250_000L) in 90..160)
+            assertEquals("动画结束后应透明", 0, peakAlpha(1_600_000L))
+            assertTrue("回到动画前应恢复初始状态", peakAlpha(100_000L) > 200)
         } finally {
             renderer.close()
         }
@@ -276,8 +258,8 @@ class LibassSubtitleRenderingTest {
                 Style: Default,Roboto,52,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,2,20,20,30,1
                 [Events]
                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-                Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,FIRST LINE
-                Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,SECOND LINE
+                Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\c&H00FFFFFF&}FIRST LINE
+                Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\c&H0000FFFF&}SECOND LINE
                 """.trimIndent()
             val doc = SubtitleParser.parse(script, "ass")
             val bitmap =
@@ -298,11 +280,12 @@ class LibassSubtitleRenderingTest {
                     ),
                 )
             try {
-                val bands = findHorizontalInkBands(bitmap)
-                assertTrue("两条并发底部对白应上下堆叠为 2 条分离像素带，实际检测到 ${bands.size} 条：$bands", bands.size >= 2)
+                val firstBounds = findPixelBounds(bitmap) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b > 180 }
+                val secondBounds = findPixelBounds(bitmap) { r, g, b, a -> a > 120 && r > 180 && g > 180 && b < 80 }
+                assertTrue("两条并发对白均应渲染：$firstBounds / $secondBounds", !firstBounds.isEmpty && !secondBounds.isEmpty)
                 assertTrue(
-                    "上下两条对白之间应存在垂直间距，实际 bands=$bands",
-                    bands.last().top > bands.first().bottom,
+                    "两条并发底部对白应位于下半屏且互不重叠：$firstBounds / $secondBounds",
+                    minOf(firstBounds.top, secondBounds.top) > bitmap.height / 2 && !Rect.intersects(firstBounds, secondBounds),
                 )
             } finally {
                 bitmap.recycle()
@@ -312,7 +295,21 @@ class LibassSubtitleRenderingTest {
         }
     }
 
-    private fun findOpaqueBounds(bitmap: Bitmap): Rect {
+    private fun countAlphaAbove(
+        bitmap: Bitmap,
+        minAlpha: Int,
+    ): Int {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return pixels.count { Color.alpha(it) > minAlpha }
+    }
+
+    private fun findOpaqueBounds(bitmap: Bitmap): Rect = findPixelBounds(bitmap) { _, _, _, a -> a > 40 }
+
+    private fun findPixelBounds(
+        bitmap: Bitmap,
+        predicate: (r: Int, g: Int, b: Int, a: Int) -> Boolean,
+    ): Rect {
         var minX = bitmap.width
         var minY = bitmap.height
         var maxX = -1
@@ -321,7 +318,8 @@ class LibassSubtitleRenderingTest {
         for (y in 0 until bitmap.height) {
             bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
             for (x in row.indices) {
-                if (Color.alpha(row[x]) > 40) {
+                val pixel = row[x]
+                if (predicate(Color.red(pixel), Color.green(pixel), Color.blue(pixel), Color.alpha(pixel))) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -330,67 +328,5 @@ class LibassSubtitleRenderingTest {
             }
         }
         return if (maxX >= minX && maxY >= minY) Rect(minX, minY, maxX + 1, maxY + 1) else Rect()
-    }
-
-    private fun findHorizontalInkBands(bitmap: Bitmap): List<Rect> {
-        val row = IntArray(bitmap.width)
-        val bands = mutableListOf<Rect>()
-        var inBand = false
-        var bandTop = 0
-        var bandMinX = bitmap.width
-        var bandMaxX = -1
-        for (y in 0 until bitmap.height) {
-            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
-            var rowMinX = bitmap.width
-            var rowMaxX = -1
-            for (x in row.indices) {
-                if (Color.alpha(row[x]) > 40) {
-                    if (x < rowMinX) rowMinX = x
-                    if (x > rowMaxX) rowMaxX = x
-                }
-            }
-            if (rowMaxX >= rowMinX) {
-                if (!inBand) {
-                    inBand = true
-                    bandTop = y
-                    bandMinX = rowMinX
-                    bandMaxX = rowMaxX
-                } else {
-                    bandMinX = minOf(bandMinX, rowMinX)
-                    bandMaxX = maxOf(bandMaxX, rowMaxX)
-                }
-            } else if (inBand) {
-                bands += Rect(bandMinX, bandTop, bandMaxX + 1, y)
-                inBand = false
-            }
-        }
-        if (inBand) {
-            bands += Rect(bandMinX, bandTop, bandMaxX + 1, bitmap.height)
-        }
-        return bands
-    }
-
-    private fun countPixelsInRect(
-        bitmap: Bitmap,
-        rect: Rect,
-        predicate: (r: Int, g: Int, b: Int, a: Int) -> Boolean,
-    ): Int {
-        var count = 0
-        val left = rect.left.coerceIn(0, bitmap.width)
-        val right = rect.right.coerceIn(left, bitmap.width)
-        val top = rect.top.coerceIn(0, bitmap.height)
-        val bottom = rect.bottom.coerceIn(top, bitmap.height)
-        val width = right - left
-        if (width <= 0 || bottom <= top) return 0
-        val row = IntArray(width)
-        for (y in top until bottom) {
-            bitmap.getPixels(row, 0, width, left, y, width, 1)
-            for (pixel in row) {
-                if (predicate(Color.red(pixel), Color.green(pixel), Color.blue(pixel), Color.alpha(pixel))) {
-                    count++
-                }
-            }
-        }
-        return count
     }
 }

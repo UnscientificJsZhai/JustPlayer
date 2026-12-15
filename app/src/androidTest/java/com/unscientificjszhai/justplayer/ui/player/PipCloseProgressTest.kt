@@ -1,9 +1,14 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.app.AppOpsManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Process
 import android.view.SurfaceView
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.LaunchedEffect
@@ -51,11 +56,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -66,6 +73,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -217,7 +225,8 @@ class PipCloseProgressTest {
         }
         assertEquals(PlayerEffect.Leave, withTimeout(8_000.milliseconds) { model.effect.first() })
         assertEquals(1, engine.stopCalls)
-        assertNull(backgroundAudio.actions)
+        assertEquals("关闭画中画期间不得启动音频服务", 0, audioContext.starts.get())
+        assertNull(audioContext.session.actions)
         val reopened = history.open(source, ResumePolicy.DIRECT_RESUME)
         assertTrue(reopened.decision is ResumeDecision.AutoResume)
         assertEquals(positionMs, (reopened.decision as ResumeDecision.AutoResume).positionMs)
@@ -279,6 +288,12 @@ class PipCloseProgressTest {
     @SdkSuppress(minSdkVersion = 33)
     fun pipActionsNavigateQueueAcrossDuplicateItems() =
         withPipPlayer(2_000L, BackgroundPlayAction.AUTO_PIP, ResumePolicy.ASK_ON_OPEN) {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            assumeTrue(context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
+            val ops = context.getSystemService(AppOpsManager::class.java)
+            val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_PICTURE_IN_PICTURE, Process.myUid(), context.packageName)
+            assumeTrue(mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT)
+
             val id = library.createAndAdd("画中画队列", source)
             val nextId = library.add(id, source)
             scenario.onActivity { model.dispatch(PlayerIntent.Control(ControlAction.Queue(id))) }
@@ -289,11 +304,9 @@ class PipCloseProgressTest {
                 expected: List<String>,
                 autoEnter: Boolean,
             ) {
-                var canEnterPip = false
-                scenario.onActivity { canEnterPip = (it.playerWindow as PlayerWindow).canEnterPip() }
-                assumeTrue(canEnterPip)
                 scenario.onActivity {
                     val window = it.playerWindow as PlayerWindow
+                    assertTrue("系统允许且视频就绪时应支持画中画", window.canEnterPip())
                     val params = requireNotNull(window.buildPipParams())
                     assertEquals(autoEnter, params.isAutoEnterEnabled)
                     assertEquals(expected, params.actions.map { entry -> entry.title.toString() })
@@ -326,6 +339,34 @@ class PipCloseProgressTest {
             confirm(first, "从头播放", 0L)
         }
 
+    /**
+     * 记录后台音频的所有启动请求，避免实际启动系统服务。
+     *
+     * @param context 提供应用包名等其余系统信息的上下文。
+     */
+    private class RecordingAudioContext(context: Context) : ContextWrapper(context) {
+        val starts = AtomicInteger()
+        val session = BackgroundAudioSession(this)
+
+        override fun startForegroundService(service: Intent): ComponentName? {
+            starts.incrementAndGet()
+            return service.component
+        }
+
+        override fun stopService(name: Intent) = true
+    }
+
+    /**
+     * 封装同一次画中画测试共用的窗口、播放器、媒体仓库与服务记录。
+     *
+     * @param scenario 承载空白播放页面的测试宿主场景。
+     * @param model 受测播放器视图模型。
+     * @param library 内存数据库驱动的播放列表仓库。
+     * @param source 当前播放会话使用的测试媒体来源。
+     * @param history 内存数据库驱动的观看历史仓库。
+     * @param engine 可控的画中画模拟播放引擎。
+     * @param audioContext 拦截前台音频服务启动调用的上下文包装器。
+     */
     private class PipFixture(
         val scenario: ActivityScenario<PlayerActivity>,
         val model: PlayerViewModel,
@@ -333,7 +374,7 @@ class PipCloseProgressTest {
         val source: MediaSource.LocalVideo,
         val history: WatchProgressRepository,
         val engine: FakePipEngine,
-        val backgroundAudio: BackgroundAudioSession,
+        val audioContext: RecordingAudioContext,
     ) {
         val windowPlayback = MutableStateFlow<PlaybackSessionState?>(null)
     }
@@ -350,7 +391,7 @@ class PipCloseProgressTest {
         val history = WatchProgressRepository(db)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val eqStore = PreferenceDataStoreFactory.create(scope = appScope) { File(directory, "eq.preferences_pb") }
-        val backgroundAudio = BackgroundAudioSession(context)
+        val audioContext = RecordingAudioContext(context)
         val source =
             MediaSource.LocalVideo(
                 "local://primary/pip-close.mp4",
@@ -405,7 +446,7 @@ class PipCloseProgressTest {
                         PlayerViewModel(
                             SavedStateHandle(mapOf("activeMedia" to source.mediaKey)),
                             context,
-                            backgroundAudio,
+                            audioContext.session,
                             library,
                             EqualizerManager(eqStore),
                             engine,
@@ -416,7 +457,7 @@ class PipCloseProgressTest {
                             directoriesRepo,
                             appScope,
                         )
-                    fixture = PipFixture(scenario, model, library, source, history, engine, backgroundAudio)
+                    fixture = PipFixture(scenario, model, library, source, history, engine, audioContext)
                     host.setContent {
                         val state by model.uiState.collectAsState()
                         val controls by model.controlState.collectAsState()
@@ -437,12 +478,17 @@ class PipCloseProgressTest {
                 } finally {
                     scenario.onActivity {
                         fixture.model.viewModelScope.cancel()
-                        backgroundAudio.stop(fixture.model)
+                        audioContext.session.stop(fixture.model)
+                    }
+                    runBlocking { fixture.model.viewModelScope.coroutineContext.job.join() }
+                    // 先收起 AndroidX 为后台场景启动的占位窗口，避免 close 再次等待它的恢复回调。
+                    if (scenario.state == Lifecycle.State.CREATED || scenario.state == Lifecycle.State.STARTED) {
+                        scenario.moveToState(Lifecycle.State.RESUMED)
                     }
                 }
             }
         } finally {
-            appScope.cancel()
+            runBlocking { appScope.coroutineContext.job.cancelAndJoin() }
             db.close()
             directory.deleteRecursively()
         }

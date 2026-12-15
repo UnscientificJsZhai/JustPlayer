@@ -32,16 +32,20 @@ class EqualizerManagerTest {
             fun manager(scope: CoroutineScope) = EqualizerManager(PreferenceDataStoreFactory.create(scope = scope) { file })
             val job = SupervisorJob()
             val writer = manager(CoroutineScope(job + Dispatchers.IO))
-            val a = EqualizerCurve(3f, List(10) { it * 0.5f })
-            val b = EqualizerCurve(-2f, List(10) { -it.toFloat() })
+            val headphones = EqualizerCurve(3f, List(10) { it * 0.5f })
+            val speakers = EqualizerCurve(-2f, List(10) { -it.toFloat() })
+            val updated = EqualizerCurve(1f, List(10) { 4f - it })
             try {
-                writer.saveCustom("耳机", a)
-                writer.saveCustom("音箱", b)
-                writer.saveCustom(" 耳机 ", b)
+                writer.saveCustom("耳机", headphones)
+                writer.saveCustom("音箱", speakers)
+                writer.saveCustom(" 耳机 ", updated)
             } finally {
                 job.cancelAndJoin()
             }
-            assertEquals(listOf(EqualizerPreset("耳机", b), EqualizerPreset("音箱", b)), manager(backgroundScope).customPresets.first())
+            assertEquals(
+                listOf(EqualizerPreset("耳机", updated), EqualizerPreset("音箱", speakers)),
+                manager(backgroundScope).customPresets.first(),
+            )
             assertThrows(IllegalArgumentException::class.java) { EqualizerCurve(bands = listOf(1f)) }
             assertThrows(IllegalArgumentException::class.java) { EqualizerCurve(preAmp = Float.NaN) }
         }

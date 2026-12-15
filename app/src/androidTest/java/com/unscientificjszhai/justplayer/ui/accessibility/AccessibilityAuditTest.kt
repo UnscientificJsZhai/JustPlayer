@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.accessibility
 
+import android.content.Context
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -14,11 +15,14 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -26,8 +30,12 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.test.core.app.ApplicationProvider
+import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
@@ -106,6 +114,29 @@ class AccessibilityAuditTest {
         }
     }
 
+    // LazyColumn 只组合当前视口附近的行。按视口高度分段向前滚动并保留重叠区，避免矮窗口或高尾项触发下标越界。
+    private fun auditListActions(page: String) {
+        val scrollFraction = 0.75f
+        val lists = compose.onAllNodes(hasScrollToNodeAction())
+        for (index in lists.fetchSemanticsNodes().indices) {
+            val list = lists[index]
+            var steps = 0
+            while (true) {
+                val node = list.fetchSemanticsNode()
+                val range = node.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) ?: break
+                val before = compose.runOnIdle { range.value() }
+                if (compose.runOnIdle { before >= range.maxValue() }) break
+                val step = (node.size.height * scrollFraction).coerceAtLeast(1f)
+                val delta = if (range.reverseScrolling) -step else step
+                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, delta) }
+                steps++
+                audit("$page 第 ${steps + 1} 屏")
+                assertTrue("$page 排查第 ${steps + 1} 屏时未滚动", compose.runOnIdle { range.value() > before })
+            }
+            if (steps > 0) list.performScrollToIndex(0)
+        }
+    }
+
     private fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
     /** 自动扫描与服务器探测在半秒内完成时不闪现指示器，较慢的自动重扫超过半秒才显示，手动下拉则立即显示直到扫描结束。 */
@@ -131,10 +162,10 @@ class AccessibilityAuditTest {
         indicator.assertDoesNotExist()
 
         compose.runOnIdle { home = home.copy(refreshing = true) }
-        compose.mainClock.advanceTimeBy(96)
+        compose.mainClock.advanceTimeBy(448)
         compose.onNodeWithText("影片").assertIsDisplayed()
         indicator.assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(500)
+        compose.mainClock.advanceTimeBy(128)
         indicator.assertIsDisplayed()
         compose.runOnIdle { home = home.copy(refreshing = false) }
         // 等待指示器收起动画结束。
@@ -159,7 +190,15 @@ class AccessibilityAuditTest {
                 LanServerConfig(displayName = "共享", protocol = LanProtocol.SMB, host = "fixture.invalid", shareOrBasePath = "media"),
                 ProbeResult.Offline("无法连接"),
             )
-        var request: HomeIntent? = null
+        val requests = mutableListOf<HomeIntent>()
+
+        fun assertRequest(expected: HomeIntent) {
+            compose.runOnIdle {
+                assertEquals(listOf(expected), requests)
+                requests.clear()
+            }
+        }
+
         var media by mutableStateOf(MediaPermissionState.ALL_FILES)
         var supportsSpecialAllFiles by mutableStateOf(true)
         var canRequestDialog by mutableStateOf(true)
@@ -177,7 +216,7 @@ class AccessibilityAuditTest {
                         showAllFilesRationaleDialog = showRationale,
                         loading = false,
                     ),
-                onIntent = { request = it },
+                onIntent = { requests.add(it) },
                 onRefresh = {},
                 hasServers = true,
                 serverItems = { expanded, toggle ->
@@ -193,18 +232,18 @@ class AccessibilityAuditTest {
         }
         compose.onNode(state("当前仅具有媒体库访问权限，开启所有文件访问权限可自动读取同目录字幕。")).assertExists()
         compose.onNodeWithText("授予所有文件访问权限").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false), request) }
+        assertRequest(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false))
         audit("仅所有媒体授权")
         compose.runOnIdle {
             media = MediaPermissionState.PARTIAL_MEDIA
         }
         compose.onNode(state("仅显示已授权的部分视频，且无法自动读取同目录字幕。")).assertExists()
         compose.onNodeWithText("授予所有文件访问权限").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false), request) }
+        assertRequest(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false))
         compose.onNodeWithText("调整授权范围").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
+        assertRequest(HomeIntent.RequestMediaPermission)
         compose.onNodeWithText("打开系统应用设置").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        assertRequest(HomeIntent.OpenSystemSettings)
         compose.runOnIdle { lan = LanPermissionState.DENIED_OR_REVOKED }
         compose.onNode(state("局域网访问权限已拒绝或撤销")).assertExists()
         audit("部分授权")
@@ -217,16 +256,20 @@ class AccessibilityAuditTest {
         }
         compose.onNode(state("尚未获得文件或视频访问权限。仍可浏览手动授权的目录。")).assertExists()
         compose.onNodeWithText("授予所有文件访问权限").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = true), request) }
+        assertRequest(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = true))
         compose.onNodeWithText("仅授权读取视频").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
+        assertRequest(HomeIntent.RequestMediaPermission)
         compose.onNode(state("尚未申请局域网访问权限")).assertExists()
         audit("高版本未授权")
         compose.runOnIdle {
             showRationale = true
         }
-        compose.onNodeWithText("为完整浏览本地目录并自动读取同目录下的外挂字幕（如 SRT、ASS），建议优先授予“所有文件访问权限”。若暂不开启，也可降级为仅访问系统媒体库中的视频。").assertExists()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val inDialog = hasAnyAncestor(isDialog())
+        compose.onNode(hasText(context.getString(R.string.all_files_prompt_message)) and inDialog).assertIsDisplayed()
         audit("所有文件权限首次引导弹窗")
+        compose.onNode(hasText(context.getString(R.string.grant_all_files_access)) and inDialog and hasClickAction()).performClick()
+        assertRequest(HomeIntent.ConfirmAllFilesAccess)
         compose.runOnIdle {
             showRationale = false
             canRequestDialog = false
@@ -234,7 +277,7 @@ class AccessibilityAuditTest {
         }
         compose.onNodeWithText("仅授权读取视频").assertDoesNotExist()
         compose.onNodeWithText("打开系统应用设置").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        assertRequest(HomeIntent.OpenSystemSettings)
         audit("高版本不可弹窗未授权")
         compose.runOnIdle {
             supportsSpecialAllFiles = false
@@ -243,7 +286,7 @@ class AccessibilityAuditTest {
         }
         compose.onNode(state("尚未获得所有文件访问权限。仍可浏览手动授权的目录。")).assertExists()
         compose.onNodeWithText("授权访问所有文件").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.RequestMediaPermission, request) }
+        assertRequest(HomeIntent.RequestMediaPermission)
         audit("Android10可弹窗未授权")
         compose.runOnIdle {
             canRequestDialog = false
@@ -251,7 +294,7 @@ class AccessibilityAuditTest {
         }
         compose.onNodeWithText("授权访问所有文件").assertDoesNotExist()
         compose.onNodeWithText("打开系统应用设置").performClick()
-        compose.runOnIdle { assertEquals(HomeIntent.OpenSystemSettings, request) }
+        assertRequest(HomeIntent.OpenSystemSettings)
         audit("Android10不可弹窗未授权")
     }
 
@@ -381,9 +424,15 @@ class AccessibilityAuditTest {
             compose.runOnIdle { screen = page }
             if (page == "licenses") {
                 compose.waitUntil(5_000) { compose.onAllNodes(hasText("FFmpeg")).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithText("FFmpeg").performClick()
             }
             audit(page)
+            auditListActions(page)
+            if (page == "licenses") {
+                val ffmpeg = hasText("FFmpeg")
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(ffmpeg)
+                compose.onNode(ffmpeg).performClick()
+                audit("展开的许可")
+            }
             if (page == "local") {
                 compose.onNodeWithContentDescription("排序方式").performClick()
                 audit("排序菜单")

@@ -3,8 +3,9 @@ package com.unscientificjszhai.justplayer.data.thumbnail
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.RequiresLanEndpoint
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
-import com.unscientificjszhai.justplayer.data.lan.WebDavProtocolClient
+import com.unscientificjszhai.justplayer.data.lan.testWebDavClient
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
@@ -21,6 +22,7 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 使用真实 WebDAV 视频检查远程缩略图生成和磁盘缓存复用。 */
+@RequiresLanEndpoint
 class LanThumbnailEndpointTest {
     /** 从指定 WebDAV 端点为三段样片生成有效位图，再创建加载器重读各图，确认磁盘命中时不会再次打开远程媒体。 */
     @Test
@@ -38,7 +40,7 @@ class LanThumbnailEndpointTest {
                     shareOrBasePath = "/",
                 )
             val credentials = LanCredentials(args.getString("thumbnailUser")!!, args.getString("thumbnailPassword")!!)
-            val client = WebDavProtocolClient()
+            val client = testWebDavClient()
             val calls = AtomicInteger()
             val browser =
                 object : LanFileBrowserRepository {

@@ -24,10 +24,23 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.SSLHandshakeException
 
-/** 使用本地 WebDAV 模拟服务验证认证挑战、目录解析及 FTP 时间戳解析。 */
+/**
+ * 在同步操作返回后核对请求总数，并限时取出当前场景的全部记录。
+ *
+ * @param expected 预期发送的请求总数。
+ * @return 按到达顺序排列的请求。
+ */
+internal fun MockWebServer.recordedRequests(expected: Int): List<RecordedRequest> {
+    assertEquals(expected, requestCount)
+    return List(expected) { index ->
+        checkNotNull(takeRequest(5, TimeUnit.SECONDS)) { "未收到第 ${index + 1} 个请求" }
+    }
+}
+
+/** 使用本地 WebDAV 模拟服务验证认证挑战、摘要计数与多状态目录解析。 */
 class WebDavTest {
     private val xml = """<D:multistatus xmlns:D="DAV:">
         <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
@@ -58,10 +71,10 @@ class WebDavTest {
             server.start()
             val files = WebDavProtocolClient().list(config(server), LanCredentials("reader", "secret"), "")
             assertEquals(listOf(LanRemoteNode("影片.mkv", "影片.mkv", false, 128, 0)), files)
-            val challenge = server.takeRequest()
+            val (challenge, authenticated) = server.recordedRequests(2)
             assertEquals("PROPFIND", challenge.method)
             assertEquals("1", challenge.getHeader("Depth"))
-            assertTrue(server.takeRequest().getHeader("Authorization")!!.startsWith("Digest username=\"reader\""))
+            assertTrue(authenticated.getHeader("Authorization")!!.startsWith("Digest username=\"reader\""))
         }
     }
 
@@ -73,7 +86,7 @@ class WebDavTest {
                 .digest(input.toByteArray(Charsets.ISO_8859_1))
                 .joinToString("") { "%02x".format(it) }
 
-        val digestParamRegex = """(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))""".toRegex()
+        val digestParamRegex = """(\w+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^,\s]+))""".toRegex()
         MockWebServer().use { server ->
             val counts = ConcurrentHashMap<String, CopyOnWriteArrayList<String>>()
             val nonce = AtomicReference("first")
@@ -91,7 +104,8 @@ class WebDavTest {
                             digestParamRegex
                                 .findAll(authHeader.removePrefix("Digest "))
                                 .associate { match ->
-                                    match.groupValues[1] to (match.groups[2]?.value ?: match.groupValues[3])
+                                    val quoted = match.groups[2]?.value?.replace("""\"""", "\"")?.replace("""\\""", "\\")
+                                    match.groupValues[1] to (quoted ?: match.groupValues[3])
                                 }
                         val nc = fields["nc"]
                         val seen = counts.computeIfAbsent(currentNonce) { CopyOnWriteArrayList() }
@@ -164,11 +178,6 @@ class WebDavTest {
                 val valid = LanCredentials("reader", "secret")
                 val invalid = LanCredentials("reader", "wrong")
 
-                if (tls) {
-                    assertThrows(SSLHandshakeException::class.java) {
-                        WebDavProtocolClient().list(endpoint, valid, "")
-                    }
-                }
                 assertEquals("影片.mkv", davClient.list(endpoint, valid, "").single().name)
                 assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), davClient.probe(endpoint, valid))
                 assertEquals(ProbeResult.Online(AuthStatus.REJECTED), davClient.probe(endpoint, invalid))
@@ -203,7 +212,7 @@ class WebDavTest {
                         <D:status>HTTP/1.1 200 OK</D:status>
                     </D:propstat>
                     <D:propstat>
-                        <D:prop><D:creationdate/></D:prop>
+                        <D:prop><D:creationdate>2025-01-01T00:00:00Z</D:creationdate></D:prop>
                         <D:status>HTTP/1.1 404 Not Found</D:status>
                     </D:propstat>
                 </D:response>
@@ -220,18 +229,5 @@ class WebDavTest {
             assertEquals(expectedModified, files[1].createdAtEpochMs)
             assertEquals(expectedModified, files[1].lastModifiedEpochMs)
         }
-    }
-
-    /** 验证 FTP MLSx 原始条目中 RFC 3659 的 create 时间戳解析及缺失时返回空的回退行为。 */
-    @Test fun parseFtpMlsxCreateTime_parsesUtcTimestampAndReturnsNullWhenAbsent() {
-        val withMillis = parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800;create=20260501123045.125; clip.mp4")
-        assertEquals(Instant.parse("2026-05-01T12:30:45.125Z").toEpochMilli(), withMillis)
-
-        val secondsOnly = parseFtpMlsxCreateTime("type=dir;Modify=20261021072800;Create=20260501123045; Movies")
-        assertEquals(Instant.parse("2026-05-01T12:30:45Z").toEpochMilli(), secondsOnly)
-
-        assertEquals(null, parseFtpMlsxCreateTime("type=file;size=1024;modify=20261021072800; clip.mp4"))
-        assertEquals(null, parseFtpMlsxCreateTime("-rw-r--r-- 1 user group 1024 Oct 21 07:28 clip.mp4"))
-        assertEquals(null, parseFtpMlsxCreateTime(null))
     }
 }

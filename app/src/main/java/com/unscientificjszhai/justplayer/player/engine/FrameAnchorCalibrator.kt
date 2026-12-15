@@ -344,35 +344,6 @@ internal object FrameAnchorCalibrator {
     }
 
     /**
-     * 计算屏幕缩略图与候选帧在通道线性仿射对齐后的整体误差与局部高变化网格误差。
-     *
-     * @param screenPixels 当前屏幕暂停画面的 ARGB 像素数组。
-     * @param candidatePixels 候选解码帧缩放到同尺寸后的 ARGB 像素数组。
-     * @param width 图像宽度，单位为像素。
-     * @param height 图像高度，单位为像素。
-     * @return 包含整体误差与局部高变化块误差的相似度得分。
-     */
-    fun comparePixels(
-        screenPixels: IntArray,
-        candidatePixels: IntArray,
-        width: Int,
-        height: Int,
-    ): FrameSimilarityScore {
-        val patches = computePatchErrors(screenPixels, candidatePixels, width, height)
-        if (patches.isEmpty()) return FrameSimilarityScore(Double.MAX_VALUE, Double.MAX_VALUE)
-        val sorted = patches.sortedArray()
-        val topCount = TOP_PATCH_COUNT.coerceAtMost(sorted.size)
-        var total = 0.0
-        for (value in sorted) total += value
-        var topSum = 0.0
-        for (i in sorted.size - topCount until sorted.size) topSum += sorted[i]
-        return FrameSimilarityScore(
-            meanAbsDiff = total / sorted.size,
-            topPatchDiff = topSum / topCount,
-        )
-    }
-
-    /**
      * 在候选帧列表中选出与当前屏幕暂停画面最一致的帧时间戳。
      *
      * @param screenPixels 当前屏幕暂停画面的 ARGB 像素数组。

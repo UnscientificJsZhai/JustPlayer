@@ -201,18 +201,6 @@ class StreamSeekWindowPlanner(
     }
 
     /**
-     * 仅将给定播放时间映射为权威锚点块号。
-     *
-     * @param positionMs 目标播放时间，单位毫秒。
-     * @param fallbackCursorByte 无可靠索引时可用的字节游标；未知时传 `-1L`。
-     * @return 锚点所在块号，范围为 `0 until totalBlocks`。
-     */
-    fun resolveAnchorBlock(
-        positionMs: Long,
-        fallbackCursorByte: Long = -1L,
-    ): Int = planWindow(positionMs, fallbackCursorByte).anchorBlock
-
-    /**
      * 将目标播放时间映射为对应的缓存块号，供进度条查询各时间点是否已驻留本地缓存。
      *
      * 优先使用通过校验的容器原生定位索引；缺失可靠索引但总时长已知时按总长度线性估算。

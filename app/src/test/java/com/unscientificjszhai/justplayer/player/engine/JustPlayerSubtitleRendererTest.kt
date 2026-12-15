@@ -178,6 +178,7 @@ class JustPlayerSubtitleRendererTest {
             mediaPeriodId,
         )
         renderer.start()
+        updates.clear()
         renderer.render(1_100_000L, 0L)
         renderer.render(1_200_000L, 0L)
 
@@ -190,8 +191,7 @@ class JustPlayerSubtitleRendererTest {
         assertEquals(1_000L, packets.single().startMs)
         assertEquals(2_500L, packets.single().durationMs)
         assertEquals("7,0,Default,,0,0,0,,{\\fad(300,300)}Fading Line", packets.single().payload)
-        // 含 \fad 动画时两次间隔 100ms 的渲染应分别触发回调推进动画。
-        assertTrue("含动画标签时应持续推送更新，实际回调次数：${updates.size}", updates.size >= 2)
+        assertEquals(listOf(1_100_000L, 1_200_000L), updates.map { it.third })
 
         val prevFlushGen = buffer.flushGeneration
         renderer.resetPosition(0L, false)

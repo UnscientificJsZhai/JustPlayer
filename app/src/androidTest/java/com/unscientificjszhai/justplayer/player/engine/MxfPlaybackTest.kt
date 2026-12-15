@@ -2,9 +2,7 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import android.content.Intent
 import android.graphics.Color
-import android.os.SystemClock
 import android.util.Base64
-import android.view.Gravity
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -12,6 +10,7 @@ import androidx.core.net.toUri
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.PlayerActivity
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.data.lan.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -35,12 +34,13 @@ import java.util.zip.GZIPInputStream
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证纯 LGPL-2.1 `libavformat` 兜底解复用器可正常播放本地与在线顺序流 MXF 视频并报告容器元数据。 */
+@RequiresVideoPlayback
 class MxfPlaybackTest {
     /** 本地打开纯亮绿色 MPEG-2 + PCM 16bit MXF 样片，验证播放推进、绿色非黑画面及媒体信息显示标准 MXF 容器。 */
     @Test
     fun localMxfVideo_playsNonBlackFramesAndReportsMxfContainerInMediaInfo() {
         val env = PlaybackTestEnvironment()
-        val sample = writeMxfSample(env.context.cacheDir, "local-sample.mxf")
+        val sample = writeMxfSample(env.context.cacheDir, "local-sample")
         val source =
             MediaSource.LocalVideo(
                 mediaKey = "test://synthetic/local-mxf",
@@ -62,7 +62,7 @@ class MxfPlaybackTest {
     @Test
     fun sequentialUnseekableLanMxfVideo_playsNonBlackFrames() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val sample = writeMxfSample(context.cacheDir, "lan-sequential-sample.mxf")
+        val sample = writeMxfSample(context.cacheDir, "lan-sequential-sample")
         val remote =
             object : LanFileBrowserRepository {
                 override suspend fun list(
@@ -114,16 +114,14 @@ class MxfPlaybackTest {
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                val params = FrameLayout.LayoutParams(480, 384, Gravity.CENTER)
-                root.addView(video, params)
-                root.addView(subtitles, params)
+                root.addVideoLayers(video, subtitles, 480, 384)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(context, Dispatchers.IO, remote)
                 engine.attach(video, subtitles)
             }
             try {
                 runBlocking {
-                    withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                    withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                     val playing =
                         withTimeout(15_000.milliseconds) {
                             engine.state.first {
@@ -137,45 +135,30 @@ class MxfPlaybackTest {
                     val info = withContext(Dispatchers.Main) { engine.mediaInfo() }
                     assertTrue("媒体信息应包含标准 MXF 容器格式，实际：\n$info", info.contains(expectedInfo))
 
-                    var rgb: Triple<Int, Int, Int>? = null
-                    val deadline = SystemClock.elapsedRealtime() + 6_000L
-                    while (SystemClock.elapsedRealtime() < deadline) {
-                        val current = sampleCenterRgb(video)
-                        if (current != null) {
-                            rgb = current
-                            if (current.second > 120 && current.second > current.first + 50 && current.second > current.third + 40) break
-                        }
-                        delay(60.milliseconds)
+                    withTimeout(6_000.milliseconds) {
+                        while (!hasGreenPicture(video)) delay(60.milliseconds)
                     }
-                    val finalRgb = rgb ?: Triple(0, 0, 0)
-                    assertTrue(
-                        "MXF 样片播放画面应呈现亮绿色而非黑屏，实际 rgb=$rgb",
-                        finalRgb.second > 120 && finalRgb.second > finalRgb.first + 50 && finalRgb.second > finalRgb.third + 40,
-                    )
                     playing
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
             }
         }
     }
 
-    private suspend fun sampleCenterRgb(video: SurfaceView): Triple<Int, Int, Int>? {
-        val point = IntArray(2)
-        val size = IntArray(2)
-        withContext(Dispatchers.Main) {
-            video.getLocationOnScreen(point)
-            size[0] = video.width
-            size[1] = video.height
-        }
-        val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return null
+    private suspend fun hasGreenPicture(video: SurfaceView): Boolean {
+        val image = video.captureVideoFrame(40, 32) ?: return false
         return try {
-            val cx = (point[0] + size[0] / 2).coerceIn(0, screenshot.width - 1)
-            val cy = (point[1] + size[1] / 2).coerceIn(0, screenshot.height - 1)
-            val pixel = screenshot.getPixel(cx, cy)
-            Triple(Color.red(pixel), Color.green(pixel), Color.blue(pixel))
+            // 纯绿色样片应覆盖中心及四周，排除只有局部出画或错误黑边。
+            (1 until image.height - 1).all { y ->
+                (1 until image.width - 1).all { x ->
+                    val pixel = image.getPixel(x, y)
+                    val green = Color.green(pixel)
+                    green > 120 && green > Color.red(pixel) + 50 && green > Color.blue(pixel) + 40
+                }
+            }
         } finally {
-            screenshot.recycle()
+            image.recycle()
         }
     }
 

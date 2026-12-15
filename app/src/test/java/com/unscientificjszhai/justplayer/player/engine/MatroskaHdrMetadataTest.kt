@@ -31,16 +31,18 @@ class MatroskaHdrMetadataTest {
 
     /** 利用轨道前的空闲元素腾出色彩字段空间，检查 SeekHead 指向移动后的轨道，而 Cluster 仍位于原偏移。 */
     @Test fun segmentVoidBeforeTracksRelocatesSeekTargetAndPreservesCueOffsets() {
-        // SeekHead 指向 Tracks；其后为 Void 和 Info。Tracks 向前移动，Cluster 保持原地址。
-        val seek = hex("114d9b74 8e 4dbb8b 53ab841654ae6b 53ac8100")
         val padding = hex("ec8a00000000000000000000")
         val info = hex("1549a96680")
-        seek[seek.lastIndex] = (seek.size + padding.size + info.size).toByte()
+        val seekPrefix = hex("114d9b74 8e 4dbb8b 53ab841654ae6b 53ac81")
+        val initialTracksAt = seekPrefix.size + 1 + padding.size + info.size
+        require(initialTracksAt in 0..255)
+        val seek = seekPrefix + byteArrayOf(initialTracksAt.toByte())
         val file = header + seek + padding + info + track + cluster
         val patched = copyWithPatch(file)
-        val target = header.size + (patched[header.size + seek.lastIndex].toInt() and 255)
+        val seekPosOffset = requireNotNull(patched.locate(hex("53ac81"))) + 3
+        val target = header.size + (patched[seekPosOffset].toInt() and 0xFF)
         assertArrayEquals(hex("1654ae6b"), patched.copyOfRange(target, target + 4))
-        assertEquals(header.size + seek.size + padding.size + info.size - color.size, target)
+        assertEquals(header.size + initialTracksAt - color.size, target)
         assertNotNull(patched.locate(color))
         assertArrayEquals(cluster, patched.takeLast(cluster.size).toByteArray())
     }

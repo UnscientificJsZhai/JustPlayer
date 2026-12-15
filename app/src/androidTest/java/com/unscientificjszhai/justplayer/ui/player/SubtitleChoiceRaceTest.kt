@@ -30,11 +30,10 @@ import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
 import com.unscientificjszhai.justplayer.player.background.BackgroundAudioSession
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
-import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
-import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
+import com.unscientificjszhai.justplayer.ui.player.controls.StubPlayerEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -469,21 +468,19 @@ class SubtitleChoiceRaceTest {
             }
         val playlists = PlaylistRepositoryImpl(db)
         val engine =
-            object : PlayerEngine by ExoFfmpegPlayerEngine(context, Dispatchers.IO, remote) {
-                override val state = playback
-
+            object : StubPlayerEngine(playback) {
                 override suspend fun open(
                     source: MediaSource,
                     settings: AppSettings,
                     positionMs: Long,
                     startPaused: Boolean,
                 ) {
-                    state.value =
+                    engineState.value =
                         PlaybackSessionState(PlaybackStatus.PLAYING, positionMs = positionMs, durationMs = 15_000, seekable = seekable)
                 }
 
                 override fun stop() {
-                    state.value = PlaybackSessionState()
+                    engineState.value = PlaybackSessionState()
                 }
 
                 override suspend fun addSubtitle(

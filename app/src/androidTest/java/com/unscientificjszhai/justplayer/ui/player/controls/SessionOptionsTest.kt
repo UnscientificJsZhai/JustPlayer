@@ -1,19 +1,24 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
-import android.os.SystemClock
+import android.content.Context
 import android.provider.Settings
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
@@ -23,20 +28,19 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
-import com.unscientificjszhai.justplayer.player.engine.ExoFfmpegPlayerEngine
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
-import com.unscientificjszhai.justplayer.player.engine.PlaybackTestEnvironment
-import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
+import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -49,17 +53,19 @@ class SessionOptionsTest {
     @get:Rule
     val compose = createComposeRule()
 
+    private val appContext: Context
+        get() = ApplicationProvider.getApplicationContext()
+
     /** 新建播放会话恢复有效窗口亮度，调节及离开后记录新值。新的过期会话跟随未变化的系统亮度。 */
-    @Test fun recentBrightnessRestoresAcrossSessionsWithoutWritingSystemBrightness() = runBlocking {
-        val env = PlaybackTestEnvironment()
-        val resolver = env.context.contentResolver
-        val systemBefore = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-        val expectedSystemBrightness = readSystemScreenBrightness(resolver)
-        val now = System.currentTimeMillis()
-        val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
-        withContext(Dispatchers.Main) {
-            engine.use {
-                PlaybackControlsFixture(env.context, engine, this).use { fixture ->
+    @Test fun recentBrightnessRestoresAcrossSessionsWithoutWritingSystemBrightness() =
+        runBlocking {
+            val resolver = appContext.contentResolver
+            val systemBefore = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            val expectedSystemBrightness = readSystemScreenBrightness(resolver)
+            val now = System.currentTimeMillis()
+            val engine = StubPlayerEngine()
+            withContext(Dispatchers.Main) {
+                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
                     val playback = PlaybackSettings(recentBrightness = RecentPlaybackBrightness(.35f, now))
                     fixture.open(video("recent"), AppSettings(playback = playback))
                     assertEquals(.35f, fixture.controls.state.value.windowBrightness)
@@ -68,7 +74,7 @@ class SessionOptionsTest {
                     assertEquals(.64f, checkNotNull(fixture.recordedBrightness.single()).level)
                     assertEquals(systemBefore, Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128))
                 }
-                PlaybackControlsFixture(env.context, engine, this).use { fixture ->
+                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
                     val playback = PlaybackSettings(recentBrightness = RecentPlaybackBrightness(.64f, now - 31 * 60_000L))
                     fixture.open(video("expired"), AppSettings(playback = playback))
                     assertEquals(null, fixture.controls.state.value.windowBrightness)
@@ -76,94 +82,100 @@ class SessionOptionsTest {
                 }
             }
         }
-    }
 
     /** 长按期间到达片尾，恢复临时变速前的倍率，媒体记忆仅保存显式选择。 */
-    @Test fun temporarySpeedRestoresPreviousRateEvenAtPlaybackEnd() = runBlocking {
-        val env = PlaybackTestEnvironment()
-        val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
-        val playback = MutableStateFlow(PlaybackSessionState(PlaybackStatus.PLAYING))
-        val engine = object : PlayerEngine by actual {
-            override val state = playback
-            override suspend fun setSpeed(speed: Float): Boolean = true
-        }
-        withContext(Dispatchers.Main) {
-            actual.use {
-                PlaybackControlsFixture(env.context, engine, this).use { fixture ->
-                    val preferences = AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true))
-                    fixture.open(video("hold"), preferences)
+    @Test fun temporarySpeedRestoresPreviousRateEvenAtPlaybackEnd() =
+        runBlocking {
+            val playback = MutableStateFlow(PlaybackSessionState(PlaybackStatus.PLAYING))
+            val appliedSpeeds = mutableListOf<Float>()
+            val engine =
+                object : StubPlayerEngine(playback) {
+                    override suspend fun setSpeed(speed: Float): Boolean = appliedSpeeds.add(speed)
+                }
+            withContext(Dispatchers.Main) {
+                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
                     val controls = fixture.controls
+                    fixture.open(video("sample"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
+                    controls.onPlayback(playback.value)
                     controls.dispatch(ControlAction.Speed(1.37f))
                     withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 1.37f } }
                     controls.dispatch(ControlAction.HoldDoubleSpeed(true))
                     withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 2f && it.holdingDoubleSpeed } }
                     playback.value = PlaybackSessionState(PlaybackStatus.COMPLETED)
                     controls.onPlayback(playback.value)
-                    controls.dispatch(ControlAction.HoldDoubleSpeed(false))
                     withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 1.37f && !it.holdingDoubleSpeed } }
+                    val expected = listOf(1.37f, 2f, 1.37f)
+                    assertEquals(expected, appliedSpeeds)
+                    controls.dispatch(ControlAction.HoldDoubleSpeed(false))
+                    yield()
+                    assertEquals("松手不应重复恢复原速", expected, appliedSpeeds)
                     assertEquals(listOf(1.37f), fixture.recordedSpeeds)
                 }
             }
         }
-    }
 
-    /** 接入真实控制层循环点击睡眠定时按钮，验证关闭→首次开启并展开倒计时→切换更长档位→循环回到关闭并收起为仅图标。 */
+    /** 接入真实控制层循环点击睡眠定时按钮，验证关闭→首次开启并按单调时钟递减→切换更长档位→循环回到关闭并收起为仅图标。 */
     @Test fun timerQuickControlCyclesAndRestartsEachDuration() {
-        val env = PlaybackTestEnvironment()
-        val engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
+        val engine = StubPlayerEngine()
         var fixture: PlaybackControlsFixture? = null
+        var elapsedMs = 0L
+        val clock = { elapsedMs }
         try {
             compose.setContent {
                 val scope = rememberCoroutineScope()
-                val holder = remember { PlaybackControlsFixture(env.context, engine, scope).also { fixture = it } }
+                val holder = remember { PlaybackControlsFixture(appContext, engine, scope, clock).also { fixture = it } }
                 val control by holder.controls.state.collectAsState()
-                PlayerScreen(
-                    PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)),
-                    control,
-                    false,
-                    {},
-                    { intent ->
-                        if (intent is PlayerIntent.Control) holder.controls.dispatch(intent.action)
-                    },
-                ) {}
+                CompositionLocalProvider(LocalSleepTimerClock provides clock) {
+                    PlayerScreen(
+                        PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)),
+                        control,
+                        false,
+                        {},
+                        { intent ->
+                            if (intent is PlayerIntent.Control) holder.controls.dispatch(intent.action)
+                        },
+                    ) {}
+                }
             }
             val timer = compose.onNodeWithTag("player-sleep-timer")
             val iconWidth = timer.fetchSemanticsNode().boundsInWindow.width
             assertEquals("定时关闭", timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
 
-            // 首次点击开启定时并展开时钟倒计时。
+            // 首次点击开启定时，无障碍描述与控制层选中的分钟数对齐并随单调时钟递减。
             timer.performClick()
             val firstNode = timer.fetchSemanticsNode()
             val firstStatus = firstNode.config[SemanticsProperties.StateDescription]
-            val firstMinutes = checkNotNull(fixture).controls.state.value.sleepMinutes
-            assertTrue("首次点击应启用大于 0 分钟的定时", firstMinutes > 0)
-            assertTrue("应只显示时钟格式的倒计时，实际为 $firstStatus", firstStatus.matches(Regex("(?:\\d+:)?\\d{2}:\\d{2}")))
+            val controls = checkNotNull(fixture).controls
+            val firstMinutes = controls.state.value.sleepMinutes
+            assertTrue(firstMinutes > 0)
+            assertEquals(playbackTime(firstMinutes * 60_000L), firstStatus)
             assertTrue(firstNode.boundsInWindow.width > iconWidth)
+            compose.runOnIdle { elapsedMs += 1_000L }
+            compose.mainClock.advanceTimeBy(350L)
+            val countdown = timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+            assertEquals(playbackTime(firstMinutes * 60_000L - 1_000L), countdown)
 
-            // 再次点击切换至更长档位并保持倒计时展开。
+            // 再次点击切换至更长档位并重置倒计时显示。
             timer.performClick()
             val secondNode = timer.fetchSemanticsNode()
             val secondStatus = secondNode.config[SemanticsProperties.StateDescription]
-            val secondMinutes = checkNotNull(fixture).controls.state.value.sleepMinutes
-            assertTrue("再次点击应切换至更长定时档位", secondMinutes > firstMinutes)
-            assertTrue("应只显示时钟格式的倒计时，实际为 $secondStatus", secondStatus.matches(Regex("(?:\\d+:)?\\d{2}:\\d{2}")))
+            val secondMinutes = controls.state.value.sleepMinutes
+            assertTrue(secondMinutes > firstMinutes)
+            assertEquals(playbackTime(secondMinutes * 60_000L), secondStatus)
             assertTrue(secondNode.boundsInWindow.width > iconWidth)
 
             // 继续循环点击直至回到关闭状态并收起为仅图标按钮。
             var steps = 0
-            while (checkNotNull(fixture).controls.state.value.sleepMinutes != 0 && steps < 20) {
+            while (controls.state.value.sleepMinutes != 0 && steps < 20) {
                 timer.performClick()
                 steps++
             }
             val closedNode = timer.fetchSemanticsNode()
-            assertEquals(0, checkNotNull(fixture).controls.state.value.sleepMinutes)
+            assertEquals(0, controls.state.value.sleepMinutes)
             assertEquals("定时关闭", closedNode.config[SemanticsProperties.StateDescription])
             assertEquals(iconWidth, closedNode.boundsInWindow.width, 1f)
         } finally {
-            compose.runOnUiThread {
-                fixture?.close()
-                engine.close()
-            }
+            compose.runOnUiThread { fixture?.close() }
         }
     }
 
@@ -192,56 +204,62 @@ class SessionOptionsTest {
         compose.runOnIdle { assertEquals(listOf(LoopPoint.A, LoopPoint.B), actions.map { it.point }) }
     }
 
-    /** 从两个延迟面板按实际先后顺序打点，验证音轨应延后、字幕应提前，并叠加原有偏移及倍速。 */
+    /** 从两个延迟面板按实际先后顺序打点，结合受控单调时钟验证音轨延后、字幕提前并准确叠加原有偏移及倍速。 */
     @Test fun calibrationUsesTheObservedOrderPlaybackSpeedAndExistingDelay() {
         val changes = mutableListOf<ControlAction>()
+        var elapsedMs = 1_000L
+        val clock = { elapsedMs }
         compose.setContent {
-            PlayerScreen(
-                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true)))),
-                ControlState(speed = 2f, audioDelayUs = 100_000L, subtitleDelayUs = -200_000L),
-                false,
-                {},
-                { if (it is PlayerIntent.Control) changes += it.action },
-            ) {}
+            CompositionLocalProvider(LocalSleepTimerClock provides clock) {
+                PlayerScreen(
+                    PlayerUiState(
+                        playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))),
+                    ),
+                    ControlState(speed = 2f, audioDelayUs = 100_000L, subtitleDelayUs = -200_000L),
+                    false,
+                    {},
+                    { if (it is PlayerIntent.Control) changes += it.action },
+                ) {}
+            }
         }
 
-        fun measure(
+        fun calibrate(
             track: String,
             first: String,
             second: String,
-        ): LongRange {
+            deltaMs: Long,
+        ) {
             compose.onNodeWithContentDescription("更多操作").performClick()
             compose.onNodeWithText("定位与同步").performScrollTo().performClick()
             compose.onNodeWithContentDescription(track).performScrollTo().performClick()
-            val start = SystemClock.elapsedRealtime()
             compose.onNodeWithText(first).performClick()
-            val afterFirst = SystemClock.elapsedRealtime()
-            SystemClock.sleep(60)
-            val beforeSecond = SystemClock.elapsedRealtime()
+            compose.runOnIdle { elapsedMs += deltaMs }
             compose.onNodeWithText(second).performClick()
-            val end = SystemClock.elapsedRealtime()
             compose.onNodeWithText("结束校准").performClick()
-            return (beforeSecond - afterFirst) * 2_000..(end - start) * 2_000
         }
-        val audio = measure("音轨打点校准", "听到声音", "看到对应画面")
-        val subtitle = measure("字幕打点校准", "听到台词", "看到对应字幕")
+
+        calibrate("音轨打点校准", "听到声音", "看到对应画面", deltaMs = 60L)
+        calibrate("字幕打点校准", "听到台词", "看到对应字幕", deltaMs = 60L)
         compose.runOnIdle {
-            assertTrue(changes.filterIsInstance<ControlAction.AudioDelay>().single().us - 100_000L in audio)
-            assertTrue(-200_000L - changes.filterIsInstance<ControlAction.SubtitleDelay>().single().us in subtitle)
+            assertEquals(
+                listOf(
+                    ControlAction.AudioDelay(220_000L),
+                    ControlAction.SubtitleDelay(-320_000L),
+                ),
+                changes,
+            )
         }
     }
 
     /** 对已打开的控制层提交连续倍率并模拟引擎拒绝下一次变速，只有已接受的倍率会更新到界面及记忆。 */
     @Test fun speedFollowsConfirmedEngineRateAndOnlyRemembersSuccessfulChanges() =
         runBlocking {
-            val env = PlaybackTestEnvironment()
-            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             val engine =
-                object : PlayerEngine by actual {
+                object : StubPlayerEngine() {
                     override suspend fun setSpeed(speed: Float) = speed < 2f
                 }
             withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(env.context, engine, this).use { fixture ->
+                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
                     fixture.open(video("first"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
                     fixture.controls.dispatch(ControlAction.Speed(1.37f))
                     withTimeout(5_000.milliseconds) { fixture.controls.state.first { it.speed == 1.37f } }
@@ -250,17 +268,14 @@ class SessionOptionsTest {
                     assertEquals(1.37f, fixture.controls.state.value.speed)
                     assertEquals(listOf(1.37f), fixture.recordedSpeeds)
                 }
-                actual.close()
             }
         }
 
     /** 在真实的双项目队列设置单片循环及片尾停止，确认片尾停止生效；取消或重新设置分钟倒计时后恢复普通换片规则。 */
     @Test fun endOfVideoTimerPrecedesRepeatAndQueueAndCanBeCancelled() =
         runBlocking {
-            val env = PlaybackTestEnvironment()
-            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(env.context, actual, this).use { fixture ->
+                PlaybackControlsFixture(appContext, StubPlayerEngine(), this).use { fixture ->
                     val first = video("first")
                     val next = video("next")
                     fixture.open(first)
@@ -287,17 +302,14 @@ class SessionOptionsTest {
                     assertTrue(controls.nextAtEnd())
                     assertEquals(listOf(next), fixture.switchedMedia)
                 }
-                actual.close()
             }
         }
 
     /** 未绑定播放列表时按同目录媒体切换上下项且片尾不自动续播，绑定队列后优先使用队列。 */
     @Test fun siblingNavigation_movesBetweenAdjacentMediaWhilePlaylistTakesPrecedence() =
         runBlocking {
-            val env = PlaybackTestEnvironment()
-            val actual = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
             withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(env.context, actual, this).use { fixture ->
+                PlaybackControlsFixture(appContext, StubPlayerEngine(), this).use { fixture ->
                     val first = video("first")
                     val second = video("second")
                     val third = video("third")
@@ -329,7 +341,6 @@ class SessionOptionsTest {
                     assertTrue(controls.nextAtEnd())
                     assertEquals(listOf(queueOther), fixture.switchedMedia)
                 }
-                actual.close()
             }
         }
 
@@ -349,7 +360,18 @@ class SessionOptionsTest {
                 {},
             )
         }
-        compose.onNodeWithText("定位与同步").performClick()
+        // 两侧各留 16 dp，实际可用宽度达到 480 dp 后首两个入口应并排。
+        val sheet = compose.onNode(isDialog()).getUnclippedBoundsInRoot()
+        val picture = compose.onNodeWithText("画面、亮度与音量").getUnclippedBoundsInRoot()
+        val equalizer = compose.onNodeWithText("均衡器").getUnclippedBoundsInRoot()
+        if (sheet.right - sheet.left >= 512.dp) {
+            assertEquals(picture.top.value, equalizer.top.value, 1f)
+            assertTrue(picture.right <= equalizer.left)
+        } else {
+            assertTrue(picture.bottom <= equalizer.top)
+            assertEquals(picture.left.value, equalizer.left.value, 1f)
+        }
+        compose.onNodeWithText("定位与同步").performScrollTo().performClick()
         compose.onNodeWithText("倍速播放时保持音调").performScrollTo().performClick()
         compose.onNodeWithContentDescription("返回").performClick()
         compose.onNodeWithText("均衡器").performScrollTo().performClick()

@@ -154,39 +154,6 @@ internal class FrameStepController(
             FrameStepResult.Success(targetUs, atFirstFrame = atFirst, atLastFrame = atLast)
         }
 
-    /**
-     * 直接将已校准的呈现时间戳作为当前逐帧会话锚点进行呈现，并探测首尾帧边界状态。
-     *
-     * @param targetUs 已确认的目标帧呈现时间戳，单位为微秒。
-     * @return 成功时返回带首尾帧标记的结果，无法呈现时返回不可用原因。
-     */
-    suspend fun anchorAt(targetUs: Long): FrameStepResult =
-        mutex.withLock {
-            if (!backend.canStep) {
-                return@withLock FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.STREAM_NOT_SEEKABLE)
-            }
-            val duration = backend.durationUs
-            if (duration <= 0L) {
-                return@withLock FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-            }
-            val start = (targetUs - 500_000L).coerceAtLeast(0L)
-            val end = (targetUs + 500_000L).coerceAtMost(duration + 1L)
-            val frames = backend.samples(start, end).distinct().sorted()
-            val index = frames.indexOf(targetUs)
-            val nextPts = if (index >= 0) frames.getOrNull(index + 1) else frames.firstOrNull { it > targetUs }
-            if (!backend.render(targetUs, nextPts, false)) {
-                return@withLock FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
-            }
-            presented = targetUs
-            val hasBefore = frames.any { it < targetUs }
-            val hasAfter = frames.any { it > targetUs }
-            val atFirst =
-                !hasBefore && (start == 0L || !hasSampleInRange(0L, targetUs))
-            val atLast =
-                !hasAfter && (end > duration || !hasSampleInRange(targetUs + 1L, duration + 1L))
-            FrameStepResult.Success(targetUs, atFirstFrame = atFirst, atLastFrame = atLast)
-        }
-
     private suspend fun hasSampleInRange(
         start: Long,
         end: Long,

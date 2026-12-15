@@ -23,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -115,7 +116,8 @@ fun LanFolderDestination(
                                 top = 16.dp,
                                 end = 16.dp,
                                 bottom = LocalBottomSystemInset.current + 16.dp,
-                            ),
+                            )
+                            .testTag("lan-folder-error-area"),
                         contentAlignment = if (hasPermission) Alignment.Center else Alignment.TopStart,
                     ) {
                         Column(

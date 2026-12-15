@@ -108,8 +108,6 @@ data class LocalLibrary(
     private val byFolder: Map<LocalFolderId, LocalBrowserContents> = emptyMap(),
     private val byMediaKey: Map<String, MediaSource.LocalVideo> = emptyMap(),
 ) {
-    /** 首页本地根层级显示的目录列表。 */
-    val homeFolders: List<LocalFolderSummary> get() = homeContents.folders
 
     /**
      * 读取指定目录在当前扫描快照中的内容。

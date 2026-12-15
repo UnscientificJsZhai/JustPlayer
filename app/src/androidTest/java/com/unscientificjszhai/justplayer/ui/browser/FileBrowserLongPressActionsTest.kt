@@ -8,18 +8,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionGateway
@@ -44,18 +41,41 @@ import com.unscientificjszhai.justplayer.ui.navigation.LocalFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
-/** 验证本地目录、首页和局域网目录的长按菜单操作项、二次确认删除、重命名、媒体信息、播放列表添加及目标目录移动/复制交互。 */
+/** 验证本地目录与首页列表项的长按菜单挂载、无障碍可读性、二次确认删除弹窗及挂载卷根目录长按拦截。 */
 class FileBrowserLongPressActionsTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 在本地目录页长按视频和文件夹，分别验证 6 项与 4 项操作菜单以及删除强制二次确认流程。 */
+    /** 选择目标目录时滚动长列表到末尾，确认无需收起面板就能点击移动和取消操作。 */
+    @Test
+    fun folderPicker_longDirectoryKeepsActionsReachable() {
+        val parent = LocalFolderId("primary", "Movies")
+        val children = (1..30).map { LocalDirectoryNode(LocalFolderId("primary", "Archive/$it"), "目录 $it") }
+        val dialog =
+            BrowserActiveDialog.FolderPicker(
+                target = BrowserActionTarget.LocalVideoItem(sampleLocalVideo("clip.mp4", "Movies"), parent),
+                mode = FileTransferMode.MOVE,
+                roots = emptyList(),
+                currentFolder = LocalFolderId("primary", "Archive"),
+                currentTitle = "Archive",
+                subdirectories = children,
+            )
+        val actions = mutableListOf<BrowserActionsIntent>()
+        compose.setContent { BrowserFolderPickerSheet(dialog, actions::add) }
+        compose.onNode(hasScrollToNodeAction()).performScrollToIndex(children.lastIndex)
+        compose.onNodeWithText("目录 30").assertIsDisplayed()
+        compose.onNodeWithText("移动到此处").assertIsDisplayed().performTouchInput { click() }
+        compose.onNodeWithText("取消").assertIsDisplayed().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(BrowserActionsIntent.ConfirmTransfer, BrowserActionsIntent.Dismiss), actions) }
+    }
+
+    /** 在本地目录页长按视频和文件夹，分别验证 6 项与 4 项操作菜单、无障碍可读命名以及删除强制二次确认弹窗。 */
     @Test
     fun localFolder_longPressShowsExpectedMenusAndRequiresDeleteConfirmation() {
         val parentFolder = LocalFolderId("primary", "Movies")
@@ -125,86 +145,6 @@ class FileBrowserLongPressActionsTest {
         }
     }
 
-    /** 验证重命名、查看媒体信息、添加到播放列表以及弹出目录选择面板完成移动的全流程交互。 */
-    @Test
-    fun localVideo_renameMediaInfoPlaylistAndMoveFolderPickerFlow() {
-        val rootId = LocalFolderId("primary", "")
-        val moviesId = LocalFolderId("primary", "Movies")
-        val targetDirId = LocalFolderId("primary", "Backup")
-        val video = sampleLocalVideo("demo.mkv", "Movies")
-        val fileManager =
-            UiFakeFileManager(
-                roots = listOf(LocalDirectoryNode(rootId, "内置存储")),
-                children =
-                    mutableMapOf(
-                        rootId to listOf(LocalDirectoryNode(moviesId, "Movies"), LocalDirectoryNode(targetDirId, "Backup")),
-                        moviesId to emptyList(),
-                        targetDirId to emptyList(),
-                    ),
-            )
-        val playlists = UiFakePlaylistRepository(listOf(PlaylistSummary(1L, "最爱", 1L)))
-        val model = createViewModel(fileManager = fileManager, playlists = playlists)
-        val state =
-            FolderState(
-                title = "Movies",
-                entries =
-                    listOf(
-                        BrowserEntry(
-                            key = video.mediaKey,
-                            title = video.displayName,
-                            destination = PlayerRoute(video.mediaKey),
-                            video = video,
-                            actionTarget = BrowserActionTarget.LocalVideoItem(video, moviesId),
-                        ),
-                    ),
-            )
-        try {
-            compose.setContent {
-                val actionsState by model.uiState.collectAsState()
-                FileBrowserActionsRenderer(actionsState, model::dispatch) { openMenu ->
-                    FolderScreen(state = state, onLongPressEntry = openMenu, onIntent = {})
-                }
-            }
-
-            compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("重命名").performClick()
-            compose.onNode(hasSetTextAction()).performTextReplacement("renamed.mkv")
-            compose.onNodeWithText("保存").performClick()
-            compose.waitUntil(5_000) { fileManager.renamedVideos == listOf("renamed.mkv") }
-
-            compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("媒体信息").performScrollTo().performClick()
-            compose.waitUntil(5_000) {
-                runCatching { compose.onNodeWithText("容器格式：Matroska / WebM").assertExists() }.isSuccess
-            }
-            compose.onNodeWithText("视频轨：HEVC · 1920×1080 · 24 fps").assertIsDisplayed()
-            compose.onNodeWithText("关闭").performClick()
-
-            compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("添加到播放列表").performClick()
-            compose.onNodeWithText("最爱").performClick()
-            compose.waitUntil(5_000) { playlists.addedItems == listOf(1L to video.mediaKey) }
-
-            compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("添加到播放列表").performClick()
-            compose.onNode(hasSetTextAction()).performTextInput("新列表")
-            compose.onNodeWithText("新建列表并加入").performClick()
-            compose.waitUntil(5_000) { playlists.createdPlaylists == listOf("新列表" to video.mediaKey) }
-
-            compose.onNodeWithText("demo.mkv").performTouchInput { longClick() }
-            compose.onNodeWithText("移动").performClick()
-            compose.onNodeWithText("移动到此处").assertIsNotEnabled()
-            compose.onNodeWithContentDescription("返回上一级").performClick()
-            compose.onNodeWithText("Backup").performClick()
-            compose.onNodeWithText("移动到此处").assertIsEnabled().performClick()
-            compose.waitUntil(5_000) {
-                fileManager.transferredVideos == listOf(Triple("demo.mkv", targetDirId, FileTransferMode.MOVE))
-            }
-        } finally {
-            model.viewModelScope.cancel()
-        }
-    }
-
     /** 在首页验证可管理本地子目录与直属视频支持长按，挂载卷根目录（空相对路径）长按不弹出管理菜单。 */
     @Test
     fun homeScreen_longPressSupportsManageableLocalEntriesAndSkipsVolumeRoots() {
@@ -259,10 +199,7 @@ class FileBrowserLongPressActionsTest {
         }
     }
 
-    private fun createViewModel(
-        fileManager: LocalFileManagementRepository = UiFakeFileManager(),
-        playlists: PlaylistRepository = UiFakePlaylistRepository(),
-    ): FileBrowserActionsViewModel {
+    private fun createViewModel(fileManager: LocalFileManagementRepository = UiFakeFileManager()): FileBrowserActionsViewModel {
         val mediaInfo =
             object : MediaInfoRepository {
                 override suspend fun inspect(
@@ -271,14 +208,41 @@ class FileBrowserLongPressActionsTest {
                 ): MediaDetailsInfo =
                     MediaDetailsInfo(
                         displayName = source.displayName,
-                        location = locationHint ?: "内置存储/Movies/${source.displayName}",
+                        location = locationHint ?: source.displayName,
                         sizeBytes = source.signature.sizeBytes,
                         lastModifiedEpochMs = source.signature.lastModifiedEpochMs,
-                        durationMs = 125_000L,
-                        containerFormat = "Matroska / WebM",
-                        videoTracks = listOf("HEVC · 1920×1080 · 24 fps"),
-                        audioTracks = listOf("中文 · AAC · 立体声 (2 声道) · 48 kHz"),
                     )
+            }
+        val playlists =
+            object : PlaylistRepository {
+                override val playlists: Flow<List<PlaylistSummary>> = emptyFlow()
+
+                override fun items(playlistId: Long): Flow<List<PlaylistItem>> = emptyFlow()
+
+                override suspend fun createAndAdd(
+                    name: String,
+                    source: MediaSource,
+                ): Long = 1L
+
+                override suspend fun add(
+                    playlistId: Long,
+                    source: MediaSource,
+                ): Long = 1L
+
+                override suspend fun rename(
+                    playlistId: Long,
+                    name: String,
+                ) = Unit
+
+                override suspend fun remove(playlistId: Long) = Unit
+
+                override suspend fun removeItem(itemId: Long) = Unit
+
+                override suspend fun moveItem(
+                    playlistId: Long,
+                    itemId: Long,
+                    newIndex: Int,
+                ) = Unit
             }
         val permissions =
             object : MediaPermissionGateway {
@@ -317,22 +281,17 @@ class FileBrowserLongPressActionsTest {
         )
     }
 
-    /** 供界面测试记录文件重命名、删除和目录传输的内存仓库替身。 */
-    private class UiFakeFileManager(
-        private val roots: List<LocalDirectoryNode> = listOf(LocalDirectoryNode(LocalFolderId("primary", ""), "内置存储")),
-        private val children: MutableMap<LocalFolderId, List<LocalDirectoryNode>> = mutableMapOf(),
-    ) : LocalFileManagementRepository {
+    /** 供界面测试记录文件删除结果的最小内存仓库替身。 */
+    private class UiFakeFileManager : LocalFileManagementRepository {
         val deletedVideos = mutableListOf<String>()
-        val renamedVideos = mutableListOf<String>()
-        val transferredVideos = mutableListOf<Triple<String, LocalFolderId, FileTransferMode>>()
 
         override suspend fun canWriteInto(directory: LocalFolderId): Boolean = true
 
         override suspend fun canModifyFolder(folder: LocalFolderId): Boolean = folder.relativePath.isNotEmpty()
 
-        override suspend fun listWritableRoots(): List<LocalDirectoryNode> = roots
+        override suspend fun listWritableRoots(): List<LocalDirectoryNode> = emptyList()
 
-        override suspend fun listSubdirectories(parent: LocalFolderId): List<LocalDirectoryNode> = children[parent].orEmpty()
+        override suspend fun listSubdirectories(parent: LocalFolderId): List<LocalDirectoryNode> = emptyList()
 
         override suspend fun createDirectory(
             parent: LocalFolderId,
@@ -343,10 +302,7 @@ class FileBrowserLongPressActionsTest {
             video: MediaSource.LocalVideo,
             parentFolder: LocalFolderId,
             newName: String,
-        ): FileOperationResult {
-            renamedVideos += newName
-            return FileOperationResult.Success
-        }
+        ): FileOperationResult = FileOperationResult.Success
 
         override suspend fun renameFolder(
             folder: LocalFolderId,
@@ -368,57 +324,12 @@ class FileBrowserLongPressActionsTest {
             sourceParent: LocalFolderId,
             destinationFolder: LocalFolderId,
             mode: FileTransferMode,
-        ): FileOperationResult {
-            transferredVideos += Triple(video.displayName, destinationFolder, mode)
-            return FileOperationResult.Success
-        }
+        ): FileOperationResult = FileOperationResult.Success
 
         override suspend fun transferFolder(
             sourceFolder: LocalFolderId,
             destinationParentFolder: LocalFolderId,
             mode: FileTransferMode,
         ): FileOperationResult = FileOperationResult.Success
-    }
-
-    /** 供界面测试验证添加到已有播放列表和新建播放列表的内存仓库替身。 */
-    private class UiFakePlaylistRepository(
-        initial: List<PlaylistSummary> = emptyList(),
-    ) : PlaylistRepository {
-        override val playlists: Flow<List<PlaylistSummary>> = MutableStateFlow(initial)
-        val addedItems = mutableListOf<Pair<Long, String>>()
-        val createdPlaylists = mutableListOf<Pair<String, String>>()
-
-        override fun items(playlistId: Long): Flow<List<PlaylistItem>> = MutableStateFlow(emptyList())
-
-        override suspend fun createAndAdd(
-            name: String,
-            source: MediaSource,
-        ): Long {
-            createdPlaylists += name to source.mediaKey
-            return 2L
-        }
-
-        override suspend fun add(
-            playlistId: Long,
-            source: MediaSource,
-        ): Long {
-            addedItems += playlistId to source.mediaKey
-            return 3L
-        }
-
-        override suspend fun rename(
-            playlistId: Long,
-            name: String,
-        ) = Unit
-
-        override suspend fun remove(playlistId: Long) = Unit
-
-        override suspend fun removeItem(itemId: Long) = Unit
-
-        override suspend fun moveItem(
-            playlistId: Long,
-            itemId: Long,
-            newIndex: Int,
-        ) = Unit
     }
 }

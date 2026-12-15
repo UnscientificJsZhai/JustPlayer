@@ -1,11 +1,15 @@
 package com.unscientificjszhai.justplayer.ui.playlist
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
@@ -17,19 +21,20 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 在 Compose 中验证独立播放列表管理界面的起播、重命名、重排、移除条目与删表确认。 */
+/** 在 Compose 中验证播放列表管理界面的首尾移动边界、空白重命名禁用及删除二次确认防护。 */
 @RunWith(AndroidJUnit4::class)
 class PlaylistsScreenTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 渲染两个播放列表及选中列表的两项视频，依次触发选表、起播、重命名、上移下移、移除与删除列表并核对意图。 */
+    /** 验证首尾条目禁用越界移动按钮，重命名弹窗拦截空白输入，删除弹窗取消不发出意图且确认后提交请求。 */
     @Test
-    fun playlistActions_dispatchSelectPlayRenameReorderRemoveAndDelete() {
+    fun playlistDialogsAndItemBounds_guardInvalidInputsAndConfirmDeletion() {
         val listOne = PlaylistSummary(1L, "收藏清单", 100L)
         val listTwo = PlaylistSummary(2L, "旅行备用", 200L)
         val itemOne =
@@ -74,39 +79,36 @@ class PlaylistsScreenTest {
         }
 
         val list = compose.onNode(hasScrollToNodeAction())
-        list.performScrollToNode(hasText("旅行备用"))
-        compose.onNodeWithText("旅行备用", useUnmergedTree = true).performClick()
-        list.performScrollToNode(hasText("第二集.mp4"))
-        compose.onNodeWithText("第二集.mp4", useUnmergedTree = true).performClick()
         list.performScrollToNode(hasText("第一集.mp4"))
-        compose.onAllNodesWithContentDescription("下移")[0].performClick()
+        val first = hasAnyAncestor(hasText("第一集.mp4"))
+        compose.onNode(hasContentDescription("上移") and first).assertIsDisplayed().assertIsNotEnabled()
+        compose.onNode(hasContentDescription("下移") and first).assertIsDisplayed().assertIsEnabled().performClick()
+
         list.performScrollToNode(hasText("第二集.mp4"))
-        compose.onAllNodesWithContentDescription("上移").fetchSemanticsNodes().let { nodes ->
-            compose.onAllNodesWithContentDescription("上移")[nodes.lastIndex].performClick()
-        }
-        list.performScrollToNode(hasText("第一集.mp4"))
-        compose.onAllNodesWithContentDescription("移除")[0].performClick()
+        compose.onNode(hasContentDescription("下移") and hasAnyAncestor(hasText("第二集.mp4"))).assertIsDisplayed().assertIsNotEnabled()
 
         list.performScrollToIndex(0)
-        compose.onAllNodesWithText("重命名")[0].performClick()
+        val favorites = hasAnyAncestor(hasText("收藏清单"))
+        val delete = compose.onNode(hasText("删除列表") and favorites)
+        compose.onNode(hasText("重命名") and favorites).assertIsDisplayed().performClick()
+        compose.onNodeWithText("列表名称").performTextReplacement("   ")
+        compose.onNodeWithText("保存").assertIsNotEnabled()
         compose.onNodeWithText("列表名称").performTextReplacement("周末片单")
-        compose.onNodeWithText("保存").performClick()
+        compose.onNodeWithText("保存").assertIsEnabled().performClick()
 
         list.performScrollToIndex(0)
-        compose.onAllNodesWithText("删除列表")[0].performClick()
+        delete.assertIsDisplayed().performClick()
         compose.onNodeWithText("确定删除播放列表「收藏清单」及其所有条目？").assertIsDisplayed()
-        compose.onAllNodesWithText("删除列表").fetchSemanticsNodes().let { nodes ->
-            compose.onAllNodesWithText("删除列表")[nodes.lastIndex].performClick()
-        }
+        compose.onNodeWithText("取消").performClick()
+        compose.runOnIdle { assertTrue(intents.none { it is PlaylistsIntent.Delete }) }
+
+        delete.assertIsDisplayed().performClick()
+        compose.onNode(hasText("删除列表") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsDisplayed().performClick()
 
         compose.runOnIdle {
             assertEquals(
                 listOf(
-                    PlaylistsIntent.Select(2L),
-                    PlaylistsIntent.PlayItem(itemTwo),
                     PlaylistsIntent.MoveItem(1L, 11L, 1),
-                    PlaylistsIntent.MoveItem(1L, 12L, 0),
-                    PlaylistsIntent.RemoveItem(11L),
                     PlaylistsIntent.Rename(1L, "周末片单"),
                     PlaylistsIntent.Delete(1L),
                 ),

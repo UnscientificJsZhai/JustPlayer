@@ -33,6 +33,21 @@ class VideoGeometryAndTrackMetadataTest {
         assertNull(zoomedIn)
     }
 
+    /** 验证渲染表面拉伸画幅、放大倍率目标边界以及越界视口源/目标同步裁剪的几何计算。 */
+    @Test
+    fun surfaceGeometry_stretchesFitScreenAndClipsZoomedSource() {
+        val stretched = GlVideoSurfaceManager.computeDestinationBounds(2400, 1080, 1920, 1080, VideoScaleMode.FIT_SCREEN)
+        assertEquals(PixelBounds(0, 0, 2400, 1080), stretched)
+
+        val zoomed = GlVideoSurfaceManager.computeDestinationBounds(1000, 1000, 1000, 1000, VideoScaleMode.BEST_FIT, zoom = 2f)
+        assertEquals(PixelBounds(-500, -500, 1500, 1500), zoomed)
+
+        val (clippedSrc, clippedDst) =
+            GlVideoSurfaceManager.clipBoundsToViewport(PixelBounds(0, 0, 1000, 1000), zoomed, 1000, 1000)
+        assertEquals(PixelBounds(0, 0, 1000, 1000), clippedDst)
+        assertEquals(PixelBounds(250, 250, 750, 750), clippedSrc)
+    }
+
     /** 验证语言过滤与解析、未知音字幕编码回退以及声道与采样率边界分支的格式化逻辑。 */
     @Test
     fun metadataFormatters_handleFallbacksAndEdgeValues() {

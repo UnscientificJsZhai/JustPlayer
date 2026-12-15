@@ -167,7 +167,7 @@ class StreamSeekWindowPlannerTest {
                 override val durationUs: Long = durationSec * 1_000_000L
 
                 override fun bytePositionAt(timeUs: Long): Long =
-                    if (timeUs > durationUs / 2L) totalBytes / 4L else totalBytes / 2L
+                    if (timeUs > durationUs / 2L) totalBytes / 4L else totalBytes * timeUs / durationUs
             }
         assertFalse(planner.updateSeekIndex(nonMonotonicMapper))
         assertFalse(planner.hasReliableSeekIndex)

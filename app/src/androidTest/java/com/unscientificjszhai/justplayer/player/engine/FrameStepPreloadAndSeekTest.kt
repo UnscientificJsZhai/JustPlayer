@@ -1,12 +1,10 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.net.Uri
-import android.view.Gravity
 import android.view.SurfaceView
 import android.widget.FrameLayout
-import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.unscientificjszhai.justplayer.MainActivity
+import com.unscientificjszhai.justplayer.RequiresVideoPlayback
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
@@ -22,10 +20,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
 
 /** 使用预编码轻量本地视频端到端验证播放中滑动定位不回跳、逐帧查看正反向步进精确往返及恢复播放无进度抖动。 */
 @RunWith(AndroidJUnit4::class)
+@RequiresVideoPlayback
 class FrameStepPreloadAndSeekTest {
     /** 播放中从起播位置定位至 4.2 秒目标点，采集过渡期间全部状态快照，确认进度不再回跳至起播旧时间。 */
     @Test fun playingSeek_keepsTargetPositionWithoutBouncingBackToOrigin() {
@@ -41,52 +41,43 @@ class FrameStepPreloadAndSeekTest {
                 safParentTreeUri = null,
                 durationMs = null,
             )
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
                 runBlocking {
-                    withContext(Dispatchers.Main) { engine.open(source, AppSettings()) }
+                    withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                     withTimeout(15_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0L) >= 350L
                         }
                     }
-                    val observedPositions = mutableListOf<Long>()
-                    val collector =
-                        launch(Dispatchers.Main.immediate) {
-                            engine.state.collect { observedPositions += it.positionMs }
-                        }
-                    try {
-                        val targetMs = 4_200L
-                        withContext(Dispatchers.Main) {
-                            observedPositions.clear()
+                    val targetMs = 4_200L
+                    val observed =
+                        observeProgress(engine, targetMs) {
                             engine.seek(targetMs)
                             assertEquals(targetMs, engine.state.value.positionMs)
                         }
-                        withTimeout(15_000.milliseconds) {
-                            engine.state.first {
-                                it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= targetMs - 500L
-                            }
-                        }
-                    } finally {
-                        collector.cancelAndJoin()
-                    }
+                    val origin = observed.first().confirmedPositionMs
+                    assertTrue("定位前应仍在样片开头", checkNotNull(origin) < 1_500L)
+                    val firstConfirmed = observed.first { it.confirmedPositionMs != null && it.confirmedPositionMs != origin }
+                    val positions = observed.drop(1).map { it.positionMs }
                     assertTrue(
-                        "定位后不应跳回起点附近，观测到的位置序列：$observedPositions",
-                        observedPositions.none { it < 2_500L },
+                        "首个新确认位置偏离目标：$firstConfirmed，位置序列 $positions",
+                        checkNotNull(firstConfirmed.confirmedPositionMs) in targetMs - 120..targetMs + 800,
                     )
+                    assertTrue("定位后进度回跳：$positions", positions.all { it >= targetMs - 120 })
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
                 sample.delete()
             }
         }
@@ -106,20 +97,20 @@ class FrameStepPreloadAndSeekTest {
                 safParentTreeUri = null,
                 durationMs = null,
             )
-        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+        env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 val video = SurfaceView(host)
                 val subtitles = SurfaceView(host)
-                listOf(video, subtitles).forEach { root.addView(it, FrameLayout.LayoutParams(480, 270, Gravity.CENTER)) }
+                root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
                 engine.attach(video, subtitles)
             }
             try {
                 runBlocking {
-                    withContext(Dispatchers.Main) { engine.open(source, AppSettings(), positionMs = 2_000L) }
+                    withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings(), positionMs = 2_000L) }
                     withTimeout(15_000.milliseconds) {
                         engine.state.first {
                             it.status == PlaybackStatus.PLAYING && it.seekable && (it.confirmedPositionMs ?: 0L) >= 1_800L
@@ -145,7 +136,8 @@ class FrameStepPreloadAndSeekTest {
                         val next = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                         assertTrue("正向步进失败：$next", next is FrameStepResult.Success)
                         val pts = (next as FrameStepResult.Success).presentedPtsUs
-                        assertTrue("正向步进应严格递增：$pts <= ${forwardPts.last()}", pts > forwardPts.last())
+                        val expected = anchorPts + (it + 1L) * 1_000_000L / 30L
+                        assertTrue("30 fps 第 ${it + 1} 步应约为 $expected µs，实际 $pts", abs(pts - expected) <= 100L)
                         forwardPts += pts
                     }
 
@@ -163,33 +155,38 @@ class FrameStepPreloadAndSeekTest {
                         resumedTargetUs = (next as FrameStepResult.Success).presentedPtsUs
                     }
                     val resumedTargetMs = resumedTargetUs / 1_000L
-                    val resumePositions = mutableListOf<Long>()
-                    val collector =
-                        launch(Dispatchers.Main.immediate) {
-                            engine.state.collect { resumePositions += it.positionMs }
-                        }
-                    try {
-                        withContext(Dispatchers.Main) {
-                            resumePositions.clear()
-                            engine.play()
-                        }
-                        withTimeout(15_000.milliseconds) {
-                            engine.state.first {
-                                it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= resumedTargetMs + 250L
-                            }
-                        }
-                    } finally {
-                        collector.cancelAndJoin()
-                    }
+                    val resumePositions = observeProgress(engine, resumedTargetMs) { engine.play() }.drop(1).map { it.positionMs }
                     assertTrue(
                         "恢复播放期间不应大幅回跳至旧暂停点（目标 $resumedTargetMs ms，实际序列 $resumePositions）",
-                        resumePositions.none { it < resumedTargetMs - 150L },
+                        resumePositions.all { it >= resumedTargetMs - 150L },
                     )
                 }
             } finally {
-                activity.onActivity { engine.close() }
+                engine.closeForTest()
                 sample.delete()
             }
         }
     }
+
+    private suspend fun observeProgress(
+        engine: ExoFfmpegPlayerEngine,
+        targetMs: Long,
+        action: () -> Unit,
+    ): List<PlaybackSessionState> =
+        withContext(Dispatchers.Main) {
+            val observed = mutableListOf<PlaybackSessionState>()
+            val collector = launch(immediateCollector) { engine.state.collect { observed += it } }
+            try {
+                action()
+                withTimeout(15_000.milliseconds) {
+                    engine.state.first {
+                        it.status == PlaybackStatus.PLAYING && (it.confirmedPositionMs ?: 0L) >= targetMs + 250L
+                    }
+                }
+                assertTrue("操作后没有发布新进度", observed.size > 1)
+                observed
+            } finally {
+                collector.cancelAndJoin()
+            }
+        }
 }

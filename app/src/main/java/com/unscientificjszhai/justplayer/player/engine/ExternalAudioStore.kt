@@ -56,14 +56,6 @@ internal class ExternalAudioStore : Closeable {
     fun all(): List<ExternalAudioEntry> = entries.values.toList()
 
     /**
-     * 按来源标识查找已加载的外挂音轨条目。
-     *
-     * @param sourceId 外挂音轨来源标识。
-     * @return 匹配条目，未找到时为空。
-     */
-    fun findBySourceId(sourceId: String): ExternalAudioEntry? = entries.values.firstOrNull { it.sourceId == sourceId }
-
-    /**
      * 从本地 URI 或局域网媒体键准备外挂音轨条目；若同键已加载则直接复用。
      *
      * @param context 用于打开本地文件描述符与查询文件名的上下文。
