@@ -41,7 +41,8 @@ runs:
         path: |
           ~/.android/avd/*
           ~/.android/adb*
-        key: avd-${{ runner.os }}-api35-google_apis-x86_64-v1
+        # API 35 将强制尺寸限制在初始长边的 3 倍，默认 320×640 的 AVD 无法切到 2400 像素。
+        key: avd-${{ runner.os }}-api35-google_apis-x86_64-pixel_6-v1
 
     - name: Create AVD and generate snapshot for caching
       if: steps.avd-cache.outputs.cache-hit != 'true'
@@ -50,6 +51,7 @@ runs:
         api-level: 35
         arch: x86_64
         target: google_apis
+        profile: pixel_6
         force-avd-creation: false
         disable-animations: false
         emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
@@ -63,6 +65,7 @@ runs:
         api-level: 35
         arch: x86_64
         target: google_apis
+        profile: pixel_6
         force-avd-creation: false
         disable-animations: true
         emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
