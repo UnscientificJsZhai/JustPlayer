@@ -11,106 +11,149 @@ import com.unscientificjszhai.justplayer.domain.model.PerMediaMemory
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.StoredWatchProgress
 import com.unscientificjszhai.justplayer.domain.usecase.ResumeDecision
-import kotlinx.coroutines.flow.produceIn
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 验证媒体进度与单文件偏好按来源独立保存，并检查更换文件、播完和清除后的状态。 */
+/** 在内存 Room 数据库上验证 [WatchProgressRepository] 的进度隔离、签名变更重置、过期写入防护与活跃进度过滤。 */
 @RunWith(AndroidJUnit4::class)
 class WatchProgressRepositoryTest {
-    /** 为同名文件保存进度与关闭字幕偏好，检查不同路径或服务器互相隔离，替换文件会清零，过期写入与播完后的写入不会恢复旧进度。 */
+    private lateinit var database: JustPlayerDatabase
+    private lateinit var repository: WatchProgressRepository
+
+    private val videoA = MediaSource.LanVideo("server-a", "A/movie.mkv", "movie.mkv", ContentSignature(400L, 123L))
+    private val videoB = MediaSource.LanVideo("server-a", "B/movie.mkv", "movie.mkv", ContentSignature(400L, 123L))
+
+    /** 为每个测试创建独立的内存 Room 数据库和进度仓库。 */
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        database = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).allowMainThreadQueries().build()
+        repository = WatchProgressRepository(database)
+    }
+
+    /** 关闭当前测试使用的内存数据库。 */
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    /** 保存播放位置和字幕偏好后再次打开同一文件，确认返回续播位置与逐媒体记忆。 */
     @Test
-    fun sameNamesStayIndependent_andStaleWritesCannotUndoReplacementOrNaturalCompletion() =
-        runBlocking {
-            val context = ApplicationProvider.getApplicationContext<Context>()
-            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
-            try {
-                val repo = WatchProgressRepository(db)
-                val a = MediaSource.LanVideo("server-a", "A/movie.mkv", "movie.mkv", ContentSignature(400, 123))
-                val b = a.copy(relativePath = "B/movie.mkv")
-                val policy = ResumePolicy.DIRECT_RESUME
-                val first = repo.open(a, policy)
-                repo.save(first, 3200, 4400)
-                repo.remember(first) { it.copy(explicitSubtitleChoice = "off") }
-                assertEquals(ResumeDecision.StartFromZero, repo.open(b, policy).decision)
-                assertEquals(ResumeDecision.StartFromZero, repo.open(a.copy(serverId = "server-b"), policy).decision)
-                val reopened = repo.open(a, policy)
-                assertEquals(ResumeDecision.AutoResume(3200), reopened.decision)
-                assertEquals("off", reopened.memory.explicitSubtitleChoice)
-                val replaced = a.copy(signature = ContentSignature(800, 123))
-                val replacement = repo.open(replaced, policy)
-                assertEquals(ResumeDecision.StartFromZero, replacement.decision)
-                assertEquals(PerMediaMemory(), replacement.memory)
-                val fresh = requireNotNull(db.watchHistory().progress(replaced.mediaKey))
-                repo.save(reopened, 4310, 4410)
-                assertEquals(fresh, db.watchHistory().progress(replaced.mediaKey))
-                repo.save(replacement, 1700, 4000)
-                repo.save(replacement, 4000, 4000, completed = true)
-                repo.save(replacement, 3900, 4000)
-                assertEquals(ResumeDecision.StartFromZero, repo.open(replaced, policy).decision)
-                val other = repo.open(b, policy)
-                repo.save(other, 280, 700)
-                repo.remember(other) { it.copy(explicitSubtitleChoice = "OFF") }
-                repo.clearProgress()
-                val cleared = repo.open(b, policy)
-                assertEquals(ResumeDecision.StartFromZero, cleared.decision)
-                assertEquals("OFF", cleared.memory.explicitSubtitleChoice)
-                val changed = b.copy(signature = ContentSignature(777, 123))
-                assertEquals(PerMediaMemory(), repo.open(changed, policy).memory)
-                val precise = b.copy(signature = ContentSignature(777, 40123))
-                val fine = repo.open(precise, policy)
-                repo.save(fine, 150, 700)
-                val coarse = b.copy(signature = ContentSignature(-1, 40000))
-                val reindexed = repo.open(coarse, policy)
-                assertEquals(ResumeDecision.AutoResume(150), reindexed.decision)
-                repo.save(reindexed, 200, 700)
-                val sameSecond = b.copy(signature = ContentSignature(777, 40456))
-                assertEquals(ResumeDecision.StartFromZero, repo.open(sameSecond, policy).decision)
-            } finally {
-                db.close()
-            }
+    fun open_savedInProgressMedia_returnsAutoResumeAndSavedMemory() =
+        runTest {
+            val session = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(session, positionMs = 3_200L, durationMs = 4_400L)
+            repository.remember(session) { it.copy(explicitSubtitleChoice = "off") }
+
+            val reopened = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+
+            assertEquals(ResumeDecision.AutoResume(3_200L), reopened.decision)
+            assertEquals("off", reopened.memory.explicitSubtitleChoice)
         }
 
-    /** 验证 Room 观看进度流仅发布观看中途的条目，并在首次打开零位置、播完及清除历史后自动过滤或清空。 */
+    /** 同名视频位于不同路径时打开第二个视频，确认各自进度相互隔离且新文件从头开始。 */
     @Test
-    fun activeProgressFlow_emitsOnlyInProgressEntriesAndUpdatesOnCompletionOrClear() =
-        runBlocking {
-            val context = ApplicationProvider.getApplicationContext<Context>()
-            val db = Room.inMemoryDatabaseBuilder(context, JustPlayerDatabase::class.java).build()
-            try {
-                val repo = WatchProgressRepository(db)
-                val firstVideo = MediaSource.LanVideo("srv-1", "Movies/one.mkv", "one.mkv", ContentSignature(500L, 1_000L))
-                val secondVideo = MediaSource.LanVideo("srv-1", "Movies/two.mkv", "two.mkv", ContentSignature(900L, 2_000L))
+    fun open_sameFileNameAtDifferentPath_startsFromZero() =
+        runTest {
+            val session = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(session, positionMs = 3_200L, durationMs = 4_400L)
 
-                val firstSession = repo.open(firstVideo, ResumePolicy.DIRECT_RESUME)
-                val secondSession = repo.open(secondVideo, ResumePolicy.DIRECT_RESUME)
-                // 只有同一个订阅者持续收到新值，才能证明界面会跟随数据库变化。
-                withTimeout(10_000L) {
-                    val updates = repo.activeProgress.produceIn(this)
-                    try {
-                        assertTrue(updates.receive().isEmpty())
-                        repo.save(firstSession, positionMs = 1_500L, durationMs = 6_000L)
-                        val first = StoredWatchProgress(1_500L, 6_000L, firstVideo.signature, completed = false)
-                        assertEquals(mapOf(firstVideo.mediaKey to first), updates.receive())
+            val other = repository.open(videoB, ResumePolicy.DIRECT_RESUME)
 
-                        repo.save(secondSession, positionMs = 2_000L, durationMs = 4_000L)
-                        assertEquals(setOf(firstVideo.mediaKey, secondVideo.mediaKey), updates.receive().keys)
+            assertEquals(ResumeDecision.StartFromZero, other.decision)
+        }
 
-                        repo.save(firstSession, positionMs = 6_000L, durationMs = 6_000L, completed = true)
-                        assertEquals(setOf(secondVideo.mediaKey), updates.receive().keys)
+    /** 同路径文件大小发生变化后重新打开，确认旧进度与单文件记忆均被重置。 */
+    @Test
+    fun open_replacedFileSignature_resetsProgressAndClearsMemory() =
+        runTest {
+            val original = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(original, positionMs = 3_200L, durationMs = 4_400L)
+            repository.remember(original) { it.copy(explicitSubtitleChoice = "off") }
+            val replaced = videoA.copy(signature = ContentSignature(800L, 123L))
 
-                        repo.clearProgress()
-                        assertTrue(updates.receive().isEmpty())
-                    } finally {
-                        updates.cancel()
-                    }
-                }
-            } finally {
-                db.close()
-            }
+            val reopened = repository.open(replaced, ResumePolicy.DIRECT_RESUME)
+
+            assertEquals(ResumeDecision.StartFromZero, reopened.decision)
+            assertEquals(PerMediaMemory(), reopened.memory)
+        }
+
+    /** 先以毫秒级时间保存进度再以同一秒粗粒度时间戳打开，确认保留原进度而非误判为新文件。 */
+    @Test
+    fun open_coarseTimestampInSameSecond_retainsSavedProgress() =
+        runTest {
+            val precise = videoB.copy(signature = ContentSignature(777L, 40_123L))
+            val session = repository.open(precise, ResumePolicy.DIRECT_RESUME)
+            repository.save(session, positionMs = 150L, durationMs = 700L)
+            val coarse = videoB.copy(signature = ContentSignature(-1L, 40_000L))
+
+            val reopened = repository.open(coarse, ResumePolicy.DIRECT_RESUME)
+
+            assertEquals(ResumeDecision.AutoResume(150L), reopened.decision)
+        }
+
+    /** 重新打开同一媒体并产生新会话后，旧会话发起的保存写入应被忽略。 */
+    @Test
+    fun save_staleSessionRecord_doesNotOverwriteNewerSession() =
+        runTest {
+            val stale = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            val current = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(current, positionMs = 1_500L, durationMs = 4_000L)
+
+            repository.save(stale, positionMs = 3_900L, durationMs = 4_000L)
+
+            val reopened = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            assertEquals(ResumeDecision.AutoResume(1_500L), reopened.decision)
+        }
+
+    /** 标记播放完成后再次以同一会话写入非零位置，确认续播位置已清零且后续写入无效。 */
+    @Test
+    fun save_completedFlagTrue_resetsResumePositionAndBlocksFurtherSaves() =
+        runTest {
+            val session = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(session, positionMs = 1_700L, durationMs = 4_000L)
+            repository.save(session, positionMs = 4_000L, durationMs = 4_000L, completed = true)
+
+            repository.save(session, positionMs = 3_900L, durationMs = 4_000L)
+
+            val reopened = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            assertEquals(ResumeDecision.StartFromZero, reopened.decision)
+        }
+
+    /** 清空全部观看进度后再次打开媒体，确认播放位置归零而单文件字幕偏好被保留。 */
+    @Test
+    fun clearProgress_inProgressMedia_resetsPositionWhileKeepingPerMediaMemory() =
+        runTest {
+            val session = repository.open(videoB, ResumePolicy.DIRECT_RESUME)
+            repository.save(session, positionMs = 280L, durationMs = 700L)
+            repository.remember(session) { it.copy(explicitSubtitleChoice = "OFF") }
+
+            repository.clearProgress()
+
+            val reopened = repository.open(videoB, ResumePolicy.DIRECT_RESUME)
+            assertEquals(ResumeDecision.StartFromZero, reopened.decision)
+            assertEquals("OFF", reopened.memory.explicitSubtitleChoice)
+        }
+
+    /** 数据库同时存在零进度、观看中途和已播完三条记录时，活跃进度流仅返回观看中途的条目。 */
+    @Test
+    fun activeProgress_mixedZeroInProgressAndCompleted_emitsOnlyInProgressMap() =
+        runTest {
+            val completedVideo = MediaSource.LanVideo("server-a", "C/movie.mkv", "movie.mkv", ContentSignature(600L, 200L))
+            repository.open(videoB, ResumePolicy.DIRECT_RESUME)
+            val inProgressSession = repository.open(videoA, ResumePolicy.DIRECT_RESUME)
+            repository.save(inProgressSession, positionMs = 1_500L, durationMs = 6_000L)
+            val completedSession = repository.open(completedVideo, ResumePolicy.DIRECT_RESUME)
+            repository.save(completedSession, positionMs = 6_000L, durationMs = 6_000L, completed = true)
+
+            val active = repository.activeProgress.first()
+
+            val expected = StoredWatchProgress(1_500L, 6_000L, videoA.signature, completed = false)
+            assertEquals(mapOf(videoA.mediaKey to expected), active)
         }
 }

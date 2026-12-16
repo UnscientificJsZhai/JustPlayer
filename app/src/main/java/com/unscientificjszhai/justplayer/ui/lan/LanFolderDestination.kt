@@ -83,69 +83,108 @@ fun LanFolderDestination(
             model.dispatch(FolderIntent.EnsureLoaded)
             onStopOrDispose {}
         }
-        val listState = rememberLazyListState()
-        val hasPermission = servers.permission == LanPermissionState.GRANTED
-        val serverId = model.route.serverId
-        val error =
-            if (serverId in servers.offlineServerIds && state.error != R.string.lan_tls_error) {
-                R.string.lan_connection_failed
-            } else {
-                state.error
-            }
-        val checkingServer = error != null && servers.servers.any { it.config.serverId == serverId && it.status == null }
-        val refresh =
-            rememberFileListRefresh(
-                loading = hasPermission && (state.folder.isLoadingOrRefreshing || checkingServer),
-                manuallyRefreshing = state.folder.refreshing,
+        LanFolderContent(
+            serverId = model.route.serverId,
+            state = state,
+            servers = servers,
+            onBack = onBack,
+            onFolderIntent = model::dispatch,
+            onServerIntent = handleServer,
+            remotePath = model.route.remotePath,
+            listState = rememberLazyListState(),
+            thumbnail = model::thumbnail,
+            onLongPressEntry = onLongPressEntry,
+        )
+    }
+}
+
+/**
+ * 根据局域网权限、服务器连接状态和目录快照呈现共享目录或错误恢复页。
+ *
+ * @param serverId 当前打开的服务器标识。
+ * @param state 共享目录列表项与错误状态。
+ * @param servers 当前局域网权限及已保存服务器的探测状态。
+ * @param onBack 返回上一级页面。
+ * @param onFolderIntent 处理目录加载、刷新、排序与导航操作。
+ * @param onServerIntent 处理权限授权、重试连接与登录操作。
+ * @param remotePath 当前共享目录相对路径，用于需要认证时指定登录目标。
+ * @param listState 控制目录列表滚动与可视区域计算的列表状态。
+ * @param thumbnail 按当前可见性加载远程视频缩略图。
+ * @param onLongPressEntry 长按远程视频条目时触发的回调，为空时禁用长按菜单。
+ */
+@Composable
+internal fun LanFolderContent(
+    serverId: String,
+    state: LanDirectoryState,
+    servers: ServersState,
+    onBack: () -> Unit,
+    onFolderIntent: (FolderIntent) -> Unit,
+    onServerIntent: (ServersIntent) -> Unit,
+    remotePath: String = "",
+    listState: LazyListState = rememberLazyListState(),
+    thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap? = { _, _ -> null },
+    onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
+) {
+    val hasPermission = servers.permission == LanPermissionState.GRANTED
+    val error =
+        if (serverId in servers.offlineServerIds && state.error != R.string.lan_tls_error) {
+            R.string.lan_connection_failed
+        } else {
+            state.error
+        }
+    val checkingServer = error != null && servers.servers.any { it.config.serverId == serverId && it.status == null }
+    val refresh =
+        rememberFileListRefresh(
+            loading = hasPermission && (state.folder.isLoadingOrRefreshing || checkingServer),
+            manuallyRefreshing = state.folder.refreshing,
+        ) {
+            if (error != null) onServerIntent(ServersIntent.Retry(serverId))
+            onFolderIntent(FolderIntent.Refresh)
+        }
+    if (!hasPermission || error != null) {
+        AppPage(state.folder.title, onBack) {
+            PullToRefreshBox(
+                isRefreshing = refresh.isRefreshing,
+                onRefresh = { if (hasPermission) refresh.onRefresh() else onServerIntent(ServersIntent.Refresh) },
+                modifier = Modifier.fillMaxSize(),
             ) {
-                if (error != null) handleServer(ServersIntent.Retry(serverId))
-                model.dispatch(FolderIntent.Refresh)
-            }
-        if (!hasPermission || error != null) {
-            AppPage(state.folder.title, onBack) {
-                PullToRefreshBox(
-                    isRefreshing = refresh.isRefreshing,
-                    onRefresh = { if (hasPermission) refresh.onRefresh() else handleServer(ServersIntent.Refresh) },
-                    modifier = Modifier.fillMaxSize(),
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = 16.dp,
+                            top = 16.dp,
+                            end = 16.dp,
+                            bottom = LocalBottomSystemInset.current + 16.dp,
+                        )
+                        .testTag("lan-folder-error-area"),
+                    contentAlignment = if (hasPermission) Alignment.Center else Alignment.TopStart,
                 ) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .padding(
-                                start = 16.dp,
-                                top = 16.dp,
-                                end = 16.dp,
-                                bottom = LocalBottomSystemInset.current + 16.dp,
-                            )
-                            .testTag("lan-folder-error-area"),
-                        contentAlignment = if (hasPermission) Alignment.Center else Alignment.TopStart,
+                    Column(
+                        Modifier.verticalScroll(rememberScrollState()),
+                        horizontalAlignment = if (hasPermission) Alignment.CenterHorizontally else Alignment.Start,
                     ) {
-                        Column(
-                            Modifier.verticalScroll(rememberScrollState()),
-                            horizontalAlignment = if (hasPermission) Alignment.CenterHorizontally else Alignment.Start,
-                        ) {
-                            if (!hasPermission) {
-                                Text(stringResource(R.string.lan_permission_needed))
-                                Button({ handleServer(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
-                                if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
-                                    TextButton({ handleServer(ServersIntent.OpenSettings) }) {
-                                        Text(stringResource(R.string.system_app_settings))
-                                    }
+                        if (!hasPermission) {
+                            Text(stringResource(R.string.lan_permission_needed))
+                            Button({ onServerIntent(ServersIntent.Authorize) }) { Text(stringResource(R.string.allow_lan)) }
+                            if (servers.permission == LanPermissionState.DENIED_OR_REVOKED) {
+                                TextButton({ onServerIntent(ServersIntent.OpenSettings) }) {
+                                    Text(stringResource(R.string.system_app_settings))
                                 }
-                            } else {
-                                Text(
-                                    stringResource(error ?: R.string.lan_connection_failed),
-                                    textAlign = TextAlign.Center,
-                                )
-                                Button(onClick = refresh.onRefresh, enabled = !state.folder.refreshing) {
-                                    Text(stringResource(R.string.retry_lan))
-                                }
-                                if (state.error == R.string.lan_login_failed) {
-                                    servers.servers.find { it.config.serverId == serverId }?.let { server ->
-                                        val loginTarget = LanLoginTarget(model.route.remotePath)
-                                        TextButton({ handleServer(ServersIntent.Authenticate(server.config, loginTarget)) }) {
-                                            Text(stringResource(R.string.login_server))
-                                        }
+                            }
+                        } else {
+                            Text(
+                                stringResource(error ?: R.string.lan_connection_failed),
+                                textAlign = TextAlign.Center,
+                            )
+                            Button(onClick = refresh.onRefresh, enabled = !state.folder.refreshing) {
+                                Text(stringResource(R.string.retry_lan))
+                            }
+                            if (state.error == R.string.lan_login_failed) {
+                                servers.servers.find { it.config.serverId == serverId }?.let { server ->
+                                    val loginTarget = LanLoginTarget(remotePath)
+                                    TextButton({ onServerIntent(ServersIntent.Authenticate(server.config, loginTarget)) }) {
+                                        Text(stringResource(R.string.login_server))
                                     }
                                 }
                             }
@@ -153,9 +192,9 @@ fun LanFolderDestination(
                     }
                 }
             }
-        } else {
-            LanFolderGrid(state, listState, model::thumbnail, model::dispatch, onLongPressEntry, refresh)
         }
+    } else {
+        LanFolderGrid(state, listState, thumbnail, onFolderIntent, onLongPressEntry, refresh)
     }
 }
 

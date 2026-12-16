@@ -19,7 +19,7 @@ class LanPermissionManager
     @Inject
     constructor(
         @param:ApplicationContext private val context: Context,
-    ) {
+    ) : LanAccessChecker {
         private val history = context.getSharedPreferences("permission_history", Context.MODE_PRIVATE)
 
         /**
@@ -44,7 +44,7 @@ class LanPermissionManager
         }
 
         /** 在连接共享服务器前检查局域网权限，缺少权限时抛出安全异常。 */
-        fun requireAccess() {
+        override fun requireAccess() {
             if (currentState() != LanPermissionState.GRANTED) throw SecurityException("需要局域网访问权限")
         }
 

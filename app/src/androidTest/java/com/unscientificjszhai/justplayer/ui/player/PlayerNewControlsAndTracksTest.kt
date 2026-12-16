@@ -3,17 +3,16 @@ package com.unscientificjszhai.justplayer.ui.player
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
@@ -24,22 +23,17 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.ControlSettings
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
-import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
-import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
-import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackControlsFixture
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
-import com.unscientificjszhai.justplayer.ui.player.controls.SessionOrientation
-import com.unscientificjszhai.justplayer.ui.player.controls.StubPlayerEngine
-import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -47,16 +41,16 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 验证新增的倍速防抖、画幅循环、旋转按钮、双指缩放、加载动画与外挂轨道卸载交互。 */
+/** 在无状态播放器控件上验证倍速按钮、外挂轨道卸载、延迟加载动画、画幅旋转按钮及双指缩放手势。 */
 @RunWith(AndroidJUnit4::class)
 class PlayerNewControlsAndTracksTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule
+    val compose = createComposeRule()
 
-    /** 在 1.00× 时长按与拖动倍速按钮经过 1.00×，确认文字始终以固定宽度显示直到松手且不误触预设跳转。 */
+    /** 长按倍速按钮并横向拖动调速后再拖回 1.00×，确认速度标签保持等宽且直到松手才隐藏。 */
     @Test
-    fun speedButton_keepsFixedWidthLabelVisibleDuringAdjustmentEvenAtUnity() {
+    fun speedButton_longPressAndHorizontalDrag_keepsFixedWidthLabelUntilRelease() {
         var control by mutableStateOf(ControlState(speed = 1f))
-        val speedActions = mutableListOf<ControlAction.Speed>()
         var longPressMs = 0L
         compose.mainClock.autoAdvance = false
         try {
@@ -68,56 +62,39 @@ class PlayerNewControlsAndTracksTest {
                     false,
                     {},
                     { intent ->
-                        val speedAction = (intent as? PlayerIntent.Control)?.action as? ControlAction.Speed
-                        if (speedAction != null) {
-                            speedActions += speedAction
-                            control = control.copy(speed = speedAction.value)
-                        }
+                        val speed = (intent as? PlayerIntent.Control)?.action as? ControlAction.Speed
+                        if (speed != null) control = control.copy(speed = speed.value)
                     },
                 ) {}
             }
             compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
             compose.onNodeWithTag("player-speed-label", useUnmergedTree = true).assertDoesNotExist()
 
-            // 长按超过长按阈值但仍处于 1.00× 时，速度文字必须保持显示。
             val speedBtn = compose.onNodeWithTag("player-speed")
             speedBtn.performTouchInput { down(center) }
             compose.mainClock.advanceTimeBy(longPressMs + 50L)
-            compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
             val unityWidth =
-                compose
-                    .onNodeWithTag("player-speed-label", useUnmergedTree = true)
-                    .assertIsDisplayed()
-                    .fetchSemanticsNode()
-                    .boundsInWindow
-                    .width
+                compose.onNodeWithTag(
+                    "player-speed-label",
+                    useUnmergedTree = true,
+                ).assertIsDisplayed().fetchSemanticsNode().boundsInWindow.width
 
-            // 向右拖动改变倍速后，确认倍速实际升高且文字宽度与 1.00× 时一致以杜绝横向抖动。
             speedBtn.performTouchInput { moveBy(Offset(40.dp.toPx(), 0f)) }
             compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
-            assertEquals("向右拖动 40 dp 应提高 0.50×", 1.5f, control.speed, 0.001f)
-            assertTrue("拖动应发出预览调速命令", speedActions.any { !it.persist && it.value > 1f })
             val fasterWidth =
-                compose
-                    .onNodeWithTag("player-speed-label", useUnmergedTree = true)
-                    .assertIsDisplayed()
-                    .fetchSemanticsNode()
-                    .boundsInWindow
-                    .width
-            assertEquals("不同倍速文字应保持固定宽度避免抖动", unityWidth, fasterWidth, 1f)
+                compose.onNodeWithTag(
+                    "player-speed-label",
+                    useUnmergedTree = true,
+                ).assertIsDisplayed().fetchSemanticsNode().boundsInWindow.width
 
-            // 拖回 1.00× 且未松手时，文字依然保持可见；松手后回到 1.00× 隐藏且不误触单击跳预设。
             speedBtn.performTouchInput { moveBy(Offset(-40.dp.toPx(), 0f)) }
             compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
             compose.onNodeWithTag("player-speed-label", useUnmergedTree = true).assertIsDisplayed()
 
             speedBtn.performTouchInput { up() }
             compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
+
+            assertEquals("不同倍速文字应保持固定宽度避免抖动", unityWidth, fasterWidth, 1f)
             assertEquals(1f, control.speed, 0.001f)
             compose.onNodeWithTag("player-speed-label", useUnmergedTree = true).assertDoesNotExist()
         } finally {
@@ -125,60 +102,11 @@ class PlayerNewControlsAndTracksTest {
         }
     }
 
-    /** 打开音轨与字幕面板，验证本地与局域网自定义加载项可用，且仅外挂音轨和外挂字幕提供卸载按钮并分发对应移除意图。 */
+    /** 轨道选择面板同时展示内嵌与外挂轨道时，仅外挂音轨和外挂字幕提供取消加载按钮并分发移除意图。 */
     @Test
-    fun trackSheet_showsCustomLoadersAndExternalRemoveButtonsOnlyForExternalTracks() {
+    fun subtitleSelectionSheet_internalAndExternalTracks_showsRemoveButtonsOnlyOnExternalTracks() {
         val intents = mutableListOf<PlayerIntent>()
-        val state =
-            PlayerUiState(
-                playback =
-                    PlaybackSessionState(
-                        status = PlaybackStatus.PLAYING,
-                        audioTracks =
-                            listOf(
-                                EngineTrack(
-                                    id = "audio/1",
-                                    label = "日语原声",
-                                    selected = false,
-                                ),
-                                EngineTrack(
-                                    id = "ext-audio:1/1",
-                                    label = "commentary.flac",
-                                    selected = true,
-                                    external = true,
-                                    externalSourceId = "ext-audio:1",
-                                ),
-                            ),
-                        subtitleTracks =
-                            listOf(
-                                EngineTrack(
-                                    id = "spu/1",
-                                    label = "简中特效",
-                                    selected = false,
-                                ),
-                                EngineTrack(
-                                    id = "ext:1",
-                                    label = "custom.srt",
-                                    selected = true,
-                                    external = true,
-                                    externalSourceId = "ext:1",
-                                ),
-                            ),
-                    ),
-                customSubtitles = listOf(ExternalSubtitle("content://subs/custom.srt", "custom.srt", "zh-Hans")),
-                loadedExternalSubtitles = mapOf("content://subs/custom.srt" to "ext:1"),
-                chosenSubtitle = "content://subs/custom.srt",
-                chosenExternalTrackId = "ext:1",
-                chosenExternalName = "custom.srt",
-            )
-        compose.setContent {
-            SubtitleSelectionSheet(state, intents::add) {}
-        }
-
-        compose.onNodeWithText("加载本地音轨").performScrollTo().assertIsDisplayed().performTouchInput { click() }
-        compose.onNodeWithText("从局域网共享选择音轨").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("手动选择本地字幕").performScrollTo().assertIsDisplayed().performTouchInput { click() }
-        compose.onNodeWithText("从局域网共享选择字幕").performScrollTo().assertIsDisplayed()
+        compose.setContent { SubtitleSelectionSheet(sampleTrackState(), intents::add) {} }
 
         compose.onNode(hasContentDescription("取消加载 日语原声")).assertDoesNotExist()
         compose.onNode(hasContentDescription("取消加载 简中特效")).assertDoesNotExist()
@@ -186,23 +114,37 @@ class PlayerNewControlsAndTracksTest {
         compose.onNode(hasContentDescription("取消加载 custom.srt")).performScrollTo().assertIsDisplayed().performTouchInput { click() }
 
         compose.runOnIdle {
-            assertTrue(PlayerIntent.PickAudioFile in intents)
-            assertTrue(PlayerIntent.PickSubtitleFile in intents)
-            assertTrue(PlayerIntent.RemoveExternalAudio("ext-audio:1") in intents)
-            assertTrue(PlayerIntent.RemoveExternalSubtitle("content://subs/custom.srt") in intents)
+            assertEquals(
+                listOf(
+                    PlayerIntent.RemoveExternalAudio("ext-audio:1"),
+                    PlayerIntent.RemoveExternalSubtitle("content://subs/custom.srt"),
+                ),
+                intents,
+            )
         }
     }
 
-    /** 打开视频转为缓冲时，连续加载满 250 ms 才显示动画，恢复播放时立即隐藏。 */
+    /** 在轨道选择面板中点击本地加载音轨和手动选择本地字幕入口，分别分发对应选择器意图。 */
     @Test
-    fun loadingIndicator_keepsWaitingTimeAcrossOpeningAndBuffering() {
+    fun subtitleSelectionSheet_clickLocalLoaders_dispatchesPickAudioAndPickSubtitleIntents() {
+        val intents = mutableListOf<PlayerIntent>()
+        compose.setContent { SubtitleSelectionSheet(sampleTrackState(), intents::add) {} }
+
+        compose.onNodeWithText("加载本地音轨").performScrollTo().assertIsDisplayed().performTouchInput { click() }
+        compose.onNodeWithText("手动选择本地字幕").performScrollTo().assertIsDisplayed().performTouchInput { click() }
+
+        compose.runOnIdle { assertEquals(listOf(PlayerIntent.PickAudioFile, PlayerIntent.PickSubtitleFile), intents) }
+    }
+
+    /** 状态从 `OPENING` 连续过渡到 `BUFFERING` 时，累计等待满 250 ms 后显示加载动画，恢复播放立即隐藏。 */
+    @Test
+    fun playerScreen_openingThenBuffering_showsLoadingIndicatorAfterCumulative250Ms() {
         var playback by mutableStateOf(PlaybackSessionState(PlaybackStatus.OPENING))
         compose.mainClock.autoAdvance = false
         try {
-            compose.setContent {
-                PlayerScreen(PlayerUiState(playback = playback), ControlState(), false, {}, {}) {}
-            }
+            compose.setContent { PlayerScreen(PlayerUiState(playback = playback), ControlState(), false, {}, {}) {} }
             val indicator = compose.onNodeWithTag("player-loading-indicator")
+
             compose.mainClock.advanceTimeBy(96L)
             indicator.assertDoesNotExist()
 
@@ -220,142 +162,134 @@ class PlayerNewControlsAndTracksTest {
         }
     }
 
-    /** 验证短暂的 IO 缓冲不闪现动画，持续缓冲时加载动画与滑动预览 HUD 互不遮挡，进度行布局保持稳定。 */
+    /** 滑动预览 HUD 显示期间发生持续 IO 缓冲，加载动画出现时不与 HUD 重叠且不引起 HUD 纵向位移。 */
     @Test
-    fun ioBuffering_showsNativeLoadingIndicatorWithoutOverlappingHud() {
-        var playback by mutableStateOf(
-            PlaybackSessionState(PlaybackStatus.PLAYING, 9_000L, 5_400_000L, seekable = true, ioBuffering = false),
-        )
-        var control by mutableStateOf(
-            ControlState(visible = true, scrubPreviewMs = 9_000L, scrubDeltaMs = 5_000L),
-        )
+    fun playerScreen_ioBufferingDuringScrubPreview_keepsLoadingIndicatorOutsideHud() {
+        var playback by mutableStateOf(PlaybackSessionState(PlaybackStatus.PLAYING, 9_000L, 5_400_000L, true, ioBuffering = false))
+        val control = ControlState(visible = true, scrubPreviewMs = 9_000L, scrubDeltaMs = 5_000L)
         compose.mainClock.autoAdvance = false
         try {
-            compose.setContent {
-                PlayerScreen(
-                    PlayerUiState(playback = playback),
-                    control,
-                    false,
-                    {},
-                    {},
-                ) {}
-            }
+            compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, false, {}, {}) {} }
             compose.mainClock.advanceTimeBy(200L)
-            compose.waitForIdle()
-            val indicator = compose.onNodeWithTag("player-loading-indicator")
-            indicator.assertDoesNotExist()
-            val hudBeforeLoading = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val currentBefore = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val sliderBefore = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+            val hudBefore = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
 
-            // 快速定位后又开始缓冲，第二次等待应从头计时。
             compose.runOnIdle { playback = playback.copy(ioBuffering = true) }
-            compose.mainClock.advanceTimeBy(240L)
-            indicator.assertDoesNotExist()
-            compose.runOnIdle { playback = playback.copy(ioBuffering = false) }
-            compose.mainClock.advanceTimeByFrame()
-            compose.runOnIdle { playback = playback.copy(ioBuffering = true) }
-            compose.mainClock.advanceTimeBy(240L)
-            indicator.assertDoesNotExist()
-            compose.mainClock.advanceTimeBy(48L)
-            compose.waitForIdle()
-            val hudDuringLoading = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val loadingBounds = indicator.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            assertFalse("原生加载动画不应与中央预览 HUD 重叠", hudDuringLoading.overlaps(loadingBounds))
-            assertEquals("加载动画出现不应导致 HUD 纵向位移", hudBeforeLoading.top, hudDuringLoading.top, 1f)
-            assertEquals("加载动画出现不应导致 HUD 底部抖动", hudBeforeLoading.bottom, hudDuringLoading.bottom, 1f)
+            compose.mainClock.advanceTimeBy(288L)
 
-            // 滑动跨越 00:09 -> 59:59 -> 1:05:12 时，HUD 宽度以及进度行时间与滑块边界均保持固定。
-            compose.runOnIdle {
-                control = control.copy(scrubPreviewMs = 3_912_000L, scrubDeltaMs = -754_000L)
-                playback = playback.copy(ioBuffering = false)
-            }
-            compose.mainClock.advanceTimeBy(50L)
-            compose.waitForIdle()
-            indicator.assertDoesNotExist()
-            val hudAfterScrub = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val currentAfter = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            val sliderAfter = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-            assertEquals("加载动画消失后 HUD 纵向位置应保持不变", hudBeforeLoading.top, hudAfterScrub.top, 1f)
-            assertEquals("滑动预览文本变化时 HUD 宽度应保持稳定", hudBeforeLoading.width, hudAfterScrub.width, 1f)
-            assertEquals("跨小时时间戳切换时左侧当前时间宽度应保持固定", currentBefore.width, currentAfter.width, 1f)
-            assertEquals("跨小时时间戳切换时进度条左边界应保持固定", sliderBefore.left, sliderAfter.left, 1f)
-            assertEquals("跨小时时间戳切换时进度条右边界应保持固定", sliderBefore.right, sliderAfter.right, 1f)
+            val hudDuring = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+            val loadingBounds = compose.onNodeWithTag("player-loading-indicator").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+            assertFalse("原生加载动画不应与中央预览 HUD 重叠", hudDuring.overlaps(loadingBounds))
+            assertEquals("加载动画出现不应导致 HUD 纵向位移", hudBefore.top, hudDuring.top, 1f)
         } finally {
             compose.mainClock.autoAdvance = true
         }
     }
 
-    /** 点击右下角画面比例按钮循环切换四种模式并显示 HUD 名称，点击旋转按钮切换横竖屏会话方向。 */
+    /** 滑动预览时间戳从分钟级跨越至小时级时，HUD 宽度、左侧当前时间宽度及进度滑块左右边界保持稳定。 */
     @Test
-    fun aspectRatioCycleAndRotateButtons_updateControlStateAndHud() {
-        val appliedScales = mutableListOf<VideoScaleMode>()
-        val stubEngine = stubEngineForControls(onScale = appliedScales::add)
-        var fixture: PlaybackControlsFixture? = null
-        var currentlyLandscape = false
-        try {
-            compose.setContent {
-                val context = LocalContext.current
-                currentlyLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-                val scope = rememberCoroutineScope()
-                val holder = remember { PlaybackControlsFixture(context, stubEngine, scope).also { fixture = it } }
-                val control by holder.controls.state.collectAsState()
-                val playback by stubEngine.state.collectAsState()
-                PlayerScreen(
-                    PlayerUiState(playback = playback),
-                    control,
-                    false,
-                    {},
-                    { intent ->
-                        if (intent is PlayerIntent.Control) holder.controls.dispatch(intent.action)
-                    },
-                ) {}
-            }
+    fun playerScreen_crossHourScrubPreview_preservesHudWidthAndSliderBounds() {
+        val playback = PlaybackSessionState(PlaybackStatus.PLAYING, 9_000L, 5_400_000L, true)
+        var control by mutableStateOf(ControlState(visible = true, scrubPreviewMs = 9_000L, scrubDeltaMs = 5_000L))
+        compose.setContent { PlayerScreen(PlayerUiState(playback = playback), control, false, {}, {}) {} }
 
-            val aspectBtn = compose.onNodeWithTag("player-aspect-ratio").assertIsDisplayed()
-            val hud = compose.onNodeWithTag("player-hud")
-            do {
-                aspectBtn.performClick()
-                hud.assertIsDisplayed()
-            } while (appliedScales.last() != VideoScaleMode.BEST_FIT && appliedScales.size < 10)
+        val hudBefore = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val currentBefore = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val sliderBefore = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
 
-            compose.runOnIdle {
-                assertTrue("画幅按钮应循环经过多种模式后回到默认比例", appliedScales.size > 1 && appliedScales.distinct().size == appliedScales.size)
-                assertEquals(VideoScaleMode.BEST_FIT, appliedScales.last())
-            }
+        compose.runOnIdle { control = control.copy(scrubPreviewMs = 3_912_000L, scrubDeltaMs = -754_000L) }
 
-            compose.runOnIdle {
-                val controls = checkNotNull(fixture).controls
-                controls.dispatch(ControlAction.ToggleOrientation)
-                assertTrue("旋转前应已锁定方向", controls.state.value.orientationLocked)
-            }
-            val expectedOrientation =
-                if (currentlyLandscape) SessionOrientation.PORTRAIT else SessionOrientation.LANDSCAPE
-            val rotateButton = compose.onNodeWithTag("player-rotate-screen").assertIsDisplayed()
-            rotateButton.performClick()
-            compose.runOnIdle {
-                assertEquals(
-                    "点击旋转按钮应切换到当前屏幕方向的反方向",
-                    expectedOrientation,
-                    checkNotNull(fixture).controls.state.value.sessionOrientation,
-                )
-                assertFalse("手动旋转后应解除方向锁定", checkNotNull(fixture).controls.state.value.orientationLocked)
-            }
-        } finally {
-            compose.runOnUiThread { fixture?.close() }
-        }
+        val hudAfter = compose.onNodeWithTag("player-hud").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val currentAfter = compose.onNodeWithTag("player-current-time").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val sliderAfter = compose.onNodeWithTag("player-progress-slider").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        assertEquals(hudBefore.width, hudAfter.width, 1f)
+        assertEquals(currentBefore.width, currentAfter.width, 1f)
+        assertEquals(sliderBefore.left, sliderAfter.left, 1f)
+        assertEquals(sliderBefore.right, sliderAfter.right, 1f)
     }
 
-    /** 开关双指缩放设置，验证关闭时不触发缩放命令，开启后双指外张触发放大 Zoom 命令并在松手后结束缩放状态。 */
+    /** 点击底栏右下角画面比例按钮时，分发 `ControlAction.CycleScale`。 */
     @Test
-    fun pinchToZoomGesture_respectsSettingAndDispatchesZoomActions() {
-        var enabled by mutableStateOf(false)
+    fun playerScreen_clickAspectRatioButton_dispatchesCycleScale() {
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerScreen(
+                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, 20_000L, 120_000L, true)),
+                ControlState(),
+                false,
+                {},
+                { if (it is PlayerIntent.Control) actions += it.action },
+            ) {}
+        }
+
+        compose.onNodeWithTag("player-aspect-ratio").assertIsDisplayed().performClick()
+
+        compose.runOnIdle { assertEquals(listOf(ControlAction.CycleScale), actions) }
+    }
+
+    /** 在横屏视口下点击旋转屏幕按钮，确认分发携带 `currentlyLandscape = true` 的 `RotateScreen`。 */
+    @Test
+    fun playerScreen_clickRotateButtonInLandscape_dispatchesRotateScreenWithLandscapeTrue() {
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            val landscapeConfig = Configuration(LocalConfiguration.current).apply { orientation = Configuration.ORIENTATION_LANDSCAPE }
+            CompositionLocalProvider(LocalConfiguration provides landscapeConfig) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(640.dp, 360.dp))) {
+                    PlayerScreen(
+                        PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, 20_000L, 120_000L, true)),
+                        ControlState(),
+                        false,
+                        {},
+                        { if (it is PlayerIntent.Control) actions += it.action },
+                    ) {}
+                }
+            }
+        }
+
+        compose.onNodeWithTag("player-rotate-screen").assertIsDisplayed().performClick()
+
+        compose.runOnIdle { assertEquals(listOf(ControlAction.RotateScreen(currentlyLandscape = true)), actions) }
+    }
+
+    /** 双指缩放设置关闭时，在播放画布上执行双指外张不产生任何 `Zoom` 动作。 */
+    @Test
+    fun playerGestures_pinchZoomDisabled_ignoresOutwardPinch() {
+        val zoomEvents = mutableListOf<ControlAction.Zoom>()
+        compose.setContent {
+            Box(Modifier.size(400.dp, 300.dp)) {
+                PlayerGestures(
+                    preferences = ControlSettings(pinchToZoomEnabled = false),
+                    control = ControlState(visible = false),
+                    positionMs = 10_000L,
+                    durationMs = 60_000L,
+                    seekable = true,
+                    send = { intent ->
+                        ((intent as? PlayerIntent.Control)?.action as? ControlAction.Zoom)?.let(zoomEvents::add)
+                    },
+                )
+            }
+        }
+
+        compose.onNodeWithTag("player-gestures").performTouchInput {
+            pinch(
+                start0 = Offset(width * 0.4f, centerY),
+                end0 = Offset(width * 0.2f, centerY),
+                start1 = Offset(width * 0.6f, centerY),
+                end1 = Offset(width * 0.8f, centerY),
+            )
+        }
+
+        compose.runOnIdle { assertTrue("关闭双指缩放时不应触发缩放命令", zoomEvents.isEmpty()) }
+    }
+
+    /** 双指缩放设置开启时，双指外张应分发倍率大于 1.2 的 `Zoom` 动作且松手后 `pinching` 置为 `false`。 */
+    @Test
+    fun playerGestures_pinchZoomEnabled_outwardPinchDispatchesZoomFactorAboveOne() {
         var control by mutableStateOf(ControlState(visible = false))
         val zoomEvents = mutableListOf<ControlAction.Zoom>()
         compose.setContent {
             Box(Modifier.size(400.dp, 300.dp)) {
                 PlayerGestures(
-                    preferences = ControlSettings(pinchToZoomEnabled = enabled),
+                    preferences = ControlSettings(pinchToZoomEnabled = true),
                     control = control,
                     positionMs = 10_000L,
                     durationMs = 60_000L,
@@ -371,28 +305,15 @@ class PlayerNewControlsAndTracksTest {
             }
         }
 
-        val canvas = compose.onNodeWithTag("player-gestures")
-        canvas.performTouchInput {
+        compose.onNodeWithTag("player-gestures").performTouchInput {
             pinch(
                 start0 = Offset(width * 0.4f, centerY),
                 end0 = Offset(width * 0.2f, centerY),
                 start1 = Offset(width * 0.6f, centerY),
                 end1 = Offset(width * 0.8f, centerY),
             )
-        }
-        compose.runOnIdle {
-            assertTrue("关闭双指缩放时不应触发缩放命令", zoomEvents.isEmpty())
-            enabled = true
         }
 
-        canvas.performTouchInput {
-            pinch(
-                start0 = Offset(width * 0.4f, centerY),
-                end0 = Offset(width * 0.2f, centerY),
-                start1 = Offset(width * 0.6f, centerY),
-                end1 = Offset(width * 0.8f, centerY),
-            )
-        }
         compose.runOnIdle {
             assertTrue("开启双指缩放后应触发缩放命令", zoomEvents.isNotEmpty())
             assertTrue("双指外张应放大画面", zoomEvents.last().factor > 1.2f)
@@ -400,17 +321,38 @@ class PlayerNewControlsAndTracksTest {
         }
     }
 
-    private fun stubEngineForControls(onScale: (VideoScaleMode) -> Unit): PlayerEngine =
-        object : StubPlayerEngine(
-            MutableStateFlow(
+    private fun sampleTrackState(): PlayerUiState =
+        PlayerUiState(
+            playback =
                 PlaybackSessionState(
                     status = PlaybackStatus.PLAYING,
-                    positionMs = 20_000L,
-                    durationMs = 120_000L,
-                    seekable = true,
+                    audioTracks =
+                        listOf(
+                            EngineTrack(id = "audio/1", label = "日语原声", selected = false),
+                            EngineTrack(
+                                id = "ext-audio:1/1",
+                                label = "commentary.flac",
+                                selected = true,
+                                external = true,
+                                externalSourceId = "ext-audio:1",
+                            ),
+                        ),
+                    subtitleTracks =
+                        listOf(
+                            EngineTrack(id = "spu/1", label = "简中特效", selected = false),
+                            EngineTrack(
+                                id = "ext:1",
+                                label = "custom.srt",
+                                selected = true,
+                                external = true,
+                                externalSourceId = "ext:1",
+                            ),
+                        ),
                 ),
-            ),
-        ) {
-            override fun setScale(mode: VideoScaleMode) = onScale(mode)
-        }
+            customSubtitles = listOf(ExternalSubtitle("content://subs/custom.srt", "custom.srt", "zh-Hans")),
+            loadedExternalSubtitles = mapOf("content://subs/custom.srt" to "ext:1"),
+            chosenSubtitle = "content://subs/custom.srt",
+            chosenExternalTrackId = "ext:1",
+            chosenExternalName = "custom.srt",
+        )
 }

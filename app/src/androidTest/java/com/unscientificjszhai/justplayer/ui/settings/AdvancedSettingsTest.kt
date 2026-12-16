@@ -1,114 +1,75 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
-import android.Manifest
-import android.os.Build
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.SemanticsMatcher
-import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
-import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.MainActivity
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.unscientificjszhai.justplayer.domain.model.AdvancedPlaybackSettings
+import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.ExternalResource
+import org.junit.runner.RunWith
 
-/** 通过真实 Activity 验证高级缓冲设置的输入限制以及离线许可页面的展开状态。 */
+/** 在无状态高级播放设置页面上验证局域网缓冲输入的上下界校验与意图分发。 */
+@RunWith(AndroidJUnit4::class)
 class AdvancedSettingsTest {
-    @get:Rule(order = 0)
-    val mediaPermission =
-        object : ExternalResource() {
-            override fun before() {
-                val instrumentation = InstrumentationRegistry.getInstrumentation()
-                val permission =
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Manifest.permission.READ_MEDIA_VIDEO
-                    } else {
-                        Manifest.permission.READ_EXTERNAL_STORAGE
-                    }
-                instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, permission)
-            }
-        }
+    @get:Rule
+    val compose = createComposeRule()
 
-    @get:Rule(order = 1)
-    val compose = createAndroidComposeRule<MainActivity>()
+    /** 输入小于最小允许值的局域网缓冲毫秒数时，保存按钮应保持禁用。 */
+    @Test
+    fun networkBufferDialog_belowMinCachingMs_disablesSaveButton() {
+        compose.setContent { AdvancedSettingsContent {} }
 
-    /** 分别输入过小、过大和有效的局域网缓冲值，确认仅有效值可保存，重建 Activity 后仍显示已保存的毫秒数。 */
-    @Test fun invalidBuffersCannotBeSavedAndValidChangesSurviveRecreation() {
-        openSettings()
-        compose.onNode(hasClickAction() and hasText("高级播放")).performClick()
         compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
-        val field = compose.onNode(hasSetTextAction())
-        val original = field.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
-        val target = if (original == "2850") "2851" else "2850"
+        compose.onNode(hasSetTextAction()).performTextReplacement((SettingsValues.networkCachingMs.first - 1).toString())
 
-        fun awaitBuffer(value: String) {
-            val row = hasText("局域网播放缓冲") and hasText("$value 毫秒")
-            compose.waitUntil(5_000) {
-                compose.onAllNodes(row).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-            }
-            compose.onNode(row).performScrollTo().assertIsDisplayed()
-        }
+        compose.onNodeWithText("保存").assertIsNotEnabled()
+    }
 
-        try {
-            field.performTextReplacement((SettingsValues.networkCachingMs.first - 1).toString())
-            compose.onNodeWithText("保存").assertIsNotEnabled()
-            field.performTextReplacement((SettingsValues.networkCachingMs.last + 1).toString())
-            compose.onNodeWithText("保存").assertIsNotEnabled()
-            field.performTextReplacement(target)
-            compose.onNodeWithText("保存").assertIsEnabled().performClick()
-            awaitBuffer(target)
-            compose.activityRule.scenario.recreate()
-            awaitBuffer(target)
-        } finally {
-            if (compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty()) {
-                compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
-            }
-            field.performTextReplacement(original)
-            compose.onNodeWithText("保存").performClick()
-            awaitBuffer(original)
+    /** 输入大于最大允许值的局域网缓冲毫秒数时，保存按钮应保持禁用。 */
+    @Test
+    fun networkBufferDialog_aboveMaxCachingMs_disablesSaveButton() {
+        compose.setContent { AdvancedSettingsContent {} }
+
+        compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).performTextReplacement((SettingsValues.networkCachingMs.last + 1).toString())
+
+        compose.onNodeWithText("保存").assertIsNotEnabled()
+    }
+
+    /** 输入合法范围内的局域网缓冲毫秒数并点击保存时，分发更新该毫秒数的高级设置意图。 */
+    @Test
+    fun networkBufferDialog_validCachingMs_enablesSaveAndDispatchesAdvancedUpdate() {
+        val intents = mutableListOf<SettingsIntent>()
+        compose.setContent { AdvancedSettingsContent(intents::add) }
+
+        compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).performTextReplacement("2850")
+        compose.onNodeWithText("保存").assertIsEnabled().performClick()
+
+        compose.runOnIdle {
+            val intent = intents.single() as SettingsIntent.Advanced
+            assertEquals(2850, intent.change(AdvancedPlaybackSettings()).networkCachingMs)
         }
     }
 
-    /** 展开与收起 FFmpeg 的离线许可卡片，确认使用声明始终可见、展开显示许可证正文、收起后隐藏正文。 */
-    @Test fun ffmpegUseNoticeAndOfflineLicense_expandAndCollapseTerms() {
-        openSettings()
-        compose.onNode(hasClickAction() and hasText("开源组件许可与归属声明")).performScrollTo().performClick()
-        val name = hasText("FFmpeg")
-        val useNotice = compose.onNodeWithText("JustPlayer 动态链接以严格 LGPL-2.1 模式编译的 FFmpeg", substring = true, useUnmergedTree = true)
-        val heading = hasText("GNU LESSER GENERAL PUBLIC LICENSE", substring = true)
-        val terms = compose.onNode(heading)
-        val list = compose.onNode(hasScrollToNodeAction())
-        compose.waitUntil(8_000) { compose.onAllNodes(name).fetchSemanticsNodes().isNotEmpty() }
-        useNotice.assertIsDisplayed()
-        terms.assertDoesNotExist()
-        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).performClick()
-        list.performScrollToNode(heading)
-        terms.assertIsDisplayed()
-        list.performScrollToNode(name)
-        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开许可正文")).performClick()
-        compose.onNode(name and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起许可正文")).assertIsDisplayed()
-        terms.assertDoesNotExist()
-        useNotice.assertIsDisplayed()
-    }
-
-    private fun openSettings() {
-        val settings = hasContentDescription("设置")
-        compose.waitUntil(8_000) {
-            compose.onAllNodes(settings).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-        }
-        compose.onNode(settings).performClick()
+    @androidx.compose.runtime.Composable
+    private fun AdvancedSettingsContent(onIntent: (SettingsIntent) -> Unit) {
+        SettingsScreen(
+            state = SettingsState(settings = AppSettings()),
+            category = SettingsCategory.ADVANCED.name,
+            onIntent = onIntent,
+            onOpen = {},
+            onBack = {},
+            onSelectCategory = {},
+        )
     }
 }

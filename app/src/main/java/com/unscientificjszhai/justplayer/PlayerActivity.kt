@@ -97,7 +97,6 @@ class PlayerActivity : ComponentActivity() {
 
     var playerWindow: PlayerWindowEvents? = null
     private var activeModel: PlayerViewModel? = null
-    private var hostOnly = false
 
     /** 将用户主动离开窗口的提示交给当前播放器处理，以便按设置切入画中画或后台音频。 */
     override fun onUserLeaveHint() {
@@ -125,9 +124,8 @@ class PlayerActivity : ComponentActivity() {
      * @param savedInstanceState 系统保存的 Activity 状态，首次创建时为空。
      */
     override fun onCreate(savedInstanceState: Bundle?) {
-        hostOnly = intent?.getBooleanExtra(EXTRA_HOST_ONLY, false) == true
-        val initialRequest = if (hostOnly) null else extractRequest(intent)
-        if (!hostOnly && savedInstanceState == null && initialRequest != null) {
+        val initialRequest = extractRequest(intent)
+        if (savedInstanceState == null && initialRequest != null) {
             grantPersistableReadIfAvailable(intent, initialRequest.externalUri)
             intent.applyRequestExtras(initialRequest)
         }
@@ -149,7 +147,6 @@ class PlayerActivity : ComponentActivity() {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
         }
-        if (hostOnly) return
         if (savedInstanceState == null && initialRequest == null) {
             finish()
             return
@@ -178,7 +175,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (hostOnly || intent.getBooleanExtra(EXTRA_RESUME_EXISTING, false)) return
+        if (intent.getBooleanExtra(EXTRA_RESUME_EXISTING, false)) return
         val request = extractRequest(intent) ?: return
         grantPersistableReadIfAvailable(intent, request.externalUri)
         intent.applyRequestExtras(request)
@@ -223,7 +220,6 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_QUEUE_ID = "activeQueueId"
         const val EXTRA_QUEUE_ITEM_ID = "activeQueueItemId"
         const val EXTRA_RESUME_EXISTING = "resumeExisting"
-        const val EXTRA_HOST_ONLY = "hostOnly"
 
         /**
          * 为应用内路由生成打开独立播放窗口的显式 Intent。

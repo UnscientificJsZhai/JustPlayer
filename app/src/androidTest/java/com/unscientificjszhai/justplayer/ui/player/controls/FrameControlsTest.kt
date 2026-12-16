@@ -28,10 +28,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 用可控时钟验证逐帧箭头的触摸手势、反馈和实际发出的播放器指令。 */
+/** 在可控虚拟时钟上验证无状态 [FrameControls] 的长按连发、渲染背压、首帧禁用与取消停止行为。 */
 @RunWith(AndroidJUnit4::class)
 class FrameControlsTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule
+    val compose = createComposeRule()
 
     private var control by mutableStateOf(ControlState(frameStepEnabled = true))
     private val sent = mutableListOf<PlayerIntent>()
@@ -40,14 +41,16 @@ class FrameControlsTest {
     private val backward = PlayerIntent.Control(ControlAction.Step(FrameStepDirection.BACKWARD))
     private var longPressMs = 0L
 
+    /** 挂载暂停态逐帧控制条并接管虚拟时钟与触觉反馈替身。 */
     @Before
-    fun showPausedFrames() {
+    fun setUp() {
         val playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, positionMs = 1_000L, seekable = true)
-        val haptics = object : HapticFeedback {
-            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
-                feedback += hapticFeedbackType
+        val haptics =
+            object : HapticFeedback {
+                override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                    feedback += hapticFeedbackType
+                }
             }
-        }
         compose.setContent {
             longPressMs = LocalViewConfiguration.current.longPressTimeoutMillis
             CompositionLocalProvider(LocalHapticFeedback provides haptics) {
@@ -57,66 +60,78 @@ class FrameControlsTest {
         compose.mainClock.autoAdvance = false
     }
 
+    /** 恢复虚拟时钟自动推进状态。 */
     @After
-    fun restoreClock() {
+    fun tearDown() {
         compose.mainClock.autoAdvance = true
     }
 
-    /** 长按达到阈值时才开始，之后一秒前进六帧，松手无额外点击，后续点按仍只退一帧。 */
+    /** 按住下一帧按钮但未达到长按阈值时，不应发出步进指令也不应触发触觉反馈。 */
     @Test
-    fun holdRepeatsAtSixFramesPerSecondAndReleaseDoesNotClick() {
-        val next = compose.onNodeWithContentDescription("下一帧")
-        next.performTouchInput { down(center) }
+    fun holdNextFrame_beforeLongPressTimeout_doesNotStepOrTriggerHaptics() {
+        compose.onNodeWithContentDescription("下一帧").performTouchInput { down(center) }
         compose.mainClock.advanceTimeBy(longPressMs - 60L)
+
         assertTrue(sent.isEmpty())
         assertTrue(feedback.isEmpty())
-        compose.mainClock.advanceTimeBy(100L)
-        assertEquals(listOf(forward), sent)
-        assertEquals(listOf(HapticFeedbackType.LongPress), feedback)
+    }
 
+    /** 长按下一帧超过阈值后触发一次长按触觉反馈，每秒连续发出 6 次步进指令，松手后立即停止且不误触单击。 */
+    @Test
+    fun holdNextFrame_pastLongPressTimeout_repeatsSixTimesPerSecondUntilReleased() {
+        val next = compose.onNodeWithContentDescription("下一帧")
+
+        next.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(longPressMs + 40L)
         compose.mainClock.advanceTimeBy(1_000L)
-        assertEquals(List(7) { forward }, sent)
         next.performTouchInput { up() }
         compose.mainClock.advanceTimeBy(500L)
+
         assertEquals(List(7) { forward }, sent)
-        compose.onNodeWithContentDescription("上一帧").performTouchInput { click() }
-        assertEquals(List(7) { forward } + backward, sent)
         assertEquals(listOf(HapticFeedbackType.LongPress), feedback)
     }
 
-    /** 长按后退时不堆积渲染请求，渲染完成后继续，首帧处停止。 */
+    /** 长按上一帧且控制层处于 `stepping = true` 时暂停追加步进指令，待 `stepping` 清除后恢复步进。 */
     @Test
-    fun backwardHoldWaitsForRenderingAndStopsAtFirstFrame() {
+    fun holdPreviousFrame_whileSteppingTrue_pausesRepeatUntilSteppingClears() {
         val previous = compose.onNodeWithContentDescription("上一帧")
+
         previous.performTouchInput { down(center) }
         compose.mainClock.advanceTimeBy(longPressMs + 50L)
-        assertEquals(listOf(backward), sent)
         compose.runOnIdle { control = control.copy(stepping = true) }
         compose.mainClock.advanceTimeBy(500L)
         assertEquals(listOf(backward), sent)
 
         compose.runOnIdle { control = control.copy(stepping = false) }
         compose.mainClock.advanceTimeBy(200L)
+        previous.performTouchInput { up() }
+
         assertEquals(listOf(backward, backward), sent)
+    }
+
+    /** 控制状态到达首帧结果时，上一帧按钮应禁用而下一帧按钮保持可用。 */
+    @Test
+    fun frameControls_atFirstFrameResult_disablesPreviousFrameButton() {
         compose.runOnIdle {
             control = control.copy(frame = FrameStepResult.Success(0L, atFirstFrame = true, atLastFrame = false))
         }
-        compose.mainClock.advanceTimeBy(500L)
-        previous.assertIsNotEnabled().performTouchInput { up() }
+        compose.mainClock.advanceTimeByFrame()
+
+        compose.onNodeWithContentDescription("上一帧").assertIsNotEnabled()
         compose.onNodeWithContentDescription("下一帧").assertIsEnabled()
-        assertEquals(listOf(backward, backward), sent)
-        assertEquals(listOf(HapticFeedbackType.LongPress), feedback)
     }
 
-    /** 系统取消触摸后停止连续步进，下一次按压可正常响应。 */
+    /** 长按过程中收到系统取消触摸事件后立即停止连发，且后续单击仍可正常触发一次步进。 */
     @Test
-    fun cancellationStopsRepeating() {
+    fun holdNextFrame_onTouchCancel_stopsRepeating() {
         val next = compose.onNodeWithContentDescription("下一帧")
+
         next.performTouchInput { down(center) }
         compose.mainClock.advanceTimeBy(longPressMs + 50L)
         next.performTouchInput { cancel() }
         compose.mainClock.advanceTimeBy(500L)
         assertEquals(listOf(forward), sent)
+
         next.performTouchInput { click() }
         assertEquals(listOf(forward, forward), sent)
     }

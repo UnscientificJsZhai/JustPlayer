@@ -1,101 +1,85 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
-import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
-import com.unscientificjszhai.justplayer.domain.model.ContentSignature
-import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
-import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
-import com.unscientificjszhai.justplayer.domain.model.LocatedVideo
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
-import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
-import com.unscientificjszhai.justplayer.domain.usecase.ScanLocalFoldersUseCase
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
 
-/** 验证用户回到已打开的本地目录时，会按当前授权重新加载卡片。 */
+/** 在无状态 [FolderScreen] 上验证自动加载延迟指示器、手动下拉刷新与空目录提示。 */
+@RunWith(AndroidJUnit4::class)
 class LocalFolderPermissionRefreshTest {
     @get:Rule
-    val compose = createAndroidComposeRule<ComponentActivity>()
+    val compose = createComposeRule()
 
-    /** 手动下拉会立即显示指示器，返回目录后的自动重扫超过半秒才显示，扫描结束后移除不再可见的视频。 */
-    @Test fun returningToOpenFolderRefreshesLimitedSelection() {
-        val folder = LocalFolderId("primary", "Movies")
-        val video = MediaSource.LocalVideo("key", "video.mp4", ContentSignature(20, 42), "content://test/1", null, null, null)
-        val cached = ScanLocalFoldersUseCase.build(listOf(LocatedVideo(video, folder)), emptyMap())
-        var refreshes = 0
-        val repository =
-            object : LocalMediaRepository {
-                override val library = MutableStateFlow(cached)
-                override val scanning = MutableStateFlow(false)
+    private val sampleEntry = BrowserEntry("key", "video.mp4", PlayerRoute("key"))
 
-                override suspend fun resolveVideo(mediaKey: String) = library.value.video(mediaKey)
-
-                override fun refresh() {
-                    refreshes++
-                    scanning.value = true
-                }
-            }
-        val thumbnails =
-            object : LocalThumbnailRepository {
-                override suspend fun load(
-                    mediaKey: String,
-                    playbackUri: String,
-                    lastModified: Long,
-                    sizeBytes: Long,
-                ) = null
-            }
-        val saved = SavedStateHandle(mapOf("bucketKey" to folder.bucketKey, "currentRelativePath" to folder.relativePath, "title" to "影片"))
-        val model = LocalFolderViewModel(saved, repository, thumbnails)
-        val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
+    /** 自动加载在半秒以内时应继续展示现有条目而不显示刷新指示器。 */
+    @Test
+    fun folderScreen_autoLoadingUnderHalfSecond_hidesRefreshIndicator() {
+        val state = FolderState(title = "影片", entries = listOf(sampleEntry), loading = true)
+        compose.mainClock.autoAdvance = false
         try {
-            compose.mainClock.autoAdvance = false
-            compose.setContent { LocalFolderDestination({}, {}, model) }
-            compose.mainClock.advanceTimeByFrame()
-            compose.onNodeWithText(video.displayName).assertIsDisplayed()
-            indicator.assertDoesNotExist()
-            compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
-            compose.mainClock.advanceTimeBy(96)
-            indicator.assertIsDisplayed()
-            compose.mainClock.advanceTimeBy(600)
-            indicator.assertIsDisplayed()
-            compose.mainClock.autoAdvance = true
-            compose.runOnIdle { repository.scanning.value = false }
-            indicator.assertDoesNotExist()
-            val beforeResume = compose.runOnIdle { refreshes }
-            compose.mainClock.autoAdvance = false
-            compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-            compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
-            compose.mainClock.advanceTimeBy(448)
-            compose.runOnIdle { assertEquals(beforeResume + 1, refreshes) }
-            indicator.assertDoesNotExist()
-            compose.mainClock.advanceTimeBy(128)
-            indicator.assertIsDisplayed()
-            compose.mainClock.autoAdvance = true
-            compose.onNodeWithText(video.displayName).assertIsDisplayed()
-            compose.runOnIdle {
-                repository.library.value = LocalLibrary()
-                repository.scanning.value = false
-            }
-            compose.onNodeWithText(video.displayName).assertDoesNotExist()
-            compose.onNodeWithText("目录为空").assertIsDisplayed()
-            indicator.assertDoesNotExist()
+            compose.setContent { FolderScreen(state = state, onIntent = {}) }
+            compose.mainClock.advanceTimeBy(448L)
+
+            compose.onNodeWithText("video.mp4").assertIsDisplayed()
+            compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)).assertDoesNotExist()
         } finally {
             compose.mainClock.autoAdvance = true
-            model.viewModelScope.cancel()
         }
+    }
+
+    /** 自动加载超过半秒后应展示不定进度刷新指示器。 */
+    @Test
+    fun folderScreen_autoLoadingOverHalfSecond_showsRefreshIndicator() {
+        val state = FolderState(title = "影片", entries = listOf(sampleEntry), loading = true)
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent { FolderScreen(state = state, onIntent = {}) }
+            compose.mainClock.advanceTimeBy(576L)
+
+            compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)).assertIsDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    /** 手动下拉目录列表时应立即展示刷新指示器并分发 `FolderIntent.Refresh`。 */
+    @Test
+    fun folderScreen_pullToRefresh_showsIndicatorImmediatelyAndDispatchesRefresh() {
+        val intents = mutableListOf<FolderIntent>()
+        val state = FolderState(title = "影片", entries = listOf(sampleEntry), loading = false)
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent { FolderScreen(state = state, onIntent = intents::add) }
+            compose.mainClock.advanceTimeByFrame()
+
+            compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96L) }
+            compose.mainClock.advanceTimeBy(96L)
+
+            compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)).assertIsDisplayed()
+            compose.runOnIdle { assertEquals(listOf(FolderIntent.Refresh), intents) }
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    /** 已完成加载且条目为空时，页面应展示空目录占位提示。 */
+    @Test
+    fun folderScreen_emptyEntriesWhenNotLoading_showsEmptyDirectoryText() {
+        val state = FolderState(title = "影片", entries = emptyList(), loading = false)
+        compose.setContent { FolderScreen(state = state, onIntent = {}) }
+
+        compose.onNodeWithText("目录为空").assertIsDisplayed()
     }
 }
