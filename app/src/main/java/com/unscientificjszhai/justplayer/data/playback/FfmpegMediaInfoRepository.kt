@@ -122,13 +122,11 @@ class FfmpegMediaInfoRepository
         ): MediaDetailsInfo? {
             val uri = video.playbackUri.toUri()
             val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
-            if (pfd != null) {
-                pfd.use { descriptor ->
-                    val stat = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
-                    if (stat != null && OsConstants.S_ISREG(stat.st_mode)) {
-                        val callback = LocalPreadAvioCallback(descriptor, stat.st_size)
-                        return readDemuxerDetails(callback, seekable = true, fileNameHint = video.displayName, base = base)
-                    }
+            pfd?.use { descriptor ->
+                val stat = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
+                if (stat != null && OsConstants.S_ISREG(stat.st_mode)) {
+                    val callback = LocalPreadAvioCallback(descriptor, stat.st_size)
+                    return readDemuxerDetails(callback, seekable = true, fileNameHint = video.displayName, base = base)
                 }
             }
             val input = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull() ?: return null
@@ -353,7 +351,7 @@ class FfmpegMediaInfoRepository
                         WHENCE_END -> sizeBytes + offset
                         else -> return -1L
                     }
-                if (next < 0L || next > sizeBytes) return -1L
+                if (next !in 0L..sizeBytes) return -1L
                 position = next
                 return position
             }

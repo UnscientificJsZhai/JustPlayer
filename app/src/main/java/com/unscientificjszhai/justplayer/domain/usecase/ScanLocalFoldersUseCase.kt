@@ -50,8 +50,12 @@ internal object ScanLocalFoldersUseCase {
 
         val candidateFolders =
             if (showAllFolders) {
-                (hasVideosInSubtree + discoveredFolders + authorizedRoots.keys + nomediaFolders)
-                    .filterNot(::isStrictDescendantOfNomedia)
+                buildSet {
+                    addAll(hasVideosInSubtree)
+                    addAll(discoveredFolders)
+                    addAll(authorizedRoots.keys)
+                    addAll(nomediaFolders)
+                }.filterNot(::isStrictDescendantOfNomedia)
             } else {
                 hasVideosInSubtree
             }

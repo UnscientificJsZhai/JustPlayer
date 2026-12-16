@@ -276,7 +276,12 @@ internal class PausedFrameRenderer(
             }
             return
         }
-        val merged = (knownPtsUs + windowPtsUs + mustIncludeUs).distinct().sorted()
+        val merged =
+            buildList {
+                addAll(knownPtsUs)
+                addAll(windowPtsUs)
+                add(mustIncludeUs)
+            }.distinct().sorted()
         // 仅保留锚点周围较宽的样本时间表，避免超长视频无限增长。
         val anchor = anchorPtsUs ?: mustIncludeUs
         val anchorIdx = merged.binarySearch(anchor).let { if (it >= 0) it else (-it - 1).coerceIn(0, merged.lastIndex) }

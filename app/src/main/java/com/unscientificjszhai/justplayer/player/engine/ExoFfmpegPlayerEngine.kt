@@ -3215,7 +3215,12 @@ class ExoFfmpegPlayerEngine
                     val codec = fmt.codecs?.takeIf(String::isNotBlank) ?: fmt.sampleMimeType.orEmpty()
                     "字幕 $codec · ${fmt.language.orEmpty()}"
                 }
-            return (header + videos + audios + subs).joinToString("\n")
+            return buildList {
+                addAll(header)
+                addAll(videos)
+                addAll(audios)
+                addAll(subs)
+            }.joinToString("\n")
         }
 
         private fun formatContainerDisplayName(rawMime: String?): String {

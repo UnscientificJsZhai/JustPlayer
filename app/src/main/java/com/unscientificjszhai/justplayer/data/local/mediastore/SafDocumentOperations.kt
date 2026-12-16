@@ -327,17 +327,17 @@ internal class SafDocumentOperations(
         checkActive: () -> Unit,
     ): FileOperationResult {
         val children = listChildren(sourceDirRef.treeUri, sourceDirRef.documentId)
-        for (child in children) {
+        for ((id, name, mime) in children) {
             checkActive()
-            val childUri = DocumentsContract.buildDocumentUriUsingTree(sourceDirRef.treeUri, child.id)
-            val childRef = SafDocumentRef(sourceDirRef.treeUri, child.id, childUri)
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(sourceDirRef.treeUri, id)
+            val childRef = SafDocumentRef(sourceDirRef.treeUri, id, childUri)
             val step =
-                if (child.mime == Document.MIME_TYPE_DIR) {
-                    copyDirectoryTree(childRef, child.name, destDirRef, checkActive)
+                if (mime == Document.MIME_TYPE_DIR) {
+                    copyDirectoryTree(childRef, name, destDirRef, checkActive)
                 } else {
                     val input = resolver.openInputStream(childUri)
                         ?: return FileOperationResult.Failure(FileOperationError.IoFailed)
-                    input.use { writeStreamToDocument(destDirRef, child.name, it, checkActive) }
+                    input.use { writeStreamToDocument(destDirRef, name, it, checkActive) }
                 }
             if (step is FileOperationResult.Failure) return step
         }
