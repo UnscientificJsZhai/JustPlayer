@@ -47,7 +47,7 @@ class CredentialStore
     @Inject
     constructor(
         @param:ApplicationContext private val context: Context,
-    ) {
+    ) : CredentialVault {
         private val directory = File(context.noBackupFilesDir, "lan_credentials")
 
         private fun file(id: String): AtomicFile = AtomicFile(File(directory, UUID.fromString(id).toString()))
@@ -73,7 +73,7 @@ class CredentialStore
          * @param password 待加密保存的密码。
          */
         @Synchronized
-        fun put(
+        override fun put(
             config: LanServerConfig,
             password: String,
         ) {
@@ -108,7 +108,7 @@ class CredentialStore
          * @return 解密后的密码；无可用凭据时为空。
          */
         @Synchronized
-        fun get(config: LanServerConfig): String? {
+        override fun get(config: LanServerConfig): String? {
             val file = file(config.serverId)
             val data =
                 try {
@@ -139,7 +139,7 @@ class CredentialStore
          * @param serverId 已保存服务器的 UUID。
          */
         @Synchronized
-        fun delete(serverId: String) {
+        override fun delete(serverId: String) {
             val file = file(serverId)
             file.delete()
             if (file.baseFile.exists()) throw IOException("无法清除凭据")

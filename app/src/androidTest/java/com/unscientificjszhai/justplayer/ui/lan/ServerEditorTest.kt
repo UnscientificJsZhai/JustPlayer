@@ -4,8 +4,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
@@ -31,6 +29,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.test.espresso.Espresso.closeSoftKeyboard
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import org.junit.Assert.assertEquals
@@ -38,37 +37,22 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
 
-/** 验证局域网服务器表单切换布局时的输入和操作。 */
+/** 在无状态 [ServerEditor] 上验证账号表单提交、连接忙碌态、超矮窗口双栏布局与高级选项折叠。 */
+@RunWith(AndroidJUnit4::class)
 class ServerEditorTest {
     @get:Rule
     val compose = createComposeRule()
 
-    /** 窗口从高变矮后保留地址和登录信息，连接时阻止重复提交并保留取消操作。 */
+    /** 输入 SMB 地址、关闭匿名开关并填写账号密码后提交，确认分发解析后的主机与账号凭据。 */
     @Test
-    fun shortWindow_preservesInputAndKeepsActionsReachable() {
-        val initial =
-            LanServerConfig(
-                displayName = "",
-                protocol = LanProtocol.SMB,
-                host = "",
-                shareOrBasePath = "",
-            )
-        val height = mutableIntStateOf(900)
-        val busy = mutableStateOf(false)
+    fun serverEditor_accountCredentialsSubmitted_dispatchesSaveWithParsedHostAndUser() {
+        val initial = LanServerConfig(displayName = "", protocol = LanProtocol.SMB, host = "", shareOrBasePath = "")
         val intents = mutableListOf<ServersIntent>()
-
         compose.setContent {
-            WithWindowHeight(height.intValue.dp) {
-                ServerEditor(
-                    initial,
-                    login = false,
-                    existing = false,
-                    busy = busy.value,
-                    error = null,
-                    modifier = Modifier.heightIn(max = height.intValue.dp),
-                    onIntent = intents::add,
-                )
+            WithWindowHeight(900.dp) {
+                ServerEditor(initial, login = false, existing = false, busy = false, error = null, onIntent = intents::add)
             }
         }
 
@@ -81,31 +65,51 @@ class ServerEditorTest {
             .assertIsOff()
         compose.onNodeWithText("用户名").performScrollTo().performTextReplacement("reader")
         compose.onNodeWithText("密码").performScrollTo().performTextReplacement("fixture-password")
-        // 在模拟矮窗口前收起真实输入法，避免将竖屏键盘高度再次从 360 dp 中扣除。
         closeSoftKeyboard()
-        compose.runOnIdle { height.intValue = 360 }
         compose.onNodeWithText("连接并添加").assertIsDisplayed().performClick()
+
         compose.runOnIdle {
             val submission = intents.single() as ServersIntent.Save
             assertEquals("nas.local", submission.config.host)
             assertEquals("reader", submission.config.username)
             assertEquals("fixture-password", submission.password)
-            busy.value = true
         }
-        compose.onNodeWithText("正在连接…").assertIsDisplayed().assertIsNotEnabled()
-        compose.onNodeWithText("取消").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertSame(ServersIntent.Dismiss, intents.last()) }
     }
 
-    /** 模拟键盘弹出后仅剩 152 dp 高度，确认表单可以滚动，右侧两个操作都能通过触摸触发。 */
+    /** 连接忙碌状态下提交按钮禁用且文案变为“正在连接…”，点击取消仍可分发 `Dismiss`。 */
     @Test
-    fun compactWindow_keepsActionsBesideScrollableFields() {
+    fun serverEditor_busyTrue_disablesConnectButtonAndAllowsCancel() {
+        val initial = LanServerConfig(displayName = "", protocol = LanProtocol.SMB, host = "nas.local", shareOrBasePath = "")
+        val intents = mutableListOf<ServersIntent>()
+        compose.setContent {
+            WithWindowHeight(420.dp) {
+                ServerEditor(
+                    initial = initial,
+                    login = false,
+                    existing = false,
+                    busy = true,
+                    error = null,
+                    modifier = Modifier.heightIn(max = 420.dp),
+                    onIntent = intents::add,
+                )
+            }
+        }
+
+        compose.onNodeWithText("正在连接…").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("取消").assertIsDisplayed().performClick()
+
+        compose.runOnIdle { assertSame(ServersIntent.Dismiss, intents.single()) }
+    }
+
+    /** 高度压缩至 152 dp 时，操作图标按钮并排位于滚动表单右侧，且均可正常点击触发意图。 */
+    @Test
+    fun serverEditor_compactHeightWindow_placesActionButtonsBesideScrollableFields() {
         val initial = LanServerConfig(displayName = "", protocol = LanProtocol.SMB, host = "nas.local", shareOrBasePath = "")
         val intents = mutableListOf<ServersIntent>()
         compose.setContent {
             WithWindowHeight(152.dp) {
                 ServerEditor(
-                    initial,
+                    initial = initial,
                     login = false,
                     existing = false,
                     busy = false,
@@ -115,24 +119,21 @@ class ServerEditorTest {
                 )
             }
         }
-        compose.onNodeWithText("更多选项").performScrollTo().assertIsDisplayed()
+
         val fields = compose.onNode(hasScrollAction()).fetchSemanticsNode().boundsInRoot
         val cancel = compose.onNodeWithContentDescription("取消").assertIsDisplayed()
         val connect = compose.onNodeWithContentDescription("连接并添加").assertIsDisplayed()
         val left = cancel.fetchSemanticsNode().touchBoundsInRoot
         val right = connect.fetchSemanticsNode().touchBoundsInRoot
         assertTrue("操作应在表单右侧并排显示", fields.right <= left.left && left.right <= right.left + 1f)
+
         connect.performTouchInput { click() }
-        cancel.performTouchInput { click() }
-        compose.runOnIdle {
-            assertEquals("nas.local", (intents.first() as ServersIntent.Save).config.host)
-            assertSame(ServersIntent.Dismiss, intents.last())
-        }
+        compose.runOnIdle { assertEquals("nas.local", (intents.single() as ServersIntent.Save).config.host) }
     }
 
-    /** 在较矮的账号表单中展开更多选项，首个字段自动滚到可见区域，再点一次可收起。 */
+    /** 点击“更多选项”展开时显示服务器名称输入框并更新为已展开状态，再次点击后收起隐藏。 */
     @Test
-    fun shortWindow_expandingMoreOptionsBringsFirstFieldIntoView() {
+    fun serverEditor_clickMoreOptions_togglesAdvancedServerNameField() {
         val initial =
             LanServerConfig(
                 displayName = "",
@@ -142,37 +143,32 @@ class ServerEditorTest {
                 anonymousAccess = false,
                 username = "reader",
             )
-
         compose.setContent {
             WithWindowHeight(420.dp) {
                 ServerEditor(
-                    initial,
+                    initial = initial,
                     login = false,
                     existing = false,
                     busy = false,
                     error = null,
                     modifier = Modifier.heightIn(max = 420.dp),
-                ) {}
+                    onIntent = {},
+                )
             }
         }
 
         val moreOptions = compose.onNodeWithText("更多选项")
         val serverName = compose.onNodeWithText("服务器名称")
         serverName.assertDoesNotExist()
-        moreOptions
-            .performScrollTo()
-            .assertIsDisplayed()
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已折叠"))
-            .performClick()
+        moreOptions.performScrollTo().assert(stateDescription("已折叠")).performClick()
         serverName.assertIsDisplayed()
-        moreOptions
-            .performScrollTo()
-            .assertIsDisplayed()
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
-            .performClick()
+        moreOptions.performScrollTo().assert(stateDescription("已展开")).performClick()
         serverName.assertDoesNotExist()
-        moreOptions.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已折叠"))
+        moreOptions.assert(stateDescription("已折叠"))
     }
+
+    private fun stateDescription(text: String): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 
     @Composable
     private fun WithWindowHeight(

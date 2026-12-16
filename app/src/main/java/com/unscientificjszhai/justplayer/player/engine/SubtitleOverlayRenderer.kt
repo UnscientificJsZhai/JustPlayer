@@ -961,47 +961,25 @@ private class LibassRenderResult(
 )
 
 /**
- * 管理单个原生 `libass` 会话的轨道增量同步、容器内封字体同步与可复用离屏位图生命周期。
+ * 在 [LibassTrackSync] 之上管理单个原生 `libass` 会话的可复用离屏位图与逐帧渲染，并串行化所有访问。
  *
  * @param systemFonts 获取当前会话可用的系统字体。
  */
 private class LibassSessionHolder(
-    private val systemFonts: () -> LibassSystemFontConfig,
+    systemFonts: () -> LibassSystemFontConfig,
 ) : Closeable {
-    private var handle: Long = 0L
-    private var loadedFontsGen: Long = -1L
-    private var loadedScriptText: String? = null
-    private var loadedStreamBuffer: EmbeddedAssStreamBuffer? = null
-    private var syncedFlushGen: Long = -1L
-    private var syncedPacketCount: Int = 0
+    private val track = LibassTrackSync(systemFonts)
     private var reusableBitmap: Bitmap? = null
     private val dirtyBounds = IntArray(BOUNDS_ARRAY_SIZE)
 
     @Synchronized
-    fun resetTrackAndFonts() {
-        loadedScriptText = null
-        loadedStreamBuffer = null
-        syncedFlushGen = -1L
-        syncedPacketCount = 0
-        loadedFontsGen = -1L
-        if (handle != 0L) {
-            LibassBridge.clearFonts(handle)
-        }
-    }
+    fun resetTrackAndFonts() = track.reset()
 
     @Synchronized
     override fun close() {
-        if (handle != 0L) {
-            LibassBridge.releaseSession(handle)
-            handle = 0L
-        }
+        track.release()
         reusableBitmap?.recycle()
         reusableBitmap = null
-        loadedScriptText = null
-        loadedStreamBuffer = null
-        syncedFlushGen = -1L
-        syncedPacketCount = 0
-        loadedFontsGen = -1L
     }
 
     @Suppress("LongParameterList") // 集中同步字体、轨道与目标帧尺寸至原生 libass 复用缓冲。
@@ -1064,7 +1042,7 @@ private class LibassSessionHolder(
             outBounds = outBounds,
         )
 
-    @Suppress("LongParameterList") // 锁内执行原生会话创建、字体同步、轨道同步与单帧渲染。
+    @Suppress("LongParameterList") // 锁内完成会话与轨道同步后执行单帧渲染。
     private fun renderIntoBitmapLocked(
         document: SubtitleDocument,
         fonts: List<EmbeddedFontAttachment>,
@@ -1078,28 +1056,18 @@ private class LibassSessionHolder(
         targetBitmap: Bitmap,
         outBounds: IntArray,
     ): Int {
-        val sessionHandle = ensureSessionLocked()
-        if (sessionHandle == 0L) return LibassBridge.RENDER_EMPTY
-        val fontsUpdated = syncFontsLocked(sessionHandle, fonts, fontsGen)
-        val trackSynced = syncTrackLocked(sessionHandle, document, forceReload = fontsUpdated)
-        if (!trackSynced) return LibassBridge.RENDER_EMPTY
+        val prepared = track.prepare(document, fonts, fontsGen) ?: return LibassBridge.RENDER_EMPTY
         return LibassBridge.renderFrame(
-            handle = sessionHandle,
+            handle = prepared.handle,
             timeMs = timeMs,
             frameWidth = frameW,
             frameHeight = frameH,
             storageWidth = storageW,
             storageHeight = storageH,
-            forceRedraw = forceRedraw || fontsUpdated,
+            forceRedraw = forceRedraw || prepared.forceRedraw,
             bitmap = targetBitmap,
             outBounds = outBounds,
         )
-    }
-
-    private fun ensureSessionLocked(): Long {
-        if (handle != 0L) return handle
-        handle = LibassBridge.createSession(systemFonts())
-        return handle
     }
 
     private fun ensureReusableBitmap(
@@ -1112,85 +1080,5 @@ private class LibassSessionHolder(
         }
         existing?.recycle()
         return createBitmap(width, height, Bitmap.Config.ARGB_8888).also { reusableBitmap = it }
-    }
-
-    private fun syncFontsLocked(
-        sessionHandle: Long,
-        fonts: List<EmbeddedFontAttachment>,
-        fontsGen: Long,
-    ): Boolean {
-        if (loadedFontsGen == fontsGen) return false
-        LibassBridge.clearFonts(sessionHandle)
-        for (font in fonts) {
-            LibassBridge.addFont(sessionHandle, font.name, font.data)
-        }
-        if (fonts.isNotEmpty()) {
-            LibassBridge.refreshFonts(sessionHandle)
-        }
-        loadedFontsGen = fontsGen
-        return true
-    }
-
-    private fun syncTrackLocked(
-        sessionHandle: Long,
-        document: SubtitleDocument,
-        forceReload: Boolean,
-    ): Boolean {
-        val rawScript = document.rawAssScript
-        if (rawScript != null) {
-            return syncRawScriptLocked(sessionHandle, rawScript, forceReload)
-        }
-        val streamBuffer = document.assStreamBuffer ?: return false
-        return syncStreamBufferLocked(sessionHandle, streamBuffer, forceReload)
-    }
-
-    private fun syncRawScriptLocked(
-        sessionHandle: Long,
-        rawScript: String,
-        forceReload: Boolean,
-    ): Boolean {
-        val sameScript = loadedScriptText == rawScript && loadedStreamBuffer == null && !forceReload
-        if (sameScript) return true
-        loadedStreamBuffer = null
-        syncedFlushGen = -1L
-        syncedPacketCount = 0
-        val ok = LibassBridge.loadScript(sessionHandle, rawScript.toByteArray(Charsets.UTF_8))
-        loadedScriptText = if (ok) rawScript else null
-        return ok
-    }
-
-    private fun syncStreamBufferLocked(
-        sessionHandle: Long,
-        streamBuffer: EmbeddedAssStreamBuffer,
-        forceReload: Boolean,
-    ): Boolean {
-        if (loadedStreamBuffer !== streamBuffer || forceReload) {
-            loadedScriptText = null
-            val ok = LibassBridge.initStreamTrack(sessionHandle, streamBuffer.codecPrivate.toByteArray(Charsets.UTF_8))
-            if (!ok) {
-                loadedStreamBuffer = null
-                return false
-            }
-            loadedStreamBuffer = streamBuffer
-            syncedFlushGen = -1L
-            syncedPacketCount = 0
-        }
-        val (flushGen, packets) = streamBuffer.snapshot()
-        if (flushGen != syncedFlushGen || syncedPacketCount > packets.size) {
-            LibassBridge.flushEvents(sessionHandle)
-            syncedFlushGen = flushGen
-            syncedPacketCount = 0
-        }
-        for (i in syncedPacketCount until packets.size) {
-            val pkt = packets[i]
-            val bytes = pkt.payload.toByteArray(Charsets.UTF_8)
-            if (pkt.isMatroskaChunk) {
-                LibassBridge.processChunk(sessionHandle, bytes, pkt.startMs, pkt.durationMs)
-            } else {
-                LibassBridge.processDialogue(sessionHandle, bytes)
-            }
-        }
-        syncedPacketCount = packets.size
-        return true
     }
 }

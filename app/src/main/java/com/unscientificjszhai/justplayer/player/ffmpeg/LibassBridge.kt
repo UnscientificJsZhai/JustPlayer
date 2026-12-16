@@ -8,7 +8,6 @@ import android.system.Os
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import java.io.File
 import java.io.IOException
-import java.util.Locale
 
 private const val TAG = "LibassBridge"
 
@@ -285,29 +284,6 @@ object LibassBridge {
         return discovered.values.toList()
     }
 
-    private fun isCuratedSystemFontFile(fileName: String): Boolean {
-        val lower = fileName.lowercase(Locale.ROOT)
-        if ("emoji" in lower || "color" in lower) return false
-        val hasSupportedExt = FONT_EXTENSIONS.any(lower::endsWith)
-        if (!hasSupportedExt) return false
-        return CURATED_FONT_PREFIXES.any(lower::startsWith)
-    }
-
-    private fun pickDefaultFallbackFont(candidates: List<File>): File? {
-        for (preferredName in PREFERRED_DEFAULT_FONT_NAMES) {
-            val match = candidates.firstOrNull { it.name.equals(preferredName, ignoreCase = true) }
-            if (match != null) return match
-        }
-        val anyCjk =
-            candidates.firstOrNull { file ->
-                val lower = file.name.lowercase(Locale.ROOT)
-                "cjk" in lower || "hans" in lower || "sanssc" in lower || "fallback" in lower
-            }
-        if (anyCjk != null) return anyCjk
-        return candidates.firstOrNull { it.name.lowercase(Locale.ROOT).startsWith("roboto") }
-            ?: candidates.firstOrNull()
-    }
-
     private fun linkSystemFontsDirectory(
         context: Context,
         fonts: List<File>,
@@ -346,42 +322,6 @@ object LibassBridge {
         }
         return dir.takeIf { linkedAny }
     }
-
-    private val FONT_EXTENSIONS = setOf(".ttf", ".otf", ".ttc", ".otc")
-
-    private val CURATED_FONT_PREFIXES =
-        listOf(
-            "notosanscjk",
-            "notoserifcjk",
-            "notosanssc",
-            "notosanstc",
-            "notosansjp",
-            "notosanskr",
-            "notoserifsc",
-            "notoseriftc",
-            "droidsansfallback",
-            "roboto",
-            "notoserif-",
-            "droidsansmono",
-            "cutivemono",
-            "sourcesans",
-            "misans",
-            "harmonyos",
-            "pingfang",
-            "vivo",
-            "opposans",
-        )
-
-    private val PREFERRED_DEFAULT_FONT_NAMES =
-        listOf(
-            "NotoSansCJK-Regular.ttc",
-            "NotoSansSC-Regular.otf",
-            "NotoSansSC-Regular.ttf",
-            "DroidSansFallback.ttf",
-            "MiSans-Regular.ttf",
-            "HarmonyOS_Sans_SC_Regular.ttf",
-            "Roboto-Regular.ttf",
-        )
 
     private external fun nativeGetVersion(): Int
 

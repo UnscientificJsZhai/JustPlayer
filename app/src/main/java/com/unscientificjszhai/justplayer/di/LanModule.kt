@@ -1,5 +1,9 @@
 package com.unscientificjszhai.justplayer.di
 
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.security.CredentialStore
+import com.unscientificjszhai.justplayer.core.security.CredentialVault
 import com.unscientificjszhai.justplayer.data.lan.RemoteFiles
 import com.unscientificjszhai.justplayer.data.lan.SavedLanServers
 import com.unscientificjszhai.justplayer.data.lan.ServerStatusMonitor
@@ -37,6 +41,24 @@ abstract class LanModule {
      */
     @Binds
     abstract fun files(impl: RemoteFiles): LanFileBrowserRepository
+
+    /**
+     * 绑定保存共享服务器密码的凭据库。
+     *
+     * @param impl 使用 Android Keystore 加密落盘的实现。
+     * @return 凭据库接口。
+     */
+    @Binds
+    abstract fun credentialVault(impl: CredentialStore): CredentialVault
+
+    /**
+     * 绑定连接前的局域网访问权限检查。
+     *
+     * @param impl 结合系统版本与授权状态判断权限的实现。
+     * @return 局域网访问检查接口。
+     */
+    @Binds
+    abstract fun lanAccessChecker(impl: LanPermissionManager): LanAccessChecker
 
     /**
      * 绑定局域网服务器在线状态监控接口。

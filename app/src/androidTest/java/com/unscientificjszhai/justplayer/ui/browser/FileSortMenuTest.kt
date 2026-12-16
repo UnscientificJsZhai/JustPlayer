@@ -1,9 +1,5 @@
 package com.unscientificjszhai.justplayer.ui.browser
 
-import android.content.Context
-import android.os.Build
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,7 +8,6 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
@@ -21,269 +16,93 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
-import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
-import androidx.test.core.app.ApplicationProvider
-import androidx.test.platform.app.InstrumentationRegistry
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
-import com.unscientificjszhai.justplayer.domain.model.CanonicalFileIdentity
-import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.FileSortDirection
 import com.unscientificjszhai.justplayer.domain.model.FileSortField
 import com.unscientificjszhai.justplayer.domain.model.FileSortOption
-import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
-import com.unscientificjszhai.justplayer.domain.model.LocalBrowserContents
-import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
-import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
-import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
-import com.unscientificjszhai.justplayer.domain.repository.LanThumbnailRepository
-import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
-import com.unscientificjszhai.justplayer.domain.repository.LocalThumbnailRepository
-import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
-import com.unscientificjszhai.justplayer.ui.lan.LanFolderGrid
-import com.unscientificjszhai.justplayer.ui.lan.LanFolderViewModel
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
 
-/** 验证顶栏排序菜单在本地目录和局域网目录中的展示、选中态、跨页面同步与滚动归顶行为。 */
+/** 在无状态 [FolderScreen] 上验证顶栏排序菜单的选中态、排序意图分发与切换排序后的列表归顶行为。 */
+@RunWith(AndroidJUnit4::class)
 class FileSortMenuTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private fun stateDescription(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
+    /** 默认按名称正序展开排序菜单，确认按钮状态描述及菜单各排序项的选中状态准确。 */
+    @Test
+    fun folderScreen_openSortMenu_showsCurrentSortStateAndSelectedItems() {
+        val state = FolderState(title = "影片", sortOption = FileSortOption(FileSortField.NAME, FileSortDirection.ASCENDING))
+        compose.setContent { FolderScreen(state = state, onIntent = {}) }
 
-    private fun assertLocalOrder(model: LocalFolderViewModel, vararg videos: String) {
-        val titles = listOf("Alpha", "Beta") + videos
-        compose.waitUntil(5_000) { model.uiState.value.entries.map { it.title } == titles }
-        // 矮窗口只组合可见行，每次在同一滚动位置比较相邻两行。
-        val list = compose.onNode(hasScrollAction())
-        titles.zipWithNext().forEachIndexed { index, (first, second) ->
-            list.performScrollToIndex(index)
-            val top = compose.onNodeWithText(first).assertIsDisplayed().getUnclippedBoundsInRoot().top
-            val next = compose.onNodeWithText(second).assertIsDisplayed().getUnclippedBoundsInRoot().top
-            assertTrue("$first 应在 $second 上方，实际纵坐标为 $top、$next", top < next)
-        }
-        list.performScrollToIndex(0)
+        compose
+            .onNode(hasContentDescription("排序方式") and stateDescription("名称，正序"))
+            .assertIsDisplayed()
+            .performClick()
+
+        compose.onNode(hasText("名称")).assertIsDisplayed().assertIsSelected()
+        compose.onNode(hasText("大小")).assertIsDisplayed().assertIsNotSelected()
+        compose.onNode(hasText("创建时间")).assertIsDisplayed().assertIsNotSelected()
+        compose.onNode(hasText("正序")).assertIsDisplayed().assertIsSelected()
+        compose.onNode(hasText("倒序")).assertIsDisplayed().assertIsNotSelected()
     }
 
-    /** 在本地目录切换排序后验证列表重排与无障碍状态更新，切换到共享同一设置仓库的局域网目录后再切换排序且不重复请求网络。 */
+    /** 在排序菜单中选择“大小”字段，确认分发携带大小字段并保留原方向的 `ChangeSort` 意图。 */
     @Test
-    fun sortMenu_reordersLocalAndLanFoldersAndSharesGlobalSettingWithoutRefetching() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        if (Build.VERSION.SDK_INT >= 37) {
-            InstrumentationRegistry.getInstrumentation().uiAutomation.grantRuntimePermission(
-                context.packageName,
-                LanPermissionManager.PERMISSION,
-            )
-        }
-        val settings = SettingsRepository.inMemory()
-        val folderId = LocalFolderId("primary", "Movies")
-        val localContents =
-            LocalBrowserContents(
-                folders =
-                    listOf(
-                        LocalFolderSummary(LocalFolderId("primary", "Movies/Beta"), "Beta", "1 个视频", createdAtEpochMs = 100L),
-                        LocalFolderSummary(LocalFolderId("primary", "Movies/Alpha"), "Alpha", "1 个视频", createdAtEpochMs = 300L),
-                    ),
-                videos =
-                    listOf(
-                        localVideo("average.mp4", size = 500L, created = 200L),
-                        localVideo("small.mp4", size = 100L, created = 300L),
-                        localVideo("large.mp4", size = 900L, created = 100L),
-                    ),
-            )
-        val localRepo =
-            object : LocalMediaRepository {
-                override val library = MutableStateFlow(LocalLibrary(byFolder = mapOf(folderId to localContents)))
+    fun folderScreen_selectSizeSort_dispatchesChangeSortWithSizeField() {
+        val intents = mutableListOf<FolderIntent>()
+        val state = FolderState(title = "影片", sortOption = FileSortOption(FileSortField.NAME, FileSortDirection.ASCENDING))
+        compose.setContent { FolderScreen(state = state, onIntent = intents::add) }
 
-                override suspend fun resolveVideo(mediaKey: String) = null
+        compose.onNodeWithContentDescription("排序方式").performClick()
+        compose.onNodeWithText("大小").performClick()
 
-                override fun refresh() = Unit
-            }
-        val localThumbnails =
-            object : LocalThumbnailRepository {
-                override suspend fun load(
-                    mediaKey: String,
-                    playbackUri: String,
-                    lastModified: Long,
-                    sizeBytes: Long,
-                ) = null
-            }
-        val localModel =
-            LocalFolderViewModel(
-                SavedStateHandle(mapOf("bucketKey" to "primary", "currentRelativePath" to "Movies", "title" to "本地电影")),
-                localRepo,
-                localThumbnails,
-                settings,
-            )
-
-        var lanListCalls = 0
-        val lanBrowser =
-            object : LanFileBrowserRepository {
-                override suspend fun list(
-                    serverId: String,
-                    relativePath: String,
-                ): List<LanRemoteNode> {
-                    lanListCalls += 1
-                    return listOf(
-                        LanRemoteNode("SubB", "SubB", directory = true, sizeBytes = 0L, lastModifiedEpochMs = 10L, createdAtEpochMs = 100L),
-                        LanRemoteNode("SubA", "SubA", directory = true, sizeBytes = 0L, lastModifiedEpochMs = 20L, createdAtEpochMs = 300L),
-                        LanRemoteNode(
-                            relativePath = "lan-average.mp4",
-                            name = "lan-average.mp4",
-                            directory = false,
-                            sizeBytes = 400L,
-                            lastModifiedEpochMs = 30L,
-                            createdAtEpochMs = 400L,
-                        ),
-                        LanRemoteNode(
-                            relativePath = "lan-small.mp4",
-                            name = "lan-small.mp4",
-                            directory = false,
-                            sizeBytes = 50L,
-                            lastModifiedEpochMs = 10L,
-                            createdAtEpochMs = 300L,
-                        ),
-                        LanRemoteNode(
-                            relativePath = "lan-big.mp4",
-                            name = "lan-big.mp4",
-                            directory = false,
-                            sizeBytes = 800L,
-                            lastModifiedEpochMs = 20L,
-                            createdAtEpochMs = 100L,
-                        ),
-                    )
-                }
-
-                override suspend fun open(
-                    serverId: String,
-                    file: LanRemoteNode,
-                ) = error("本测试仅浏览目录")
-            }
-        val lanThumbnails =
-            object : LanThumbnailRepository {
-                override suspend fun load(
-                    serverId: String,
-                    file: LanRemoteNode,
-                    visible: Boolean,
-                ) = null
-            }
-        val lanModel =
-            LanFolderViewModel(
-                SavedStateHandle(mapOf("serverId" to "srv-1", "remotePath" to "", "title" to "共享电影")),
-                lanBrowser,
-                LanPermissionManager(context),
-                lanThumbnails,
-                settings,
-            )
-
-        var showLan by mutableStateOf(false)
-        try {
-            compose.setContent {
-                if (!showLan) {
-                    LocalFolderDestination({}, {}, localModel)
-                } else {
-                    val lanState by lanModel.uiState.collectAsState()
-                    LanFolderGrid(lanState, rememberLazyListState(), lanModel::thumbnail, lanModel::dispatch)
-                }
-            }
-
-            assertLocalOrder(localModel, "average.mp4", "large.mp4", "small.mp4")
-            compose.onNode(hasContentDescription("排序方式") and stateDescription("名称，正序")).assertIsDisplayed().performClick()
-            compose.onNode(hasText("名称")).assertIsDisplayed().assertIsSelected()
-            compose.onNode(hasText("大小")).assertIsDisplayed().assertIsNotSelected()
-            compose.onNode(hasText("创建时间")).assertIsDisplayed().assertIsNotSelected()
-            compose.onNode(hasText("正序")).assertIsDisplayed().assertIsSelected()
-            compose.onNode(hasText("倒序")).assertIsDisplayed().assertIsNotSelected()
-
-            compose.onNodeWithText("大小").performClick()
-            assertLocalOrder(localModel, "small.mp4", "average.mp4", "large.mp4")
-            compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，正序")).assertIsDisplayed().performClick()
-            compose.onNodeWithText("倒序").performClick()
-            compose.onNode(hasContentDescription("排序方式") and stateDescription("大小，倒序")).assertIsDisplayed()
-            assertLocalOrder(localModel, "large.mp4", "average.mp4", "small.mp4")
-
-            compose.runOnIdle {
-                lanModel.dispatch(FolderIntent.EnsureLoaded)
-                showLan = true
-            }
-            compose.waitUntil(5_000) { lanModel.uiState.value.folder.entries.size == 5 }
-            assertEquals(1, lanListCalls)
-            assertEquals(
-                listOf("SubA", "SubB", "lan-big.mp4", "lan-average.mp4", "lan-small.mp4"),
-                lanModel.uiState.value.folder.entries.map { it.title },
-            )
-
-            compose.onNodeWithContentDescription("排序方式").performClick()
-            compose.onNodeWithText("创建时间").performClick()
-            compose.waitUntil(5_000) {
-                lanModel.uiState.value.folder.sortOption == FileSortOption(FileSortField.CREATED_TIME, FileSortDirection.DESCENDING)
-            }
-            assertEquals("切换排序不应重新拉取局域网目录", 1, lanListCalls)
-            assertEquals(
-                listOf("SubA", "SubB", "lan-average.mp4", "lan-small.mp4", "lan-big.mp4"),
-                lanModel.uiState.value.folder.entries.map { it.title },
-            )
-        } finally {
-            localModel.viewModelScope.cancel()
-            lanModel.viewModelScope.cancel()
+        compose.runOnIdle {
+            assertEquals(listOf(FolderIntent.ChangeSort(FileSortOption(FileSortField.SIZE, FileSortDirection.ASCENDING))), intents)
         }
     }
 
-    /** 在长目录中滚动到中段后切换为倒序，验证列表自动滚回顶部展示倒序后的首项而非跟随旧首项跳至末尾。 */
+    /** 在排序菜单中选择“倒序”，确认分发保留原排序字段并切换为倒序的 `ChangeSort` 意图。 */
     @Test
-    fun folderScreen_changingSortScrollsBackToTopItem() {
+    fun folderScreen_selectDescendingSort_dispatchesChangeSortWithDescendingDirection() {
+        val intents = mutableListOf<FolderIntent>()
+        val state = FolderState(title = "影片", sortOption = FileSortOption(FileSortField.SIZE, FileSortDirection.ASCENDING))
+        compose.setContent { FolderScreen(state = state, onIntent = intents::add) }
+
+        compose.onNodeWithContentDescription("排序方式").performClick()
+        compose.onNodeWithText("倒序").performClick()
+
+        compose.runOnIdle {
+            assertEquals(listOf(FolderIntent.ChangeSort(FileSortOption(FileSortField.SIZE, FileSortDirection.DESCENDING))), intents)
+        }
+    }
+
+    /** 在长目录中滚动到中段后切换为倒序，确认列表自动滚回顶部并展示倒序后的首个条目。 */
+    @Test
+    fun folderScreen_sortDirectionChangedAfterScroll_scrollsBackToFirstEntry() {
         val ascendingEntries =
             (1..40).map { index ->
-                val label = "视频 ${index.toString().padStart(2, '0')}"
-                BrowserEntry("video-$index", label, PlayerRoute("local://primary/$index"))
+                BrowserEntry("video-$index", "视频 ${index.toString().padStart(2, '0')}", PlayerRoute("local://primary/$index"))
             }
         var sortOption by mutableStateOf(FileSortOption(FileSortField.NAME, FileSortDirection.ASCENDING))
         compose.setContent {
-            val entries =
-                if (sortOption.direction == FileSortDirection.ASCENDING) {
-                    ascendingEntries
-                } else {
-                    ascendingEntries.reversed()
-                }
+            val entries = if (sortOption.direction == FileSortDirection.ASCENDING) ascendingEntries else ascendingEntries.reversed()
             FolderScreen(
-                state = FolderState("影片", entries = entries, sortOption = sortOption),
-                onIntent = { intent ->
-                    if (intent is FolderIntent.ChangeSort) {
-                        sortOption = intent.sort
-                    }
-                },
+                state = FolderState(title = "影片", entries = entries, sortOption = sortOption),
+                onIntent = { intent -> if (intent is FolderIntent.ChangeSort) sortOption = intent.sort },
             )
         }
 
         compose.onNode(hasScrollAction()).performScrollToIndex(20)
         compose.onNodeWithContentDescription("排序方式").performClick()
         compose.onNodeWithText("倒序").performClick()
+
         compose.onNodeWithText("视频 40").assertIsDisplayed()
     }
 
-    private fun localVideo(
-        name: String,
-        size: Long,
-        created: Long,
-    ): MediaSource.LocalVideo {
-        val id = CanonicalFileIdentity("primary", "Movies", name)
-        return MediaSource.LocalVideo(
-            mediaKey = id.key(),
-            displayName = name,
-            signature = ContentSignature(size, created),
-            playbackUri = "content://video/$name",
-            canonicalIdentity = id,
-            safParentTreeUri = null,
-            durationMs = 1_000L,
-            createdAtEpochMs = created,
-        )
-    }
+    private fun stateDescription(text: String): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
 }

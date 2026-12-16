@@ -1,7 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
-import com.unscientificjszhai.justplayer.core.security.CredentialStore
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.security.CredentialVault
 import com.unscientificjszhai.justplayer.core.security.credentialBinding
 import com.unscientificjszhai.justplayer.data.local.db.LanServerDao
 import com.unscientificjszhai.justplayer.data.local.db.LanServerEntity
@@ -32,7 +32,7 @@ import javax.inject.Singleton
  * @param dao 保存非敏感服务器配置的 DAO。
  * @param vault 保存已验证密码的加密存储。
  * @param clients 按协议选择客户端的注册表。
- * @param permissions 执行连接前检查的权限管理器。
+ * @param permissions 连接前检查局域网访问权限。
  * @param io 执行协议与持久化操作的调度器。
  */
 @Singleton
@@ -40,9 +40,9 @@ class SavedLanServers
     @Inject
     constructor(
         private val dao: LanServerDao,
-        private val vault: CredentialStore,
+        private val vault: CredentialVault,
         private val clients: LanClientRegistry,
-        private val permissions: LanPermissionManager,
+        private val permissions: LanAccessChecker,
         @param:IoDispatcher private val io: CoroutineDispatcher,
     ) : LanServerRepository {
         private val lock = Mutex()

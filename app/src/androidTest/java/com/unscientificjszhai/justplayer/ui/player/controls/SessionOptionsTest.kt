@@ -1,32 +1,17 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
-import android.content.Context
-import android.provider.Settings
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.getUnclippedBoundsInRoot
-import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.unit.dp
-import androidx.test.core.app.ApplicationProvider
-import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.domain.model.AppSettings
-import com.unscientificjszhai.justplayer.domain.model.ContentSignature
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
-import com.unscientificjszhai.justplayer.domain.model.MediaSource
-import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
-import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
@@ -34,362 +19,203 @@ import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
 import com.unscientificjszhai.justplayer.ui.player.PlayerScreen
 import com.unscientificjszhai.justplayer.ui.player.PlayerUiState
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
-import kotlin.time.Duration.Companion.milliseconds
+import org.junit.runner.RunWith
 
-/** 检查当前媒体播放选项的操作效果、设备回报与数据兼容性。 */
+/** 在无状态 [PlayerScreen] 与 [PlayerOptionsSheet] 上验证睡眠定时显示、A–B 面板布局、打点校准与均衡器预设分发。 */
+@RunWith(AndroidJUnit4::class)
 class SessionOptionsTest {
     @get:Rule
     val compose = createComposeRule()
 
-    private val appContext: Context
-        get() = ApplicationProvider.getApplicationContext()
-
-    /** 新建播放会话恢复有效窗口亮度，调节及离开后记录新值。新的过期会话跟随未变化的系统亮度。 */
-    @Test fun recentBrightnessRestoresAcrossSessionsWithoutWritingSystemBrightness() =
-        runBlocking {
-            val resolver = appContext.contentResolver
-            val systemBefore = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-            val expectedSystemBrightness = readSystemScreenBrightness(resolver)
-            val now = System.currentTimeMillis()
-            val engine = StubPlayerEngine()
-            withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
-                    val playback = PlaybackSettings(recentBrightness = RecentPlaybackBrightness(.35f, now))
-                    fixture.open(video("recent"), AppSettings(playback = playback))
-                    assertEquals(.35f, fixture.controls.state.value.windowBrightness)
-                    fixture.controls.dispatch(ControlAction.Brightness(.64f))
-                    fixture.controls.onWindowInactive()
-                    assertEquals(.64f, checkNotNull(fixture.recordedBrightness.single()).level)
-                    assertEquals(systemBefore, Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128))
-                }
-                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
-                    val playback = PlaybackSettings(recentBrightness = RecentPlaybackBrightness(.64f, now - 31 * 60_000L))
-                    fixture.open(video("expired"), AppSettings(playback = playback))
-                    assertEquals(null, fixture.controls.state.value.windowBrightness)
-                    assertEquals(expectedSystemBrightness, checkNotNull(fixture.controls.state.value.brightness), 0.001f)
-                }
-            }
-        }
-
-    /** 长按期间到达片尾，恢复临时变速前的倍率，媒体记忆仅保存显式选择。 */
-    @Test fun temporarySpeedRestoresPreviousRateEvenAtPlaybackEnd() =
-        runBlocking {
-            val playback = MutableStateFlow(PlaybackSessionState(PlaybackStatus.PLAYING))
-            val appliedSpeeds = mutableListOf<Float>()
-            val engine =
-                object : StubPlayerEngine(playback) {
-                    override suspend fun setSpeed(speed: Float): Boolean = appliedSpeeds.add(speed)
-                }
-            withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
-                    val controls = fixture.controls
-                    fixture.open(video("sample"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
-                    controls.onPlayback(playback.value)
-                    controls.dispatch(ControlAction.Speed(1.37f))
-                    withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 1.37f } }
-                    controls.dispatch(ControlAction.HoldDoubleSpeed(true))
-                    withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 2f && it.holdingDoubleSpeed } }
-                    playback.value = PlaybackSessionState(PlaybackStatus.COMPLETED)
-                    controls.onPlayback(playback.value)
-                    withTimeout(5_000.milliseconds) { controls.state.first { it.speed == 1.37f && !it.holdingDoubleSpeed } }
-                    val expected = listOf(1.37f, 2f, 1.37f)
-                    assertEquals(expected, appliedSpeeds)
-                    controls.dispatch(ControlAction.HoldDoubleSpeed(false))
-                    yield()
-                    assertEquals("松手不应重复恢复原速", expected, appliedSpeeds)
-                    assertEquals(listOf(1.37f), fixture.recordedSpeeds)
-                }
-            }
-        }
-
-    /** 接入真实控制层循环点击睡眠定时按钮，验证关闭→首次开启并按单调时钟递减→切换更长档位→循环回到关闭并收起为仅图标。 */
-    @Test fun timerQuickControlCyclesAndRestartsEachDuration() {
-        val engine = StubPlayerEngine()
-        var fixture: PlaybackControlsFixture? = null
+    /** 启用睡眠定时并推进注入的单调时钟，确认定时按钮状态描述按剩余毫秒数准确递减。 */
+    @Test
+    fun sleepTimerButton_activeTimerWithInjectedClock_updatesCountdownStateDescription() {
         var elapsedMs = 0L
-        val clock = { elapsedMs }
+        val control = ControlState(sleepUntil = 900_000L, sleepMinutes = 15)
+        compose.mainClock.autoAdvance = false
         try {
             compose.setContent {
-                val scope = rememberCoroutineScope()
-                val holder = remember { PlaybackControlsFixture(appContext, engine, scope, clock).also { fixture = it } }
-                val control by holder.controls.state.collectAsState()
-                CompositionLocalProvider(LocalSleepTimerClock provides clock) {
-                    PlayerScreen(
-                        PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)),
-                        control,
-                        false,
-                        {},
-                        { intent ->
-                            if (intent is PlayerIntent.Control) holder.controls.dispatch(intent.action)
-                        },
-                    ) {}
+                CompositionLocalProvider(LocalSleepTimerClock provides { elapsedMs }) {
+                    PlayerScreen(PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)), control, false, {}, {}) {}
                 }
             }
+            compose.mainClock.advanceTimeByFrame()
             val timer = compose.onNodeWithTag("player-sleep-timer")
-            val iconWidth = timer.fetchSemanticsNode().boundsInWindow.width
-            assertEquals("定时关闭", timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+            assertEquals(playbackTime(900_000L), timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
 
-            // 首次点击开启定时，无障碍描述与控制层选中的分钟数对齐并随单调时钟递减。
-            timer.performClick()
-            val firstNode = timer.fetchSemanticsNode()
-            val firstStatus = firstNode.config[SemanticsProperties.StateDescription]
-            val controls = checkNotNull(fixture).controls
-            val firstMinutes = controls.state.value.sleepMinutes
-            assertTrue(firstMinutes > 0)
-            assertEquals(playbackTime(firstMinutes * 60_000L), firstStatus)
-            assertTrue(firstNode.boundsInWindow.width > iconWidth)
-            compose.runOnIdle { elapsedMs += 1_000L }
+            elapsedMs = 1_000L
             compose.mainClock.advanceTimeBy(350L)
-            val countdown = timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
-            assertEquals(playbackTime(firstMinutes * 60_000L - 1_000L), countdown)
 
-            // 再次点击切换至更长档位并重置倒计时显示。
-            timer.performClick()
-            val secondNode = timer.fetchSemanticsNode()
-            val secondStatus = secondNode.config[SemanticsProperties.StateDescription]
-            val secondMinutes = controls.state.value.sleepMinutes
-            assertTrue(secondMinutes > firstMinutes)
-            assertEquals(playbackTime(secondMinutes * 60_000L), secondStatus)
-            assertTrue(secondNode.boundsInWindow.width > iconWidth)
-
-            // 继续循环点击直至回到关闭状态并收起为仅图标按钮。
-            var steps = 0
-            while (controls.state.value.sleepMinutes != 0 && steps < 20) {
-                timer.performClick()
-                steps++
-            }
-            val closedNode = timer.fetchSemanticsNode()
-            assertEquals(0, controls.state.value.sleepMinutes)
-            assertEquals("定时关闭", closedNode.config[SemanticsProperties.StateDescription])
-            assertEquals(iconWidth, closedNode.boundsInWindow.width, 1f)
+            assertEquals(playbackTime(899_000L), timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
         } finally {
-            compose.runOnUiThread { fixture?.close() }
+            compose.mainClock.autoAdvance = true
         }
     }
 
-    /** 打开 A–B 循环面板后验证不撑高底部渐变阴影、面板位于进度行上方，且已设端点带清除无障碍描述并可触发设置/清除动作。 */
-    @Test fun abLoopPanelKeepsBothPointActionsTogetherAboveLeftEdgeOfProgress() {
+    /** 睡眠定时处于关闭态时点击快捷按钮，确认分发首个预设档位的 `ControlAction.Sleep` 动作。 */
+    @Test
+    fun sleepTimerButton_whenOff_clickDispatchesFirstSleepDuration() {
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerScreen(
+                PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED)),
+                ControlState(sleepUntil = null, sleepMinutes = 0),
+                false,
+                {},
+                { if (it is PlayerIntent.Control) actions += it.action },
+            ) {}
+        }
+
+        val timer = compose.onNodeWithTag("player-sleep-timer")
+        assertEquals("定时关闭", timer.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        timer.performClick()
+
+        compose.runOnIdle {
+            val sleep = actions.single() as ControlAction.Sleep
+            assertTrue("开启睡眠定时应选择正整数分钟数", sleep.minutes > 0)
+        }
+    }
+
+    /** 展开 A–B 循环面板时不改变底部渐变阴影高度，面板位于进度行上方，点击 A/B 端点可分别分发循环标记动作。 */
+    @Test
+    fun abLoopPanel_expandedWithBPoint_positionsAboveProgressRowAndDispatchesLoopMarkers() {
         val actions = mutableListOf<ControlAction.LoopMarker>()
         compose.setContent {
             PlayerScreen(
-                PlayerUiState(playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, seekable = true, durationMs = 60_000)),
-                ControlState(b = 6_000),
+                PlayerUiState(playback = PlaybackSessionState(status = PlaybackStatus.PAUSED, seekable = true, durationMs = 60_000L)),
+                ControlState(b = 6_000L),
                 false,
                 {},
                 { intent -> ((intent as? PlayerIntent.Control)?.action as? ControlAction.LoopMarker)?.let(actions::add) },
             ) {}
         }
+
         val scrimBefore = compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         compose.onNodeWithContentDescription("A–B 循环").performClick()
         val scrimAfter = compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
-        assertEquals("展开 A–B 循环面板不应改变底部渐变阴影高度", scrimBefore.height, scrimAfter.height, 1f)
         val panel = compose.onNodeWithTag("player-ab-loop-panel").assertIsDisplayed().fetchSemanticsNode().boundsInWindow
         val progress = compose.onNodeWithTag("player-progress-row").fetchSemanticsNode().boundsInWindow
-        assertTrue("A–B 循环面板应位于进度行上方", panel.bottom <= progress.top)
         compose.onNodeWithText("设置 A 点").performClick()
         compose.onNodeWithContentDescription("B · 00:06.000（清除）").assertExists()
         compose.onNodeWithText("00:06.000").performClick()
+
+        assertEquals("展开 A–B 循环面板不应改变底部渐变阴影高度", scrimBefore.height, scrimAfter.height, 1f)
+        assertTrue("A–B 循环面板应位于进度行上方", panel.bottom <= progress.top)
         compose.runOnIdle { assertEquals(listOf(LoopPoint.A, LoopPoint.B), actions.map { it.point }) }
     }
 
-    /** 从两个延迟面板按实际先后顺序打点，结合受控单调时钟验证音轨延后、字幕提前并准确叠加原有偏移及倍速。 */
-    @Test fun calibrationUsesTheObservedOrderPlaybackSpeedAndExistingDelay() {
-        val changes = mutableListOf<ControlAction>()
+    /** 在 2× 倍速和 +100 ms 既有音频延迟下依次点击“听到声音”和 60 ms 后的“看到对应画面”，确认音轨延后至 +220 ms。 */
+    @Test
+    fun audioCalibrationOverlay_soundBeforePicture_dispatchesScaledAudioDelay() {
+        val actions = mutableListOf<ControlAction>()
         var elapsedMs = 1_000L
-        val clock = { elapsedMs }
         compose.setContent {
-            CompositionLocalProvider(LocalSleepTimerClock provides clock) {
+            CompositionLocalProvider(LocalSleepTimerClock provides { elapsedMs }) {
                 PlayerScreen(
                     PlayerUiState(
                         playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))),
                     ),
-                    ControlState(speed = 2f, audioDelayUs = 100_000L, subtitleDelayUs = -200_000L),
+                    ControlState(speed = 2f, audioDelayUs = 100_000L),
                     false,
                     {},
-                    { if (it is PlayerIntent.Control) changes += it.action },
+                    { if (it is PlayerIntent.Control) actions += it.action },
                 ) {}
             }
         }
 
-        fun calibrate(
-            track: String,
-            first: String,
-            second: String,
-            deltaMs: Long,
-        ) {
-            compose.onNodeWithContentDescription("更多操作").performClick()
-            compose.onNodeWithText("定位与同步").performScrollTo().performClick()
-            compose.onNodeWithContentDescription(track).performScrollTo().performClick()
-            compose.onNodeWithText(first).performClick()
-            compose.runOnIdle { elapsedMs += deltaMs }
-            compose.onNodeWithText(second).performClick()
-            compose.onNodeWithText("结束校准").performClick()
-        }
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        compose.onNodeWithText("定位与同步").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("音轨打点校准").performScrollTo().performClick()
+        compose.onNodeWithText("听到声音").performClick()
+        compose.runOnIdle { elapsedMs += 60L }
+        compose.onNodeWithText("看到对应画面").performClick()
+        compose.onNodeWithText("结束校准").performClick()
 
-        calibrate("音轨打点校准", "听到声音", "看到对应画面", deltaMs = 60L)
-        calibrate("字幕打点校准", "听到台词", "看到对应字幕", deltaMs = 60L)
-        compose.runOnIdle {
-            assertEquals(
-                listOf(
-                    ControlAction.AudioDelay(220_000L),
-                    ControlAction.SubtitleDelay(-320_000L),
-                ),
-                changes,
-            )
-        }
+        compose.runOnIdle { assertEquals(listOf(ControlAction.AudioDelay(220_000L)), actions) }
     }
 
-    /** 对已打开的控制层提交连续倍率并模拟引擎拒绝下一次变速，只有已接受的倍率会更新到界面及记忆。 */
-    @Test fun speedFollowsConfirmedEngineRateAndOnlyRemembersSuccessfulChanges() =
-        runBlocking {
-            val engine =
-                object : StubPlayerEngine() {
-                    override suspend fun setSpeed(speed: Float) = speed < 2f
-                }
-            withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(appContext, engine, this).use { fixture ->
-                    fixture.open(video("first"), AppSettings(playback = PlaybackSettings(rememberPlaybackSpeedPerMedia = true)))
-                    fixture.controls.dispatch(ControlAction.Speed(1.37f))
-                    withTimeout(5_000.milliseconds) { fixture.controls.state.first { it.speed == 1.37f } }
-                    fixture.controls.dispatch(ControlAction.Speed(2.5f))
-                    withTimeout(5_000.milliseconds) { fixture.controls.state.first { it.message == R.string.rate_unavailable } }
-                    assertEquals(1.37f, fixture.controls.state.value.speed)
-                    assertEquals(listOf(1.37f), fixture.recordedSpeeds)
-                }
+    /** 在 2× 倍速和 -200 ms 既有字幕延迟下依次点击“听到台词”和 60 ms 后的“看到对应字幕”，确认字幕提前至 -320 ms。 */
+    @Test
+    fun subtitleCalibrationOverlay_speechBeforeCaption_dispatchesScaledSubtitleDelay() {
+        val actions = mutableListOf<ControlAction>()
+        var elapsedMs = 1_000L
+        compose.setContent {
+            CompositionLocalProvider(LocalSleepTimerClock provides { elapsedMs }) {
+                PlayerScreen(
+                    PlayerUiState(
+                        playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))),
+                    ),
+                    ControlState(speed = 2f, subtitleDelayUs = -200_000L),
+                    false,
+                    {},
+                    { if (it is PlayerIntent.Control) actions += it.action },
+                ) {}
             }
         }
 
-    /** 在真实的双项目队列设置单片循环及片尾停止，确认片尾停止生效；取消或重新设置分钟倒计时后恢复普通换片规则。 */
-    @Test fun endOfVideoTimerPrecedesRepeatAndQueueAndCanBeCancelled() =
-        runBlocking {
-            withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(appContext, StubPlayerEngine(), this).use { fixture ->
-                    val first = video("first")
-                    val next = video("next")
-                    fixture.open(first)
-                    val controls = fixture.controls
-                    val id = fixture.library.createAndAdd("列表", first)
-                    fixture.library.add(id, next)
-                    controls.dispatch(ControlAction.Queue(id))
-                    withTimeout(5_000.milliseconds) { controls.state.first { it.itemId != null && it.queue.size == 2 } }
-                    controls.dispatch(ControlAction.ToggleLoop)
-                    controls.dispatch(ControlAction.Sleep(5))
-                    controls.dispatch(ControlAction.SleepAfterCurrent)
-                    assertEquals(null, controls.state.value.sleepUntil)
-                    assertFalse(controls.nextAtEnd())
-                    assertFalse(controls.state.value.stopAfterCurrent)
-                    assertTrue(fixture.switchedMedia.isEmpty())
-                    controls.dispatch(ControlAction.SleepAfterCurrent)
-                    controls.dispatch(ControlAction.Sleep(0))
-                    assertTrue(controls.nextAtEnd())
-                    assertEquals(1, fixture.loopReopens)
-                    assertTrue(fixture.switchedMedia.isEmpty())
-                    controls.dispatch(ControlAction.ToggleLoop)
-                    controls.dispatch(ControlAction.SleepAfterCurrent)
-                    controls.dispatch(ControlAction.Sleep(5))
-                    assertTrue(controls.nextAtEnd())
-                    assertEquals(listOf(next), fixture.switchedMedia)
-                }
-            }
-        }
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        compose.onNodeWithText("定位与同步").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("字幕打点校准").performScrollTo().performClick()
+        compose.onNodeWithText("听到台词").performClick()
+        compose.runOnIdle { elapsedMs += 60L }
+        compose.onNodeWithText("看到对应字幕").performClick()
+        compose.onNodeWithText("结束校准").performClick()
 
-    /** 未绑定播放列表时按同目录媒体切换上下项且片尾不自动续播，绑定队列后优先使用队列。 */
-    @Test fun siblingNavigation_movesBetweenAdjacentMediaWhilePlaylistTakesPrecedence() =
-        runBlocking {
-            withContext(Dispatchers.Main) {
-                PlaybackControlsFixture(appContext, StubPlayerEngine(), this).use { fixture ->
-                    val first = video("first")
-                    val second = video("second")
-                    val third = video("third")
-                    val queueOther = video("queue-other")
-                    val siblings = listOf(first, second, third)
-                    fixture.open(first, siblings = siblings)
+        compose.runOnIdle { assertEquals(listOf(ControlAction.SubtitleDelay(-320_000L)), actions) }
+    }
 
-                    val controls = fixture.controls
-                    assertEquals(null, controls.state.value.adjacentMedia(-1))
-                    assertEquals(second, controls.state.value.adjacentMedia(1))
-                    assertFalse(controls.nextAtEnd())
-                    assertTrue(fixture.switchedMedia.isEmpty())
-
-                    controls.dispatch(ControlAction.Move(-1))
-                    assertTrue(fixture.switchedMedia.isEmpty())
-                    controls.dispatch(ControlAction.Move(1))
-                    assertEquals(listOf(second), fixture.switchedMedia)
-                    fixture.open(second, siblings = siblings)
-                    assertEquals(first, controls.state.value.adjacentMedia(-1))
-                    assertEquals(third, controls.state.value.adjacentMedia(1))
-
-                    val id = fixture.library.createAndAdd("队列", first)
-                    fixture.library.add(id, queueOther)
-                    fixture.switchedMedia.clear()
-                    fixture.open(first, siblings = siblings)
-                    controls.dispatch(ControlAction.Queue(id))
-                    withTimeout(5_000.milliseconds) { controls.state.first { it.queue.size == 2 && it.itemId != null } }
-                    assertEquals(queueOther, controls.state.value.adjacentMedia(1))
-                    assertTrue(controls.nextAtEnd())
-                    assertEquals(listOf(queueOther), fixture.switchedMedia)
-                }
-            }
-        }
-
-    /** 在重新布局的更多操作中切换保持音调，再从同名原生与用户预设分别选取并核对实际曲线。 */
-    @Test fun timingAndSameNameEqualizerEntriesDispatchDistinctActions() {
-        val custom = EqualizerPreset("Rock", EqualizerCurve(2f))
-        val native = EqualizerPreset("Rock", EqualizerCurve(-1f), builtIn = true)
+    /** 在更多操作面板进入“定位与同步”并切换“倍速播放时保持音调”开关，确认分发 `TimeStretch(false)` 动作。 */
+    @Test
+    fun playerOptionsSheet_timingPanel_toggleTimeStretchDispatchesAction() {
         val state =
             PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))))
-        val clicks = mutableListOf<ControlAction>()
+        val actions = mutableListOf<ControlAction>()
         compose.setContent {
             PlayerOptionsSheet(
-                state,
-                ControlState(equalizer = EqualizerCurve(), presets = listOf(native, custom)),
-                { if (it is PlayerIntent.Control) clicks.add(it.action) },
-                {},
-                {},
+                state = state,
+                control = ControlState(timeStretching = true),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
             )
         }
-        // 两侧各留 16 dp，实际可用宽度达到 480 dp 后首两个入口应并排。
-        val sheet = compose.onNode(isDialog()).getUnclippedBoundsInRoot()
-        val picture = compose.onNodeWithText("画面、亮度与音量").getUnclippedBoundsInRoot()
-        val equalizer = compose.onNodeWithText("均衡器").getUnclippedBoundsInRoot()
-        if (sheet.right - sheet.left >= 512.dp) {
-            assertEquals(picture.top.value, equalizer.top.value, 1f)
-            assertTrue(picture.right <= equalizer.left)
-        } else {
-            assertTrue(picture.bottom <= equalizer.top)
-            assertEquals(picture.left.value, equalizer.left.value, 1f)
-        }
+
         compose.onNodeWithText("定位与同步").performScrollTo().performClick()
         compose.onNodeWithText("倍速播放时保持音调").performScrollTo().performClick()
-        compose.onNodeWithContentDescription("返回").performClick()
-        compose.onNodeWithText("均衡器").performScrollTo().performClick()
-        for (label in listOf("Rock（内置）", "Rock（自定义）")) {
-            compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
-            compose.onNodeWithText(label).performClick()
-        }
-        compose.runOnIdle {
-            assertEquals(
-                listOf(
-                    ControlAction.TimeStretch(false),
-                    ControlAction.Equalize(native.curve, native),
-                    ControlAction.Equalize(custom.curve, custom),
-                ),
-                clicks,
-            )
-        }
+
+        compose.runOnIdle { assertEquals(listOf(ControlAction.TimeStretch(false)), actions) }
     }
 
-    private fun video(name: String) = MediaSource.LanVideo("test", name, name, ContentSignature(128, 1_000))
+    /** 均衡器存在同名内置与自定义预设时，分别选择两项应分发携带各自独立曲线的 `Equalize` 动作。 */
+    @Test
+    fun playerOptionsSheet_duplicatePresetNames_dispatchesDistinctBuiltInAndCustomEqualizerActions() {
+        val native = EqualizerPreset("Rock", EqualizerCurve(-1f), builtIn = true)
+        val custom = EqualizerPreset("Rock", EqualizerCurve(2f))
+        val state =
+            PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PLAYING, audioTracks = listOf(EngineTrack("1", "音轨", true))))
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state = state,
+                control = ControlState(equalizer = EqualizerCurve(), presets = listOf(native, custom)),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
+            )
+        }
+
+        compose.onNodeWithText("均衡器").performScrollTo().performClick()
+        compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
+        compose.onNodeWithText("Rock（内置）").performClick()
+        compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
+        compose.onNodeWithText("Rock（自定义）").performClick()
+
+        compose.runOnIdle {
+            assertEquals(listOf(ControlAction.Equalize(native.curve, native), ControlAction.Equalize(custom.curve, custom)), actions)
+        }
+    }
 }

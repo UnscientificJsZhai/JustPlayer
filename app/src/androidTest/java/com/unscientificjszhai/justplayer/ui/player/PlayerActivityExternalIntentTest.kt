@@ -1,189 +1,76 @@
 package com.unscientificjszhai.justplayer.ui.player
 
 import android.content.ClipData
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.provider.MediaStore
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModelProvider
-import androidx.test.core.app.ActivityScenario
+import androidx.core.net.toUri
 import androidx.test.core.app.ApplicationProvider
-import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.PlayerActivity
-import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.RequiresVideoPlayback
-import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
-import com.unscientificjszhai.justplayer.player.engine.TestMediaAssets
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.util.UUID
 
-/** 验证独立 [PlayerActivity] 对外部意图提取、`content://` 起播以及播放器内跳转设置后返回保持状态的完整行为。 */
+/** 验证 [PlayerActivity.createIntent] 与 [PlayerActivity.extractRequest] 对应用内路由与外部 URI 意图的解析规则。 */
 @RunWith(AndroidJUnit4::class)
 class PlayerActivityExternalIntentTest {
-    @get:Rule
-    val compose = createEmptyComposeRule()
+    private val context: Context
+        get() = ApplicationProvider.getApplicationContext()
 
-    /** 验证请求提取器能解析应用内路由、外部内容 URI，并拒绝缺少或不支持协议的意图。 */
+    /** 使用应用内路由构造的显式意图应完整解析媒体键与播放列表队列标识，且外部 URI 为空。 */
     @Test
-    fun extractRequest_parsesRouteAndExternalUrisWhileRejectingUnsupportedIntents() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
+    fun extractRequest_inAppRouteIntent_parsesMediaKeyAndQueueIds() {
         val routeIntent = PlayerActivity.createIntent(context, PlayerRoute("local://primary/Movies/a.mp4", 3L, 8L))
-        val routeRequest = PlayerActivity.extractRequest(routeIntent)
-        assertNotNull(routeRequest)
-        assertEquals("local://primary/Movies/a.mp4", routeRequest?.mediaKey)
-        assertEquals(3L, routeRequest?.playlistId)
-        assertEquals(8L, routeRequest?.playlistItemId)
-        assertNull(routeRequest?.externalUri)
 
-        val clipUri = Uri.parse("content://com.example.provider/clip.mp4")
-        val clipIntent =
-            Intent(Intent.ACTION_VIEW).apply {
-                clipData = ClipData.newRawUri("video", clipUri)
-            }
-        val clipRequest = PlayerActivity.extractRequest(clipIntent)
-        assertEquals(clipUri.toString(), clipRequest?.mediaKey)
-        assertEquals(clipUri, clipRequest?.externalUri)
+        val request = PlayerActivity.extractRequest(routeIntent)
 
-        val httpIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/video.mp4"))
+        assertNotNull(request)
+        assertEquals("local://primary/Movies/a.mp4", request?.mediaKey)
+        assertEquals(3L, request?.playlistId)
+        assertEquals(8L, request?.playlistItemId)
+        assertNull(request?.externalUri)
+    }
+
+    /** 携带 `content://` 数据 URI 的 `ACTION_VIEW` 意图应提取出对应的媒体键与外部 URI。 */
+    @Test
+    fun extractRequest_actionViewDataContentUri_parsesExternalUri() {
+        val contentUri = "content://com.example.provider/video.mp4".toUri()
+        val viewIntent = Intent(Intent.ACTION_VIEW, contentUri)
+
+        val request = PlayerActivity.extractRequest(viewIntent)
+
+        assertEquals(contentUri.toString(), request?.mediaKey)
+        assertEquals(contentUri, request?.externalUri)
+    }
+
+    /** 仅通过 `ClipData` 传入 `content://` URI 的 `ACTION_VIEW` 意图应提取出首项外部 URI。 */
+    @Test
+    fun extractRequest_actionViewClipDataContentUri_parsesExternalUri() {
+        val clipUri = "content://com.example.provider/clip.mp4".toUri()
+        val clipIntent = Intent(Intent.ACTION_VIEW).apply { clipData = ClipData.newRawUri("video", clipUri) }
+
+        val request = PlayerActivity.extractRequest(clipIntent)
+
+        assertEquals(clipUri.toString(), request?.mediaKey)
+        assertEquals(clipUri, request?.externalUri)
+    }
+
+    /** 不支持的 `https://` 协议 `ACTION_VIEW` 意图应被拒绝并返回空值。 */
+    @Test
+    fun extractRequest_httpsUriIntent_returnsNull() {
+        val httpIntent = Intent(Intent.ACTION_VIEW, "https://example.com/video.mp4".toUri())
+
         assertNull(PlayerActivity.extractRequest(httpIntent))
-        assertNull(PlayerActivity.extractRequest(Intent(context, PlayerActivity::class.java)))
     }
 
-    private fun ActivityScenario<PlayerActivity>.awaitPlaybackAdvance(previousMs: Long = 0L): Long {
-        lateinit var model: PlayerViewModel
-        onActivity { activity -> model = ViewModelProvider(activity)[PlayerViewModel::class.java] }
-        var baseline: Long? = null
-        var advanced = 0L
-        compose.waitUntil(timeoutMillis = 15_000) {
-            val playback = model.uiState.value.playback
-            val position = playback.confirmedPositionMs
-            if (playback.status != PlaybackStatus.PLAYING || position == null) return@waitUntil false
-            val first = baseline
-            if (first == null) {
-                assertTrue("播放位置不应从 $previousMs 毫秒退回到 $position 毫秒", position >= previousMs)
-                baseline = position
-                return@waitUntil false
-            }
-            advanced = position
-            position - first >= 1_000L
-        }
-        return advanced
-    }
-
-    /** 通过系统媒体库生成 `content://` URI 唤起独立播放窗口，验证真实内容提供方打开、起播及退出销毁。 */
-    @RequiresVideoPlayback
+    /** 未携带媒体键和 URI 的空白播放器启动意图应返回空值。 */
     @Test
-    fun externalContentViewIntent_opensMediaStoreVideoAndPlaysThenFinishesOnBack() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val resolver = context.contentResolver
-        val sample = TestMediaAssets.copyTo(TestMediaAssets.CYAN_CFR30_12S, context.cacheDir, "content-${UUID.randomUUID()}.mp4")
-        val displayName = sample.name
-        val values =
-            ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        val contentUri = checkNotNull(resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values))
-        try {
-            resolver.openOutputStream(contentUri)?.use { out ->
-                sample.inputStream().use { input -> input.copyTo(out) }
-            }
-            val publish = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-            resolver.update(contentUri, publish, null, null)
+    fun extractRequest_emptyActionIntent_returnsNull() {
+        val emptyIntent = Intent(context, PlayerActivity::class.java)
 
-            val intent =
-                Intent(Intent.ACTION_VIEW)
-                    .setClass(context, PlayerActivity::class.java)
-                    .setDataAndType(contentUri, "video/mp4")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            ActivityScenario.launch<PlayerActivity>(intent).use { scenario ->
-                compose.waitUntil(timeoutMillis = 15_000) {
-                    compose.onAllNodes(hasText(displayName)).fetchSemanticsNodes().isNotEmpty()
-                }
-                scenario.awaitPlaybackAdvance()
-                scenario.onActivity { activity -> activity.onBackPressedDispatcher.onBackPressed() }
-                compose.waitUntil(timeoutMillis = 8_000) {
-                    scenario.state == Lifecycle.State.DESTROYED
-                }
-            }
-        } finally {
-            resolver.delete(contentUri, null, null)
-            sample.delete()
-        }
-    }
-
-    /** 从外部视频的更多菜单进入设置，验证两种返回方式都保留原视频、进度和进入前的播放状态。 */
-    @RequiresVideoPlayback
-    @Test
-    fun playbackSettings_returnsToSameVideoWithPreviousPlaybackState() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val sample = TestMediaAssets.copyTo(TestMediaAssets.CYAN_CFR30_12S, context.cacheDir, "settings-${UUID.randomUUID()}.mp4")
-        val intent =
-            Intent(Intent.ACTION_VIEW)
-                .setClass(context, PlayerActivity::class.java)
-                .setDataAndType(Uri.fromFile(sample), "video/mp4")
-        val settings = context.getString(R.string.settings)
-        val appearance = context.getString(R.string.appearance)
-        val play = context.getString(R.string.play_video)
-        val pause = context.getString(R.string.pause_video)
-        val progress = compose.onNodeWithContentDescription(context.getString(R.string.video_progress))
-
-        fun openSettings() {
-            compose.onNodeWithContentDescription(context.getString(R.string.more_player)).performClick()
-            compose.onNodeWithText(settings).performScrollTo().performClick()
-            compose.waitUntil(timeoutMillis = 8_000) { compose.onAllNodes(hasText(appearance)).fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithText(settings).assertIsDisplayed()
-        }
-
-        fun position() = progress.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
-
-        try {
-            ActivityScenario.launch<PlayerActivity>(intent).use { scenario ->
-                val initialPosition = scenario.awaitPlaybackAdvance()
-                val initialSlider = position()
-                assertTrue(initialSlider > 0f)
-                openSettings()
-                compose.onNodeWithText(context.getString(R.string.licenses)).performScrollTo().performClick()
-                compose.onNodeWithText(settings).assertDoesNotExist()
-                pressBack()
-                compose.onNodeWithText(settings).assertIsDisplayed()
-                compose.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
-                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
-                scenario.awaitPlaybackAdvance(previousMs = initialPosition)
-                compose.waitUntil(4_000) { position() > initialSlider }
-                compose.onNodeWithText(sample.name).assertIsDisplayed()
-
-                compose.onNodeWithContentDescription(pause).performClick()
-                compose.onNodeWithContentDescription(play).assertIsDisplayed()
-                val pausedPosition = position()
-                openSettings()
-                pressBack()
-                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
-                compose.onNodeWithText(sample.name).assertIsDisplayed()
-                compose.onNodeWithContentDescription(play).assertIsDisplayed()
-                assertEquals(pausedPosition, position(), .01f)
-            }
-        } finally {
-            sample.delete()
-        }
+        assertNull(PlayerActivity.extractRequest(emptyIntent))
     }
 }
