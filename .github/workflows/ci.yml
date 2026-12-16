@@ -175,6 +175,7 @@ jobs:
           args: >-
             --image jetbrains/qodana-jvm-android:2026.3
             --property=gradle.ide.support.future.agp.versions=true
+            --env JUSTPLAYER_QODANA_CONFIGURE_ENTRY_POINTS=true
           results-dir: ${{ github.workspace }}/build/qodana/results
           pr-mode: false
           use-annotations: false
