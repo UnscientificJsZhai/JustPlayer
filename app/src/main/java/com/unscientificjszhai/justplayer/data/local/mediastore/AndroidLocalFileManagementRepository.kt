@@ -19,6 +19,8 @@ import com.unscientificjszhai.justplayer.domain.repository.LocalFileManagementRe
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -276,7 +278,13 @@ class AndroidLocalFileManagementRepository internal constructor(
             val physicalSource = resolvePhysicalVideo(video, sourceParent)
             val physicalDest = resolvePhysicalFolder(destinationFolder)
             if (physicalSource != null && physicalDest != null) {
-                val (result, paths) = PhysicalFileOperations.transfer(physicalSource, physicalDest, mode)
+                val (result, paths) =
+                    PhysicalFileOperations.transfer(
+                        physicalSource,
+                        physicalDest,
+                        mode,
+                        checkActive = currentCoroutineContext()::ensureActive,
+                    )
                 if (result is FileOperationResult.Success) notifyChanged(paths)
                 return@withContext result
             }
@@ -299,7 +307,13 @@ class AndroidLocalFileManagementRepository internal constructor(
             val physicalSource = resolvePhysicalFolder(sourceFolder)
             val physicalDestParent = resolvePhysicalFolder(destinationParentFolder)
             if (physicalSource != null && physicalDestParent != null) {
-                val (result, paths) = PhysicalFileOperations.transfer(physicalSource, physicalDestParent, mode)
+                val (result, paths) =
+                    PhysicalFileOperations.transfer(
+                        physicalSource,
+                        physicalDestParent,
+                        mode,
+                        checkActive = currentCoroutineContext()::ensureActive,
+                    )
                 if (result is FileOperationResult.Success) notifyChanged(paths)
                 return@withContext result
             }
@@ -368,16 +382,17 @@ class AndroidLocalFileManagementRepository internal constructor(
         val input =
             runCatching { resolver.openInputStream(video.playbackUri.toUri()) }.getOrNull()
                 ?: return FileOperationResult.Failure(FileOperationError.SourceNotFound)
+        val checkActive = currentCoroutineContext()::ensureActive
         return input.use { stream ->
             if (physicalDest != null) {
-                val (result, paths) = PhysicalFileOperations.copyStreamToFile(stream, physicalDest, video.displayName)
+                val (result, paths) = PhysicalFileOperations.copyStreamToFile(stream, physicalDest, video.displayName, checkActive)
                 if (result is FileOperationResult.Success) notifyChanged(paths)
                 result
             } else {
                 val dstRef =
                     safOps.resolveDirectory(checkNotNull(destTree), destinationFolder)
                         ?: return@use FileOperationResult.Failure(FileOperationError.SourceNotFound)
-                safOps.writeStreamToDocument(dstRef, video.displayName, stream)
+                safOps.writeStreamToDocument(dstRef, video.displayName, stream, checkActive)
             }
         }
     }
@@ -425,7 +440,13 @@ class AndroidLocalFileManagementRepository internal constructor(
             if (nativeMoved is FileOperationResult.Success) {
                 nativeMoved
             } else {
-                val copied = safOps.copyDirectoryTree(sourceRef, sourceFolder.name, destParentRef)
+                val copied =
+                    safOps.copyDirectoryTree(
+                        sourceRef,
+                        sourceFolder.name,
+                        destParentRef,
+                        checkActive = currentCoroutineContext()::ensureActive,
+                    )
                 if (copied is FileOperationResult.Success && mode == FileTransferMode.MOVE) {
                     safOps.delete(sourceRef)
                 } else {

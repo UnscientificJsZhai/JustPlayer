@@ -236,8 +236,8 @@ internal class LibassTrackSync(
     ): Boolean {
         if (loadedFontsGen == fontsGen) return false
         ops.clearFonts(sessionHandle)
-        for (font in fonts) {
-            ops.addFont(sessionHandle, font.name, font.data)
+        for ((name, data) in fonts) {
+            ops.addFont(sessionHandle, name, data)
         }
         if (fonts.isNotEmpty()) ops.refreshFonts(sessionHandle)
         loadedFontsGen = fontsGen

@@ -377,7 +377,7 @@ class StreamSeekWindowPlanner(
                     ((durationUs.toDouble() * step.toDouble()) / INDEX_PROBE_SEGMENTS.toDouble()).toLong()
                 }
             val offset = mapper.bytePositionAt(sampleTimeUs)
-            if (offset < 0L || offset > totalLengthBytes) return false
+            if (offset !in 0L..totalLengthBytes) return false
             if (previousOffset >= 0L) {
                 if (offset < previousOffset) return false
                 if (offset > previousOffset) strictIncreases++

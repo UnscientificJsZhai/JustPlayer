@@ -120,7 +120,7 @@ internal class OffscreenFrameCapturer(
                 if (remaining <= 0L) return null
                 frameSignal.await(remaining, TimeUnit.MILLISECONDS)
             }
-            if (closed || !frameAvailable) return null
+            if (closed) return null
             frameAvailable = false
         }
         surfaceTexture.updateTexImage()

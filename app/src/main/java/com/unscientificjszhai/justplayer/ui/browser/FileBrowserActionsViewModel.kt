@@ -65,9 +65,7 @@ class FileBrowserActionsViewModel internal constructor(
         mediaInfo = mediaInfo,
         playlists = playlists,
         permissions = permissions as MediaPermissionGateway,
-        serverNameProvider = { serverId ->
-            runCatching { servers.servers.first().firstOrNull { it.serverId == serverId }?.displayName }.getOrNull()
-        },
+        serverNameProvider = { serverId -> resolveLanServerName(servers, serverId) },
     )
 
     init {
@@ -636,3 +634,22 @@ class FileBrowserActionsViewModel internal constructor(
         }
     }
 }
+
+/**
+ * 按服务器标识查询当前已保存局域网服务器的显示名称，保留协程取消信号并忽略普通读取异常。
+ *
+ * @param servers 局域网服务器配置仓库。
+ * @param serverId 待查找的服务器唯一标识。
+ * @return 匹配的服务器显示名称；未找到或读取失败时返回空。
+ */
+internal suspend fun resolveLanServerName(
+    servers: LanServerRepository,
+    serverId: String,
+): String? =
+    try {
+        servers.servers.first().firstOrNull { it.serverId == serverId }?.displayName
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        null
+    }

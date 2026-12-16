@@ -1113,12 +1113,10 @@ class ExoFfmpegPlayerEngine
             val nextStatus =
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
-                        if (previous.status == PlaybackStatus.OPENING) {
-                            PlaybackStatus.OPENING
-                        } else if (previous.status == PlaybackStatus.PAUSED && !playRequested) {
-                            PlaybackStatus.PAUSED
-                        } else {
-                            PlaybackStatus.BUFFERING
+                        when {
+                            previous.status == PlaybackStatus.OPENING -> PlaybackStatus.OPENING
+                            previous.status == PlaybackStatus.PAUSED && !playRequested -> PlaybackStatus.PAUSED
+                            else -> PlaybackStatus.BUFFERING
                         }
                     }
 
@@ -1176,7 +1174,7 @@ class ExoFfmpegPlayerEngine
                 session.playWhenReady = false
                 return
             }
-            if (isPlaying && playRequested && (videoView != null || audioOnly)) {
+            if (isPlaying && (videoView != null || audioOnly)) {
                 current.value = previous.copy(status = PlaybackStatus.PLAYING, buffering = BUFFERING_FULL_PERCENT)
             }
         }
@@ -1199,7 +1197,7 @@ class ExoFfmpegPlayerEngine
                 }
                 return
             }
-            if (!playRequested && pausedSeekMs == null && firstFrameRendered) {
+            if (!playRequested && firstFrameRendered) {
                 val target = awaitingStartOutputMs
                 if (target == null || pos + NATIVE_POSITION_TOLERANCE_MS >= target) {
                     awaitingStartOutputMs = null
@@ -1653,13 +1651,8 @@ class ExoFfmpegPlayerEngine
                 if (reusable) return snapshot.ranges
             }
             val ranges =
-                if (cache != null) {
-                    cache.cachedTimeRangesAfter(clampedPos, durationMs, exoBuffered)
-                } else if (exoBuffered > clampedPos) {
-                    listOf(clampedPos..exoBuffered)
-                } else {
-                    emptyList()
-                }
+                cache?.cachedTimeRangesAfter(clampedPos, durationMs, exoBuffered)
+                    ?: if (exoBuffered > clampedPos) listOf(clampedPos..exoBuffered) else emptyList()
             bufferedRangesSnapshot = BufferedRangesSnapshot(cache, clampedPos, durationMs, now, ranges)
             return ranges
         }
@@ -2166,7 +2159,7 @@ class ExoFfmpegPlayerEngine
             val clamped = positionMs.coerceIn(0L, current.value.durationMs.coerceAtLeast(0L))
             if (!scrubbingActive) {
                 scrubbingActive = true
-                session.setScrubbingModeEnabled(true)
+                session.isScrubbingModeEnabled = true
             }
             val now = SystemClock.elapsedRealtime()
             val elapsed = now - lastScrubDispatchMs
@@ -2202,7 +2195,7 @@ class ExoFfmpegPlayerEngine
             pendingScrubJob = null
             if (!scrubbingActive) return
             scrubbingActive = false
-            exoPlayer?.setScrubbingModeEnabled(false)
+            exoPlayer?.isScrubbingModeEnabled = false
         }
 
         private fun showPausedFrame(
@@ -3222,7 +3215,12 @@ class ExoFfmpegPlayerEngine
                     val codec = fmt.codecs?.takeIf(String::isNotBlank) ?: fmt.sampleMimeType.orEmpty()
                     "字幕 $codec · ${fmt.language.orEmpty()}"
                 }
-            return (header + videos + audios + subs).joinToString("\n")
+            return buildList {
+                addAll(header)
+                addAll(videos)
+                addAll(audios)
+                addAll(subs)
+            }.joinToString("\n")
         }
 
         private fun formatContainerDisplayName(rawMime: String?): String {

@@ -129,7 +129,12 @@ class AndroidLocalMediaRepository
                         val mergedSystemAndFs = mergeSystemAndFileSystem(system, fsResult.videos)
                         val videos = MediaDeduplicator.merge(mergedSystemAndFs, saf.videos, ::fileNode)
                         val discoveredFolders = fsResult.discoveredFolders + saf.discoveredFolders
-                        val nomediaFolders = fsResult.nomediaFolders + ancestorNomedia + saf.nomediaFolders
+                        val nomediaFolders =
+                            buildSet {
+                                addAll(fsResult.nomediaFolders)
+                                addAll(ancestorNomedia)
+                                addAll(saf.nomediaFolders)
+                            }
                         val folderTimestamps =
                             if (scanVolumes) {
                                 saf.folderCreatedAt + fsResult.folderCreatedAt

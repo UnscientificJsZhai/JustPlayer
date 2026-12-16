@@ -5,8 +5,6 @@ import com.unscientificjszhai.justplayer.domain.model.FileOperationResult
 import com.unscientificjszhai.justplayer.domain.model.FileTransferMode
 import com.unscientificjszhai.justplayer.domain.model.LocalDirectoryNode
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -152,21 +150,23 @@ internal object PhysicalFileOperations {
      * @param source 源文件或文件夹。
      * @param destParent 目标物理父目录。
      * @param mode 移动或复制模式。
+     * @param checkActive 在分块读写或目录遍历期间检查取消状态的回调。
      * @return 包含操作结果及受影响物理路径列表的二元组。
      */
-    suspend fun transfer(
+    fun transfer(
         source: File,
         destParent: File,
         mode: FileTransferMode,
+        checkActive: () -> Unit = {},
     ): Pair<FileOperationResult, List<String>> {
         val validationError = validateTransferPreconditions(source, destParent, mode)
         if (validationError != null) return FileOperationResult.Failure(validationError) to emptyList()
         val target = File(destParent, source.name)
         return try {
             if (mode == FileTransferMode.MOVE) {
-                moveEntry(source, target)
+                moveEntry(source, target, checkActive)
             } else {
-                copyEntry(source, target)
+                copyEntry(source, target, checkActive)
             }
         } catch (_: SecurityException) {
             FileOperationResult.Failure(FileOperationError.PermissionRequired) to emptyList()
@@ -181,12 +181,14 @@ internal object PhysicalFileOperations {
      * @param input 源输入流。
      * @param destDir 目标物理目录。
      * @param fileName 目标文件名。
+     * @param checkActive 在分块读写或目录遍历期间检查取消状态的回调。
      * @return 包含操作结果及受影响物理路径列表的二元组。
      */
-    suspend fun copyStreamToFile(
+    fun copyStreamToFile(
         input: InputStream,
         destDir: File,
         fileName: String,
+        checkActive: () -> Unit = {},
     ): Pair<FileOperationResult, List<String>> {
         if (!destDir.isDirectory) return FileOperationResult.Failure(FileOperationError.SourceNotFound) to emptyList()
         val target = File(destDir, fileName)
@@ -197,7 +199,7 @@ internal object PhysicalFileOperations {
             temp.outputStream().use { out ->
                 val buffer = ByteArray(PHYSICAL_COPY_BUFFER_BYTES)
                 while (true) {
-                    currentCoroutineContext().ensureActive()
+                    checkActive()
                     val count = input.read(buffer)
                     if (count < 0) break
                     out.write(buffer, 0, count)
@@ -235,9 +237,10 @@ internal object PhysicalFileOperations {
         return null
     }
 
-    private suspend fun moveEntry(
+    private fun moveEntry(
         source: File,
         target: File,
+        checkActive: () -> Unit,
     ): Pair<FileOperationResult, List<String>> {
         val fastMoved =
             runCatching {
@@ -247,7 +250,7 @@ internal object PhysicalFileOperations {
         if (fastMoved) {
             return FileOperationResult.Success to listOf(source.absolutePath, target.absolutePath)
         }
-        val (copyResult, copiedPaths) = copyEntry(source, target)
+        val (copyResult, copiedPaths) = copyEntry(source, target, checkActive)
         if (copyResult is FileOperationResult.Failure) return copyResult to emptyList()
         val (deleteResult, deletedPaths) = delete(source)
         return if (deleteResult is FileOperationResult.Success) {
@@ -257,21 +260,23 @@ internal object PhysicalFileOperations {
         }
     }
 
-    private suspend fun copyEntry(
+    private fun copyEntry(
         source: File,
         target: File,
+        checkActive: () -> Unit,
     ): Pair<FileOperationResult, List<String>> =
         if (source.isDirectory) {
-            copyDirectory(source, target)
+            copyDirectory(source, target, checkActive)
         } else {
             source.inputStream().use { input ->
-                copyStreamToFile(input, requireNotNull(target.parentFile), target.name)
+                copyStreamToFile(input, requireNotNull(target.parentFile), target.name, checkActive)
             }
         }
 
-    private suspend fun copyDirectory(
+    private fun copyDirectory(
         sourceDir: File,
         targetDir: File,
+        checkActive: () -> Unit,
     ): Pair<FileOperationResult, List<String>> {
         val createdPaths = mutableListOf<String>()
         var completed = false
@@ -280,9 +285,9 @@ internal object PhysicalFileOperations {
             createdPaths += targetDir.absolutePath
             val children = sourceDir.listFiles().orEmpty()
             for (child in children) {
-                currentCoroutineContext().ensureActive()
+                checkActive()
                 val childTarget = File(targetDir, child.name)
-                val (step, stepPaths) = copyEntry(child, childTarget)
+                val (step, stepPaths) = copyEntry(child, childTarget, checkActive)
                 if (step is FileOperationResult.Failure) return step to emptyList()
                 createdPaths += stepPaths
             }
