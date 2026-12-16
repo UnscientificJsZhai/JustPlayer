@@ -329,20 +329,6 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetVers
     return env->NewStringUTF(AV_STRINGIFY(LIBAVCODEC_VERSION));
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetLicense(
-    JNIEnv* env,
-    jobject /* thiz */) {
-    return env->NewStringUTF(avcodec_license());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetConfiguration(
-    JNIEnv* env,
-    jobject /* thiz */) {
-    return env->NewStringUTF(avcodec_configuration());
-}
-
 JNIEXPORT jboolean JNICALL
 Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeHasDecoder(
     JNIEnv* env,
@@ -1051,13 +1037,6 @@ jbyteArray emitDemuxerPacket(JNIEnv* env, const DemuxerContext* ctx, const AVPac
 } // namespace
 
 extern "C" {
-
-JNIEXPORT jstring JNICALL
-Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetAvformatLicense(
-    JNIEnv* env,
-    jobject /* thiz */) {
-    return env->NewStringUTF(avformat_license());
-}
 
 JNIEXPORT jstring JNICALL
 Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeProbeContainer(

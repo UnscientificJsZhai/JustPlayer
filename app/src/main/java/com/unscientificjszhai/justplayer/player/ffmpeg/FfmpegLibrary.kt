@@ -48,20 +48,6 @@ object FfmpegLibrary {
     fun version(): String = if (loaded) nativeGetVersion() else ""
 
     /**
-     * 读取 FFmpeg 编译期写入的许可证标识文本。
-     *
-     * @return 许可证描述，严格 LGPL-2.1 模式下应为 `LGPL version 2.1 or later`。
-     */
-    fun license(): String = if (loaded) nativeGetLicense() else ""
-
-    /**
-     * 读取 FFmpeg 编译配置参数，供运行期合规审计验证未开启 GPL 或非自由组件。
-     *
-     * @return `avcodec_configuration()` 返回的原始参数字符串。
-     */
-    fun configuration(): String = if (loaded) nativeGetConfiguration() else ""
-
-    /**
      * 检查当前编译的 FFmpeg 动态库是否包含指定名称的解码器。
      *
      * @param codecName FFmpeg 解码器名称，如 `h264`、`hevc`、`aac`。
@@ -244,10 +230,6 @@ object FfmpegLibrary {
     internal fun releaseDemuxer(handle: Long) = nativeReleaseDemuxer(handle)
 
     private external fun nativeGetVersion(): String
-
-    private external fun nativeGetLicense(): String
-
-    private external fun nativeGetConfiguration(): String
 
     private external fun nativeHasDecoder(codecName: String): Boolean
 

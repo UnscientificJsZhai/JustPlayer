@@ -154,7 +154,7 @@ private val ProgressThumbRadius = 6.dp
 private val ExpandedProgressThumbRadius = 8.dp
 private val ProgressThumbRippleRadius = ExpandedProgressThumbRadius * 1.5f
 
-/** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [WindowInsets.safeDrawing]。 */
+/** 允许在测试中注入模拟的系统安全区边距，默认读取窗口实际 [systemBarsIgnoringVisibility] 与 [displayCutout] 的并集。 */
 internal val LocalPlayerSafeDrawingInsets = compositionLocalOf<WindowInsets?> { null }
 
 /** 控制层自动隐藏的等待时长，默认读取系统推荐的无障碍超时。 */

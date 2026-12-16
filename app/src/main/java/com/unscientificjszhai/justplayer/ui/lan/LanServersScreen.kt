@@ -28,10 +28,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -242,28 +240,6 @@ internal fun LazyListScope.lanServerItems(
                 )
             }
         }
-    }
-}
-
-/**
- * 独立渲染首页局域网服务器列表区域，供单元测试和无障碍检查复用。
- *
- * @param state 已配置服务器的探测结果及局域网权限。
- * @param onIntent 处理授权、刷新、编辑、重试与浏览操作。
- */
-@Composable
-fun LanServersSection(
-    state: ServersState,
-    onIntent: (ServersIntent) -> Unit,
-) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    LazyColumn(modifier = Modifier.fillMaxWidth()) {
-        lanServerItems(
-            state = state,
-            expandedOffline = expanded,
-            onToggleOffline = { expanded = !expanded },
-            onIntent = onIntent,
-        )
     }
 }
 
