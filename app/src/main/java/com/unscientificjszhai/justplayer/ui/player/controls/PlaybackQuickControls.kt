@@ -55,6 +55,7 @@ import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
 
 private val PlaybackSpeedPresets = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 private val PlaybackSpeedRange = PlaybackSpeedPresets.first()..PlaybackSpeedPresets.last()
@@ -191,7 +192,7 @@ private fun SleepButton(control: ControlState, select: (Int) -> Unit) {
     val now by produceState(elapsedRealtime(), until, elapsedRealtime) {
         value = elapsedRealtime()
         while (until != null && value < until) {
-            delay(250)
+            delay(250.milliseconds)
             value = elapsedRealtime()
         }
     }

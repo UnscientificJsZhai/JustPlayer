@@ -257,7 +257,7 @@ internal class EmbeddedAssStreamBuffer(
     ) {
         val clean = rawLine.replace("\u0000", "").trim()
         if (clean.isEmpty() || clean.startsWith("Comment:", ignoreCase = true)) return
-        val packet = parseStreamPacket(clean, startUs, fallbackDurationUs) ?: return
+        val packet = parseStreamPacket(clean, startUs, fallbackDurationUs)
         synchronized(lock) {
             val duplicate =
                 packets.any { existing ->
@@ -307,7 +307,7 @@ internal class EmbeddedAssStreamBuffer(
         cleanLine: String,
         startUs: Long,
         fallbackDurationUs: Long,
-    ): AssStreamPacket? {
+    ): AssStreamPacket {
         val fallbackMs = (fallbackDurationUs / MICROS_PER_MILLISECOND).coerceAtLeast(1L)
         if (!cleanLine.startsWith("Dialogue:", ignoreCase = true)) {
             val startMs = (startUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
