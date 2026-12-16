@@ -9,6 +9,7 @@ import android.system.ErrnoException
 import android.system.Os
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -26,12 +27,14 @@ import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
@@ -44,10 +47,28 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.Locale
+import androidx.media3.extractor.text.SubtitleParser as Media3SubtitleParser
 
 private const val DEFAULT_ALLOWED_JOINING_TIME_MS = 5_000L
 private const val MAX_DROPPED_FRAMES_TO_NOTIFY = 50
 private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
+
+/**
+ * 仅为 [JustPlayerSubtitleRenderer] 接管的文本轨保留原始样本和样式头。
+ * PGS 等图形字幕需在提取时转换为 Media3 cues，供 [TextRenderer] 直接渲染。
+ *
+ * @return 按内嵌字幕的渲染方式配置的 Media3 提取器工厂。
+ */
+@OptIn(UnstableApi::class)
+internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory {
+    val defaultParsers = DefaultSubtitleParserFactory()
+    val subtitleParsers =
+        object : Media3SubtitleParser.Factory by defaultParsers {
+            override fun supportsFormat(format: Format): Boolean =
+                format.sampleMimeType !in JustPlayerSubtitleRenderer.SUPPORTED_TEXT_MIMES && defaultParsers.supportsFormat(format)
+        }
+    return DefaultExtractorsFactory().setSubtitleParserFactory(subtitleParsers)
+}
 
 /**
  * 基于 POSIX `Os.pread` 读取本地或已缓存 [ParcelFileDescriptor] 的 Media3 数据源。
