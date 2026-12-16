@@ -4,6 +4,10 @@ withinDocker: true
 
 profile:
   name: qodana.recommended
+  inspections:
+    # FunctionName 会误报使用大驼峰命名的 Composable。普通函数命名由 Detekt 检查。
+    - inspection: FunctionName
+      enabled: false
 
 bootstrap: |
   set -eu
