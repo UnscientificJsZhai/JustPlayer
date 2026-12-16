@@ -218,6 +218,8 @@ internal object TrackMetadataFormatter {
         codecs: String? = null,
     ): String? =
         when (mimeType?.lowercase(Locale.ROOT)) {
+            // Media3 转换字幕时将原始 MIME 类型保存在 codecs 中。
+            MimeTypes.APPLICATION_MEDIA3_CUES -> formatSubtitleCodec(codecs)
             MimeTypes.TEXT_SSA -> "ASS/SSA"
             MimeTypes.APPLICATION_SUBRIP -> "SRT"
             MimeTypes.TEXT_VTT -> "WebVTT"

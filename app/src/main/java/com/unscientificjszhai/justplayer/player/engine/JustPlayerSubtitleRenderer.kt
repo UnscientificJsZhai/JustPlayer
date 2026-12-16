@@ -327,8 +327,8 @@ internal class JustPlayerSubtitleRenderer(
     }
 
     /** 定义本自定义渲染器接管的文本字幕 MIME 集合及单次读取上限。 */
-    private companion object {
-        const val MAX_READS_PER_LOOP = 16
+    internal companion object {
+        private const val MAX_READS_PER_LOOP = 16
         val SUPPORTED_TEXT_MIMES =
             setOf(
                 MimeTypes.TEXT_SSA,

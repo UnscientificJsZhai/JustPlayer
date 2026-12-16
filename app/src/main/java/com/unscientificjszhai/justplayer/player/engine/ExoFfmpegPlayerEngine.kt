@@ -43,7 +43,6 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.SeekMap
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
@@ -686,7 +685,7 @@ class ExoFfmpegPlayerEngine
             val onSeekMap: ((SeekMap) -> Unit)? =
                 remoteCache?.let { cache -> { seekMap -> cache.updateSeekIndex(Media3SeekMapAdapter(seekMap)) } }
             val onReadPosition: ((Long, Boolean) -> Unit)? = remoteCache?.let { cache -> cache::reportPrimaryRead }
-            val defaultFactory = DefaultExtractorsFactory().experimentalSetTextTrackTranscodingEnabled(false)
+            val defaultFactory = createPlaybackExtractorsFactory()
             val (uri, dataSourceFactory, seekable) =
                 when {
                     fd != null ->
