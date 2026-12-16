@@ -59,7 +59,7 @@ internal class AnonymousDiskBlockStore(
      * @property bytes 待写入槽位的完整块字节。
      * @property entry 对应的磁盘槽位元数据记录。
      */
-    private data class DiskWriteTask(
+    private class DiskWriteTask(
         val blockIndex: Int,
         val bytes: ByteArray,
         val entry: DiskEntry,

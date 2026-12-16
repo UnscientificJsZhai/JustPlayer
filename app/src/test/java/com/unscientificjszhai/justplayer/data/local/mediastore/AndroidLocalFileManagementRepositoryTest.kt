@@ -11,16 +11,20 @@ import com.unscientificjszhai.justplayer.domain.model.LocalLibrary
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.repository.AuthorizedDirectoryRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalMediaRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 
 /** 验证本地物理文件与文件夹的重命名、删除、移动、复制、冲突防护与目录列举行为。 */
@@ -208,6 +212,38 @@ class AndroidLocalFileManagementRepositoryTest {
             )
             assertTrue(file.exists())
         }
+
+    /** 验证本地媒体仓库默认 scanning 属性复用同一只读状态流实例，且流式复制响应取消回调并清理临时文件。 */
+    @Test
+    fun defaultScanningReusesSingleFlow_andCopyStreamCancellationCleansTempFile() {
+        val defaultRepo =
+            object : LocalMediaRepository {
+                override val library: Flow<LocalLibrary> = MutableStateFlow(LocalLibrary())
+
+                override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
+
+                override fun refresh() = Unit
+            }
+        assertSame(defaultRepo.scanning, defaultRepo.scanning)
+        assertFalse(defaultRepo.scanning.value)
+
+        val destDir = tempFolder.newFolder("cancel-copy")
+        var checks = 0
+        try {
+            PhysicalFileOperations.copyStreamToFile(
+                input = ByteArrayInputStream(ByteArray(128 * 1024) { 1 }),
+                destDir = destDir,
+                fileName = "aborted.mp4",
+                checkActive = {
+                    if (++checks >= 2) throw CancellationException("cancelled")
+                },
+            )
+            fail("取消回调抛出的 CancellationException 应向上传播")
+        } catch (_: CancellationException) {
+            // 预期行为
+        }
+        assertTrue(destDir.list().orEmpty().isEmpty())
+    }
 
     private fun createRepository(
         roots: Map<String, File>,

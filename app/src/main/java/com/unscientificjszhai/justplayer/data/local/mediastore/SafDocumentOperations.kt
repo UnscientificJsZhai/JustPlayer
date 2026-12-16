@@ -10,8 +10,6 @@ import com.unscientificjszhai.justplayer.domain.model.FileOperationError
 import com.unscientificjszhai.justplayer.domain.model.FileOperationResult
 import com.unscientificjszhai.justplayer.domain.model.LocalDirectoryNode
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLConnection
@@ -197,12 +195,14 @@ internal class SafDocumentOperations(
      * @param destinationParent 目标父目录文档引用。
      * @param fileName 目标文件名。
      * @param input 源文件内容输入流。
+     * @param checkActive 在分块读写或目录遍历期间检查取消状态的回调。
      * @return 写入结果。
      */
-    suspend fun writeStreamToDocument(
+    fun writeStreamToDocument(
         destinationParent: SafDocumentRef,
         fileName: String,
         input: InputStream,
+        checkActive: () -> Unit = {},
     ): FileOperationResult {
         if (findChild(destinationParent.treeUri, destinationParent.documentId, fileName, directoriesOnly = false) != null) {
             return FileOperationResult.Failure(FileOperationError.AlreadyExists)
@@ -219,7 +219,7 @@ internal class SafDocumentOperations(
                 if (output == null) {
                     FileOperationResult.Failure(FileOperationError.IoFailed)
                 } else {
-                    copyStreamWithCancellation(input, output)
+                    copyStreamWithCancellation(input, output, checkActive)
                     completed = true
                     FileOperationResult.Success
                 }
@@ -235,14 +235,15 @@ internal class SafDocumentOperations(
         return result
     }
 
-    private suspend fun copyStreamWithCancellation(
+    private fun copyStreamWithCancellation(
         input: InputStream,
         output: java.io.OutputStream,
+        checkActive: () -> Unit,
     ) {
         output.use { out ->
             val buffer = ByteArray(COPY_BUFFER_BYTES)
             while (true) {
-                currentCoroutineContext().ensureActive()
+                checkActive()
                 val count = input.read(buffer)
                 if (count < 0) break
                 out.write(buffer, 0, count)
@@ -289,12 +290,14 @@ internal class SafDocumentOperations(
      * @param sourceDirRef 源目录文档引用。
      * @param sourceName 源目录名。
      * @param destParentRef 目标父目录文档引用。
+     * @param checkActive 在分块读写或目录遍历期间检查取消状态的回调。
      * @return 复制结果。
      */
-    suspend fun copyDirectoryTree(
+    fun copyDirectoryTree(
         sourceDirRef: SafDocumentRef,
         sourceName: String,
         destParentRef: SafDocumentRef,
+        checkActive: () -> Unit = {},
     ): FileOperationResult {
         if (findChild(destParentRef.treeUri, destParentRef.documentId, sourceName, directoriesOnly = false) != null) {
             return FileOperationResult.Failure(FileOperationError.AlreadyExists)
@@ -308,7 +311,7 @@ internal class SafDocumentOperations(
         val createdRef = SafDocumentRef(destParentRef.treeUri, createdId, createdUri)
         var completed = false
         try {
-            val result = copyChildrenRecursively(sourceDirRef, createdRef)
+            val result = copyChildrenRecursively(sourceDirRef, createdRef, checkActive)
             if (result is FileOperationResult.Success) completed = true
             return result
         } finally {
@@ -318,22 +321,23 @@ internal class SafDocumentOperations(
         }
     }
 
-    private suspend fun copyChildrenRecursively(
+    private fun copyChildrenRecursively(
         sourceDirRef: SafDocumentRef,
         destDirRef: SafDocumentRef,
+        checkActive: () -> Unit,
     ): FileOperationResult {
         val children = listChildren(sourceDirRef.treeUri, sourceDirRef.documentId)
         for (child in children) {
-            currentCoroutineContext().ensureActive()
+            checkActive()
             val childUri = DocumentsContract.buildDocumentUriUsingTree(sourceDirRef.treeUri, child.id)
             val childRef = SafDocumentRef(sourceDirRef.treeUri, child.id, childUri)
             val step =
                 if (child.mime == Document.MIME_TYPE_DIR) {
-                    copyDirectoryTree(childRef, child.name, destDirRef)
+                    copyDirectoryTree(childRef, child.name, destDirRef, checkActive)
                 } else {
                     val input = resolver.openInputStream(childUri)
                         ?: return FileOperationResult.Failure(FileOperationError.IoFailed)
-                    input.use { writeStreamToDocument(destDirRef, child.name, it) }
+                    input.use { writeStreamToDocument(destDirRef, child.name, it, checkActive) }
                 }
             if (step is FileOperationResult.Failure) return step
         }

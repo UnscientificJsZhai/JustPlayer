@@ -9,7 +9,10 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.FileOperationError
 import com.unscientificjszhai.justplayer.domain.model.FileOperationResult
 import com.unscientificjszhai.justplayer.domain.model.FileTransferMode
+import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
+import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
+import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.LocalDirectoryNode
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderSummary
@@ -17,13 +20,16 @@ import com.unscientificjszhai.justplayer.domain.model.MediaDetailsInfo
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
+import com.unscientificjszhai.justplayer.domain.repository.LanServerRepository
 import com.unscientificjszhai.justplayer.domain.repository.LocalFileManagementRepository
 import com.unscientificjszhai.justplayer.domain.repository.MediaInfoRepository
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
 import com.unscientificjszhai.justplayer.ui.ViewModelTestRule
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -33,6 +39,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 
@@ -238,6 +245,34 @@ class FileBrowserActionsViewModelTest {
             assertEquals(listOf(Triple("movie.mp4", archiveId, FileTransferMode.MOVE)), fileManager.transferredVideos)
         }
 
+    /** 验证解析局域网服务器名称时正常返回匹配项、忽略普通异常，并在协程取消时原样向上抛出取消异常。 */
+    @Test
+    fun resolveLanServerName_returnsMatchHandlesFailureAndRethrowsCancellation() =
+        runTest(dispatcher) {
+            val matchingServer =
+                LanServerConfig(
+                    serverId = "srv-1",
+                    displayName = "客厅 NAS",
+                    protocol = LanProtocol.SMB,
+                    host = "192.168.1.10",
+                    shareOrBasePath = "media",
+                )
+            val normalRepo = FakeLanServerRepository(MutableStateFlow(listOf(matchingServer)))
+            assertEquals("客厅 NAS", resolveLanServerName(normalRepo, "srv-1"))
+            assertNull(resolveLanServerName(normalRepo, "missing"))
+
+            val failingRepo = FakeLanServerRepository(flow { throw IllegalStateException("boom") })
+            assertNull(resolveLanServerName(failingRepo, "srv-1"))
+
+            val cancelledRepo = FakeLanServerRepository(flow { throw CancellationException("cancelled") })
+            try {
+                resolveLanServerName(cancelledRepo, "srv-1")
+                fail("应继续向上抛出 CancellationException")
+            } catch (_: CancellationException) {
+                // 预期行为
+            }
+        }
+
     private fun createViewModel(
         fileManager: LocalFileManagementRepository = FakeFileManager(writable = true),
         mediaInfo: MediaInfoRepository = FakeMediaInfoRepository(),
@@ -430,5 +465,28 @@ class FileBrowserActionsViewModelTest {
             itemId: Long,
             newIndex: Int,
         ) = Unit
+    }
+
+    /** 提供自定义服务器流的局域网服务器仓库测试替身。 */
+    private class FakeLanServerRepository(
+        override val servers: Flow<List<LanServerConfig>>,
+    ) : LanServerRepository {
+        override suspend fun save(
+            config: LanServerConfig,
+            password: String?,
+            target: LanLoginTarget,
+            requireExisting: Boolean,
+            onCommit: suspend () -> Unit,
+        ): LanServerConfig = config
+
+        override suspend fun login(
+            serverId: String,
+            password: String,
+            savePassword: Boolean,
+        ) = Unit
+
+        override suspend fun clearPassword(serverId: String) = Unit
+
+        override suspend fun remove(serverId: String) = Unit
     }
 }

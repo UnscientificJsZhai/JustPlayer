@@ -315,7 +315,7 @@ class LoopbackRangeMediaServer(
         var retries = 0
         var source: InputStream? = null
         try {
-            while ((length !in 0..delivered) && !session.revoked.get() && !isClosed.get()) {
+            streamLoop@ while ((length !in 0..delivered) && !session.revoked.get() && !isClosed.get()) {
                 val count =
                     readRemote(
                         recover = { failure ->
@@ -324,7 +324,7 @@ class LoopbackRangeMediaServer(
                             if (session.revoked.get() || isClosed.get()) return
                             if (remote.isExactSeekSupported && retries < 2) {
                                 retries++
-                                continue
+                                continue@streamLoop
                             }
                             throw remoteFailure(failure)
                         },

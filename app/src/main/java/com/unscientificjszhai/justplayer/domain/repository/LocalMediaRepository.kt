@@ -11,7 +11,7 @@ interface LocalMediaRepository {
     val library: Flow<LocalLibrary>
 
     /** 当前是否正在执行本地媒体索引扫描。 */
-    val scanning: StateFlow<Boolean> get() = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> get() = IdleScanningState
 
     /**
      * 根据索引定位视频，并在打开时向提供方读取当前文件签名。
@@ -31,4 +31,9 @@ interface LocalMediaRepository {
 
     /** 请求根据当前存储与授权状态重新扫描媒体库。 */
     fun refresh()
+
+    /** 提供本地媒体仓库接口默认属性的共享空闲状态流。 */
+    companion object {
+        private val IdleScanningState: StateFlow<Boolean> = MutableStateFlow(false)
+    }
 }
