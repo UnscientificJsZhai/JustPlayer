@@ -40,10 +40,11 @@ class FramePresentationTest {
         env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
+            lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
-                val subtitles = SurfaceView(host)
+                subtitles = SurfaceView(host)
                 root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
@@ -58,7 +59,7 @@ class FramePresentationTest {
                                 it.status == PlaybackStatus.PAUSED
                         }
                     }
-                    video.awaitViewport()
+                    video.awaitViewport(subtitles)
                     val reading = CompletableDeferred<Unit>()
                     val release = CountDownLatch(1)
                     withContext(Dispatchers.Main) {
@@ -123,10 +124,11 @@ class FramePresentationTest {
         env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
+            lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
-                val subtitles = SurfaceView(host)
+                subtitles = SurfaceView(host)
                 root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
@@ -150,7 +152,7 @@ class FramePresentationTest {
                                 withTimeout(15_000.milliseconds) {
                                     engine.state.first { it.status == PlaybackStatus.PAUSED && !it.preparingPausedFrame }
                                 }
-                            video.awaitViewport()
+                            video.awaitViewport(subtitles)
                             val before =
                                 withTimeout(5_000.milliseconds) {
                                     var last = -1
@@ -183,10 +185,11 @@ class FramePresentationTest {
         env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
             lateinit var video: SurfaceView
+            lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
                 video = SurfaceView(host)
-                val subtitles = SurfaceView(host)
+                subtitles = SurfaceView(host)
                 root.addVideoLayers(video, subtitles, 576, 324)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
@@ -233,7 +236,7 @@ class FramePresentationTest {
                                     it.durationMs > 0
                             }
                         }
-                        video.awaitViewport()
+                        video.awaitViewport(subtitles)
                         // 暂停起播可能尚未合成首帧，首次步进直接从请求时间定位，以步进结果的截图核对。
                         val sequence = stepSequence(start, short, longHold)
                         var index = start

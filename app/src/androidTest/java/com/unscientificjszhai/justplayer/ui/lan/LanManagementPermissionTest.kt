@@ -24,6 +24,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
@@ -50,8 +51,9 @@ import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -157,15 +159,19 @@ class LanManagementPermissionTest {
         val monitor = ServerStatusMonitor(context, saved, registry, permissions, Dispatchers.IO, scope)
         val model = LanServersViewModel(monitor, saved, permissions)
         var folder by mutableStateOf<LanFolderRoute?>(null)
+        var mounted by mutableStateOf(true)
         try {
             compose.setContent {
-                LanServersHost(onOpen = { folder = it as? LanFolderRoute }, model = model) { _, dispatch ->
-                    TextButton({ dispatch(ServersIntent.RequestAdd) }) { Text("添加服务器") }
+                if (mounted) {
+                    LanServersHost(onOpen = { folder = it as? LanFolderRoute }, model = model) { _, dispatch ->
+                        TextButton({ dispatch(ServersIntent.RequestAdd) }) { Text("添加服务器") }
+                    }
                 }
             }
 
             compose.onNodeWithText("添加服务器").performClick()
             compose.onNodeWithText("服务器地址").performTextReplacement(serverAddress)
+            closeSoftKeyboard()
             compose.onNodeWithText("用户名").assertDoesNotExist()
             compose.onNodeWithText("连接并添加").performClick()
             compose.waitUntil(5_000) {
@@ -176,6 +182,7 @@ class LanManagementPermissionTest {
 
             compose.onNodeWithText("用户名").performScrollTo().performTextReplacement("reader")
             compose.onNodeWithText("密码").performScrollTo().performTextReplacement(password)
+            closeSoftKeyboard()
             compose
                 .onNode(hasClickAction() and hasText("在此设备上保存已验证的密码"))
                 .performScrollTo()
@@ -190,9 +197,12 @@ class LanManagementPermissionTest {
             assertEquals("fixture.lan", route.title)
             assertEquals("", route.remotePath)
         } finally {
-            model.viewModelScope.cancel()
-            scope.cancel()
-            runBlocking { saved.servers.first().forEach { vault.delete(it.serverId) } }
+            runCatching { compose.runOnIdle { mounted = false } }
+            runBlocking {
+                model.viewModelScope.coroutineContext.job.cancelAndJoin()
+                scope.coroutineContext.job.cancelAndJoin()
+                saved.servers.first().forEach { vault.delete(it.serverId) }
+            }
             database.close()
         }
     }
@@ -253,6 +263,7 @@ class LanManagementPermissionTest {
         val scopeOne = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val scopeTwo = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val createdModels = mutableListOf<androidx.lifecycle.ViewModel>()
+        var mounted by mutableStateOf(true)
         try {
             val savedOne = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
             runBlocking { savedOne.save(serverConfig) }
@@ -264,6 +275,7 @@ class LanManagementPermissionTest {
             var currentFolder by mutableStateOf<LanFolderRoute?>(null)
 
             compose.setContent {
+                if (!mounted) return@setContent
                 val route = currentFolder
                 val serversModel = activeServersModel
                 val saved = activeSaved
@@ -306,12 +318,14 @@ class LanManagementPermissionTest {
             }
             compose.onNodeWithText("认证测试共享").performClick()
             compose.onNodeWithText("密码").performTextReplacement("wrong-secret")
+            closeSoftKeyboard()
             compose.onNode(hasClickAction() and hasText("登录服务器")).performClick()
 
             compose.waitUntil(5_000) {
                 compose.onAllNodes(hasText("服务器未接受登录凭据，请检查用户名和密码。")).fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("密码").performTextReplacement(validPassword)
+            closeSoftKeyboard()
             compose.onNode(hasClickAction() and hasText("登录服务器")).performClick()
 
             compose.waitUntil(5_000) {
@@ -320,7 +334,7 @@ class LanManagementPermissionTest {
             compose.onNodeWithText("movie.mp4").assertIsDisplayed()
             assertEquals(validPassword, vault.get(serverConfig))
 
-            // 模拟应用冷启动：重建全新的仓库与 ViewModel（不含内存会话密码），验证可直接从持久化凭据打开共享目录。
+            // 模拟应用冷启动：先停止第一代监控与视图模型，再重建全新的仓库与 ViewModel（不含内存会话密码）。
             val savedTwo = SavedLanServers(database.lanServers(), vault, registry, permissions, Dispatchers.IO)
             val monitorTwo = ServerStatusMonitor(context, savedTwo, registry, permissions, Dispatchers.IO, scopeTwo)
             val serversModelTwo = LanServersViewModel(monitorTwo, savedTwo, permissions).also { createdModels += it }
@@ -328,6 +342,10 @@ class LanManagementPermissionTest {
                 currentFolder = null
                 activeSaved = savedTwo
                 activeServersModel = serversModelTwo
+            }
+            runBlocking {
+                serversModelOne.viewModelScope.coroutineContext.job.cancelAndJoin()
+                scopeOne.coroutineContext.job.cancelAndJoin()
             }
             val readyServer = hasText("认证测试共享") and hasText("在线 · 可访问") and hasClickAction() and isEnabled()
             compose.waitUntil(5_000) { compose.onAllNodes(readyServer).fetchSemanticsNodes().isNotEmpty() }
@@ -337,9 +355,12 @@ class LanManagementPermissionTest {
             }
             compose.onNodeWithText("movie.mp4").assertIsDisplayed()
         } finally {
-            createdModels.forEach { it.viewModelScope.cancel() }
-            scopeOne.cancel()
-            scopeTwo.cancel()
+            runCatching { compose.runOnIdle { mounted = false } }
+            runBlocking {
+                createdModels.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() }
+                scopeOne.coroutineContext.job.cancelAndJoin()
+                scopeTwo.coroutineContext.job.cancelAndJoin()
+            }
             vault.delete(serverConfig.serverId)
             database.close()
         }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
@@ -130,9 +131,9 @@ internal fun PlayerModalBottomSheet(
         sheetMaxWidth = PlayerSheetMaxWidth,
         containerColor = containerColor,
         contentColor = contentColor,
-        // 顶部安全区已由外层静态修饰符一次性约束，此处仅保留底部安全区（不含 Horizontal 以保持 640dp 面板严格居中），
+        // 顶部安全区已由外层静态修饰符一次性约束，此处仅保留底部安全区与软键盘高度（不含 Horizontal 以保持 640dp 面板严格居中），
         // 彻底切断 ModalBottomSheet 内部随 sheetState.offset 动态消费 Top Insets 导致的逐帧重排与锚点漂移。
-        contentWindowInsets = { bottomInsets },
+        contentWindowInsets = { bottomInsets.union(WindowInsets.ime.only(WindowInsetsSides.Bottom)) },
         properties = properties,
         content = content,
     )

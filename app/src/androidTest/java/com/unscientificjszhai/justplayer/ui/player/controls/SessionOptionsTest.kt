@@ -10,7 +10,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
-import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -360,11 +359,12 @@ class SessionOptionsTest {
                 {},
             )
         }
-        // 两侧各留 16 dp，实际可用宽度达到 480 dp 后首两个入口应并排。
-        val sheet = compose.onNode(isDialog()).getUnclippedBoundsInRoot()
+        // 直接按条目容器的实际像素宽度核对 480 dp 双列阈值，排除对话框外边距与挖孔内边距的干扰。
+        val entriesWidthPx = compose.onNodeWithTag("player-options-entries").fetchSemanticsNode().size.width
+        val twoColumnMinWidthPx = with(compose.density) { 480.dp.roundToPx() }
         val picture = compose.onNodeWithText("画面、亮度与音量").getUnclippedBoundsInRoot()
         val equalizer = compose.onNodeWithText("均衡器").getUnclippedBoundsInRoot()
-        if (sheet.right - sheet.left >= 512.dp) {
+        if (entriesWidthPx >= twoColumnMinWidthPx) {
             assertEquals(picture.top.value, equalizer.top.value, 1f)
             assertTrue(picture.right <= equalizer.left)
         } else {
@@ -377,7 +377,7 @@ class SessionOptionsTest {
         compose.onNodeWithText("均衡器").performScrollTo().performClick()
         for (label in listOf("Rock（内置）", "Rock（自定义）")) {
             compose.onNodeWithText("均衡器预设").performScrollTo().performClick()
-            compose.onNodeWithText(label).performClick()
+            compose.onNodeWithText(label).performScrollTo().performClick()
         }
         compose.runOnIdle {
             assertEquals(

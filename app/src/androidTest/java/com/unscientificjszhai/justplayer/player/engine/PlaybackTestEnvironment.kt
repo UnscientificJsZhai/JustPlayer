@@ -146,13 +146,20 @@ internal fun ExoFfmpegPlayerEngine.closeForTest() {
     released.get(10, TimeUnit.SECONDS)
 }
 
-/** 仅等待视频视口生效，不提前等待目标帧，以保留起播期间首次步进的测试场景。 */
-internal suspend fun SurfaceView.awaitViewport() {
+/**
+ * 仅等待视频与可选叠加字幕视口生效，不提前等待目标帧，以保留起播期间首次步进的测试场景。
+ *
+ * @param overlay 可选的字幕叠加视图；传入时一并等待其 Surface 创建与布局尺寸就绪。
+ */
+internal suspend fun SurfaceView.awaitViewport(overlay: SurfaceView? = null) {
     withTimeout(5.seconds) {
         withContext(Dispatchers.Main.immediate) {
-            while (!hasWindowFocus() || !isShown || !holder.surface.isValid || minOf(width, height) <= 0) {
+            while (!isViewportReady() || (overlay != null && !overlay.isViewportReady())) {
                 delay(16.milliseconds)
             }
         }
     }
 }
+
+private fun SurfaceView.isViewportReady(): Boolean =
+    hasWindowFocus() && isShown && holder.surface.isValid && minOf(width, height) > 0

@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
@@ -231,7 +232,6 @@ private fun SpeedButton(speed: Float, enabled: Boolean, preview: (Float?) -> Uni
         }
     var target by remember { mutableStateOf<Float?>(null) }
     var adjusting by remember { mutableStateOf(false) }
-    var suppressNextClick by remember { mutableStateOf(false) }
     val current by rememberUpdatedState(speed)
     val showPreview by rememberUpdatedState(preview)
     val dispatch by rememberUpdatedState(send)
@@ -243,10 +243,6 @@ private fun SpeedButton(speed: Float, enabled: Boolean, preview: (Float?) -> Uni
     val rateLabel = stringResource(R.string.speed_multiplier, displayedSpeed)
     TextButton(
         onClick = {
-            if (suppressNextClick) {
-                suppressNextClick = false
-                return@TextButton
-            }
             send(ControlAction.Speed(PlaybackSpeedPresets.firstOrNull { it > speed } ?: PlaybackSpeedPresets.first()))
         },
         enabled = enabled,
@@ -269,7 +265,6 @@ private fun SpeedButton(speed: Float, enabled: Boolean, preview: (Float?) -> Uni
                     currentSpeed = { current },
                     onStart = { baseline ->
                         adjusting = true
-                        suppressNextClick = true
                         target = baseline
                         showPreview(baseline)
                     },
@@ -319,7 +314,7 @@ private fun Modifier.observeSpeedAdjustment(
     pointerInput(enabled, pixelsPerStep) {
         if (!enabled) return@pointerInput
         awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val baseline = currentSpeed()
             var dragPixels = 0f
             var active = false
@@ -332,9 +327,13 @@ private fun Modifier.observeSpeedAdjustment(
                     val remainingMs = longPressDeadline - lastUptimeMs
                     val event =
                         if (!active) {
-                            if (remainingMs <= 0L) null else withTimeoutOrNull(remainingMs) { awaitPointerEvent() }
+                            if (remainingMs <= 0L) {
+                                null
+                            } else {
+                                withTimeoutOrNull(remainingMs) { awaitPointerEvent(PointerEventPass.Initial) }
+                            }
                         } else {
-                            awaitPointerEvent()
+                            awaitPointerEvent(PointerEventPass.Initial)
                         }
                     if (event == null) {
                         active = true

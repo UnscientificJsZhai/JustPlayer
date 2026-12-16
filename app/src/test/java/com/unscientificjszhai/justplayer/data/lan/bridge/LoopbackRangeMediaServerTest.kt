@@ -134,4 +134,47 @@ class LoopbackRangeMediaServerTest {
             }
         }
     }
+
+    /** 上游远端流阻塞在打开或读取阶段时，关闭回环媒体桥应立即撤销会话并返回，不能同步阻塞调用线程。 */
+    @Test fun close_returnsImmediatelyWhenUpstreamStreamIsBlocked() {
+        val enteredUpstream = CountDownLatch(1)
+        val releaseUpstream = CountDownLatch(1)
+        val bridge = LoopbackRangeMediaServer()
+        val clientPool = Executors.newSingleThreadExecutor()
+        try {
+            val url =
+                bridge
+                    .registerSession {
+                        object : RandomAccessRemoteStream {
+                            override val totalLengthBytes = sample.size.toLong()
+                            override val isExactSeekSupported = true
+
+                            override fun openAt(byteOffset: Long): java.io.InputStream {
+                                enteredUpstream.countDown()
+                                releaseUpstream.await(5, TimeUnit.SECONDS)
+                                return sample.inputStream()
+                            }
+                        }
+                    }.loopbackUrl
+            clientPool.execute {
+                val connection = loopbackRequest(url)
+                try {
+                    runCatching { connection.responseCode }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+            assertTrue("工作线程未进入上游阻塞点", enteredUpstream.await(5, TimeUnit.SECONDS))
+
+            val startNs = System.nanoTime()
+            bridge.close()
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+            assertTrue("上游阻塞时 close() 不应阻塞调用方，实际耗时 ${elapsedMs}ms", elapsedMs < 200L)
+        } finally {
+            releaseUpstream.countDown()
+            bridge.close()
+            assertTrue("释放上游阻塞后工作线程池应正常终止", bridge.awaitTerminationForTest())
+            clientPool.shutdownNow()
+        }
+    }
 }

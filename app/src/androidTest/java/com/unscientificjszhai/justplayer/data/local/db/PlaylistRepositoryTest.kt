@@ -8,6 +8,7 @@ import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -43,7 +44,7 @@ class PlaylistRepositoryTest {
                 repo.moveItem(id, remoteId, 0)
                 assertEquals(listOf(remote, local), repo.items(id).first().map { it.source })
                 repo.removeItem(original.first().itemId)
-                listOf(local, remote).map { async { repo.add(id, it) } }.awaitAll()
+                coroutineScope { listOf(local, remote).map { async { repo.add(id, it) } }.awaitAll() }
                 val items = repo.items(id).first()
                 assertEquals(3, items.size)
                 assertEquals(items.size, items.distinctBy { it.sortOrder }.size)

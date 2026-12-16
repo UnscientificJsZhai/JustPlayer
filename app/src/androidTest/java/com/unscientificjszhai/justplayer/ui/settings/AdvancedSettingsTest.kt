@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.platform.app.InstrumentationRegistry
 import com.unscientificjszhai.justplayer.MainActivity
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
@@ -48,7 +49,7 @@ class AdvancedSettingsTest {
     /** 分别输入过小、过大和有效的局域网缓冲值，确认仅有效值可保存，重建 Activity 后仍显示已保存的毫秒数。 */
     @Test fun invalidBuffersCannotBeSavedAndValidChangesSurviveRecreation() {
         openSettings()
-        compose.onNode(hasClickAction() and hasText("高级播放")).performClick()
+        compose.onNode(hasClickAction() and hasText("高级播放")).performScrollTo().performClick()
         compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
         val field = compose.onNode(hasSetTextAction())
         val original = field.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
@@ -68,15 +69,21 @@ class AdvancedSettingsTest {
             field.performTextReplacement((SettingsValues.networkCachingMs.last + 1).toString())
             compose.onNodeWithText("保存").assertIsNotEnabled()
             field.performTextReplacement(target)
+            closeSoftKeyboard()
             compose.onNodeWithText("保存").assertIsEnabled().performClick()
             awaitBuffer(target)
             compose.activityRule.scenario.recreate()
             awaitBuffer(target)
         } finally {
-            if (compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty()) {
+            val ready = hasText("局域网播放缓冲") or hasSetTextAction()
+            compose.waitUntil(8_000) {
+                compose.onAllNodes(ready).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            if (compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()) {
                 compose.onNodeWithText("局域网播放缓冲").performScrollTo().performClick()
             }
             field.performTextReplacement(original)
+            closeSoftKeyboard()
             compose.onNodeWithText("保存").performClick()
             awaitBuffer(original)
         }

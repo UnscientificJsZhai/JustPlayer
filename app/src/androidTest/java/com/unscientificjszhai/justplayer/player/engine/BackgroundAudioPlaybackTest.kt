@@ -187,7 +187,17 @@ class BackgroundAudioPlaybackTest {
                                 delay(25.milliseconds)
                             }
                         }
-                        val beforeAudioMs = engine.state.value.confirmedPositionMs ?: 0L
+                        var beforeAudioMs = engine.state.value.confirmedPositionMs ?: 0L
+                        // 慢速模拟器截图耗时较长时先定位回片头安全区，防止后续等待关键帧与多次截图前提前触达 8 秒片尾。
+                        if (beforeAudioMs > 2_500L) {
+                            withContext(Dispatchers.Main) { engine.seek(500L) }
+                            beforeAudioMs =
+                                withTimeout(10_000.milliseconds) {
+                                    engine.state
+                                        .first { (it.confirmedPositionMs ?: Long.MAX_VALUE) in 400L..1_500L }
+                                        .confirmedPositionMs!!
+                                }
+                        }
                         val afterAudioState =
                             withTimeout(10_000.milliseconds) {
                                 engine.state.first { (it.confirmedPositionMs ?: 0L) >= beforeAudioMs + 300 }
@@ -274,11 +284,12 @@ class BackgroundAudioPlaybackTest {
             ActivityScenario.launch<PlayerActivity>(hostIntent).use { activity ->
                 lateinit var engine: ExoFfmpegPlayerEngine
                 lateinit var video: SurfaceView
+                lateinit var subtitles: SurfaceView
                 activity.onActivity { host ->
                     host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val root = FrameLayout(host)
                     video = SurfaceView(host)
-                    val subtitles = SurfaceView(host)
+                    subtitles = SurfaceView(host)
                     root.addView(video)
                     root.addView(subtitles)
                     host.setContentView(root)
@@ -301,7 +312,7 @@ class BackgroundAudioPlaybackTest {
                             }
                         }
 
-                        video.awaitViewport()
+                        video.awaitViewport(subtitles)
                         val result = withContext(Dispatchers.Main) { engine.step(FrameStepDirection.FORWARD) }
                         assertTrue("期望步进成功，实际返回 $result", result is FrameStepResult.Success)
                         val success = result as FrameStepResult.Success

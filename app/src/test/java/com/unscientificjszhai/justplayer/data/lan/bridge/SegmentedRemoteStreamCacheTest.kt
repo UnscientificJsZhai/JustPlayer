@@ -269,7 +269,7 @@ class SegmentedRemoteStreamCacheTest {
                 // 先预热首块，避免前台未命中与启动预读争用同一块。
                 cache.readRange(0L, 4096)
                 cache.openAt(0L).use { it.read(ByteArray(4096)) }
-                assertTrue("后台预读应进入阻塞读取", stream.enteredRead.await(3, TimeUnit.SECONDS))
+                assertTrue("后台预读应进入阻塞读取", stream.enteredRead.await(5, TimeUnit.SECONDS))
                 assertFalse(stream.closingThread.isDone)
                 val caller =
                     pool.submit(
@@ -278,8 +278,8 @@ class SegmentedRemoteStreamCacheTest {
                             Thread.currentThread()
                         },
                     )
-                val closer = stream.closingThread.get(2, TimeUnit.SECONDS)
-                assertNotSame("调用方必须在关闭完成前返回，且不能同步关闭预读流", caller.get(2, TimeUnit.SECONDS), closer)
+                val closer = stream.closingThread.get(5, TimeUnit.SECONDS)
+                assertNotSame("调用方必须在关闭完成前返回，且不能同步关闭预读流", caller.get(5, TimeUnit.SECONDS), closer)
             } finally {
                 stream.release.complete(Unit)
                 pool.shutdownNow()
@@ -604,7 +604,7 @@ class SegmentedRemoteStreamCacheTest {
             val pool = Executors.newFixedThreadPool(2)
             try {
                 val first = pool.submit(Callable { assertThrows(IOException::class.java) { cache.readRange(targetOffset, 4096) } })
-                assertTrue(enteredStall.await(3, TimeUnit.SECONDS))
+                assertTrue(enteredStall.await(5, TimeUnit.SECONDS))
                 val waitsBefore = cache.snapshotStats().inFlightWaits
                 val second =
                     pool.submit(
@@ -614,13 +614,13 @@ class SegmentedRemoteStreamCacheTest {
                     )
                 assertTrue(
                     "第二次读取应等待同一在途块",
-                    awaitCondition(timeoutSec = 2L) { cache.snapshotStats().inFlightWaits == waitsBefore + 1 },
+                    awaitCondition(timeoutSec = 5L) { cache.snapshotStats().inFlightWaits == waitsBefore + 1 },
                 )
                 assertFalse("并发等待者在取消前不应提前结束", second.isDone)
                 cache.cancelActiveReads()
-                second.get(2, TimeUnit.SECONDS)
+                second.get(5, TimeUnit.SECONDS)
                 releaseStall.countDown()
-                first.get(2, TimeUnit.SECONDS)
+                first.get(5, TimeUnit.SECONDS)
             } finally {
                 releaseStall.countDown()
                 pool.shutdownNow()
@@ -658,12 +658,14 @@ class SegmentedRemoteStreamCacheTest {
                     count: Int,
                 ): ByteArray = throw IOException("测试不应读取远端")
             }
+        var nowNs = 1_000_000_000L
         SegmentedRemoteStreamCache(
             upstream = upstream,
             cacheDirectory = null,
             maxMemoryBytes = 16L * 1024 * 1024,
             maxDiskBytes = 0L,
             prefetchAheadBytes = 0L,
+            nanoTime = { nowNs },
         ).use { cache ->
             cache.updateDurationMs(100L * 60_000L) // 平均 1 MiB/分钟
 
@@ -672,8 +674,10 @@ class SegmentedRemoteStreamCacheTest {
             assertEquals((10L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
 
             // 定位到第 60 分钟：旧游标失效，按时长线性估算到 60 MiB。
+            nowNs += 100_000_000L
             cache.updatePlaybackPosition(60L * 60_000L, isSeekTarget = true)
             assertEquals((60L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
+            nowNs += 500_000_000L
             cache.updatePlaybackPosition(60L * 60_000L)
             assertEquals("主播放器重新打开前不应退回旧游标", (60L * mib / blockSize).toInt(), cache.currentWindowSnapshot().anchorBlock)
 

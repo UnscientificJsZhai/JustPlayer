@@ -86,6 +86,7 @@ data class CacheStats(
  * @param maxDiskBytes 二级匿名磁盘槽位池上限，单位为字节，默认 2 GiB。
  * @param prefetchAheadBytes 未绑定容器时间索引时的默认超前预读窗口，单位为字节。
  * @param deferInitialZeroPrefetch 为真时在续播打开阶段暂不对文件起始位置触发全速顺序预读，待定位或顺序推进后再启动。
+ * @param nanoTime 提供单调纳秒时间戳的时钟源，默认使用系统单调时钟。
  */
 @Suppress("LargeClass", "TooManyFunctions") // 已拆分磁盘槽位池与窗口规划器，此处集中协调单锁内存状态机、单飞合并与流式预读。
 class SegmentedRemoteStreamCache(
@@ -95,6 +96,7 @@ class SegmentedRemoteStreamCache(
     maxDiskBytes: Long = DEFAULT_DISK_CACHE_BYTES,
     prefetchAheadBytes: Long = DEFAULT_PREFETCH_AHEAD_BYTES,
     private val deferInitialZeroPrefetch: Boolean = false,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : RandomAccessRemoteStream {
     /**
      * 描述单次可中断流式预读的起点与代次号。
@@ -283,7 +285,7 @@ class SegmentedRemoteStreamCache(
         isSeekTarget: Boolean = false,
     ) {
         if (stopped || closed) return
-        val now = System.nanoTime()
+        val now = nanoTime()
         val explicitTarget = isScrubbing || isSeekTarget
         if (explicitTarget) {
             seekCursorStaleAtNs = now
@@ -896,7 +898,7 @@ class SegmentedRemoteStreamCache(
             if (failed && !stopped && !closed) {
                 stateLock.withLock {
                     if (activeForegroundMisses == 0 && prefetchGeneration == start.generation) {
-                        prefetchBackoffUntilNs = System.nanoTime() + PREFETCH_ERROR_BACKOFF_NS
+                        prefetchBackoffUntilNs = nanoTime() + PREFETCH_ERROR_BACKOFF_NS
                     }
                 }
             }
@@ -906,7 +908,7 @@ class SegmentedRemoteStreamCache(
     private fun awaitPrefetchStartLocked(): PrefetchStart? {
         try {
             while (!stopped && !closed) {
-                val now = System.nanoTime()
+                val now = nanoTime()
                 val canPrefetch = prefetchEnabled && activeForegroundMisses == 0
                 if (canPrefetch && prefetchBackoffUntilNs <= now) {
                     nextPrefetchStartLocked()?.let { return it }

@@ -37,6 +37,15 @@ import kotlin.random.Random
 
 /** 通过本机协议端点检查服务器状态、WebDAV 目录认证和播放器实际收到的字节范围。 */
 class LanProtocolBehaviorTest {
+    private fun MockWebServer.startLoopback() = start(InetAddress.getByName("127.0.0.1"), 0)
+
+    private inline fun <R> LoopbackRangeMediaServer.useAndAwaitForTest(block: (LoopbackRangeMediaServer) -> R): R =
+        try {
+            use(block)
+        } finally {
+            assertTrue("回环媒体桥工作线程未在时限内退出", awaitTerminationForTest())
+        }
+
     private fun endpoint(
         port: Int,
         protocol: LanProtocol = LanProtocol.WEBDAV_HTTP,
@@ -83,7 +92,7 @@ class LanProtocolBehaviorTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(404))
             server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"private\""))
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             assertEquals(ProbeResult.Online(AuthStatus.SHARE_UNAVAILABLE), client.probe(endpoint(server.port), null))
             assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), client.probe(endpoint(server.port), null))
@@ -98,7 +107,7 @@ class LanProtocolBehaviorTest {
             server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"media\""))
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             val config = endpoint(server.port)
             val credentials = LanCredentials("reader", "fixture")
@@ -121,7 +130,7 @@ class LanProtocolBehaviorTest {
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
             server.enqueue(MockResponse().setResponseCode(401).addHeader("WWW-Authenticate", "Basic realm=\"private\""))
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             val config = endpoint(server.port)
             val credentials = LanCredentials("reader", "fixture")
@@ -141,11 +150,11 @@ class LanProtocolBehaviorTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 0-0/8").setBody("a"))
             server.enqueue(MockResponse().setResponseCode(206).addHeader("Content-Range", "bytes 5-7/8").setBody("fgh"))
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             val file = LanRemoteNode("clip.mp4", "clip.mp4", false, -1, 0)
             client.open(endpoint(server.port), null, file).use { remote ->
-                LoopbackRangeMediaServer().use { bridge ->
+                LoopbackRangeMediaServer().useAndAwaitForTest { bridge ->
                     val url = bridge.registerSession { remote }.loopbackUrl
                     val request = loopbackRequest(url, "bytes=5-")
                     try {
@@ -181,7 +190,7 @@ class LanProtocolBehaviorTest {
                             .setBody(Buffer().write(slice))
                     }
                 }
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             val file = LanRemoteNode("clip.mp4", "clip.mp4", false, sample.size.toLong(), 0)
             val remote = client.open(endpoint(server.port), null, file)
@@ -196,7 +205,7 @@ class LanProtocolBehaviorTest {
                     object : RandomAccessRemoteStream by cached {
                         override fun close() = Unit
                     }
-                LoopbackRangeMediaServer().use { bridge ->
+                LoopbackRangeMediaServer().useAndAwaitForTest { bridge ->
                     val url = bridge.registerSession { shared }.loopbackUrl
 
                     assertArrayEquals(sample.copyOfRange(0, 65_536), fetchRange(url, 0, 65_535))
@@ -375,10 +384,15 @@ class LanProtocolBehaviorTest {
         val offset = restartOffset.toInt().coerceIn(0, sample.size)
         reply("150 Opening binary data connection")
         listener.use { server ->
-            server.accept().use { dataSocket ->
-                val length = minOf(8192, sample.size - offset)
-                dataSocket.getOutputStream().write(sample, offset, length)
-                dataSocket.getOutputStream().flush()
+            val accepted = server.accept()
+            try {
+                accepted.use { dataSocket ->
+                    val length = minOf(8192, sample.size - offset)
+                    dataSocket.getOutputStream().write(sample, offset, length)
+                    dataSocket.getOutputStream().flush()
+                }
+            } catch (_: IOException) {
+                // 客户端读满请求区间后提前关闭数据连接，可能触发 Broken pipe 或 Connection reset。
             }
         }
         // 依次模拟提前断流的 426+226 双响应、单独 426 以及标准 226 完成响应。

@@ -45,7 +45,7 @@ class IndexedMatroskaCaptionsTest {
         val bytes = fixture()
         val reads = mutableListOf<LongRange>()
         val reader =
-            IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
+            IndexedMatroskaCaptions(bytes.size.toLong(), nanoTime = { 0L }) { offset, count ->
                 reads += offset until (offset + count)
                 bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
             }
@@ -76,7 +76,7 @@ class IndexedMatroskaCaptionsTest {
         val data = fixture()
         var reads = 0
         val reader =
-            IndexedMatroskaCaptions(data.size.toLong()) { pos, count ->
+            IndexedMatroskaCaptions(data.size.toLong(), nanoTime = { 0L }) { pos, count ->
                 reads++
                 data.copyOfRange(pos.toInt(), pos.toInt() + count)
             }
@@ -173,7 +173,7 @@ class IndexedMatroskaCaptionsTest {
         val data = fixture(padding = spacedMediaBlocks())
         var reads = 0
         val reader =
-            IndexedMatroskaCaptions(data.size.toLong()) { offset, count ->
+            IndexedMatroskaCaptions(data.size.toLong(), nanoTime = { 0L }) { offset, count ->
                 reads++
                 data.copyOfRange(offset.toInt(), offset.toInt() + count)
             }
@@ -199,7 +199,7 @@ class IndexedMatroskaCaptionsTest {
     }
 
     private fun reader(bytes: ByteArray) =
-        IndexedMatroskaCaptions(bytes.size.toLong()) { offset, count ->
+        IndexedMatroskaCaptions(bytes.size.toLong(), nanoTime = { 0L }) { offset, count ->
             bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
         }
 

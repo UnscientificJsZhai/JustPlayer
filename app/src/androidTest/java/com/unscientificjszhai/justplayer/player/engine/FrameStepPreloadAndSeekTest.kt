@@ -43,10 +43,12 @@ class FrameStepPreloadAndSeekTest {
             )
         env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
+            lateinit var video: SurfaceView
+            lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
-                val video = SurfaceView(host)
-                val subtitles = SurfaceView(host)
+                video = SurfaceView(host)
+                subtitles = SurfaceView(host)
                 root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
@@ -54,6 +56,7 @@ class FrameStepPreloadAndSeekTest {
             }
             try {
                 runBlocking {
+                    video.awaitViewport(subtitles)
                     withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings()) }
                     withTimeout(15_000.milliseconds) {
                         engine.state.first {
@@ -99,10 +102,12 @@ class FrameStepPreloadAndSeekTest {
             )
         env.launchHost().use { activity ->
             lateinit var engine: ExoFfmpegPlayerEngine
+            lateinit var video: SurfaceView
+            lateinit var subtitles: SurfaceView
             activity.onActivity { host ->
                 val root = FrameLayout(host)
-                val video = SurfaceView(host)
-                val subtitles = SurfaceView(host)
+                video = SurfaceView(host)
+                subtitles = SurfaceView(host)
                 root.addVideoLayers(video, subtitles, 480, 270)
                 host.setContentView(root)
                 engine = ExoFfmpegPlayerEngine(env.context, Dispatchers.IO, env.remote)
@@ -110,6 +115,7 @@ class FrameStepPreloadAndSeekTest {
             }
             try {
                 runBlocking {
+                    video.awaitViewport(subtitles)
                     withContext(Dispatchers.Main) { engine.openForTest(source, AppSettings(), positionMs = 2_000L) }
                     withTimeout(15_000.milliseconds) {
                         engine.state.first {
@@ -125,7 +131,8 @@ class FrameStepPreloadAndSeekTest {
                         assertEquals(engine.state.value.positionMs, engine.state.value.confirmedPositionMs)
                     }
 
-                    // 2. 显式启用逐帧查看并完成初始锚点锁定。
+                    // 2. 等待双 SurfaceView 就绪后再显式启用逐帧查看，避免离屏 GL 先起播时叠加层尚未创建。
+                    video.awaitViewport(subtitles)
                     val entered = withContext(Dispatchers.Main) { engine.enterFrameStepMode() }
                     assertTrue("启用逐帧查看失败：$entered", entered is FrameStepResult.Success)
                     val anchorPts = (entered as FrameStepResult.Success).presentedPtsUs

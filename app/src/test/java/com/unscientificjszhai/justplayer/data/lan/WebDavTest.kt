@@ -49,13 +49,15 @@ class WebDavTest {
         <D:response><D:href>/dav/%E5%BD%B1%E7%89%87.mkv</D:href><D:propstat><D:prop><D:getcontentlength>128</D:getcontentlength></D:prop></D:propstat></D:response>
         <D:response><D:href>/dav/deep/sub/other</D:href></D:response></D:multistatus>"""
 
+    private fun MockWebServer.startLoopback() = start(InetAddress.getByName("127.0.0.1"), 0)
+
     private fun config(
         server: MockWebServer,
         tls: Boolean = false,
     ) = LanServerConfig(
         displayName = "NAS",
         protocol = if (tls) LanProtocol.WEBDAV_HTTPS else LanProtocol.WEBDAV_HTTP,
-        host = server.hostName,
+        host = "127.0.0.1",
         port = server.port,
         shareOrBasePath = "dav",
     )
@@ -70,7 +72,7 @@ class WebDavTest {
                     ).addHeader("WWW-Authenticate", """Digest realm="media", nonce="one", algorithm=SHA-256, qop="auth"""".trimIndent()),
             )
             server.enqueue(MockResponse().setResponseCode(207).setBody(xml))
-            server.start()
+            server.startLoopback()
             val files = WebDavProtocolClient().list(config(server), LanCredentials("reader", "secret"), "")
             assertEquals(listOf(LanRemoteNode("影片.mkv", "影片.mkv", false, 128, 0)), files)
             val (challenge, authenticated) = server.recordedRequests(2)
@@ -127,7 +129,7 @@ class WebDavTest {
                         }
                     }
                 }
-            server.start()
+            server.startLoopback()
             val client = WebDavProtocolClient()
             val endpoint = config(server)
             val credentials = LanCredentials("reader", "secret")
@@ -249,7 +251,7 @@ class WebDavTest {
             </D:multistatus>"""
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(207).setBody(responseXml))
-            server.start()
+            server.startLoopback()
             val files = WebDavProtocolClient().list(config(server), null, "")
             val expectedModified = Instant.parse("2026-10-21T07:28:00Z").toEpochMilli()
             val expectedCreated = Instant.parse("2026-05-01T12:30:00Z").toEpochMilli()

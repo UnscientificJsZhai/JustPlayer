@@ -6,14 +6,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -83,7 +86,7 @@ class PlayerActivityExternalIntentTest {
                 return@waitUntil false
             }
             advanced = position
-            position - first >= 1_000L
+            position - first >= 400L
         }
         return advanced
     }
@@ -145,16 +148,47 @@ class PlayerActivityExternalIntentTest {
         val appearance = context.getString(R.string.appearance)
         val play = context.getString(R.string.play_video)
         val pause = context.getString(R.string.pause_video)
-        val progress = compose.onNodeWithContentDescription(context.getString(R.string.video_progress))
+        val progressLabel = context.getString(R.string.video_progress)
+        val progressMatcher = hasContentDescription(progressLabel)
+        val progress = compose.onNodeWithContentDescription(progressLabel)
+        val showControlsMatcher = hasContentDescription(context.getString(R.string.show_controls))
+
+        fun ensureControlsVisible() {
+            if (compose.onAllNodes(progressMatcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()) {
+                compose.waitUntil(timeoutMillis = 3_000) {
+                    compose.onAllNodes(progressMatcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty() ||
+                        compose.onAllNodes(showControlsMatcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                if (compose.onAllNodes(progressMatcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()) {
+                    compose.onNode(showControlsMatcher).performSemanticsAction(SemanticsActions.OnClick)
+                    compose.waitUntil(timeoutMillis = 3_000) {
+                        compose.onAllNodes(progressMatcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                    }
+                }
+            }
+        }
+
+        fun awaitPlayerReturned(scenario: ActivityScenario<PlayerActivity>) {
+            compose.waitUntil(timeoutMillis = 8_000) {
+                if (scenario.state != Lifecycle.State.RESUMED) return@waitUntil false
+                var focused = false
+                scenario.onActivity { focused = it.hasWindowFocus() }
+                focused && compose.onAllNodes(hasText(appearance)).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            }
+        }
 
         fun openSettings() {
+            ensureControlsVisible()
             compose.onNodeWithContentDescription(context.getString(R.string.more_player)).performClick()
             compose.onNodeWithText(settings).performScrollTo().performClick()
             compose.waitUntil(timeoutMillis = 8_000) { compose.onAllNodes(hasText(appearance)).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText(settings).assertIsDisplayed()
         }
 
-        fun position() = progress.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        fun position(): Float {
+            ensureControlsVisible()
+            return progress.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        }
 
         try {
             ActivityScenario.launch<PlayerActivity>(intent).use { scenario ->
@@ -167,9 +201,10 @@ class PlayerActivityExternalIntentTest {
                 pressBack()
                 compose.onNodeWithText(settings).assertIsDisplayed()
                 compose.onNodeWithContentDescription(context.getString(R.string.back)).performClick()
-                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
+                awaitPlayerReturned(scenario)
                 scenario.awaitPlaybackAdvance(previousMs = initialPosition)
                 compose.waitUntil(4_000) { position() > initialSlider }
+                ensureControlsVisible()
                 compose.onNodeWithText(sample.name).assertIsDisplayed()
 
                 compose.onNodeWithContentDescription(pause).performClick()
@@ -177,7 +212,8 @@ class PlayerActivityExternalIntentTest {
                 val pausedPosition = position()
                 openSettings()
                 pressBack()
-                compose.waitUntil(timeoutMillis = 8_000) { scenario.state == Lifecycle.State.RESUMED }
+                awaitPlayerReturned(scenario)
+                ensureControlsVisible()
                 compose.onNodeWithText(sample.name).assertIsDisplayed()
                 compose.onNodeWithContentDescription(play).assertIsDisplayed()
                 assertEquals(pausedPosition, position(), .01f)

@@ -18,10 +18,13 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 private const val CLIENT_READ_TIMEOUT_MS = 15_000
+private const val DEFAULT_TEST_AWAIT_CLOSE_MS = 5_000L
+private const val LOOPBACK_BRIDGE_THREAD_NAME = "JustPlayer-LoopbackBridge"
 private const val MAX_REQUEST_HEADER_BYTES = 32 * 1024
 private const val MAX_REQUEST_LINE_BYTES = 8 * 1024
 
@@ -84,7 +87,7 @@ class LoopbackRangeMediaServer(
     // 使用并发线程池处理客户端连接，避免播放器并发读取 MP4 尾部 moov 原子时发生单线程死锁
     private val connectionPool: ExecutorService =
         Executors.newCachedThreadPool { runnable ->
-            Thread(runnable, "JustPlayer-LoopbackBridge").apply { isDaemon = true }
+            Thread(runnable, LOOPBACK_BRIDGE_THREAD_NAME).apply { isDaemon = true }
         }
 
     val port: Int get() = serverSocket.localPort
@@ -393,12 +396,23 @@ class LoopbackRangeMediaServer(
         output.flush()
     }
 
-    /** 撤销所有会话，关闭监听套接字并停止接收新的客户端任务。 */
+    /** 撤销所有会话，关闭监听套接字并停止接收新的客户端任务，不阻塞等待可能正阻塞于远端读取的工作线程。 */
     override fun close() {
         if (!isClosed.compareAndSet(false, true)) return
-        sessions.keys.toList().forEach { revokeSession(it) }
         runCatching { serverSocket.close() }
+        sessions.keys.toList().forEach { revokeSession(it) }
         connectionPool.shutdown()
+    }
+
+    /**
+     * 等待已发起关闭的回环桥工作线程池彻底退出，仅供测试在销毁外层模拟服务端前同步收尾。
+     *
+     * @param timeoutMs 最长等待时间，单位为毫秒。
+     * @return 线程池在时限内完全终止时为真。
+     */
+    internal fun awaitTerminationForTest(timeoutMs: Long = DEFAULT_TEST_AWAIT_CLOSE_MS): Boolean {
+        check(isClosed.get()) { "调用 awaitTerminationForTest 前必须先关闭 LoopbackRangeMediaServer" }
+        return connectionPool.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
     /** 定义转发远端媒体字节时的缓冲区大小，与分块缓存的 256 KB 块粒度对齐。 */

@@ -119,7 +119,35 @@ class PlayerNewControlsAndTracksTest {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             assertEquals(1f, control.speed, 0.001f)
+            assertTrue("回到原倍率松手不应触发持久化提交", speedActions.none { it.persist })
             compose.onNodeWithTag("player-speed-label", useUnmergedTree = true).assertDoesNotExist()
+
+            // 横向拖出按钮边界松手后应恰好正式提交一次 2.5×，随后首次点击应恰好正式提交一次 3×。
+            speedActions.clear()
+            speedBtn.performTouchInput {
+                down(center)
+                moveBy(Offset(120.dp.toPx(), 0f))
+                up()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertEquals(
+                "拖出边界松手应恰好提交一次持久化 2.5× 调速",
+                listOf(ControlAction.Speed(2.5f, persist = true)),
+                speedActions.filter { it.persist },
+            )
+            assertEquals(2.5f, control.speed, 0.001f)
+
+            speedActions.clear()
+            speedBtn.performTouchInput { click(center) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertEquals(
+                "拖出边界松手后的首次点击应恰好提交一次持久化 3× 预设倍速",
+                listOf(ControlAction.Speed(3f, persist = true)),
+                speedActions,
+            )
+            assertEquals(3f, control.speed, 0.001f)
         } finally {
             compose.mainClock.autoAdvance = true
         }
@@ -314,10 +342,17 @@ class PlayerNewControlsAndTracksTest {
 
             val aspectBtn = compose.onNodeWithTag("player-aspect-ratio").assertIsDisplayed()
             val hud = compose.onNodeWithTag("player-hud")
-            do {
-                aspectBtn.performClick()
-                hud.assertIsDisplayed()
-            } while (appliedScales.last() != VideoScaleMode.BEST_FIT && appliedScales.size < 10)
+            compose.mainClock.autoAdvance = false
+            try {
+                do {
+                    aspectBtn.performClick()
+                    compose.mainClock.advanceTimeBy(200L)
+                    compose.waitForIdle()
+                    hud.assertIsDisplayed()
+                } while (appliedScales.last() != VideoScaleMode.BEST_FIT && appliedScales.size < 10)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
 
             compose.runOnIdle {
                 assertTrue("画幅按钮应循环经过多种模式后回到默认比例", appliedScales.size > 1 && appliedScales.distinct().size == appliedScales.size)

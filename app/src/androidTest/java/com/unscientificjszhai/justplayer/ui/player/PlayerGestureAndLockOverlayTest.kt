@@ -16,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
@@ -419,10 +420,15 @@ class PlayerGestureAndLockOverlayTest {
                 override fun close() = Unit
             }
         var fixture: PlaybackControlsFixture? = null
+        var doubleTapMinMs = 40L
+        var doubleTapTimeoutMs = 300L
         compose.mainClock.autoAdvance = false
         try {
             compose.setContent {
                 val context = LocalContext.current
+                val viewConfig = LocalViewConfiguration.current
+                doubleTapMinMs = viewConfig.doubleTapMinTimeMillis
+                doubleTapTimeoutMs = viewConfig.doubleTapTimeoutMillis
                 val scope = rememberCoroutineScope()
                 val holder =
                     remember {
@@ -470,14 +476,17 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("player-top-scrim").assertDoesNotExist()
             compose.onNodeWithTag("player-bottom-scrim").assertDoesNotExist()
 
-            // 快速双击右侧（抬手到第二击按下仅间隔 20ms < doubleTapMinTimeMillis）：应直接触发快进且全程不闪出控制层。
+            // 快速双击右侧（抬手到第二击按下小于 doubleTapMinTimeMillis）：应直接触发快进且全程不闪出控制层。
+            val settleMs = maxOf(650L, doubleTapTimeoutMs + 200L)
+            val fastGapMs = (doubleTapMinMs / 2L).coerceAtLeast(1L)
+            val validGapMs = ((doubleTapMinMs + doubleTapTimeoutMs) / 2L).coerceAtLeast(doubleTapMinMs + 5L)
             val canvas = compose.onNodeWithTag("player-gestures")
             canvas.performTouchInput {
                 val point = Offset(width * 0.85f, centerY)
                 down(point)
                 advanceEventTime(10L)
                 up()
-                advanceEventTime(20L)
+                advanceEventTime(fastGapMs)
                 down(point)
                 advanceEventTime(10L)
                 up()
@@ -491,37 +500,37 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("player-top-scrim").assertDoesNotExist()
 
             // 第二击按下后发生较大幅度滑动取消：同样不得回退误触发单击。
-            compose.mainClock.advanceTimeBy(650)
+            compose.mainClock.advanceTimeBy(settleMs)
             compose.waitForIdle()
             canvas.performTouchInput {
                 val point = Offset(width * 0.85f, centerY)
                 down(point)
                 advanceEventTime(10L)
                 up()
-                advanceEventTime(60L)
+                advanceEventTime(validGapMs)
                 down(point)
                 moveBy(Offset(0f, 64.dp.toPx()))
                 up()
             }
-            compose.mainClock.advanceTimeBy(400)
+            compose.mainClock.advanceTimeBy(doubleTapTimeoutMs + 100L)
             compose.waitForIdle()
             assertTrue("第二击滑出取消后也不应误触发单击", toggleVisibleEvents.isEmpty())
             assertFalse(checkNotNull(fixture).controls.state.value.visible)
 
             // 单击右侧：需等待双击窗口确认不是快进，超时前不提前闪烁，超时后回退为单击呼出控制层。
-            compose.mainClock.advanceTimeBy(650)
+            compose.mainClock.advanceTimeBy(settleMs)
             compose.waitForIdle()
             canvas.performTouchInput { click(Offset(width * 0.85f, centerY)) }
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
             assertFalse("两侧单击在双击超时前不应提前切出控制层", checkNotNull(fixture).controls.state.value.visible)
-            compose.mainClock.advanceTimeBy(350)
+            compose.mainClock.advanceTimeBy(doubleTapTimeoutMs + 50L)
             compose.waitForIdle()
             assertTrue("两侧单击满双击超时后应显示控制层", checkNotNull(fixture).controls.state.value.visible)
 
             // 直接收起控制层复位，避免点击落在控制层按钮上。
             compose.runOnUiThread { checkNotNull(fixture).controls.dispatch(ControlAction.SetVisible(false)) }
-            compose.mainClock.advanceTimeBy(650)
+            compose.mainClock.advanceTimeBy(settleMs)
             compose.waitForIdle()
             assertFalse(checkNotNull(fixture).controls.state.value.visible)
 
@@ -534,9 +543,9 @@ class PlayerGestureAndLockOverlayTest {
             compose.onNodeWithTag("player-bottom-scrim").assertIsDisplayed()
 
             // 控制层隐藏时双击中央：首击立即呼出控制层且第二击不再收起，并只切换一次播放状态。
-            compose.mainClock.advanceTimeBy(650)
+            compose.mainClock.advanceTimeBy(settleMs)
             compose.runOnUiThread { checkNotNull(fixture).controls.dispatch(ControlAction.SetVisible(false)) }
-            compose.mainClock.advanceTimeBy(650)
+            compose.mainClock.advanceTimeBy(settleMs)
             compose.waitForIdle()
             assertFalse(checkNotNull(fixture).controls.state.value.visible)
             assertEquals(0, togglePlayCount)

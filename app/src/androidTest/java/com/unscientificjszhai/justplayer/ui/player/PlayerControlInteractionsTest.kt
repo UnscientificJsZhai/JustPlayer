@@ -1,5 +1,8 @@
 package com.unscientificjszhai.justplayer.ui.player
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.view.View
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -48,6 +51,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -516,6 +520,11 @@ class PlayerControlInteractionsTest {
         }
     }
 
+    private fun findHostActivity(context: Context): Activity? =
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+
     private fun awaitSystemBars(
         visible: Boolean,
         view: () -> View?,
@@ -534,7 +543,9 @@ class PlayerControlInteractionsTest {
     fun hidingAndShowingControls_togglesWindowSystemBarsImmersiveState() {
         var controlState by mutableStateOf(ControlState(visible = true))
         var decorView: View? = null
+        var multiWindow = false
         compose.setContent {
+            multiWindow = findHostActivity(LocalContext.current)?.isInMultiWindowMode == true
             decorView = LocalView.current.rootView
             PlayerScreen(
                 PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED, 10_000L, 60_000L, true)),
@@ -544,6 +555,7 @@ class PlayerControlInteractionsTest {
                 {},
             ) {}
         }
+        assumeFalse("多窗口模式下系统栏不受单应用沉浸式控制", multiWindow)
 
         awaitSystemBars(visible = true) { decorView }
         compose.runOnIdle { controlState = controlState.copy(visible = false) }
@@ -557,7 +569,9 @@ class PlayerControlInteractionsTest {
     fun showingControls_requestsSystemBarsEarlyInFade() {
         var controlState by mutableStateOf(ControlState(visible = false))
         var decorView: View? = null
+        var multiWindow = false
         compose.setContent {
+            multiWindow = findHostActivity(LocalContext.current)?.isInMultiWindowMode == true
             decorView = LocalView.current.rootView
             PlayerScreen(
                 PlayerUiState(playback = PlaybackSessionState(PlaybackStatus.PAUSED, 10_000L, 60_000L, true)),
@@ -567,6 +581,7 @@ class PlayerControlInteractionsTest {
                 {},
             ) {}
         }
+        assumeFalse("多窗口模式下系统栏不受单应用沉浸式控制", multiWindow)
 
         awaitSystemBars(visible = false) { decorView }
         compose.mainClock.autoAdvance = false

@@ -2526,9 +2526,11 @@ class ExoFfmpegPlayerEngine
         private fun ensurePausedRenderer(): PausedFrameRenderer? = pausedRenderer ?: createPausedRenderer()
 
         private fun createPausedRenderer(): PausedFrameRenderer? {
+            if (!hasValidVideoSurfaces()) return null
             val source = openedSource ?: return null
             val sourceInput = input ?: return null
-            val view = videoView?.takeIf { it.holder.surface.isValid } ?: return null
+            val view = videoView ?: return null
+            val layerHost = subtitleView ?: return null
             val rawW = sourceInput.videoBufferWidth.takeIf { it > 0 } ?: current.value.videoWidth
             val rawH = sourceInput.videoBufferHeight.takeIf { it > 0 } ?: current.value.videoHeight
             val targetMaxEdge = max(view.width, view.height).takeIf { it > 0 }?.coerceIn(640, 1600) ?: 1280
@@ -2544,7 +2546,7 @@ class ExoFfmpegPlayerEngine
                 }
             val videoId = activeVideoId
             val videoTrackCount = current.value.videoTracks.size
-            val layer = PausedVideoLayer(subtitleView ?: view, layerSize.first, layerSize.second)
+            val layer = PausedVideoLayer(layerHost, layerSize.first, layerSize.second)
             pausedLayer = layer
             showingSingleFrame = true
             return PausedFrameRenderer(layer, targetMaxEdge) { extractor ->
@@ -2563,7 +2565,7 @@ class ExoFfmpegPlayerEngine
             target: Long,
             preparedCaption: Bitmap? = null,
         ): Boolean {
-            if (videoView?.holder?.surface?.isValid != true) return false
+            if (!hasValidVideoSurfaces()) return false
             val renderer = ensurePausedRenderer() ?: return false
             val dimensions =
                 if (preparePausedFrame(renderer, target)) revealPausedFrame(renderer, preparedCaption) else null
@@ -2651,7 +2653,7 @@ class ExoFfmpegPlayerEngine
                         FrameStepUnavailableReason.STREAM_NOT_SEEKABLE,
                     )
                 }
-                if (durationUs <= 0L || audioOnly || videoView?.holder?.surface?.isValid != true) {
+                if (durationUs <= 0L || audioOnly || !hasValidVideoSurfaces()) {
                     return@coroutineScope FrameStepResult.Unavailable(
                         FrameStepDirection.FORWARD,
                         FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED,

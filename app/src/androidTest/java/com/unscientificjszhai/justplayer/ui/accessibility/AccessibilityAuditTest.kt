@@ -143,42 +143,45 @@ class AccessibilityAuditTest {
     @Test fun homeLoading_fastInitialScanAndProbeDoNotFlashProgress() {
         var home by mutableStateOf(HomeState(permission = MediaPermissionState.ALL_FILES, refreshing = true))
         var checkingServers by mutableStateOf(false)
-        compose.mainClock.autoAdvance = false
-        compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}, refreshingServers = checkingServers) }
         val indicator = compose.onNode(hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate))
-        compose.mainClock.advanceTimeBy(96)
-        compose.onNodeWithText("正在读取本地视频…").assertIsDisplayed()
-        indicator.assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.setContent { HomeScreen(home, onIntent = {}, onRefresh = {}, refreshingServers = checkingServers) }
+            compose.mainClock.advanceTimeBy(96)
+            compose.onNodeWithText("正在读取本地视频…").assertIsDisplayed()
+            indicator.assertDoesNotExist()
 
-        val movies = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
-        compose.runOnIdle { home = home.copy(loading = false, refreshing = false, folders = listOf(movies)) }
-        compose.mainClock.advanceTimeBy(64)
-        compose.onNodeWithText("影片").assertIsDisplayed()
-        compose.runOnIdle { checkingServers = true }
-        compose.mainClock.advanceTimeBy(200)
-        indicator.assertDoesNotExist()
-        compose.runOnIdle { checkingServers = false }
-        compose.mainClock.advanceTimeBy(400)
-        indicator.assertDoesNotExist()
+            val movies = LocalFolderSummary(LocalFolderId("primary", "Movies"), "影片", "")
+            compose.runOnIdle { home = home.copy(loading = false, refreshing = false, folders = listOf(movies)) }
+            compose.mainClock.advanceTimeBy(64)
+            compose.onNodeWithText("影片").assertIsDisplayed()
+            compose.runOnIdle { checkingServers = true }
+            compose.mainClock.advanceTimeBy(200)
+            indicator.assertDoesNotExist()
+            compose.runOnIdle { checkingServers = false }
+            compose.mainClock.advanceTimeBy(400)
+            indicator.assertDoesNotExist()
 
-        compose.runOnIdle { home = home.copy(refreshing = true) }
-        compose.mainClock.advanceTimeBy(448)
-        compose.onNodeWithText("影片").assertIsDisplayed()
-        indicator.assertDoesNotExist()
-        compose.mainClock.advanceTimeBy(128)
-        indicator.assertIsDisplayed()
-        compose.runOnIdle { home = home.copy(refreshing = false) }
-        // 等待指示器收起动画结束。
-        compose.mainClock.advanceTimeBy(1_000)
-        indicator.assertDoesNotExist()
+            compose.runOnIdle { home = home.copy(refreshing = true) }
+            compose.mainClock.advanceTimeBy(448)
+            compose.onNodeWithText("影片").assertIsDisplayed()
+            indicator.assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(128)
+            indicator.assertIsDisplayed()
+            compose.runOnIdle { home = home.copy(refreshing = false) }
+            // 等待指示器收起动画结束。
+            compose.mainClock.advanceTimeBy(1_000)
+            indicator.assertDoesNotExist()
 
-        compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
-        compose.mainClock.advanceTimeBy(96)
-        indicator.assertIsDisplayed()
-        compose.runOnIdle { home = home.copy(refreshing = true) }
-        compose.mainClock.advanceTimeBy(64)
-        indicator.assertIsDisplayed()
-        compose.mainClock.autoAdvance = true
+            compose.onNode(hasScrollAction()).performTouchInput { swipeDown(durationMillis = 96) }
+            compose.mainClock.advanceTimeBy(96)
+            indicator.assertIsDisplayed()
+            compose.runOnIdle { home = home.copy(refreshing = true) }
+            compose.mainClock.advanceTimeBy(64)
+            indicator.assertIsDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
         compose.runOnIdle { home = home.copy(refreshing = false) }
         indicator.assertDoesNotExist()
     }

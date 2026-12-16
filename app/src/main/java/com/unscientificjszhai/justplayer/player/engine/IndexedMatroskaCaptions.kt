@@ -71,10 +71,12 @@ internal data class EmbeddedFontAttachment(
  * 定位表、页缓存和每次调用的 I/O 预算均有上限，视频与音频包不参与扫描。
  *
  * @param length 允许寻址的原容器字节数。
+ * @param nanoTime 提供单调纳秒时间戳的时钟源，默认使用系统单调时钟。
  * @param readAt 独立读取指定偏移的指定字节数；短读视为不可用。
  */
 internal class IndexedMatroskaCaptions(
     private val length: Long,
+    private val nanoTime: () -> Long = System::nanoTime,
     private val readAt: (offset: Long, count: Int) -> ByteArray,
 ) {
     /**
@@ -385,7 +387,7 @@ internal class IndexedMatroskaCaptions(
     ): Checked? {
         checked[track]?.takeIf { tick in it.from until it.until }?.let { return it }
         // Cues 可能漏掉与已索引包重叠的字幕。首次定位先核对可能生效的实际块。
-        val now = System.nanoTime()
+        val now = nanoTime()
         if (retryAfterNs[track]?.let { now < it } == true) return null
         retryAfterNs[track] = now + FAILED_CHECK_DELAY_NS
         return verifyBlocks(index, track, tick).also {
@@ -402,7 +404,7 @@ internal class IndexedMatroskaCaptions(
         require(index.segment.end == length)
         checking = true
         readsLeft = BLOCK_PAGE_READS
-        deadlineNs = System.nanoTime() + BLOCK_CHECK_BUDGET_NS
+        deadlineNs = nanoTime() + BLOCK_CHECK_BUDGET_NS
         var until = Long.MAX_VALUE
         val packets = mutableListOf<Packet>()
         var characters = 0
@@ -622,7 +624,7 @@ internal class IndexedMatroskaCaptions(
         val aligned = pos - pos % PAGE_BYTES
         val page =
             pages.getOrPut(aligned) {
-                require(readsLeft-- > 0 && (!checking || System.nanoTime() < deadlineNs))
+                require(readsLeft-- > 0 && (!checking || nanoTime() < deadlineNs))
                 val n = minOf(PAGE_BYTES.toLong(), length - aligned).toInt()
                 readAt(aligned, n).also { require(it.size == n) }
             }

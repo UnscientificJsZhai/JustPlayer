@@ -48,7 +48,7 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val COMPACT_SCREEN_WIDTH_DP = 600
-private const val ROTATION_RECHECK_DELAY_MS = 300L
+private const val ROTATION_RECHECK_DELAY_MS = 1_000L
 private const val MODAL_FOCUS_CHECK_DELAY_MS = 48L
 
 /**
@@ -274,7 +274,12 @@ class PlayerWindow(
     internal fun onScreenOff() {
         if (!isScreenLocked() || activity.isChangingConfigurations || activity.isFinishing) return
         model.dispatch(PlayerIntent.Background)
-        model.background(locked = true, inPip = activity.isInPictureInPictureMode, allowPip = false, enter = ::enterPip)
+        model.background(
+            locked = true,
+            inPip = activity.isInPictureInPictureMode || pendingPip || inPipSession,
+            allowPip = false,
+            enter = ::enterPip,
+        )
     }
 
     /** 熄屏可能只触发 ON_PAUSE，先处理此时系统已进入的非交互状态。 */

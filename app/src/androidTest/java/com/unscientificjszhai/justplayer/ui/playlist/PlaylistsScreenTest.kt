@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.ContentSignature
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
@@ -94,6 +95,7 @@ class PlaylistsScreenTest {
         compose.onNodeWithText("列表名称").performTextReplacement("   ")
         compose.onNodeWithText("保存").assertIsNotEnabled()
         compose.onNodeWithText("列表名称").performTextReplacement("周末片单")
+        closeSoftKeyboard()
         compose.onNodeWithText("保存").assertIsEnabled().performClick()
 
         list.performScrollToIndex(0)

@@ -83,18 +83,26 @@ class NavigationAndThemeTest {
         val sampleTimeMillis = 100L
 
         compose.mainClock.autoAdvance = false
-        compose.onNodeWithContentDescription(settingsLabel).performClick()
-        compose.mainClock.advanceTimeBy(sampleTimeMillis)
-        val enteringSettingsLeft = settingsTitle.getUnclippedBoundsInRoot().left
-        compose.mainClock.autoAdvance = true
+        val enteringSettingsLeft =
+            try {
+                compose.onNodeWithContentDescription(settingsLabel).performClick()
+                compose.mainClock.advanceTimeBy(sampleTimeMillis)
+                settingsTitle.getUnclippedBoundsInRoot().left
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
         val settingsLeft = settingsTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left
         assertTrue("设置页应从布局末端移入", (enteringSettingsLeft.value - settingsLeft.value) * endDirection > 0f)
 
         compose.mainClock.autoAdvance = false
-        compose.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
-        compose.mainClock.advanceTimeBy(sampleTimeMillis)
-        val returningHomeLeft = homeTitle.getUnclippedBoundsInRoot().left
-        compose.mainClock.autoAdvance = true
+        val returningHomeLeft =
+            try {
+                compose.onNodeWithContentDescription(activity.getString(R.string.back)).performClick()
+                compose.mainClock.advanceTimeBy(sampleTimeMillis)
+                homeTitle.getUnclippedBoundsInRoot().left
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
         assertEquals(homeLeft, homeTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
         assertTrue("首页应从布局起始端移入", (returningHomeLeft.value - homeLeft.value) * endDirection < 0f)
     }
@@ -177,18 +185,21 @@ class NavigationAndThemeTest {
         settingsTitle.assertIsDisplayed()
 
         compose.mainClock.autoAdvance = false
-        compose.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
-        compose.mainClock.advanceTimeBy(200L)
-        settingsTitle.assertDoesNotExist()
-        homeTitle.assertIsDisplayed()
+        try {
+            compose.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+            compose.mainClock.advanceTimeBy(200L)
+            settingsTitle.assertDoesNotExist()
+            homeTitle.assertIsDisplayed()
 
-        compose.runOnUiThread {
-            val dispatcher = activity.onBackPressedDispatcher
-            dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
-            dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.35f, swipeEdge))
-            dispatcher.onBackPressed()
+            compose.runOnUiThread {
+                val dispatcher = activity.onBackPressedDispatcher
+                dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, swipeEdge))
+                dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.35f, swipeEdge))
+                dispatcher.onBackPressed()
+            }
+        } finally {
+            compose.mainClock.autoAdvance = true
         }
-        compose.mainClock.autoAdvance = true
         assertEquals(homeLeft, homeTitle.assertIsDisplayed().getUnclippedBoundsInRoot().left)
     }
 
@@ -206,19 +217,23 @@ class NavigationAndThemeTest {
         val edge = BackEventCompat.EDGE_LEFT
 
         compose.mainClock.autoAdvance = false
-        compose.onNodeWithContentDescription(settingsLabel).performClick()
-        compose.mainClock.advanceTimeBy(100L)
-        compose.runOnUiThread {
-            dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, edge))
-            dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.5f, edge))
-        }
-        compose.mainClock.advanceTimeBy(64L)
-        val previewHomeHeight = homeTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
-        val previewSettingsHeight = settingsTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
-        assertTrue("预测返回应使首页缩小", previewHomeHeight < homeHeight)
-
-        compose.runOnUiThread { dispatcher.dispatchOnBackCancelled() }
-        compose.mainClock.autoAdvance = true
+        val previewSettingsHeight =
+            try {
+                compose.onNodeWithContentDescription(settingsLabel).performClick()
+                compose.mainClock.advanceTimeBy(100L)
+                compose.runOnUiThread {
+                    dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 0f, 0f, edge))
+                    dispatcher.dispatchOnBackProgressed(BackEventCompat(0f, 0f, 0.5f, edge))
+                }
+                compose.mainClock.advanceTimeBy(64L)
+                val previewHomeHeight = homeTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+                val settingsHeight = settingsTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+                assertTrue("预测返回应使首页缩小", previewHomeHeight < homeHeight)
+                compose.runOnUiThread { dispatcher.dispatchOnBackCancelled() }
+                settingsHeight
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
         val restoredHeight = settingsTitle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
         assertTrue("取消后设置页应恢复原有缩放", restoredHeight > previewSettingsHeight)
         homeTitle.assertDoesNotExist()
@@ -243,23 +258,36 @@ class NavigationAndThemeTest {
         ) {
             compose.runOnUiThread { activity.requestedOrientation = orientation }
             compose.waitUntil(timeoutMillis = 5_000) {
-                (activity.resources.configuration.screenWidthDp >= wideBreakpoint) == wide
+                compose.runOnUiThread {
+                    val configWide = activity.resources.configuration.screenWidthDp >= wideBreakpoint
+                    val density = activity.resources.displayMetrics.density
+                    val viewWidthDp = activity.window.decorView.width / density
+                    configWide == wide && (viewWidthDp >= wideBreakpoint) == wide
+                }
             }
+            compose.waitForIdle()
+        }
+
+        fun awaitNode(matcher: androidx.compose.ui.test.SemanticsMatcher) {
+            compose.waitUntil(timeoutMillis = 5_000) {
+                compose.onAllNodes(matcher).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            compose.onNode(matcher).assertIsDisplayed()
         }
 
         try {
             compose.onNodeWithContentDescription(settingsLabel).performClick()
             compose.onNode(hasText(appearance) and hasClickAction()).performClick()
             rotate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, wide = true)
-            compose.onNode(hasText(appearance) and isSelected()).assertIsDisplayed()
+            awaitNode(hasText(appearance) and isSelected())
             compose.onNode(hasText(playback) and hasClickAction()).performClick()
-            compose.onNode(hasText(playback) and isSelected()).assertIsDisplayed()
+            awaitNode(hasText(playback) and isSelected())
 
             rotate(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, wide = false)
-            compose.onNode(hasText(playback) and !hasClickAction()).assertIsDisplayed()
+            awaitNode(hasText(playback) and !hasClickAction())
 
             rotate(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, wide = true)
-            compose.onNode(hasText(playback) and isSelected()).assertIsDisplayed()
+            awaitNode(hasText(playback) and isSelected())
             compose.onNodeWithContentDescription(backLabel).performClick()
             compose.onNodeWithText(activity.getString(R.string.app_name)).assertIsDisplayed()
         } finally {

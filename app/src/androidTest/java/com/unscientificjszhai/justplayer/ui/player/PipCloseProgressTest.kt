@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -442,6 +443,7 @@ class PipCloseProgressTest {
                 lateinit var fixture: PipFixture
                 val library = PlaylistRepositoryImpl(db)
                 scenario.onActivity { host ->
+                    host.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val model =
                         PlayerViewModel(
                             SavedStateHandle(mapOf("activeMedia" to source.mediaKey)),
