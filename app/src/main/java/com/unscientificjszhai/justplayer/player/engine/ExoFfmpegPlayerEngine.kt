@@ -373,6 +373,7 @@ class ExoFfmpegPlayerEngine
         private val activeSeekGuard = ActiveSeekGuard()
         private val frames = FrameStepController(this)
 
+        @Volatile
         private var exoPlayer: ExoPlayer? = null
         private var trackSelector: DefaultTrackSelector? = null
         private var subtitleRenderer: JustPlayerSubtitleRenderer? = null
@@ -384,6 +385,8 @@ class ExoFfmpegPlayerEngine
         private var videoView: SurfaceView? = null
         private var subtitleView: SurfaceView? = null
         private var settings = AppSettings()
+
+        @Volatile
         private var generation = 0
         private var openedSource: MediaSource? = null
 
@@ -414,9 +417,13 @@ class ExoFfmpegPlayerEngine
         private var pausedSeekMs: Long? = null
         private var initialPausedPositionMs: Long? = null
         private var pausedVideoSwitchTimeUs: Long? = null
+
+        @Volatile
         private var audioOnly = false
         private var videoDisabledForBackground = false
         private var restorePausedFrameOnSurface = false
+
+        @Volatile
         private var videoOutputSuspended = false
         private var suspendedPositionMs: Long? = null
         private var suspendedFrameUs: Long? = null
@@ -529,8 +536,10 @@ class ExoFfmpegPlayerEngine
                 override fun renderSoftwareFrame(nativeDecoderHandle: Long): Boolean {
                     val manager = surfaceManager
                     if (manager == null || !manager.isOpenGlEnabled) {
-                        if (!softwareVideoRequiresOpenGl && !audioOnly && !videoOutputSuspended) {
-                            mainHandler.post { ensureOpenGlSurfaceManagerForSoftwareVideo() }
+                        val postedGen = generation
+                        val postedSession = exoPlayer
+                        if (!softwareVideoRequiresOpenGl && !audioOnly && !videoOutputSuspended && postedSession != null) {
+                            mainHandler.post { ensureOpenGlSurfaceManagerForSoftwareVideo(postedGen, postedSession) }
                         }
                         return false
                     }
@@ -1055,7 +1064,13 @@ class ExoFfmpegPlayerEngine
         private fun effectiveUseOpenGlRenderer(): Boolean =
             softwareVideoRequiresOpenGl || (currentOptions?.useOpenGlRenderer == true)
 
-        private fun ensureOpenGlSurfaceManagerForSoftwareVideo() {
+        private fun ensureOpenGlSurfaceManagerForSoftwareVideo(
+            expectedGeneration: Int? = null,
+            expectedSession: ExoPlayer? = null,
+        ) {
+            val activeSession = exoPlayer ?: return
+            if (expectedGeneration != null && generation != expectedGeneration) return
+            if (expectedSession != null && activeSession !== expectedSession) return
             softwareVideoRequiresOpenGl = true
             if (!audioOnly && !videoOutputSuspended && videoView != null && surfaceManager?.isOpenGlEnabled != true) {
                 setupSurfaceManager(useOpenGl = true)

@@ -882,7 +882,10 @@ internal class PlaybackInput : Closeable {
             return try {
                 if (input == null || streamOffset != position) {
                     if (position != 0L && !remote.isExactSeekSupported) return 0
-                    input?.close()
+                    val previous = input
+                    input = null
+                    streamOffset = -1L
+                    runCatching { previous?.close() }
                     input = remote.openAt(position)
                     streamOffset = position
                 }
@@ -942,8 +945,8 @@ internal class PlaybackInput : Closeable {
                 "asf" to "video/x-ms-asf",
                 "avi" to "video/x-msvideo",
                 "flv" to "video/x-flv",
-                "webm" to "video/webm",
                 "matroska" to "video/x-matroska",
+                "webm" to "video/webm",
                 "mpegts" to "video/mp2t",
                 "mpeg" to "video/mp2p",
                 "ogg" to "application/ogg",

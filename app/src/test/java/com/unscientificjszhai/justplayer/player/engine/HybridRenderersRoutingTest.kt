@@ -406,6 +406,8 @@ class HybridRenderersRoutingTest {
         assertEquals("application/mxf", PlaybackInput.mapFfmpegFormatNameToContainerMime("mxf"))
         assertEquals("video/x-msvideo", PlaybackInput.mapFfmpegFormatNameToContainerMime("avi"))
         assertEquals("video/x-flv", PlaybackInput.mapFfmpegFormatNameToContainerMime("flv"))
+        assertEquals("video/x-matroska", PlaybackInput.mapFfmpegFormatNameToContainerMime("matroska,webm"))
+        assertEquals("video/webm", PlaybackInput.mapFfmpegFormatNameToContainerMime("webm"))
         assertNull(PlaybackInput.mapFfmpegFormatNameToContainerMime(" "))
         assertNull(PlaybackInput.mapFfmpegFormatNameToContainerMime(null))
 
