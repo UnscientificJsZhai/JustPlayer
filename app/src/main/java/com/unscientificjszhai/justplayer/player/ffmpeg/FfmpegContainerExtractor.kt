@@ -461,7 +461,8 @@ internal class FfmpegContainerExtractor(
                     WHENCE_END -> if (knownLength >= 0L) knownLength + offset else return -1L
                     else -> return -1L
                 }
-            if (target < 0L || (knownLength >= 0L && target > knownLength)) return -1L
+            val maxPosition = if (knownLength >= 0L) knownLength else Long.MAX_VALUE
+            if (target !in 0L..maxPosition) return -1L
             logicalPosition = target
             return target
         }

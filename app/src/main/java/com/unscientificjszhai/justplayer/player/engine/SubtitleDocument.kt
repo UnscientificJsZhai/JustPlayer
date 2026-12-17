@@ -323,7 +323,7 @@ internal class EmbeddedAssStreamBuffer(
         val body = cleanLine.substringAfter(':').trimStart()
         val firstComma = body.indexOf(',')
         val secondComma = if (firstComma >= 0) body.indexOf(',', firstComma + 1) else -1
-        if (firstComma > 0 && secondComma > firstComma) {
+        if (firstComma in 1..<secondComma) {
             val field0 = body.substring(0, firstComma).trim()
             val field1 = body.substring(firstComma + 1, secondComma).trim()
             val parsedStartUs = SubtitleParser.parseAssTimeUsInternal(field0)
@@ -840,7 +840,7 @@ internal object SubtitleParser {
                 useParsed -> parsedEnd
                 else -> fallbackEndUs
             }
-        if (startUs < 0L || endUs <= startUs) return null
+        if (startUs !in 0L..<endUs) return null
 
         val layerRaw = (fieldMap["layer"] ?: fieldMap["marked"])?.trim().orEmpty()
         val layer = layerRaw.removePrefix("Marked=").removePrefix("marked=").toIntOrNull() ?: 0
