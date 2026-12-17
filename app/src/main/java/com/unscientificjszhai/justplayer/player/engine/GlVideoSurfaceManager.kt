@@ -293,16 +293,18 @@ internal class GlVideoSurfaceManager(
     /** 宿主 `SurfaceView` 表面销毁时释放窗口表面，避免解码器向失效窗口提交缓冲区。 */
     fun onTargetSurfaceDestroyed() {
         if (useOpenGl) {
-            val handler = glHandler ?: return
+            val handler = synchronized(lock) { glHandler } ?: return
             val latch = CountDownLatch(1)
-            handler.post {
-                try {
-                    eglSession.destroyWindowOnly()
-                } finally {
-                    latch.countDown()
+            if (handler.post {
+                    try {
+                        eglSession.destroyWindowOnly()
+                    } finally {
+                        latch.countDown()
+                    }
                 }
+            ) {
+                latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             }
-            latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } else {
             releaseDirectLayersLocked()
         }
@@ -382,7 +384,7 @@ internal class GlVideoSurfaceManager(
                 val w = frame.width().takeIf { it > 0 } ?: view.width
                 val h = frame.height().takeIf { it > 0 } ?: view.height
                 if (w > 0 && h > 0) {
-                    glHandler?.post {
+                    currentGlHandler()?.post {
                         glSurfaceWidth = w
                         glSurfaceHeight = h
                         if (hasReceivedFrame && eglSession.hasWindow) {
@@ -400,7 +402,7 @@ internal class GlVideoSurfaceManager(
     /** 等待 GL 渲染线程上已排队的帧绘制任务全部提交完毕，用于暂停前确保屏幕上画面稳定。 */
     fun drainPendingDraws() {
         if (!useOpenGl || closed) return
-        val handler = glHandler ?: return
+        val handler = currentGlHandler() ?: return
         val latch = CountDownLatch(1)
         if (handler.post { latch.countDown() }) {
             latch.await(GL_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -427,28 +429,33 @@ internal class GlVideoSurfaceManager(
 
     /** 解除视图绑定并销毁底层渲染管线与线程。 */
     override fun close() {
+        val handlerToClose: Handler?
+        val threadToQuit: HandlerThread?
         synchronized(lock) {
             if (closed) return
             closed = true
             targetView = null
+            handlerToClose = glHandler
+            threadToQuit = glThread
+            glHandler = null
+            glThread = null
         }
         onDecoderSurfaceChanged(null)
         if (useOpenGl) {
-            val handler = glHandler
-            if (handler != null) {
+            if (handlerToClose != null) {
                 val latch = CountDownLatch(1)
-                handler.post {
-                    try {
-                        releaseAllGlResourcesLocked()
-                    } finally {
-                        latch.countDown()
+                if (handlerToClose.post {
+                        try {
+                            releaseAllGlResourcesLocked()
+                        } finally {
+                            latch.countDown()
+                        }
                     }
+                ) {
+                    latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 }
-                latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             }
-            glThread?.quitSafely()
-            glThread = null
-            glHandler = null
+            threadToQuit?.quitSafely()
         } else {
             releaseDirectLayersLocked()
         }
@@ -457,15 +464,17 @@ internal class GlVideoSurfaceManager(
 
     private fun ensureGlThread() {
         synchronized(lock) {
-            if (glThread != null) return
+            if (closed || glThread != null) return
             val thread = HandlerThread("JustPlayerGlVideo").apply { start() }
             glThread = thread
             glHandler = Handler(thread.looper)
         }
     }
 
+    private fun currentGlHandler(): Handler? = synchronized(lock) { if (closed) null else glHandler }
+
     private fun runOnGlSync(block: () -> Unit) {
-        val handler = glHandler ?: return
+        val handler = currentGlHandler() ?: return
         val latch = CountDownLatch(1)
         val posted =
             handler.post {
@@ -484,7 +493,7 @@ internal class GlVideoSurfaceManager(
     }
 
     private fun runOnGlSyncResult(block: () -> Boolean): Boolean {
-        val handler = glHandler ?: return false
+        val handler = currentGlHandler() ?: return false
         val latch = CountDownLatch(1)
         var result = false
         val posted =
@@ -588,7 +597,7 @@ internal class GlVideoSurfaceManager(
                     // 表面切换瞬间的更新异常忽略，等待下一帧。
                 }
             },
-            glHandler,
+            synchronized(lock) { glHandler },
         )
         surfaceTexture = texture
         val surface = Surface(texture)
@@ -810,6 +819,16 @@ internal class GlVideoSurfaceManager(
         internal fun yuvColorMatrix3x3(colorMatrix: YuvColorMatrix): FloatArray = GlYuvShaderMath.colorMatrix3x3(colorMatrix)
 
         /**
+         * 按像素位深布局选择 YUV 平面 2D 纹理的采样滤波模式：
+         * 8-bit `GL_LUMINANCE` 使用 `GL_LINEAR`；10/12-bit 小端 `GL_LUMINANCE_ALPHA` 使用 `GL_NEAREST`，
+         * 防止低/高字节进位（如 511 ↔ 512）在 8-bit 硬件定点插值器中舍入误差放大 256 倍引发色度斑块。
+         *
+         * @param is16BitLe 是否为 10/12-bit 小端 `GL_LUMINANCE_ALPHA` 平面格式。
+         * @return 对应的 OpenGL 滤波模式常量（`GL_NEAREST` 或 `GL_LINEAR`）。
+         */
+        internal fun resolveYuvTextureFilter(is16BitLe: Boolean): Int = GlYuvShaderMath.resolveTextureFilter(is16BitLe)
+
+        /**
          * 按 [VideoScaleMode] 与缩放倍率计算视频在目标表面中的像素绘制矩形。
          *
          * @param viewportWidth 目标表面像素宽度。
@@ -894,6 +913,7 @@ internal class GlVideoSurfaceManager(
     }
 }
 
+/** 标识当前 OpenGL 渲染表面持有的最新内容帧来源，用于窗口重绘时分发至对应着色器管线。 */
 private enum class ActiveContentSource {
     NONE,
     OES,
@@ -1099,6 +1119,7 @@ private class GlYuvPipeline {
     private var handles: YuvProgramHandles? = null
     private val textures = IntArray(YUV_PLANE_COUNT)
     private var texturesCreated = false
+    private var appliedTextureFilter = 0
     private val paramsScratch = FloatArray(GlVideoSurfaceManager.YUV_PARAM_COUNT)
 
     var lastParams: YuvFrameShaderParams? = null
@@ -1112,7 +1133,9 @@ private class GlYuvPipeline {
         if (!uploader(textures[YUV_TEXTURE_UNIT_Y], textures[YUV_TEXTURE_UNIT_U], textures[YUV_TEXTURE_UNIT_V], paramsScratch)) {
             return false
         }
-        lastParams = GlYuvShaderMath.parseYuvFrameParams(paramsScratch)
+        val parsed = GlYuvShaderMath.parseYuvFrameParams(paramsScratch)
+        applyTextureFilterIfNeeded(GlYuvShaderMath.resolveTextureFilter(parsed.is16BitLe))
+        lastParams = parsed
         return true
     }
 
@@ -1162,6 +1185,7 @@ private class GlYuvPipeline {
             GLES20.glDeleteTextures(YUV_PLANE_COUNT, textures, 0)
             textures.fill(0)
             texturesCreated = false
+            appliedTextureFilter = 0
         }
     }
 
@@ -1169,6 +1193,7 @@ private class GlYuvPipeline {
         handles = null
         textures.fill(0)
         texturesCreated = false
+        appliedTextureFilter = 0
         lastParams = null
     }
 
@@ -1188,14 +1213,23 @@ private class GlYuvPipeline {
                     return false
                 }
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             }
             texturesCreated = true
+            applyTextureFilterIfNeeded(GLES20.GL_LINEAR)
         }
         return true
+    }
+
+    private fun applyTextureFilterIfNeeded(targetFilter: Int) {
+        if (appliedTextureFilter == targetFilter) return
+        for (index in 0 until YUV_PLANE_COUNT) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[index])
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, targetFilter)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, targetFilter)
+        }
+        appliedTextureFilter = targetFilter
     }
 
     private fun bindPlaneTexture(
@@ -1314,6 +1348,7 @@ private class DirectSurfaceLayers {
     }
 }
 
+/** 缓存 YUV GLES2 着色器程序的 attribute 与 uniform 句柄，避免逐帧重复按名称查询。 */
 private class YuvProgramHandles(
     val program: Int,
 ) {
@@ -1541,6 +1576,7 @@ private const val YUV_FRAGMENT_SHADER_CODE =
     }
     """
 
+/** 提供 YUV 着色器参数解析、范围归一化、滤波策略与 BT.601/BT.709/BT.2020 色彩矩阵计算。 */
 private object GlYuvShaderMath {
     private val bt601Matrix =
         floatArrayOf(
@@ -1654,6 +1690,8 @@ private object GlYuvShaderMath {
             YuvColorMatrix.BT2020 -> bt2020Matrix
         }
 
+    fun resolveTextureFilter(is16BitLe: Boolean): Int = if (is16BitLe) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+
     private fun clampValidRatio(ratio: Float): Float =
         if (ratio.isFinite() && ratio > 0f) {
             ratio.coerceIn(MIN_VALID_RATIO, 1f)
@@ -1692,6 +1730,7 @@ private object GlYuvShaderMath {
     }
 }
 
+/** 负责按 [VideoScaleMode] 与缩放倍率计算视频视口目标边界及越界源/目标同步裁剪。 */
 private object GlSurfaceGeometry {
     fun computeDestinationBounds(
         viewportWidth: Int,

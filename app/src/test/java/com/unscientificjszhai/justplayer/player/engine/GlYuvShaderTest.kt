@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.opengl.GLES20
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -180,6 +181,13 @@ class GlYuvShaderTest {
         assertEquals(YuvTransferFunction.HLG, GlVideoSurfaceManager.resolveTransferFunction(2f))
         assertEquals(YuvTransferFunction.SDR, GlVideoSurfaceManager.resolveTransferFunction(42f))
         assertEquals(YuvTransferFunction.SDR, GlVideoSurfaceManager.resolveTransferFunction(Float.NEGATIVE_INFINITY))
+    }
+
+    /** 验证 8-bit 平面使用线性滤波而 10/12-bit 小端平面切换为最近邻滤波以消除进位色度伪影。 */
+    @Test
+    fun resolveYuvTextureFilter_usesLinearFor8BitAndNearestFor16BitLe() {
+        assertEquals(GLES20.GL_LINEAR, GlVideoSurfaceManager.resolveYuvTextureFilter(is16BitLe = false))
+        assertEquals(GLES20.GL_NEAREST, GlVideoSurfaceManager.resolveYuvTextureFilter(is16BitLe = true))
     }
 
     /** 在直出模式（`useOpenGl = false`）调用 `renderYuvFrame` 时，应跳过上传回调并安全返回 `false`。 */
