@@ -11,6 +11,8 @@ import android.system.Os
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.text.Cue
+import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -36,7 +38,10 @@ import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.Subtitle
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
@@ -60,21 +65,127 @@ private const val STEREO_CHANNEL_COUNT = 2
 private val EXCLUDED_HARDWARE_CODEC_TOKENS = listOf("c2.android.", "OMX.google.", "goldfish", "ranchu")
 
 /**
+ * 故障隔离字幕解析器包装层，拦截单条损坏字幕样本（如畸形 PGS/DVB/VobSub 位图包）抛出的异常并静默丢弃。
+ *
+ * 防止单个损坏字幕包在容器解封装或 `TextRenderer` 阶段抛出未捕获异常而中断正常视频与音频播放。
+ *
+ * @param delegate 被包装的底层 Media3 字幕解析器。
+ */
+@OptIn(UnstableApi::class)
+internal class SafeSubtitleParser(
+    private val delegate: Media3SubtitleParser,
+) : Media3SubtitleParser {
+    override fun parse(
+        data: ByteArray,
+        outputOptions: Media3SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        parse(data, 0, data.size, outputOptions, output)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // 拦截任意损坏字幕载荷触发的解析异常，保障音视频主链路零传播。
+    override fun parse(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        outputOptions: Media3SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        try {
+            delegate.parse(data, offset, length, outputOptions, output)
+        } catch (error: Exception) {
+            RedactingLogger.w("SubtitleIsolation", "丢弃损坏的容器字幕样本：${error.javaClass.simpleName}")
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // 拦截兼容字幕解析入口的异常并回退为空字幕，防止中断播放。
+    override fun parseToLegacySubtitle(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Subtitle =
+        try {
+            delegate.parseToLegacySubtitle(data, offset, length)
+        } catch (error: Exception) {
+            RedactingLogger.w("SubtitleIsolation", "丢弃损坏的兼容字幕样本：${error.javaClass.simpleName}")
+            EMPTY_LEGACY_SUBTITLE
+        }
+
+    override fun reset() {
+        delegate.reset()
+    }
+
+    override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
+
+    /** 持有在兼容解析路径捕获异常时返回的空字幕占位实例。 */
+    private companion object {
+        val EMPTY_LEGACY_SUBTITLE =
+            object : Subtitle {
+                override fun getNextEventTimeIndex(timeUs: Long): Int = C.INDEX_UNSET
+
+                override fun getEventTimeCount(): Int = 0
+
+                override fun getEventTime(index: Int): Long = 0L
+
+                override fun getCues(timeUs: Long): List<Cue> = emptyList()
+            }
+    }
+}
+
+/**
+ * 构建带故障隔离能力的 Media3 字幕解析器工厂。
+ *
+ * 仅为 [JustPlayerSubtitleRenderer] 接管的文本轨保留原始样本和样式头；其余图形字幕（如 PGS/DVB/VobSub）
+ * 统一经由 [SafeSubtitleParser] 包装，确保单个畸形字幕样本不会导致解封装崩溃。
+ *
+ * @param delegate 底层 Media3 字幕解析器工厂，默认使用 [DefaultSubtitleParserFactory]。
+ * @return 支持选择性透传与异常隔离的字幕解析器工厂。
+ */
+@OptIn(UnstableApi::class)
+internal fun createFaultTolerantSubtitleParserFactory(
+    delegate: Media3SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+): Media3SubtitleParser.Factory =
+    object : Media3SubtitleParser.Factory by delegate {
+        override fun supportsFormat(format: Format): Boolean =
+            format.sampleMimeType !in JustPlayerSubtitleRenderer.SUPPORTED_TEXT_MIMES && delegate.supportsFormat(format)
+
+        override fun create(format: Format): Media3SubtitleParser = SafeSubtitleParser(delegate.create(format))
+    }
+
+/**
  * 仅为 [JustPlayerSubtitleRenderer] 接管的文本轨保留原始样本和样式头。
- * PGS 等图形字幕需在提取时转换为 Media3 cues，供 [TextRenderer] 直接渲染。
+ * PGS 等图形字幕需在提取时经由故障隔离解析器转换为 Media3 cues，供 [TextRenderer] 直接渲染。
  *
  * @return 按内嵌字幕的渲染方式配置的 Media3 提取器工厂。
  */
 @OptIn(UnstableApi::class)
-internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory {
-    val defaultParsers = DefaultSubtitleParserFactory()
-    val subtitleParsers =
-        object : Media3SubtitleParser.Factory by defaultParsers {
-            override fun supportsFormat(format: Format): Boolean =
-                format.sampleMimeType !in JustPlayerSubtitleRenderer.SUPPORTED_TEXT_MIMES && defaultParsers.supportsFormat(format)
+internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory =
+    DefaultExtractorsFactory().setSubtitleParserFactory(createFaultTolerantSubtitleParserFactory())
+
+/**
+ * 按当前会话容器回退策略排列 Media3 默认提取器与 [FfmpegContainerExtractor] 的探测优先级。
+ *
+ * 常规场景将 Media3 默认提取器置于前排以获得最低开销；当默认提取器解析畸形容器失败并触发
+ * 会话级兜底时，将 [ffmpegExtractor] 置于首位交由容错更强的 `libavformat` 接管解复用。
+ *
+ * @param defaultExtractors Media3 内置默认提取器数组。
+ * @param ffmpegExtractor FFmpeg 容器解复用器实例。
+ * @param preferFfmpegExtractor 是否将 FFmpeg 解复用器置于首位。
+ * @return 排序后的提取器数组。
+ */
+@OptIn(UnstableApi::class)
+internal fun orderContainerExtractors(
+    defaultExtractors: Array<Extractor>,
+    ffmpegExtractor: Extractor,
+    preferFfmpegExtractor: Boolean,
+): Array<Extractor> =
+    if (preferFfmpegExtractor) {
+        Array(defaultExtractors.size + 1) { index ->
+            if (index == 0) ffmpegExtractor else defaultExtractors[index - 1]
         }
-    return DefaultExtractorsFactory().setSubtitleParserFactory(subtitleParsers)
-}
+    } else {
+        defaultExtractors + ffmpegExtractor
+    }
 
 /**
  * 基于 POSIX `Os.pread` 读取本地或已缓存 [ParcelFileDescriptor] 的 Media3 数据源。

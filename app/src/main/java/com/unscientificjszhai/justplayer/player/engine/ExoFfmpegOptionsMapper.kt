@@ -132,6 +132,7 @@ object ExoFfmpegOptionsMapper {
      * @param hdrContent 是否识别为 HDR 视频。
      * @param sessionDecodeModeOverride 当前媒体会话临时覆盖的解码模式，空值表示沿用全局设置。
      * @param sessionVideoFallbackActive 当前媒体会话是否已触发硬件视频解码静默热回退。
+     * @param sessionAudioFallbackToFfmpeg 当前媒体会话是否已触发系统音频向 FFmpeg 音频软解的一级静默回退。
      * @return 本次会话应使用的结构化解码与渲染选项。
      */
     fun map(
@@ -141,6 +142,7 @@ object ExoFfmpegOptionsMapper {
         hdrContent: Boolean = false,
         sessionDecodeModeOverride: VideoDecodeMode? = null,
         sessionVideoFallbackActive: Boolean = false,
+        sessionAudioFallbackToFfmpeg: Boolean = false,
     ): ExoFfmpegOptions {
         val normalized = SettingsValues.normalize(settings)
         val advanced = normalized.advanced
@@ -167,7 +169,7 @@ object ExoFfmpegOptionsMapper {
             hardwareEnabled = hardwareEnabled,
             useOpenGlRenderer = useOpenGlRenderer,
             stereoDownmixEnabled = advanced.stereoDownmixEnabled,
-            preferFfmpegAudio = advanced.preferFfmpegAudio,
+            preferFfmpegAudio = advanced.preferFfmpegAudio || sessionAudioFallbackToFfmpeg,
             deblockingMode = advanced.deblockingMode,
             frameSkipEnabled = advanced.frameSkipEnabled,
             cachingMs = cachingMs,

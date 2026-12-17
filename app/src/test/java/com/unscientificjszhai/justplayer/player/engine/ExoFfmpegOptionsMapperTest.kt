@@ -108,6 +108,27 @@ class ExoFfmpegOptionsMapperTest {
         assertTrue(mapped.useOpenGlRenderer)
     }
 
+    /** 验证触发单会话音频向 FFmpeg 软解回退时，仅提升本次会话 `preferFfmpegAudio` 而不影响视频硬解配置。 */
+    @Test
+    fun sessionAudioFallbackToFfmpeg_enablesPreferFfmpegAudioWithoutAffectingVideoHardware() {
+        val settings =
+            AppSettings(
+                playback = PlaybackSettings(decodeMode = VideoDecodeMode.HARDWARE_PREFER),
+                advanced = AdvancedPlaybackSettings(preferFfmpegAudio = false),
+            )
+        val mapped =
+            ExoFfmpegOptionsMapper.map(
+                settings = settings,
+                isLan = false,
+                hdrDisplay = true,
+                hdrContent = true,
+                sessionAudioFallbackToFfmpeg = true,
+            )
+        assertTrue(mapped.preferFfmpegAudio)
+        assertTrue(mapped.hardwareEnabled)
+        assertEquals(VideoDecodeMode.HARDWARE_PREFER, mapped.decodeMode)
+    }
+
     /** 验证单会话解码模式覆盖优先于全局设置，可双向在硬件优先与软件解码之间临时切换。 */
     @Test
     fun sessionDecodeModeOverride_takesPrecedenceOverGlobalSetting() {
