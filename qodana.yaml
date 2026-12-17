@@ -11,6 +11,12 @@ profile:
 
 bootstrap: |
   set -eu
+  # Qodana restores cached IDE settings before running bootstrap.
+  if [ "${JUSTPLAYER_QODANA_CONFIGURE_ENTRY_POINTS:-}" = true ]; then
+    mkdir -p .idea
+    cp config/qodana/misc.xml .idea/misc.xml
+  fi
+
   platform_jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
   build_tools_metadata="$ANDROID_HOME/build-tools/36.0.0/source.properties"
   if [ ! -f "$platform_jar" ] || [ ! -f "$build_tools_metadata" ]; then
