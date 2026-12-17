@@ -8,7 +8,7 @@ hilt = "2.61"
 detekt = "1.23.8"
 
 # Android 基础、界面与导航
-coreKtx = "1.19.1"
+coreKtx = "1.20.0"
 activityCompose = "1.13.0"
 # 2026.11.01 起需要 compileSdk 37.1，项目使用 37.0。
 composeBom = "2026.09.00"
