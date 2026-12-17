@@ -11,18 +11,110 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer
 
+private const val DEFAULT_CHANNEL_COUNT = 2
+private const val DEFAULT_SAMPLE_RATE = 48_000
+private const val MAX_DIRECT_CHANNEL_COUNT = 8
+
+/**
+ * 描述 FFmpeg 音频软解与下游 [AudioSink] 协商后确定的输出 PCM 策略。
+ *
+ * @property channelCount 最终输出到 [AudioSink] 的目标声道数。
+ * @property sampleRate 最终输出采样率（Hz）。
+ * @property pcmEncoding 最终选定的 PCM 采样编码（`ENCODING_PCM_FLOAT` 或 `ENCODING_PCM_16BIT`）。
+ * @property downmixToStereo 是否需要在原生重采样层执行 ITU-R BS.775 多声道立体声下混。
+ */
+internal data class FfmpegAudioOutputPlan(
+    val channelCount: Int,
+    val sampleRate: Int,
+    val pcmEncoding: Int,
+    val downmixToStereo: Boolean,
+) {
+    /** 当前协商结果是否输出 32-bit Float PCM。 */
+    val outputFloat: Boolean
+        get() = pcmEncoding == C.ENCODING_PCM_FLOAT
+}
+
+/**
+ * 根据源音频轨道参数、立体声下混设置与下游音频槽支持能力，协商 FFmpeg 音频软解输出格式。
+ *
+ * 协商优先级如下：
+ * 1. 当开启 [forceStereoDownmix] 且源声道数大于 2，或源声道数超过 8 时，直接以立体声（2 声道）探测，
+ *    优先选择 32-bit Float PCM，其次回退 16-bit PCM；
+ * 2. 否则先以源声道数探测 32-bit Float PCM 与 16-bit PCM；若下游不支持源多声道且源声道数大于 2，
+ *    则自动回退至 ITU-R BS.775 立体声下混并按 Float 优先协商。
+ *
+ * @param sourceChannelCount 轨道声明的源声道数，未知或非法时按立体声处理。
+ * @param sourceSampleRate 轨道声明的源采样率，未知或非法时按 48 kHz 处理。
+ * @param forceStereoDownmix 是否强制将多声道（`> 2` 声道）音频下混至立体声。
+ * @param sinkSupports 查询下游 [AudioSink] 是否支持指定声道数、采样率与 PCM 编码的回调。
+ * @return 协商成功的输出方案；若下游均不支持则返回空。
+ */
+internal fun resolveAudioOutputPlan(
+    sourceChannelCount: Int,
+    sourceSampleRate: Int,
+    forceStereoDownmix: Boolean,
+    sinkSupports: (channelCount: Int, sampleRate: Int, pcmEncoding: Int) -> Boolean,
+): FfmpegAudioOutputPlan? {
+    val srcChannels = sourceChannelCount.takeIf { it != Format.NO_VALUE && it > 0 } ?: DEFAULT_CHANNEL_COUNT
+    val srcSampleRate = sourceSampleRate.takeIf { it != Format.NO_VALUE && it > 0 } ?: DEFAULT_SAMPLE_RATE
+    val mustDownmix = (forceStereoDownmix && srcChannels > DEFAULT_CHANNEL_COUNT) || srcChannels > MAX_DIRECT_CHANNEL_COUNT
+    if (mustDownmix) {
+        return pickEncodingForChannels(DEFAULT_CHANNEL_COUNT, srcSampleRate, downmixToStereo = true, sinkSupports = sinkSupports)
+    }
+    val directPlan = pickEncodingForChannels(srcChannels, srcSampleRate, downmixToStereo = false, sinkSupports = sinkSupports)
+    if (directPlan != null) {
+        return directPlan
+    }
+    return if (srcChannels > DEFAULT_CHANNEL_COUNT) {
+        pickEncodingForChannels(DEFAULT_CHANNEL_COUNT, srcSampleRate, downmixToStereo = true, sinkSupports = sinkSupports)
+    } else {
+        null
+    }
+}
+
+private fun pickEncodingForChannels(
+    channels: Int,
+    sampleRate: Int,
+    downmixToStereo: Boolean,
+    sinkSupports: (channelCount: Int, sampleRate: Int, pcmEncoding: Int) -> Boolean,
+): FfmpegAudioOutputPlan? =
+    when {
+        sinkSupports(channels, sampleRate, C.ENCODING_PCM_FLOAT) ->
+            FfmpegAudioOutputPlan(
+                channelCount = channels,
+                sampleRate = sampleRate,
+                pcmEncoding = C.ENCODING_PCM_FLOAT,
+                downmixToStereo = downmixToStereo,
+            )
+
+        sinkSupports(channels, sampleRate, C.ENCODING_PCM_16BIT) ->
+            FfmpegAudioOutputPlan(
+                channelCount = channels,
+                sampleRate = sampleRate,
+                pcmEncoding = C.ENCODING_PCM_16BIT,
+                downmixToStereo = downmixToStereo,
+            )
+
+        else -> null
+    }
+
 /**
  * 基于 FFmpeg 软解的 Media3 音频渲染器，补充 AC-3、E-AC-3、DTS、TrueHD、FLAC、Opus 等解码能力。
+ *
+ * 优先与下游 [AudioSink] 协商 32-bit Float PCM 输出，并支持按用户配置或设备声道上限触发
+ * ITU-R BS.775 立体声下混。
  *
  * @param eventHandler 派发音频渲染器回调事件的主线程处理器。
  * @param eventListener 监听解码器启用与输出事件的监听器。
  * @param audioSink 下游音频输出槽，承载均衡器、音量增益与倍速保调处理器。
+ * @param forceStereoDownmix 是否强制将超过 2 声道的音轨下混为立体声输出。
  */
 @OptIn(UnstableApi::class)
 internal class FfmpegAudioRenderer(
     eventHandler: Handler?,
     eventListener: AudioRendererEventListener?,
     audioSink: AudioSink,
+    private val forceStereoDownmix: Boolean = false,
 ) : DecoderAudioRenderer<FfmpegAudioDecoder>(eventHandler, eventListener, audioSink) {
     override fun getName(): String = "JustPlayerFfmpegAudioRenderer"
 
@@ -37,21 +129,22 @@ internal class FfmpegAudioRenderer(
         if (!FfmpegLibrary.supportsAudioMime(mimeType)) {
             return C.FORMAT_UNSUPPORTED_SUBTYPE
         }
-        val pcmFormat =
-            Format
-                .Builder()
-                .setSampleMimeType(MimeTypes.AUDIO_RAW)
-                .setChannelCount(format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 } ?: 2)
-                .setSampleRate(format.sampleRate.takeIf { it != Format.NO_VALUE && it > 0 } ?: 48_000)
-                .setPcmEncoding(C.ENCODING_PCM_16BIT)
-                .build()
-        return if (sinkSupportsFormat(pcmFormat)) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_SUBTYPE
+        return if (negotiateOutputPlan(format) != null) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_SUBTYPE
     }
 
     override fun createDecoder(
         format: Format,
         cryptoConfig: CryptoConfig?,
-    ): FfmpegAudioDecoder = FfmpegAudioDecoder(format)
+    ): FfmpegAudioDecoder {
+        val plan = negotiateOutputPlan(format)
+        val outputFloat = plan?.outputFloat ?: false
+        val downmixToStereo = plan?.downmixToStereo ?: (forceStereoDownmix && format.channelCount > DEFAULT_CHANNEL_COUNT)
+        return FfmpegAudioDecoder(
+            format = format,
+            outputFloat = outputFloat,
+            downmixToStereo = downmixToStereo,
+        )
+    }
 
     override fun getOutputFormat(decoder: FfmpegAudioDecoder): Format =
         Format
@@ -63,4 +156,22 @@ internal class FfmpegAudioRenderer(
             .build()
 
     override fun supportsMixedMimeTypeAdaptation(): Int = ADAPTIVE_NOT_SEAMLESS
+
+    private fun negotiateOutputPlan(format: Format): FfmpegAudioOutputPlan? =
+        resolveAudioOutputPlan(
+            sourceChannelCount = format.channelCount,
+            sourceSampleRate = format.sampleRate,
+            forceStereoDownmix = forceStereoDownmix,
+            sinkSupports = { channels, sampleRate, pcmEncoding ->
+                sinkSupportsFormat(
+                    Format
+                        .Builder()
+                        .setSampleMimeType(MimeTypes.AUDIO_RAW)
+                        .setChannelCount(channels)
+                        .setSampleRate(sampleRate)
+                        .setPcmEncoding(pcmEncoding)
+                        .build(),
+                )
+            },
+        )
 }
