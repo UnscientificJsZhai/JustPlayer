@@ -318,10 +318,11 @@ internal class PlaybackInput : Closeable {
             if (!trailingIndex && !(size < 0 && resume)) return prefix to size
 
             // 后置 moov 须先读到文件尾，再返回 mdat 播放。仅这类 MP4 临时保留顺读内容。
-            var cache =
+            val openedCache =
                 if (trailingIndex && size <= availableCacheBytes(context.cacheDir)) openUnlinkedCache(context) else null
             var length = prefix.size.toLong()
-            try {
+            openedCache.use { initialCache ->
+                var cache = initialCache
                 cache = writeCache(cache, prefix, prefix.size)
                 while (true) {
                     opening.ensureActive()
@@ -335,8 +336,6 @@ internal class PlaybackInput : Closeable {
                     it.seek(0)
                     fd = ParcelFileDescriptor.dup(it.fd)
                 }
-            } finally {
-                cache?.close()
             }
             return prefix to length
         }

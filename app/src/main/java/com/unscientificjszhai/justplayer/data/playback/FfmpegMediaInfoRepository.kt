@@ -444,7 +444,8 @@ class FfmpegMediaInfoRepository
                         WHENCE_END -> if (total >= 0L) total + offset else -1L
                         else -> -1L
                     }
-                val valid = next >= 0L && (total < 0L || next <= total)
+                val maxPosition = if (total >= 0L) total else Long.MAX_VALUE
+                val valid = next in 0L..maxPosition
                 return if (valid) {
                     position = next
                     position
