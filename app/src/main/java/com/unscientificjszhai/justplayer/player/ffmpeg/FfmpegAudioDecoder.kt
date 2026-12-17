@@ -15,6 +15,7 @@ private const val INPUT_BUFFER_COUNT = 16
 private const val OUTPUT_BUFFER_COUNT = 16
 private const val INITIAL_INPUT_BUFFER_SIZE = 16 * 1024
 private const val FORMAT_INFO_FIELD_COUNT = 3
+private const val FORMAT_INFO_ENCODING_UNSET = -1
 private const val DEFAULT_AUDIO_SAMPLE_RATE = 48_000
 private const val DEFAULT_STEREO_CHANNELS = 2
 private const val MAX_PASSTHROUGH_CHANNELS = 8
@@ -117,6 +118,14 @@ internal class FfmpegAudioDecoder(
 
         val data = inputBuffer.data
         val inputSize = data?.limit() ?: 0
+        if (shouldSkipEmptyAudioInput(inputSize, inputBuffer.isEndOfStream)) {
+            skipOutputBuffer(outputBuffer, inputBuffer.timeUs)
+            return null
+        }
+
+        formatInfo[0] = 0
+        formatInfo[1] = 0
+        formatInfo[2] = FORMAT_INFO_ENCODING_UNSET
         val totalBytes =
             FfmpegLibrary.decodeAudioPacket(
                 handle = handle,
@@ -129,10 +138,7 @@ internal class FfmpegAudioDecoder(
             if (totalBytes == 0) {
                 applyReportedFormatInfo()
             }
-            val emptyBuf = outputBuffer.init(inputBuffer.timeUs, 0)
-            emptyBuf.position(0)
-            emptyBuf.limit(0)
-            outputBuffer.shouldBeSkipped = true
+            skipOutputBuffer(outputBuffer, inputBuffer.timeUs)
             return null
         }
 
@@ -150,10 +156,20 @@ internal class FfmpegAudioDecoder(
         return null
     }
 
+    private fun skipOutputBuffer(
+        outputBuffer: SimpleDecoderOutputBuffer,
+        timeUs: Long,
+    ) {
+        val emptyBuf = outputBuffer.init(timeUs, 0)
+        emptyBuf.position(0)
+        emptyBuf.limit(0)
+        outputBuffer.shouldBeSkipped = true
+    }
+
     private fun applyReportedFormatInfo() {
         if (formatInfo[0] > 0) sampleRate = formatInfo[0]
         if (formatInfo[1] > 0) channelCount = formatInfo[1]
-        encoding = if (formatInfo[2] != 0) C.ENCODING_PCM_FLOAT else C.ENCODING_PCM_16BIT
+        encoding = resolveReportedPcmEncoding(formatInfo[2], encoding)
     }
 
     override fun release() {
@@ -174,6 +190,35 @@ internal class FfmpegAudioDecoder(
          * @return 统一格式的展示名称 `FFmpeg (<codecName>)`。
          */
         internal fun formatAudioDecoderName(codecName: String): String = "FFmpeg ($codecName)"
+
+        /**
+         * 判断当前输入音频包是否属于非流末尾（non-EOS）的空包，避免误发 `null` 包导致原生解码器永久进入 drain/EOF 状态。
+         *
+         * @param inputSize 输入缓冲区有效字节数。
+         * @param isEndOfStream 当前输入包是否携带流末尾（EOS）标记。
+         * @return 为非 EOS 空包且应直接跳过时返回真。
+         */
+        internal fun shouldSkipEmptyAudioInput(
+            inputSize: Int,
+            isEndOfStream: Boolean,
+        ): Boolean = inputSize <= 0 && !isEndOfStream
+
+        /**
+         * 根据原生层回填的浮点标识更新 PCM 采样编码；若本次调用未写入标识（负值哨兵）则保留当前编码不变。
+         *
+         * @param reportedFloatFlag 原生层回填值（`1` = Float，`0` = 16-bit，负值表示未写入）。
+         * @param currentEncoding 当前已确认的 PCM 采样编码。
+         * @return 更新后的 PCM 采样编码。
+         */
+        internal fun resolveReportedPcmEncoding(
+            reportedFloatFlag: Int,
+            currentEncoding: Int,
+        ): Int =
+            when {
+                reportedFloatFlag < 0 -> currentEncoding
+                reportedFloatFlag != 0 -> C.ENCODING_PCM_FLOAT
+                else -> C.ENCODING_PCM_16BIT
+            }
 
         /**
          * 根据源音轨声道数与立体声下混开关计算解码器的初始输出声道数。

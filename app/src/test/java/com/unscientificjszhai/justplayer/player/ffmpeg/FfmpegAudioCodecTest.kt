@@ -260,4 +260,22 @@ class FfmpegAudioCodecTest {
         assertEquals(2, FfmpegAudioDecoder.resolveInitialChannelCount(12, downmixToStereo = false))
         assertEquals(2, FfmpegAudioDecoder.resolveInitialChannelCount(Format.NO_VALUE, downmixToStereo = false))
     }
+
+    /** 非 EOS 空音频包必须直接跳过，防止误发 drain 使解码器永久进入 EOF；EOS 空包和有效包则应送入原生层。 */
+    @Test
+    fun shouldSkipEmptyAudioInput_skipsOnlyNonEosEmptyPackets() {
+        assertTrue(FfmpegAudioDecoder.shouldSkipEmptyAudioInput(inputSize = 0, isEndOfStream = false))
+        assertTrue(FfmpegAudioDecoder.shouldSkipEmptyAudioInput(inputSize = -1, isEndOfStream = false))
+        assertFalse(FfmpegAudioDecoder.shouldSkipEmptyAudioInput(inputSize = 0, isEndOfStream = true))
+        assertFalse(FfmpegAudioDecoder.shouldSkipEmptyAudioInput(inputSize = 128, isEndOfStream = false))
+    }
+
+    /** 原生层未回填浮点标识（负值哨兵）时应保留当前 Float/16-bit 编码，不被误覆盖为 16-bit。 */
+    @Test
+    fun resolveReportedPcmEncoding_preservesCurrentWhenUnsetAndUpdatesWhenReported() {
+        assertEquals(C.ENCODING_PCM_FLOAT, FfmpegAudioDecoder.resolveReportedPcmEncoding(-1, C.ENCODING_PCM_FLOAT))
+        assertEquals(C.ENCODING_PCM_16BIT, FfmpegAudioDecoder.resolveReportedPcmEncoding(-1, C.ENCODING_PCM_16BIT))
+        assertEquals(C.ENCODING_PCM_FLOAT, FfmpegAudioDecoder.resolveReportedPcmEncoding(1, C.ENCODING_PCM_16BIT))
+        assertEquals(C.ENCODING_PCM_16BIT, FfmpegAudioDecoder.resolveReportedPcmEncoding(0, C.ENCODING_PCM_FLOAT))
+    }
 }

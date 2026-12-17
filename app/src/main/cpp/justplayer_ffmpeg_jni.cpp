@@ -50,6 +50,7 @@ constexpr int kPcm16BytesPerSample = 2;
 constexpr int kPcmFloatBytesPerSample = 4;
 constexpr int kMaxPassthroughChannels = 8;
 constexpr int kResamplerGuardSamples = 32;
+constexpr size_t kMaxAudioAccumBytes = 64u * 1024u * 1024u;
 constexpr double kItuCenterMixLevel = 0.70710678;
 constexpr double kItuSurroundMixLevel = 0.70710678;
 constexpr double kItuLfeMixLevel = 0.0;
@@ -186,6 +187,40 @@ bool assignExtraData(JNIEnv* env, AVCodecContext* ctx, jbyteArray extraData) {
 /** 返回当前音频上下文单个样本占用的字节数（32-bit Float 为 4，16-bit PCM 为 2）。 */
 inline int outputBytesPerSample(const AudioDecoderContext* ctx) {
     return ctx->outputFloat ? kPcmFloatBytesPerSample : kPcm16BytesPerSample;
+}
+
+/** 计算累加缓冲扩容目标容量，防止 32/64 位整数乘法或加法回绕及超限内存分配。 */
+bool computeSafeAccumTargetSize(
+    size_t currentOffset,
+    int maxOutSamples,
+    int channels,
+    int bytesPerSample,
+    size_t& outTargetSize) {
+    if (maxOutSamples <= 0 || channels <= 0 || bytesPerSample <= 0) {
+        return false;
+    }
+    const uint64_t sampleBytes = static_cast<uint64_t>(channels) * static_cast<uint64_t>(bytesPerSample);
+    const uint64_t neededBytes = static_cast<uint64_t>(maxOutSamples) * sampleBytes;
+    if (neededBytes > kMaxAudioAccumBytes || currentOffset > kMaxAudioAccumBytes - static_cast<size_t>(neededBytes)) {
+        return false;
+    }
+    outTargetSize = currentOffset + static_cast<size_t>(neededBytes);
+    return true;
+}
+
+/** 将当前音频解码上下文确认的采样率、声道数与浮点标识统一回填至 Kotlin 数组。 */
+void fillAudioFormatInfo(JNIEnv* env, const AudioDecoderContext* ctx, jintArray outFormatInfo) {
+    if (outFormatInfo == nullptr) {
+        return;
+    }
+    const jsize infoLen = env->GetArrayLength(outFormatInfo);
+    if (infoLen >= 3) {
+        const jint info[3] = {ctx->outSampleRate, ctx->outChannels, ctx->outputFloat ? 1 : 0};
+        env->SetIntArrayRegion(outFormatInfo, 0, 3, info);
+    } else if (infoLen >= 2) {
+        const jint info[2] = {ctx->outSampleRate, ctx->outChannels};
+        env->SetIntArrayRegion(outFormatInfo, 0, 2, info);
+    }
 }
 
 /** 确保重采样上下文匹配当前解码帧的采样率、声道布局、浮点输出与 ITU-R BS.775 下混配置。 */
@@ -415,11 +450,24 @@ const AVFrame* convertFrameToStagingYuv(VideoDecoderContext* ctx, const AVFrame*
         ctx->yuvStagingFrame->data,
         ctx->yuvStagingFrame->linesize);
 
-    ctx->yuvStagingFrame->colorspace = src->colorspace;
+    const bool srcIsRgbOrPal =
+        desc != nullptr && ((desc->flags & AV_PIX_FMT_FLAG_RGB) != 0 || (desc->flags & AV_PIX_FMT_FLAG_PAL) != 0);
     const bool srcIsYuvJ = srcFmt == AV_PIX_FMT_YUVJ420P || srcFmt == AV_PIX_FMT_YUVJ422P || srcFmt == AV_PIX_FMT_YUVJ444P;
-    ctx->yuvStagingFrame->color_range =
-        (src->color_range == AVCOL_RANGE_UNSPECIFIED && srcIsYuvJ) ? AVCOL_RANGE_JPEG : src->color_range;
-    ctx->yuvStagingFrame->color_trc = src->color_trc;
+    if (srcIsRgbOrPal) {
+        // sws_scale 默认将 RGB/BGR/PAL8 转为 BT.601 Limited Range YUV
+        ctx->yuvStagingFrame->colorspace = AVCOL_SPC_BT470BG;
+        ctx->yuvStagingFrame->color_range = AVCOL_RANGE_MPEG;
+        ctx->yuvStagingFrame->color_trc = AVCOL_TRC_UNSPECIFIED;
+    } else if (srcIsYuvJ) {
+        // sws_scale 将 YUVJ* 转为标准 YUV420P 时自动从 JPEG Full Range 映射至 MPEG Limited Range
+        ctx->yuvStagingFrame->colorspace = src->colorspace;
+        ctx->yuvStagingFrame->color_range = AVCOL_RANGE_MPEG;
+        ctx->yuvStagingFrame->color_trc = src->color_trc;
+    } else {
+        ctx->yuvStagingFrame->colorspace = src->colorspace;
+        ctx->yuvStagingFrame->color_range = src->color_range;
+        ctx->yuvStagingFrame->color_trc = src->color_trc;
+    }
     if (!describePlanarYuvFormat(dstFmt, width, height, outLayout) ||
         !canUploadPlanarFrameDirectly(ctx->yuvStagingFrame, outLayout)) {
         return nullptr;
@@ -647,7 +695,11 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
         ctx->packet->size = inputSize;
         const int sendRet = avcodec_send_packet(ctx->codecCtx, ctx->packet);
         if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
-            return sendRet == AVERROR_EOF ? 0 : -2;
+            if (sendRet == AVERROR_EOF) {
+                fillAudioFormatInfo(env, ctx, outFormatInfo);
+                return 0;
+            }
+            return -2;
         }
     } else {
         avcodec_send_packet(ctx->codecCtx, nullptr);
@@ -675,9 +727,13 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
             continue;
         }
         const size_t offset = ctx->pcmAccumBuffer.size();
-        const size_t neededBytes =
-            static_cast<size_t>(maxOutSamples) * static_cast<size_t>(ctx->outChannels) * static_cast<size_t>(bytesPerSample);
-        ctx->pcmAccumBuffer.resize(offset + neededBytes);
+        size_t targetSize = 0;
+        if (!computeSafeAccumTargetSize(offset, maxOutSamples, ctx->outChannels, bytesPerSample, targetSize)) {
+            av_frame_unref(ctx->frame);
+            ctx->pcmAccumBuffer.clear();
+            return -6;
+        }
+        ctx->pcmAccumBuffer.resize(targetSize);
 
         uint8_t* dstPlanes[1] = {ctx->pcmAccumBuffer.data() + offset};
         const int converted = swr_convert(
@@ -703,9 +759,12 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
             const int bytesPerSample = outputBytesPerSample(ctx);
             const int maxOutSamples = pendingSamples + kResamplerGuardSamples;
             const size_t offset = ctx->pcmAccumBuffer.size();
-            const size_t neededBytes =
-                static_cast<size_t>(maxOutSamples) * static_cast<size_t>(ctx->outChannels) * static_cast<size_t>(bytesPerSample);
-            ctx->pcmAccumBuffer.resize(offset + neededBytes);
+            size_t targetSize = 0;
+            if (!computeSafeAccumTargetSize(offset, maxOutSamples, ctx->outChannels, bytesPerSample, targetSize)) {
+                ctx->pcmAccumBuffer.clear();
+                return -6;
+            }
+            ctx->pcmAccumBuffer.resize(targetSize);
             uint8_t* dstPlanes[1] = {ctx->pcmAccumBuffer.data() + offset};
             const int flushed = swr_convert(ctx->swrCtx, dstPlanes, maxOutSamples, nullptr, 0);
             if (flushed > 0) {
@@ -718,21 +777,7 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
         }
     }
 
-    if (outFormatInfo != nullptr) {
-        const jsize infoLen = env->GetArrayLength(outFormatInfo);
-        if (infoLen >= 3) {
-            jint info[3] = {ctx->outSampleRate, ctx->outChannels, ctx->outputFloat ? 1 : 0};
-            env->SetIntArrayRegion(outFormatInfo, 0, 3, info);
-        } else if (infoLen >= 2) {
-            jint info[2] = {ctx->outSampleRate, ctx->outChannels};
-            env->SetIntArrayRegion(outFormatInfo, 0, 2, info);
-        }
-    }
-
-    if (ctx->pcmAccumBuffer.size() > static_cast<size_t>(INT32_MAX)) {
-        ctx->pcmAccumBuffer.clear();
-        return -6;
-    }
+    fillAudioFormatInfo(env, ctx, outFormatInfo);
     return static_cast<jint>(ctx->pcmAccumBuffer.size());
 }
 
