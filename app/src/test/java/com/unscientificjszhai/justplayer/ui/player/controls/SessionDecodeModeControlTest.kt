@@ -234,6 +234,8 @@ class SessionDecodeModeControlTest {
         override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
             transform(state.value).also { state.value = it }
     }
+
+    /** 提供固定亮度与音量且不触发外部系统设置事件的纯 JVM 测试网关。 */
     private class FakeSystemControlGateway : SystemControlGateway {
         override fun readBrightnessFloat(): Float = 0.5f
 
@@ -248,6 +250,7 @@ class SessionDecodeModeControlTest {
         override fun observeSystemSettingsChanges(): Flow<Unit> = emptyFlow()
     }
 
+    /** 返回空播放列表的轻量仓库替身，供控制层单测隔离播放列表依赖。 */
     private object EmptyPlaylistRepository : PlaylistRepository {
         override val playlists: Flow<List<PlaylistSummary>> = flowOf(emptyList())
 
@@ -279,6 +282,7 @@ class SessionDecodeModeControlTest {
         ) = Unit
     }
 
+    /** 记录单会话解码模式调用并提供可配置媒体信息文本的播放引擎替身。 */
     private class FakePlayerEngine : PlayerEngine {
         override val state = MutableStateFlow(PlaybackSessionState())
         val sessionDecodeModeCalls = mutableListOf<VideoDecodeMode?>()

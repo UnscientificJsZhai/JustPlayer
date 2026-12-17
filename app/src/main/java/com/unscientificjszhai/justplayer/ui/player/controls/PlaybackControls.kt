@@ -558,25 +558,54 @@ data class PlaybackControlCallbacks(
  * 抽象系统音量、屏幕亮度、无障碍超时及系统设置监听，便于在纯 JVM 单元测试中替换。
  */
 internal interface SystemControlGateway {
-    /** 读取归一化到 `[0.01f, 1f]` 的系统屏幕亮度。 */
+    /**
+     * 读取归一化到 `[0.01f, 1f]` 范围内的系统屏幕亮度。
+     *
+     * @return 当前系统屏幕浮点亮度值。
+     */
     fun readBrightnessFloat(): Float
 
-    /** 读取整型系统屏幕亮度值。 */
+    /**
+     * 读取整型系统屏幕亮度值。
+     *
+     * @return 范围在 `[1, 255]` 内的整型系统亮度。
+     */
     fun readBrightnessInt(): Int
 
-    /** 读取系统媒体音量百分比（0..100）。 */
+    /**
+     * 读取当前输出设备的系统媒体音量百分比。
+     *
+     * @return 范围在 `0..100` 内的媒体音量百分比。
+     */
     fun readMediaVolumePercent(): Int
 
-    /** 设置系统媒体音量百分比（0..100）。 */
+    /**
+     * 设置当前输出设备的系统媒体音量百分比。
+     *
+     * @param percent 目标音量百分比，范围为 `0..100`。
+     */
     fun setMediaVolumePercent(percent: Int)
 
-    /** 返回锁屏解锁按钮的建议展示超时，单位为毫秒。 */
+    /**
+     * 返回锁屏状态下临时解锁入口的建议展示超时。
+     *
+     * @return 结合无障碍设置计算得到的超时时长，单位为毫秒。
+     */
     fun recommendedUnlockTimeoutMs(): Long
 
-    /** 监听系统亮度或音量等设置变更事件。 */
+    /**
+     * 监听系统亮度或音量等系统设置变更事件。
+     *
+     * @return 每次系统设置变更时发出的通知流。
+     */
     fun observeSystemSettingsChanges(): Flow<Unit>
 }
 
+/**
+ * 基于 Android 系统服务的 [SystemControlGateway] 默认实现，负责读写亮度、媒体音量及监听设置变更。
+ *
+ * @param context 用于获取音频、无障碍服务与内容解析器的上下文。
+ */
 private class AndroidSystemControlGateway(
     context: Context,
 ) : SystemControlGateway {
