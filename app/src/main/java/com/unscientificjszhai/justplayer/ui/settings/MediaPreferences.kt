@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
 import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,14 +54,12 @@ internal fun PlaybackPreferences(
     playback: PlaybackSettings,
     dispatch: (SettingsIntent) -> Unit,
 ) {
-    ChoiceSetting(stringResource(R.string.decode_mode), playback.decodeMode, VideoDecodeMode.entries, label = {
-        stringResource(
-            when (it) {
-                VideoDecodeMode.HARDWARE_PREFER -> R.string.decode_mode_hardware_prefer
-                VideoDecodeMode.SOFTWARE_ONLY -> R.string.decode_mode_software_only
-            },
-        )
-    }) { value -> dispatch(SettingsIntent.Playback { it.copy(decodeMode = value) }) }
+    ChoiceSetting(
+        title = stringResource(R.string.decode_mode),
+        selected = playback.decodeMode,
+        options = VideoDecodeMode.entries,
+        label = { stringResource(decodeModeLabelRes(it)) },
+    ) { value -> dispatch(SettingsIntent.Playback { it.copy(decodeMode = value) }) }
     ChoiceSetting(stringResource(R.string.default_orientation), playback.defaultOrientation, DefaultScreenOrientation.entries, label = {
         stringResource(
             when (it) {
@@ -229,21 +228,37 @@ internal fun SubtitlePreferences(
 }
 
 /**
+ * 返回主解码策略对应的本地化名称字符串资源。
+ *
+ * @param mode 视频与混合管线的主解码策略。
+ * @return 对应的字符串资源标识。
+ */
+@StringRes
+internal fun decodeModeLabelRes(mode: VideoDecodeMode): Int =
+    when (mode) {
+        VideoDecodeMode.HARDWARE_PREFER -> R.string.decode_mode_hardware_prefer
+        VideoDecodeMode.SOFTWARE_ONLY -> R.string.decode_mode_software_only
+    }
+
+/**
  * 将标题和开关组成带选择语义的整行设置项。
  *
  * @param title 供界面与辅助服务显示的选项名。
  * @param checked 当前开关是否启用。
+ * @param supportingText 可选的辅助说明文案，为空时不展示副标题。
  * @param change 接收用户希望设置的新值。
  */
 @Composable
 internal fun ToggleSetting(
     title: String,
     checked: Boolean,
+    supportingText: String? = null,
     change: (Boolean) -> Unit,
 ) {
     val toggleState = stringResource(if (checked) R.string.setting_enabled else R.string.setting_disabled)
     ListItem(
         headlineContent = { Text(title) },
+        supportingContent = supportingText?.let { text -> { Text(text) } },
         trailingContent = { Switch(checked, onCheckedChange = null) },
         modifier = Modifier.semantics { stateDescription = toggleState }.toggleable(checked, role = Role.Switch, onValueChange = change),
     )
@@ -257,6 +272,7 @@ internal fun ToggleSetting(
  * @param selected 当前选项值。
  * @param options 可供选择的值，顺序与对话框显示顺序一致。
  * @param label 将选项值转换为用户可读的名称。
+ * @param supportingText 可选的自定义副标题，为空时展示当前选中项的 [label] 文本。
  * @param dismissIcon 调用方提供的取消图标，默认显示文字按钮。
  * @param select 用户确认某个选项时接收该值。
  */
@@ -266,13 +282,14 @@ internal fun <T> ChoiceSetting(
     selected: T,
     options: List<T>,
     label: @Composable (T) -> String,
+    supportingText: String? = null,
     @DrawableRes dismissIcon: Int? = null,
     select: (T) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
     ListItem(
         headlineContent = { Text(title) },
-        supportingContent = { Text(label(selected)) },
+        supportingContent = { Text(supportingText ?: label(selected)) },
         modifier = Modifier.clickable { open = true },
     )
     if (open) {

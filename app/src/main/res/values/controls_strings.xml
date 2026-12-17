@@ -27,6 +27,13 @@
     <string name="equalizer">均衡器</string>
     <string name="playlists">播放列表</string>
     <string name="media_info">媒体信息</string>
+    <string name="session_decode_mode">解码模式（当前视频）</string>
+    <string name="decoder_summary_video_prefix">视频</string>
+    <string name="decoder_summary_audio_prefix">音频</string>
+    <string name="decoder_summary_video_hardware">硬件</string>
+    <string name="decoder_summary_video_software">软件</string>
+    <string name="decoder_summary_audio_system">系统</string>
+    <string name="decoder_summary_ffmpeg">FFmpeg</string>
     <string name="single_loop">单片循环</string>
     <string name="ab_order">B 点必须位于 A 点之后。</string>
     <string name="sleep_after_current">播完当前视频后停止</string>
