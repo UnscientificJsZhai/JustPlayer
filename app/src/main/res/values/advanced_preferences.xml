@@ -1,9 +1,9 @@
 <resources>
-    <string name="hardware_mode">硬件加速模式</string>
+    <string name="decode_mode">默认解码模式</string>
+    <string name="decode_mode_hardware_prefer">硬件优先</string>
+    <string name="decode_mode_software_only">软件解码</string>
     <string name="option_auto">自动</string>
     <string name="option_disabled">禁用</string>
-    <string name="option_decode_only">仅硬件解码</string>
-    <string name="option_full_acceleration">完整硬件加速</string>
     <string name="default_orientation">默认播放方向</string>
     <string name="follow_sensor">跟随设备旋转</string>
     <string name="lock_landscape">横屏</string>

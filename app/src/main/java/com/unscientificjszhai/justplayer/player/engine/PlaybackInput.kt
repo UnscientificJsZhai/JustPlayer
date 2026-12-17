@@ -16,6 +16,8 @@ import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAvioCallback
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
@@ -26,6 +28,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.Locale
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.roundToInt
 
@@ -44,6 +47,22 @@ private const val ROTATION_LEFT = 270
 private const val MATROSKA_PROBE_CHUNK_BYTES = 8192
 private const val CICP_BT2020 = 9
 private const val CICP_PQ = 16
+private const val FFMPEG_DEMUXER_INFO_SIZE = 2
+private const val FFMPEG_IDX_STREAM_COUNT = 1
+private const val FFMPEG_TRACK_INT_SIZE = 10
+private const val FFMPEG_TRACK_FLOAT_SIZE = 1
+private const val FFMPEG_TRACK_TYPE_VIDEO = 1
+private const val FFMPEG_IDX_TRACK_TYPE = 0
+private const val FFMPEG_IDX_WIDTH = 1
+private const val FFMPEG_IDX_HEIGHT = 2
+private const val FFMPEG_IDX_ROTATION = 3
+private const val FFMPEG_IDX_SAR_NUM = 7
+private const val FFMPEG_IDX_SAR_DEN = 8
+private const val FFMPEG_WHENCE_SET = 0
+private const val FFMPEG_WHENCE_CUR = 1
+private const val FFMPEG_WHENCE_END = 2
+private const val FFMPEG_WHENCE_SIZE = 3
+private const val FFMPEG_REMOTE_PROBE_BUDGET_BYTES = 2 * 1024 * 1024
 
 /** 持有当前媒体输入的文件描述符或回环地址，并管理关联的远程流。 */
 internal class PlaybackInput : Closeable {
@@ -111,7 +130,7 @@ internal class PlaybackInput : Closeable {
                 }
                 is MediaSource.LanVideo -> prepareLan(context, source, browser, resume, networkCachingMs, onFailure)
             }
-        val format = videoFormat(context, local, prefix) ?: return
+        val format = videoFormat(context, local, prefix, source.displayName) ?: return
         videoMime = format.getString(MediaFormat.KEY_MIME)
         hdrSource = format.containsKey(MediaFormat.KEY_COLOR_TRANSFER) &&
             format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) == MediaFormat.COLOR_TRANSFER_ST2084
@@ -420,23 +439,94 @@ internal class PlaybackInput : Closeable {
         context: Context,
         local: Uri?,
         prefix: ByteArray?,
+        fileNameHint: String? = null,
     ): MediaFormat? {
         val extractor = MediaExtractor()
-        return try {
-            if (!setMetadataSource(context, extractor, local, prefix)) return null
-            containerMime = extractor.metrics.getString(MediaExtractor.MetricsConstants.MIME_TYPE)
-            for (index in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(index)
-                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") != true) continue
-                updateVideoDimensions(format)
-                colorDescription = describeColor(format, extractor, index)
-                return format
+        val format =
+            try {
+                if (!setMetadataSource(context, extractor, local, prefix)) {
+                    null
+                } else {
+                    containerMime = extractor.metrics.getString(MediaExtractor.MetricsConstants.MIME_TYPE)
+                    extractFirstVideoFormat(extractor)
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                extractor.release()
             }
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            extractor.release()
+        if (format == null) {
+            probeVideoWithFfmpeg(prefix, fileNameHint)
+        }
+        return format
+    }
+
+    private fun extractFirstVideoFormat(extractor: MediaExtractor): MediaFormat? {
+        for (index in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(index)
+            if (format.getString(MediaFormat.KEY_MIME)?.startsWith("video/") != true) continue
+            updateVideoDimensions(format)
+            colorDescription = describeColor(format, extractor, index)
+            return format
+        }
+        return null
+    }
+
+    private fun probeVideoWithFfmpeg(
+        prefix: ByteArray?,
+        fileNameHint: String?,
+    ) {
+        if (!FfmpegLibrary.isAvailable()) return
+        val probe = createFfmpegProbeCallback(prefix) ?: return
+        probe.use { (callback, seekable) ->
+            val handle = FfmpegLibrary.createDemuxer(callback, seekable, fileNameHint)
+            if (handle == 0L) return
+            try {
+                val info = LongArray(FFMPEG_DEMUXER_INFO_SIZE)
+                val formatName = FfmpegLibrary.getDemuxerInfo(handle, info)
+                if (containerMime.isNullOrBlank()) {
+                    containerMime = mapFfmpegFormatNameToContainerMime(formatName)
+                }
+                val streamCount = info[FFMPEG_IDX_STREAM_COUNT].toInt().coerceAtLeast(0)
+                val intInfo = IntArray(FFMPEG_TRACK_INT_SIZE)
+                val frameRate = FloatArray(FFMPEG_TRACK_FLOAT_SIZE)
+                for (index in 0 until streamCount) {
+                    val sampleMime = FfmpegLibrary.getDemuxerTrackMeta(handle, index, intInfo, frameRate) ?: continue
+                    if (intInfo[FFMPEG_IDX_TRACK_TYPE] != FFMPEG_TRACK_TYPE_VIDEO) continue
+                    videoMime = sampleMime
+                    updateVideoDimensions(
+                        rawW = intInfo[FFMPEG_IDX_WIDTH],
+                        rawH = intInfo[FFMPEG_IDX_HEIGHT],
+                        rotation = intInfo[FFMPEG_IDX_ROTATION],
+                        sarW = intInfo[FFMPEG_IDX_SAR_NUM],
+                        sarH = intInfo[FFMPEG_IDX_SAR_DEN],
+                    )
+                    return
+                }
+            } finally {
+                FfmpegLibrary.releaseDemuxer(handle)
+            }
+        }
+    }
+
+    private fun createFfmpegProbeCallback(prefix: ByteArray?): ProbeAvioHandle? {
+        val descriptor = fd
+        val remote = stream
+        return when {
+            descriptor != null ->
+                descriptor.statSize.takeIf { it > 0L }?.let { size ->
+                    ProbeAvioHandle(PreadProbeAvioCallback(descriptor, size), seekable = true)
+                }
+
+            prefix != null && prefix.isNotEmpty() ->
+                ProbeAvioHandle(ByteArrayProbeAvioCallback(prefix), seekable = true)
+
+            remote != null -> {
+                val callback = RemoteProbeAvioCallback(remote)
+                ProbeAvioHandle(callback, seekable = remote.isExactSeekSupported, resource = callback)
+            }
+
+            else -> null
         }
     }
 
@@ -469,15 +559,35 @@ internal class PlaybackInput : Closeable {
         }
 
     private fun updateVideoDimensions(format: MediaFormat) {
-        val rawW = format.getInteger(MediaFormat.KEY_WIDTH, 0)
-        val rawH = format.getInteger(MediaFormat.KEY_HEIGHT, 0)
+        updateVideoDimensions(
+            rawW = format.getInteger(MediaFormat.KEY_WIDTH, 0),
+            rawH = format.getInteger(MediaFormat.KEY_HEIGHT, 0),
+            rotation = format.getInteger(MediaFormat.KEY_ROTATION, 0),
+            sarW = format.getInteger("sar-width", 0),
+            sarH = format.getInteger("sar-height", 0),
+        )
+    }
+
+    /**
+     * 按视频编码尺寸、容器旋转角度及像素宽高比更新缓冲区宽高与显示宽高。
+     *
+     * @param rawW 视频原始编码宽度。
+     * @param rawH 视频原始编码高度。
+     * @param rotation 容器声明的顺时针旋转角度（0/90/180/270）。
+     * @param sarW 像素宽高比分子，未声明或非法时传 0。
+     * @param sarH 像素宽高比分母，未声明或非法时传 0。
+     */
+    internal fun updateVideoDimensions(
+        rawW: Int,
+        rawH: Int,
+        rotation: Int,
+        sarW: Int = 0,
+        sarH: Int = 0,
+    ) {
         if (rawW <= 0 || rawH <= 0) return
-        val rotation = format.getInteger(MediaFormat.KEY_ROTATION, 0)
         val rotated = rotation == ROTATION_RIGHT || rotation == ROTATION_LEFT
         videoBufferWidth = if (rotated) rawH else rawW
         videoBufferHeight = if (rotated) rawW else rawH
-        val sarW = format.getInteger("sar-width", 0)
-        val sarH = format.getInteger("sar-height", 0)
         val scaledW =
             if (sarW > 0 && sarH > 0) {
                 (rawW.toDouble() * sarW / sarH).roundToInt().coerceAtLeast(1)
@@ -642,12 +752,215 @@ internal class PlaybackInput : Closeable {
         fd?.close()
     }
 
-    /** 限制单个 HEVC 同步样本读取上限及局域网双层缓存的内存、磁盘安全预算。 */
-    private companion object {
+    /**
+     * 封装轻量 FFmpeg 容器探针回调及其关联资源生命周期。
+     *
+     * @property callback 供原生解复用器读写的 AVIO 回调实现。
+     * @property seekable 底层探针数据源是否支持随机定位。
+     * @property resource 探测结束后需关闭的可选流资源。
+     */
+    private class ProbeAvioHandle(
+        val callback: FfmpegAvioCallback,
+        val seekable: Boolean,
+        private val resource: Closeable? = null,
+    ) : Closeable {
+        operator fun component1(): FfmpegAvioCallback = callback
+
+        operator fun component2(): Boolean = seekable
+
+        override fun close() {
+            resource?.close()
+        }
+    }
+
+    /**
+     * 通过 POSIX `pread` 为本地或已缓存文件描述符提供只读随机定位探针回调。
+     *
+     * @param descriptor 可随机读取的只读文件描述符。
+     * @param sizeBytes 文件总长度，单位字节。
+     */
+    private class PreadProbeAvioCallback(
+        private val descriptor: ParcelFileDescriptor,
+        private val sizeBytes: Long,
+    ) : FfmpegAvioCallback {
+        private var position = 0L
+
+        override fun read(
+            buffer: ByteArray,
+            length: Int,
+        ): Int {
+            if (length <= 0 || position >= sizeBytes) return 0
+            val count =
+                try {
+                    Os.pread(descriptor.fileDescriptor, buffer, 0, length, position)
+                } catch (_: Exception) {
+                    return -1
+                }
+            if (count > 0) position += count
+            return count
+        }
+
+        override fun seek(
+            offset: Long,
+            whence: Int,
+        ): Long {
+            if (whence == FFMPEG_WHENCE_SIZE) return sizeBytes
+            val next =
+                when (whence) {
+                    FFMPEG_WHENCE_SET -> offset
+                    FFMPEG_WHENCE_CUR -> position + offset
+                    FFMPEG_WHENCE_END -> sizeBytes + offset
+                    else -> return -1L
+                }
+            if (next !in 0L..sizeBytes) return -1L
+            position = next
+            return position
+        }
+    }
+
+    /**
+     * 从内存前缀字节数组读取容器头的轻量探针回调。
+     *
+     * @param bytes 已预读到内存的媒体头部字节。
+     */
+    private class ByteArrayProbeAvioCallback(
+        private val bytes: ByteArray,
+    ) : FfmpegAvioCallback {
+        private var position = 0
+
+        override fun read(
+            buffer: ByteArray,
+            length: Int,
+        ): Int {
+            if (length <= 0 || position >= bytes.size) return 0
+            val count = minOf(length, bytes.size - position)
+            bytes.copyInto(buffer, 0, position, position + count)
+            position += count
+            return count
+        }
+
+        override fun seek(
+            offset: Long,
+            whence: Int,
+        ): Long {
+            val total = bytes.size.toLong()
+            if (whence == FFMPEG_WHENCE_SIZE) return total
+            val next =
+                when (whence) {
+                    FFMPEG_WHENCE_SET -> offset
+                    FFMPEG_WHENCE_CUR -> position.toLong() + offset
+                    FFMPEG_WHENCE_END -> total + offset
+                    else -> return -1L
+                }
+            if (next !in 0L..total) return -1L
+            position = next.toInt()
+            return next
+        }
+    }
+
+    /**
+     * 以有界读取预算适配远端随机访问流的容器头探针回调，探测完成后立即释放底层流句柄。
+     *
+     * @param remote 已打开的远程或分块缓存媒体流。
+     */
+    private class RemoteProbeAvioCallback(
+        private val remote: RandomAccessRemoteStream,
+    ) : FfmpegAvioCallback,
+        Closeable {
+        private var input: InputStream? = null
+        private var streamOffset = -1L
+        private var position = 0L
+        private var remainingBudget = FFMPEG_REMOTE_PROBE_BUDGET_BYTES
+
+        override fun read(
+            buffer: ByteArray,
+            length: Int,
+        ): Int {
+            if (length <= 0 || remainingBudget <= 0) return 0
+            val total = remote.totalLengthBytes
+            if (total in 0..position) return 0
+            return try {
+                if (input == null || streamOffset != position) {
+                    if (position != 0L && !remote.isExactSeekSupported) return 0
+                    input?.close()
+                    input = remote.openAt(position)
+                    streamOffset = position
+                }
+                val wanted = minOf(length, remainingBudget)
+                val read = checkNotNull(input).read(buffer, 0, wanted)
+                if (read <= 0) return 0
+                position += read
+                streamOffset += read
+                remainingBudget -= read
+                read
+            } catch (_: Exception) {
+                -1
+            }
+        }
+
+        override fun seek(
+            offset: Long,
+            whence: Int,
+        ): Long {
+            val total = remote.totalLengthBytes
+            if (whence == FFMPEG_WHENCE_SIZE) return total
+            if (!remote.isExactSeekSupported) return -1L
+            val next =
+                when (whence) {
+                    FFMPEG_WHENCE_SET -> offset
+                    FFMPEG_WHENCE_CUR -> position + offset
+                    FFMPEG_WHENCE_END -> if (total >= 0L) total + offset else -1L
+                    else -> -1L
+                }
+            val maxPosition = if (total >= 0L) total else Long.MAX_VALUE
+            return if (next in 0L..maxPosition) {
+                position = next
+                position
+            } else {
+                -1L
+            }
+        }
+
+        override fun close() {
+            val opened = input ?: return
+            input = null
+            runCatching { opened.close() }
+        }
+    }
+
+    /** 限制单个 HEVC 同步样本读取上限、局域网缓存预算并提供 FFmpeg 容器名到标准 MIME 映射。 */
+    internal companion object {
         const val MAX_HDR_SAMPLE_BYTES = 4 * 1024 * 1024
         const val DEFAULT_NETWORK_CACHING_MS = 400
         const val MIN_MEMORY_CACHE_BYTES = 16L * 1024 * 1024
         const val MAX_MEMORY_CACHE_BYTES = 48L * 1024 * 1024
         const val MIN_FREE_DISK_RESERVE_BYTES = 1024L * 1024 * 1024
+
+        private val FFMPEG_FORMAT_TO_MIME =
+            listOf(
+                "mxf" to "application/mxf",
+                "asf" to "video/x-ms-asf",
+                "avi" to "video/x-msvideo",
+                "flv" to "video/x-flv",
+                "webm" to "video/webm",
+                "matroska" to "video/x-matroska",
+                "mpegts" to "video/mp2t",
+                "mpeg" to "video/mp2p",
+                "ogg" to "application/ogg",
+                "mov" to "video/mp4",
+                "mp4" to "video/mp4",
+            )
+
+        /**
+         * 将 FFmpeg `AVInputFormat.name` 映射为播放器统一使用的标准容器 MIME 类型。
+         *
+         * @param formatName FFmpeg 解复用器返回的格式名（如 `asf`、`mxf`、`matroska,webm`）。
+         * @return 对应的标准容器 MIME 类型；无法识别或为空时返回空。
+         */
+        internal fun mapFfmpegFormatNameToContainerMime(formatName: String?): String? {
+            val lower = formatName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (lower.isEmpty()) return null
+            return FFMPEG_FORMAT_TO_MIME.firstOrNull { (token, _) -> lower.contains(token) }?.second
+        }
     }
 }

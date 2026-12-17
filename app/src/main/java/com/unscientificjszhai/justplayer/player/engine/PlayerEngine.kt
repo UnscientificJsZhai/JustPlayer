@@ -7,6 +7,7 @@ import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import kotlinx.coroutines.flow.StateFlow
 import java.io.Closeable
@@ -37,6 +38,34 @@ data class EngineTrack(
 )
 
 /**
+ * 描述当前播放会话实际生效的音视频解码器、渲染路径及会话级覆盖/退避状态。
+ *
+ * @property effectiveMode 当前会话生效的主解码模式（全局默认或单会话临时覆盖）。
+ * @property isSessionOverridden 当前解码模式是否由用户在当前视频会话内临时覆盖。
+ * @property autoFallbackTriggered 是否在硬件优先模式下触发了运行期静默软解退避。
+ * @property videoDecoderName 当前活跃视频解码器名称，未启用视频轨时为空。
+ * @property videoIsHardware 当前活跃视频解码器是否为真实硬件加速解码器。
+ * @property audioDecoderName 当前活跃音频解码器名称，未启用音频轨时为空。
+ * @property audioIsFfmpeg 当前活跃音频解码器是否为 FFmpeg 软解。
+ * @property audioOutputFloat 当前音频输出轨是否使用 32-bit Float PCM 精度。
+ * @property audioStereoDownmixed 当前音频输出是否由多声道经 ITU-R BS.775 下混为立体声。
+ * @property videoRenderPath 当前视频输出渲染路径描述（如 `OpenGL ES 2.0` 或 `Android Surface 直出`），无视频输出时为空。
+ */
+@Immutable
+data class ActiveDecoderInfo(
+    val effectiveMode: VideoDecodeMode = VideoDecodeMode.HARDWARE_PREFER,
+    val isSessionOverridden: Boolean = false,
+    val autoFallbackTriggered: Boolean = false,
+    val videoDecoderName: String? = null,
+    val videoIsHardware: Boolean = false,
+    val audioDecoderName: String? = null,
+    val audioIsFfmpeg: Boolean = false,
+    val audioOutputFloat: Boolean = false,
+    val audioStereoDownmixed: Boolean = false,
+    val videoRenderPath: String? = null,
+)
+
+/**
  * 播放器向界面发布的当前会话快照。
  *
  * @property status 当前播放状态。
@@ -55,6 +84,7 @@ data class EngineTrack(
  * @property preparingPausedFrame 正在定位并合成暂停帧，播放可以立即恢复，逐帧按钮需等待画面就绪。
  * @property ioBuffering 底层解复用或网络读取正在缓冲等待数据，滑动预览或播放卡顿时用于提示加载。
  * @property bufferedRangesMs 仅网络视频播放时当前播放进度时间之后已驻留缓存的有序时间区间列表，单位毫秒。
+ * @property decoderInfo 当前会话实时追踪的音视频解码器与渲染管线信息。
  */
 @Immutable
 data class PlaybackSessionState(
@@ -74,6 +104,7 @@ data class PlaybackSessionState(
     val preparingPausedFrame: Boolean = false,
     val ioBuffering: Boolean = false,
     val bufferedRangesMs: List<LongRange> = emptyList(),
+    val decoderInfo: ActiveDecoderInfo = ActiveDecoderInfo(),
 )
 
 /** 管理媒体会话、播放时钟、定位与逐帧操作。 */
@@ -267,6 +298,14 @@ interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation, Ext
      * @param settings 最新的全局设置快照。
      */
     fun updateSettings(settings: AppSettings) = Unit
+
+    /**
+     * 仅为当前媒体会话临时覆盖视频解码模式；传入空值时恢复跟随全局默认设置。
+     * 切换下一媒体时会话覆盖状态自动清零。
+     *
+     * @param mode 当前媒体会话期望使用的解码模式，为空表示清除会话覆盖。
+     */
+    fun setSessionDecodeMode(mode: VideoDecodeMode?) = Unit
 
     /**
      * 调整播放速率。

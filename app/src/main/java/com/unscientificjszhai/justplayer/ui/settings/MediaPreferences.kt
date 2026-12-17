@@ -31,11 +31,11 @@ import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
-import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.usecase.SubtitleLanguageMatcher
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
@@ -53,16 +53,14 @@ internal fun PlaybackPreferences(
     playback: PlaybackSettings,
     dispatch: (SettingsIntent) -> Unit,
 ) {
-    ChoiceSetting(stringResource(R.string.hardware_mode), playback.hardwareAcceleration, HardwareAccelerationMode.entries, label = {
+    ChoiceSetting(stringResource(R.string.decode_mode), playback.decodeMode, VideoDecodeMode.entries, label = {
         stringResource(
             when (it) {
-                HardwareAccelerationMode.AUTOMATIC -> R.string.option_auto
-                HardwareAccelerationMode.DISABLED -> R.string.option_disabled
-                HardwareAccelerationMode.DECODING_ONLY -> R.string.option_decode_only
-                HardwareAccelerationMode.FULL -> R.string.option_full_acceleration
+                VideoDecodeMode.HARDWARE_PREFER -> R.string.decode_mode_hardware_prefer
+                VideoDecodeMode.SOFTWARE_ONLY -> R.string.decode_mode_software_only
             },
         )
-    }) { value -> dispatch(SettingsIntent.Playback { it.copy(hardwareAcceleration = value) }) }
+    }) { value -> dispatch(SettingsIntent.Playback { it.copy(decodeMode = value) }) }
     ChoiceSetting(stringResource(R.string.default_orientation), playback.defaultOrientation, DefaultScreenOrientation.entries, label = {
         stringResource(
             when (it) {
