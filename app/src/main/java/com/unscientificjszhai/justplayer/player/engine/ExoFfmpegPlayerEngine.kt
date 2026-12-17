@@ -1113,9 +1113,9 @@ class ExoFfmpegPlayerEngine
             val nextStatus =
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
-                        when {
-                            previous.status == PlaybackStatus.OPENING -> PlaybackStatus.OPENING
-                            previous.status == PlaybackStatus.PAUSED && !playRequested -> PlaybackStatus.PAUSED
+                        when (previous.status) {
+                            PlaybackStatus.OPENING -> PlaybackStatus.OPENING
+                            PlaybackStatus.PAUSED -> if (!playRequested) PlaybackStatus.PAUSED else PlaybackStatus.BUFFERING
                             else -> PlaybackStatus.BUFFERING
                         }
                     }
