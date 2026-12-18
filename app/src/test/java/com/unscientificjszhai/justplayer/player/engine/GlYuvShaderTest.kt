@@ -5,6 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 验证 OpenGL ES 2 YUV 三平面渲染的参数解析、信号范围归一化、色彩矩阵、直出安全回退与着色器源码完整性。 */
 class GlYuvShaderTest {
@@ -190,9 +194,9 @@ class GlYuvShaderTest {
         assertEquals(GLES20.GL_NEAREST, GlVideoSurfaceManager.resolveYuvTextureFilter(is16BitLe = true))
     }
 
-    /** 在直出模式（`useOpenGl = false`）调用 `renderYuvFrame` 时，应跳过上传回调并安全返回 `false`。 */
+    /** 在直出模式（`useOpenGl = false`）调用 `renderYuvFrame` 时，应跳过上传回调并安全返回 `NOT_READY`。 */
     @Test
-    fun renderYuvFrame_returnsFalseSafelyInDirectSurfaceMode() {
+    fun renderYuvFrame_returnsNotReadySafelyInDirectSurfaceMode() {
         var firstFrameTriggered = false
         var uploaderInvoked = false
         GlVideoSurfaceManager(
@@ -201,22 +205,22 @@ class GlYuvShaderTest {
             onDecoderSurfaceChanged = {},
         ).use { manager ->
             assertFalse(manager.isOpenGlEnabled)
-            val rendered =
+            val result =
                 manager.renderYuvFrame { _, _, _, _ ->
                     uploaderInvoked = true
                     true
                 }
 
-            assertFalse(rendered)
+            assertEquals(YuvFrameRenderResult.NOT_READY, result)
             assertFalse(uploaderInvoked)
             assertFalse(firstFrameTriggered)
             assertEquals(0L, manager.renderedFrameCount)
         }
     }
 
-    /** 关闭 OpenGL 模式实例后再调用 `renderYuvFrame`，应直接跳过上传并返回 `false`。 */
+    /** 关闭 OpenGL 模式实例后再调用 `renderYuvFrame`，应直接跳过上传并返回 `NOT_READY`。 */
     @Test
-    fun renderYuvFrame_returnsFalseAfterCloseInOpenGlMode() {
+    fun renderYuvFrame_returnsNotReadyAfterCloseInOpenGlMode() {
         var uploaderInvoked = false
         val manager =
             GlVideoSurfaceManager(
@@ -226,18 +230,114 @@ class GlYuvShaderTest {
         try {
             assertTrue(manager.isOpenGlEnabled)
             manager.close()
-            val rendered =
+            val result =
                 manager.renderYuvFrame { _, _, _, _ ->
                     uploaderInvoked = true
                     true
                 }
 
-            assertFalse(rendered)
+            assertEquals(YuvFrameRenderResult.NOT_READY, result)
             assertFalse(uploaderInvoked)
             assertEquals(0L, manager.renderedFrameCount)
         } finally {
             manager.close()
         }
+    }
+
+    /** GL 同步任务在尚未进入执行前超时，应原子取消任务并移除队列，即使后续被调度也绝不再进入上传回调。 */
+    @Test
+    fun executeSyncTaskWithCancellation_timeoutBeforeStart_cancelsSoBlockNeverRuns() {
+        var queued: Runnable? = null
+        var cancelledCount = 0
+        val blockRuns = AtomicInteger(0)
+
+        val result =
+            GlVideoSurfaceManager.executeSyncTaskWithCancellation(
+                timeoutMs = 10L,
+                fallbackOnCancel = YuvFrameRenderResult.NOT_READY,
+                post = { runnable ->
+                    queued = runnable
+                    true
+                },
+                cancel = { cancelledCount++ },
+                block = {
+                    blockRuns.incrementAndGet()
+                    YuvFrameRenderResult.RENDERED
+                },
+            )
+
+        assertEquals(YuvFrameRenderResult.NOT_READY, result)
+        assertEquals(1, cancelledCount)
+        checkNotNull(queued).run()
+        assertEquals(0, blockRuns.get())
+    }
+
+    /** GL 同步任务已开始访问帧后触发超时，调用线程必须等待其完全退出上传临界区后再返回，防止悬空内存访问。 */
+    @Test
+    fun executeSyncTaskWithCancellation_timeoutWhileRunning_waitsForCompletionBeforeReturning() {
+        val entered = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val blockCompleted = AtomicBoolean(false)
+        val worker =
+            mutableListOf<Thread>()
+
+        val result =
+            GlVideoSurfaceManager.executeSyncTaskWithCancellation(
+                timeoutMs = 15L,
+                fallbackOnCancel = YuvFrameRenderResult.NOT_READY,
+                post = { runnable ->
+                    val thread = Thread(runnable, "test-gl-worker")
+                    worker += thread
+                    thread.start()
+                    assertTrue(entered.await(1, TimeUnit.SECONDS))
+                    Thread {
+                        Thread.sleep(40L)
+                        allowFinish.countDown()
+                    }.start()
+                    true
+                },
+                cancel = {},
+                block = {
+                    entered.countDown()
+                    assertTrue(allowFinish.await(2, TimeUnit.SECONDS))
+                    blockCompleted.set(true)
+                    YuvFrameRenderResult.RENDERED
+                },
+            )
+
+        assertTrue("超时后必须等待已开始执行的 GL 任务退出再返回", blockCompleted.get())
+        assertEquals(YuvFrameRenderResult.RENDERED, result)
+        worker.forEach { it.join(1_000L) }
+    }
+
+    /** 调用线程在 GL 任务尚未开始前被中断时，应取消任务、返回 `NOT_READY` 并保留线程中断标记。 */
+    @Test
+    fun executeSyncTaskWithCancellation_interruptedBeforeStart_cancelsAndRestoresInterruptFlag() {
+        var queued: Runnable? = null
+        val blockRuns = AtomicInteger(0)
+        try {
+            Thread.currentThread().interrupt()
+            val result =
+                GlVideoSurfaceManager.executeSyncTaskWithCancellation(
+                    timeoutMs = 1_000L,
+                    fallbackOnCancel = YuvFrameRenderResult.NOT_READY,
+                    post = { runnable ->
+                        queued = runnable
+                        true
+                    },
+                    cancel = {},
+                    block = {
+                        blockRuns.incrementAndGet()
+                        YuvFrameRenderResult.RENDERED
+                    },
+                )
+            assertEquals(YuvFrameRenderResult.NOT_READY, result)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+        checkNotNull(queued).run()
+        assertEquals(0, blockRuns.get())
     }
 
     /** 检查 YUV 顶点与片元着色器的外部 uniform 契约声明和大括号配对完整性。 */

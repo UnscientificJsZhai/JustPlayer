@@ -99,6 +99,27 @@ private fun pickEncodingForChannels(
     }
 
 /**
+ * 根据目标 PCM 编码与下游 [AudioSink.getFormatSupport] 返回级别，判断该格式是否可直接用于 FFmpeg 输出协商。
+ *
+ * 32-bit Float 仅在下游明确支持直出（`SINK_FORMAT_SUPPORTED_DIRECTLY`）时启用；当 [AudioSink]
+ * 为保留均衡器与倍速处理链而禁用浮点直出时，Media3 对 Float 返回 `SINK_FORMAT_SUPPORTED_WITH_TRANSCODING`，
+ * 此处将其排除以直接协商 16-bit PCM，避免无意义的重采样往返并确保音频处理链始终生效。
+ *
+ * @param pcmEncoding 待探测的 PCM 编码类型。
+ * @param sinkFormatSupport 下游 [AudioSink.getFormatSupport] 返回的支持级别。
+ * @return 允许采用该 PCM 编码时返回真。
+ */
+@OptIn(UnstableApi::class)
+internal fun isSinkSupportAcceptedForEncoding(
+    pcmEncoding: Int,
+    sinkFormatSupport: Int,
+): Boolean =
+    when (pcmEncoding) {
+        C.ENCODING_PCM_FLOAT -> sinkFormatSupport == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+        else -> sinkFormatSupport != AudioSink.SINK_FORMAT_UNSUPPORTED
+    }
+
+/**
  * 基于 FFmpeg 软解的 Media3 音频渲染器，补充 AC-3、E-AC-3、DTS、TrueHD、FLAC、Opus 等解码能力。
  *
  * 优先与下游 [AudioSink] 协商 32-bit Float PCM 输出，并支持按用户配置或设备声道上限触发
@@ -163,15 +184,15 @@ internal class FfmpegAudioRenderer(
             sourceSampleRate = format.sampleRate,
             forceStereoDownmix = forceStereoDownmix,
             sinkSupports = { channels, sampleRate, pcmEncoding ->
-                sinkSupportsFormat(
+                val candidate =
                     Format
                         .Builder()
                         .setSampleMimeType(MimeTypes.AUDIO_RAW)
                         .setChannelCount(channels)
                         .setSampleRate(sampleRate)
                         .setPcmEncoding(pcmEncoding)
-                        .build(),
-                )
+                        .build()
+                isSinkSupportAcceptedForEncoding(pcmEncoding, getSinkFormatSupport(candidate))
             },
         )
 }

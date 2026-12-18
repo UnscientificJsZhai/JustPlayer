@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.player.ffmpeg
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.audio.AudioSink
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -277,5 +278,34 @@ class FfmpegAudioCodecTest {
         assertEquals(C.ENCODING_PCM_16BIT, FfmpegAudioDecoder.resolveReportedPcmEncoding(-1, C.ENCODING_PCM_16BIT))
         assertEquals(C.ENCODING_PCM_FLOAT, FfmpegAudioDecoder.resolveReportedPcmEncoding(1, C.ENCODING_PCM_16BIT))
         assertEquals(C.ENCODING_PCM_16BIT, FfmpegAudioDecoder.resolveReportedPcmEncoding(0, C.ENCODING_PCM_FLOAT))
+    }
+
+    /** 下游音频槽禁用浮点直出以启用均衡器和软件倍速时，Float 返回转码支持应直接协商为 16-bit PCM。 */
+    @Test
+    fun isSinkSupportAcceptedForEncoding_rejectsTranscodedFloatSoPcm16PreservesProcessorChain() {
+        assertTrue(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_FLOAT, AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY))
+        assertFalse(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_FLOAT, AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING))
+        assertFalse(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_FLOAT, AudioSink.SINK_FORMAT_UNSUPPORTED))
+        assertTrue(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_16BIT, AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY))
+        assertTrue(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_16BIT, AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING))
+        assertFalse(isSinkSupportAcceptedForEncoding(C.ENCODING_PCM_16BIT, AudioSink.SINK_FORMAT_UNSUPPORTED))
+
+        val plan =
+            resolveAudioOutputPlan(
+                sourceChannelCount = 2,
+                sourceSampleRate = 48_000,
+                forceStereoDownmix = false,
+                sinkSupports = { _, _, encoding ->
+                    val simulatedSupport =
+                        if (encoding == C.ENCODING_PCM_FLOAT) {
+                            AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING
+                        } else {
+                            AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+                        }
+                    isSinkSupportAcceptedForEncoding(encoding, simulatedSupport)
+                },
+            )
+        assertEquals(FfmpegAudioOutputPlan(2, 48_000, C.ENCODING_PCM_16BIT, downmixToStereo = false), plan)
+        assertFalse(checkNotNull(plan).outputFloat)
     }
 }

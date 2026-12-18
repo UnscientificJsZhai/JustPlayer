@@ -64,6 +64,9 @@ private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
 private const val STEREO_CHANNEL_COUNT = 2
 private val EXCLUDED_HARDWARE_CODEC_TOKENS = listOf("c2.android.", "OMX.google.", "goldfish", "ranchu")
 
+/** 位于 [FfmpegVideoRenderer] 之后的系统视频解码兜底渲染器名称，供故障回退策略区分真实硬解与系统软解兜底。 */
+internal const val FALLBACK_SYSTEM_VIDEO_RENDERER_NAME = "FallbackSystemMediaCodecVideoRenderer"
+
 /**
  * 故障隔离字幕解析器包装层，拦截单条损坏字幕样本（如畸形 PGS/DVB/VobSub 位图包）抛出的异常并静默丢弃。
  *
@@ -489,6 +492,77 @@ internal object HardwareOnlyMediaCodecSelector : MediaCodecSelector {
 }
 
 /**
+ * 面向 FFmpeg 未覆盖视频编码（如 H.263 `video/3gpp`）的系统解码器兜底选择器。
+ *
+ * 位于 [FfmpegVideoRenderer] 之后作为最后防线：
+ * - 凡 FFmpeg 已支持的格式返回空列表，确保不被系统软解抢占；
+ * - 凡 FFmpeg 未覆盖的格式保留系统解码器（在纯软解或视频退避状态下仅保留系统软解），
+ *   避免 3GP/H.263 等历史格式因无硬件解码且无 FFmpeg 解码器而黑屏。
+ *
+ * @param allowHardware 是否允许放行芯片硬件解码器；为假时仅保留非真实芯片硬解的系统软解器。
+ * @param ffmpegSupportsVideoMime 判定 FFmpeg 是否已支持该视频 MIME 的回调，默认使用 [FfmpegLibrary.supportsVideoMime]。
+ */
+@OptIn(UnstableApi::class)
+internal class FallbackSystemVideoMediaCodecSelector(
+    private val allowHardware: Boolean,
+    private val ffmpegSupportsVideoMime: (String?) -> Boolean = FfmpegLibrary::supportsVideoMime,
+) : MediaCodecSelector {
+    override fun getDecoderInfos(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean,
+    ): MutableList<MediaCodecInfo> {
+        if (ffmpegSupportsVideoMime(mimeType)) return ArrayList()
+        return filterFallbackCodecs(
+            codecs = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder),
+            allowHardware = allowHardware,
+        )
+    }
+
+    /** 提供系统兜底视频解码器的筛选辅助函数，便于纯 JVM 单元测试验证过滤规则。 */
+    internal companion object {
+        /**
+         * 按当前模式筛选 FFmpeg 未覆盖格式的系统兜底解码器。
+         *
+         * @param codecs 系统返回的全量解码器信息列表。
+         * @param allowHardware 是否允许包含真实硬件解码器。
+         * @return 符合兜底策略的可变解码器列表。
+         */
+        internal fun filterFallbackCodecs(
+            codecs: List<MediaCodecInfo>,
+            allowHardware: Boolean,
+        ): MutableList<MediaCodecInfo> =
+            codecs.filterTo(ArrayList()) { info ->
+                allowHardware || !HardwareOnlyMediaCodecSelector.isRealHardwareCodec(info)
+            }
+
+        /**
+         * 判断指定视频 MIME 与候选解码器是否应由系统兜底选择器放行。
+         *
+         * @param mimeType 视频轨道的 MIME 类型。
+         * @param decoderName 解码器注册名。
+         * @param hardwareAccelerated 系统声明是否具备硬件加速能力。
+         * @param softwareOnly 系统声明是否为纯软件实现。
+         * @param allowHardware 是否允许放行真实硬件解码器。
+         * @param ffmpegSupportsVideoMime 判定 FFmpeg 是否已覆盖该 MIME 的回调。
+         * @return 应由系统兜底解码器接管时返回真。
+         */
+        internal fun acceptsCodec(
+            mimeType: String?,
+            decoderName: String,
+            hardwareAccelerated: Boolean,
+            softwareOnly: Boolean,
+            allowHardware: Boolean,
+            ffmpegSupportsVideoMime: (String?) -> Boolean = FfmpegLibrary::supportsVideoMime,
+        ): Boolean {
+            if (ffmpegSupportsVideoMime(mimeType)) return false
+            val isRealHw = HardwareOnlyMediaCodecSelector.isRealHardwareCodec(decoderName, hardwareAccelerated, softwareOnly)
+            return allowHardware || !isRealHw
+        }
+    }
+}
+
+/**
  * 扩展 Media3 [MediaCodecVideoRenderer]，支持音频延迟偏移补偿与高规格 Profile 精确让位。
  *
  * 当硬件解码器对高规格 Profile（如 10-bit H.264 Hi10P 或超分辨率）返回
@@ -503,8 +577,10 @@ internal object HardwareOnlyMediaCodecSelector : MediaCodecSelector {
  * @param eventHandler 事件回调处理器。
  * @param eventListener 视频渲染事件监听器。
  * @param audioDelayOffsetUsProvider 提供音频相对画面延迟（微秒）的回调。
+ * @param rendererName 可选的自定义渲染器名称，为空时沿用父类名称。
  */
 @OptIn(UnstableApi::class)
+@Suppress("LongParameterList") // 透传 MediaCodecVideoRenderer 标准构造依赖并附加音频偏移与自定义名称。
 internal class AudioDelayMediaCodecVideoRenderer(
     context: Context,
     codecAdapterFactory: MediaCodecAdapter.Factory,
@@ -514,6 +590,7 @@ internal class AudioDelayMediaCodecVideoRenderer(
     eventHandler: Handler?,
     eventListener: VideoRendererEventListener?,
     private val audioDelayOffsetUsProvider: () -> Long,
+    private val rendererName: String? = null,
 ) : MediaCodecVideoRenderer(
         Builder(context)
             .setCodecAdapterFactory(codecAdapterFactory)
@@ -524,6 +601,7 @@ internal class AudioDelayMediaCodecVideoRenderer(
             .setEventListener(eventListener)
             .setMaxDroppedFramesToNotify(MAX_DROPPED_FRAMES_TO_NOTIFY),
     ) {
+    override fun getName(): String = rendererName ?: super.getName()
     override fun supportsFormat(
         mediaCodecSelector: MediaCodecSelector,
         format: Format,
@@ -629,10 +707,12 @@ internal class DownmixAwareMediaCodecAudioRenderer(
  *
  * 严格遵循 Media3 官方 `EXTENSION_RENDERER_MODE_ON` / `EXTENSION_RENDERER_MODE_PREFER` 扩展渲染器
  * 优先级契约与 `setEnableDecoderFallback(true)`，以类型安全方式直接注入 FFmpeg 软解渲染器：
- * - 视频：`hardwareEnabled == true` 时依次装配仅真硬解的 [AudioDelayMediaCodecVideoRenderer] 与
- *   [FfmpegVideoRenderer]；`hardwareEnabled == false` 时仅装配 [FfmpegVideoRenderer]（含 `libdav1d`）。
- * - 音频：共享启用 32-bit Float 输出且挂载 [AudioEffectsProcessor] 的 [DefaultAudioSink]，
- *   按扩展模式决定 [DownmixAwareMediaCodecAudioRenderer] 与 [FfmpegAudioRenderer] 顺序。
+ * - 视频：`hardwareEnabled == true` 时依次装配仅真硬解的 [AudioDelayMediaCodecVideoRenderer]、
+ *   [FfmpegVideoRenderer] 与 FFmpeg 未覆盖格式（如 H.263）的系统兜底渲染器；`hardwareEnabled == false`
+ *   时依次装配 [FfmpegVideoRenderer]（含 `libdav1d`）与仅系统软解兜底渲染器。
+ * - 音频：共享禁用浮点直出以保证 [AudioEffectsProcessor]（10 段均衡器与增益）和 Sonic 软件倍速/保调
+ *   处理链始终生效的 [DefaultAudioSink]，按扩展模式决定 [DownmixAwareMediaCodecAudioRenderer] 与
+ *   [FfmpegAudioRenderer] 顺序。
  * - 字幕：挂载自定义 [JustPlayerSubtitleRenderer]（ASS/SSA 矢量字幕）与 [TextRenderer]（图形字幕）。
  *
  * @param context 应用上下文。
@@ -670,9 +750,9 @@ internal class HybridRenderersFactory(
     ): AudioSink =
         DefaultAudioSink
             .Builder(context)
-            .setEnableFloatOutput(true)
+            .setEnableFloatOutput(false)
             .setAudioProcessors(arrayOf(audioEffectsProcessor))
-            .setEnableAudioTrackPlaybackParams(false)
+            .setEnableAudioOutputPlaybackParameters(false)
             .build()
 
     @Suppress("LongParameterList") // 覆写 Media3 DefaultRenderersFactory 标准签名。
@@ -749,6 +829,19 @@ internal class HybridRenderersFactory(
             )
         }
         out.add(ffmpegRenderer)
+        out.add(
+            AudioDelayMediaCodecVideoRenderer(
+                context = context,
+                codecAdapterFactory = getCodecAdapterFactory(),
+                mediaCodecSelector = FallbackSystemVideoMediaCodecSelector(allowHardware = options.hardwareEnabled),
+                allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                enableDecoderFallback = enableDecoderFallback,
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                audioDelayOffsetUsProvider = audioDelayUsProvider,
+                rendererName = FALLBACK_SYSTEM_VIDEO_RENDERER_NAME,
+            ),
+        )
     }
 
     override fun buildTextRenderers(

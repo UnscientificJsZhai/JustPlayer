@@ -56,6 +56,7 @@ import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.player.engine.ActiveDecoderInfo
 import com.unscientificjszhai.justplayer.player.engine.HybridDecodePolicy
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
@@ -196,9 +197,8 @@ internal fun PlayerOptionsSheet(
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
                     when (currentPanel) {
                         Panel.OPTIONS -> PlaybackOptions(
-                            decoderInfo = state.playback.decoderInfo,
+                            playback = state.playback,
                             control = control,
-                            hasAudio = hasAudio,
                             openPanel = openPanel,
                             send = send,
                             openSettings = openSettings,
@@ -253,13 +253,15 @@ private fun OptionsHeader(title: String, showBack: Boolean, back: () -> Unit) {
 
 @Composable
 private fun PlaybackOptions(
-    decoderInfo: ActiveDecoderInfo,
+    playback: PlaybackSessionState,
     control: ControlState,
-    hasAudio: Boolean,
     openPanel: (Panel) -> Unit,
     send: (ControlAction) -> Unit,
     openSettings: () -> Unit,
 ) {
+    val decoderInfo = playback.decoderInfo
+    val hasAudio = playback.audioTracks.any { it.id != "-1" }
+    val canSwitchDecodeMode = HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)
     val panels = listOf(Panel.PICTURE, Panel.EQUALIZER, Panel.TIMING, Panel.LISTS, Panel.MEDIA)
     val entries = panels.map { panel -> OptionEntry(panel.label, panel.icon, panel != Panel.EQUALIZER || hasAudio) { openPanel(panel) } }
     OptionsEntries(entries + OptionEntry(R.string.settings, R.drawable.ic_settings, true, openSettings))
@@ -274,13 +276,21 @@ private fun PlaybackOptions(
             audioSystem = stringResource(R.string.decoder_summary_audio_system),
             ffmpeg = stringResource(R.string.decoder_summary_ffmpeg),
         )
+    val decodeModeSummary = formatSessionDecodeModeSummary(decoderInfo, summaryLabels)
+    val decodeModeSupportingText =
+        if (canSwitchDecodeMode) {
+            decodeModeSummary
+        } else {
+            "$decodeModeSummary · ${stringResource(R.string.session_decode_mode_unavailable_sequential)}"
+        }
     ChoiceSetting(
         title = stringResource(R.string.session_decode_mode),
         selected = decoderInfo.effectiveMode,
         options = VideoDecodeMode.entries,
         label = { stringResource(decodeModeLabelRes(it)) },
-        supportingText = formatSessionDecodeModeSummary(decoderInfo, summaryLabels),
+        supportingText = decodeModeSupportingText,
         dismissIcon = R.drawable.ic_close,
+        enabled = canSwitchDecodeMode,
     ) { mode ->
         if (mode != decoderInfo.effectiveMode || decoderInfo.autoFallbackTriggered) {
             send(ControlAction.SessionDecodeMode(mode))

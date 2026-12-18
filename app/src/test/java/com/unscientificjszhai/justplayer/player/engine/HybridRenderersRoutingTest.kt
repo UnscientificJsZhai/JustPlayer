@@ -424,4 +424,100 @@ class HybridRenderersRoutingTest {
         assertEquals(1080, input.videoDisplayWidth)
         assertEquals(1920, input.videoDisplayHeight)
     }
+
+    /** 系统兜底选择器仅对 FFmpeg 未覆盖的视频格式（如 H.263）放行，且纯软解模式不放行芯片硬解。 */
+    @Test
+    fun fallbackSystemVideoSelector_rescuesH263AndNeverStealsFfmpegSupportedCodecs() {
+        val ffmpegSupported = { mime: String? -> mime in setOf(MimeTypes.VIDEO_H264, MimeTypes.VIDEO_H265, MimeTypes.VIDEO_AV1) }
+
+        assertTrue(
+            FallbackSystemVideoMediaCodecSelector.acceptsCodec(
+                mimeType = MimeTypes.VIDEO_H263,
+                decoderName = "c2.android.h263.decoder",
+                hardwareAccelerated = false,
+                softwareOnly = true,
+                allowHardware = true,
+                ffmpegSupportsVideoMime = ffmpegSupported,
+            ),
+        )
+        assertTrue(
+            FallbackSystemVideoMediaCodecSelector.acceptsCodec(
+                mimeType = MimeTypes.VIDEO_H263,
+                decoderName = "c2.android.h263.decoder",
+                hardwareAccelerated = false,
+                softwareOnly = true,
+                allowHardware = false,
+                ffmpegSupportsVideoMime = ffmpegSupported,
+            ),
+        )
+        assertTrue(
+            FallbackSystemVideoMediaCodecSelector.acceptsCodec(
+                mimeType = MimeTypes.VIDEO_H263,
+                decoderName = "c2.qti.h263.decoder",
+                hardwareAccelerated = true,
+                softwareOnly = false,
+                allowHardware = true,
+                ffmpegSupportsVideoMime = ffmpegSupported,
+            ),
+        )
+        assertFalse(
+            FallbackSystemVideoMediaCodecSelector.acceptsCodec(
+                mimeType = MimeTypes.VIDEO_H263,
+                decoderName = "c2.qti.h263.decoder",
+                hardwareAccelerated = true,
+                softwareOnly = false,
+                allowHardware = false,
+                ffmpegSupportsVideoMime = ffmpegSupported,
+            ),
+        )
+        assertFalse(
+            FallbackSystemVideoMediaCodecSelector.acceptsCodec(
+                mimeType = MimeTypes.VIDEO_H264,
+                decoderName = "c2.android.avc.decoder",
+                hardwareAccelerated = false,
+                softwareOnly = true,
+                allowHardware = true,
+                ffmpegSupportsVideoMime = ffmpegSupported,
+            ),
+        )
+    }
+
+    /** 逐帧预览可见时重建播放器必须优先使用已呈现帧时间戳，常规播放与顺序流恢复能力校验符合预期。 */
+    @Test
+    fun sessionRebuildPositionAndResumeCapability_prioritizeSteppedFrameAndGuardSequentialStreams() {
+        assertEquals(
+            4_000L,
+            HybridDecodePolicy.resolveSessionRebuildPositionMs(
+                visibleFrameUs = 4_000_500L,
+                pausedSeekMs = 1_500L,
+                exoPositionMs = 1_000L,
+                confirmedPositionMs = 1_000L,
+                statePositionMs = 4_000L,
+            ),
+        )
+        assertEquals(
+            2_500L,
+            HybridDecodePolicy.resolveSessionRebuildPositionMs(
+                visibleFrameUs = null,
+                pausedSeekMs = 2_500L,
+                exoPositionMs = 1_000L,
+                confirmedPositionMs = 1_000L,
+                statePositionMs = 1_000L,
+            ),
+        )
+        assertEquals(
+            1_200L,
+            HybridDecodePolicy.resolveSessionRebuildPositionMs(
+                visibleFrameUs = null,
+                pausedSeekMs = null,
+                exoPositionMs = 1_200L,
+                confirmedPositionMs = 1_000L,
+                statePositionMs = 900L,
+            ),
+        )
+
+        assertTrue(HybridDecodePolicy.canRebuildSessionAtPosition(canResume = true, positionMs = 10_000L))
+        assertTrue(HybridDecodePolicy.canRebuildSessionAtPosition(canResume = false, positionMs = 0L))
+        assertFalse(HybridDecodePolicy.canRebuildSessionAtPosition(canResume = false, positionMs = 1L))
+    }
 }

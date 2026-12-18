@@ -24,6 +24,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -57,6 +58,25 @@ private const val CHROMA_CENTER_8BIT = 128f
 private const val LIMITED_Y_MIN_8BIT = 16f
 private const val LIMITED_Y_SPAN_8BIT = 219f
 private const val LIMITED_UV_SPAN_8BIT = 224f
+private const val SYNC_TASK_PENDING = 0
+private const val SYNC_TASK_RUNNING = 1
+private const val SYNC_TASK_CANCELLED = 2
+
+/**
+ * 描述 OpenGL ES 2 YUV 软解帧上传与渲染调用的执行结果。
+ *
+ * 用于明确区分「渲染管线暂未就绪（帧未被消费，调用方可保留重试）」与「已尝试上传/绘制但失败（调用方应丢弃该帧）」。
+ */
+internal enum class YuvFrameRenderResult {
+    /** 纹理上传并成功交换显示缓冲。 */
+    RENDERED,
+
+    /** OpenGL 窗口尚未就绪或上传任务在进入 GL 线程前已被取消，原始帧未被消费。 */
+    NOT_READY,
+
+    /** 上传回调已执行但纹理上传或绘制失败，调用方应释放当前帧避免管线阻塞。 */
+    FAILED,
+}
 
 /**
  * YUV 软解帧的色彩空间转换矩阵类型。
@@ -417,12 +437,22 @@ internal class GlVideoSurfaceManager(
      * @param uploader 接收三个已创建的 2D 纹理 ID (`texY`, `texU`, `texV`) 与长度为 10 的参数数组 `outParams` 的上传回调。
      * @return 帧上传并成功提交显示时为真。
      */
+    /**
+     * 在 OpenGL ES 2 线程上同步上传一帧软解 YUV 三平面并立即渲染至当前目标窗口。
+     *
+     * 若未启用 OpenGL 管线、实例已关闭、EGL 窗口尚未就绪，或同步等待超时且任务尚未开始，
+     * 则安全取消任务并返回 [YuvFrameRenderResult.NOT_READY]；若任务已在 GL 线程进入上传阶段，
+     * 即使等待超时或线程被中断也会阻塞至 GL 线程完全结束访问原生帧后再返回，杜绝悬空内存读取。
+     *
+     * @param uploader 在 GL 线程执行三平面纹理上传的回调，依次接收 `(texY, texU, texV, outParams)`。
+     * @return 本次软解帧上传与渲染的精确结果状态。
+     */
     fun renderYuvFrame(
         uploader: (texY: Int, texU: Int, texV: Int, outParams: FloatArray) -> Boolean,
-    ): Boolean {
-        if (!useOpenGl || closed) return false
+    ): YuvFrameRenderResult {
+        if (!useOpenGl || closed) return YuvFrameRenderResult.NOT_READY
         ensureGlThread()
-        return runOnGlSyncResult {
+        return runOnGlSyncResult(YuvFrameRenderResult.NOT_READY) {
             renderYuvFrameOnGlThreadLocked(uploader)
         }
     }
@@ -492,25 +522,18 @@ internal class GlVideoSurfaceManager(
         }
     }
 
-    private fun runOnGlSyncResult(block: () -> Boolean): Boolean {
-        val handler = currentGlHandler() ?: return false
-        val latch = CountDownLatch(1)
-        var result = false
-        val posted =
-            handler.post {
-                try {
-                    result = block()
-                } finally {
-                    latch.countDown()
-                }
-            }
-        if (!posted) return false
-        return try {
-            latch.await(GL_THREAD_TIMEOUT_MS, TimeUnit.MILLISECONDS) && result
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
+    private fun <T> runOnGlSyncResult(
+        fallbackOnCancel: T,
+        block: () -> T,
+    ): T {
+        val handler = currentGlHandler() ?: return fallbackOnCancel
+        return executeSyncTaskWithCancellation(
+            timeoutMs = GL_THREAD_TIMEOUT_MS,
+            fallbackOnCancel = fallbackOnCancel,
+            post = handler::post,
+            cancel = handler::removeCallbacks,
+            block = block,
+        )
     }
 
     private fun ensureDecoderSurfaceLocked() {
@@ -564,18 +587,19 @@ internal class GlVideoSurfaceManager(
 
     private fun renderYuvFrameOnGlThreadLocked(
         uploader: (texY: Int, texU: Int, texV: Int, outParams: FloatArray) -> Boolean,
-    ): Boolean {
-        if (closed || !eglSession.makeWindowCurrent()) return false
+    ): YuvFrameRenderResult {
+        if (closed || !eglSession.makeWindowCurrent()) return YuvFrameRenderResult.NOT_READY
         ensureVertexBufferLocked()
-        if (!yuvPipeline.uploadFrame(uploader)) return false
+        if (!yuvPipeline.uploadFrame(uploader)) return YuvFrameRenderResult.FAILED
 
         activeContentSource = ActiveContentSource.YUV
         hasReceivedFrame = true
         val rendered = renderCurrentFrameLocked()
         if (rendered) {
             markFrameRendered()
+            return YuvFrameRenderResult.RENDERED
         }
-        return rendered
+        return YuvFrameRenderResult.FAILED
     }
 
     private fun createDecoderSurfaceTextureLocked() {
@@ -773,6 +797,73 @@ internal class GlVideoSurfaceManager(
 
         /** 供 YUV 三平面软解管线使用的 GLES2 片元着色器源码（支持 8/10/12-bit、色彩矩阵及 PQ/HLG 色调映射）。 */
         internal const val YUV_FRAGMENT_SHADER_SOURCE = YUV_FRAGMENT_SHADER_CODE
+
+        /**
+         * 将需要访问调用方共享内存（如原生 `AVFrame`）的同步任务投递至目标线程执行，并保证返回时零悬空访问。
+         *
+         * 同步等待超时或当前线程被中断时：
+         * - 若任务尚未进入 [block]，通过原子状态切换将其标记为已取消并尝试从队列移除，立即返回 [fallbackOnCancel]，
+         *   确保目标线程即使稍后调度到该 `Runnable` 也不会进入 [block]；
+         * - 若任务已经开始执行 [block]，则持续等待直至目标线程彻底退出临界区后再返回其真实执行结果，
+         *   避免调用方提前释放原生帧内存导致竞态崩溃。
+         *
+         * @param T 任务返回值类型。
+         * @param timeoutMs 首次有限等待超时时间，单位毫秒。
+         * @param fallbackOnCancel 投递失败或在任务开始前取消时返回的默认值。
+         * @param post 向目标线程投递 `Runnable` 的回调。
+         * @param cancel 从目标线程队列移除尚未开始任务的回调。
+         * @param block 在目标线程中执行的实际业务逻辑。
+         * @return 任务实际返回值或安全取消后的 [fallbackOnCancel]。
+         */
+        internal fun <T> executeSyncTaskWithCancellation(
+            timeoutMs: Long,
+            fallbackOnCancel: T,
+            post: (Runnable) -> Boolean,
+            cancel: (Runnable) -> Unit,
+            block: () -> T,
+        ): T {
+            val state = AtomicInteger(SYNC_TASK_PENDING)
+            val latch = CountDownLatch(1)
+            var result: T = fallbackOnCancel
+            val task =
+                Runnable {
+                    if (!state.compareAndSet(SYNC_TASK_PENDING, SYNC_TASK_RUNNING)) {
+                        return@Runnable
+                    }
+                    try {
+                        result = block()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            if (!post(task)) return fallbackOnCancel
+            var interrupted = false
+            val completed =
+                try {
+                    latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                    false
+                }
+            if (completed) {
+                return result
+            }
+            if (state.compareAndSet(SYNC_TASK_PENDING, SYNC_TASK_CANCELLED)) {
+                cancel(task)
+                if (interrupted) Thread.currentThread().interrupt()
+                return fallbackOnCancel
+            }
+            while (true) {
+                try {
+                    latch.await()
+                    break
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+            return result
+        }
 
         /**
          * 解析并安全钳制上传回调输出的 10 项 YUV 着色器参数数组。

@@ -26,6 +26,7 @@ import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCa
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.HybridDecodePolicy
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
@@ -1107,7 +1108,7 @@ class PlaybackControls internal constructor(
 
             is ControlAction.Move -> move(action.step)
 
-            is ControlAction.SessionDecodeMode -> engine.setSessionDecodeMode(action.mode)
+            is ControlAction.SessionDecodeMode -> changeSessionDecodeMode(action.mode)
 
             ControlAction.MediaInfo -> change { it.copy(info = engine.mediaInfo()) }
 
@@ -1148,6 +1149,15 @@ class PlaybackControls internal constructor(
         } else {
             change { it.copy(message = R.string.time_stretch_unavailable) }
         }
+    }
+
+    private fun changeSessionDecodeMode(mode: VideoDecodeMode?) {
+        val playback = engine.state.value
+        if (!HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)) return
+        if (state.value.frame != null) {
+            resetFrame(keepMode = state.value.frameStepEnabled)
+        }
+        engine.setSessionDecodeMode(mode)
     }
 
     private fun changeAudioDelay(action: ControlAction.AudioDelay) {

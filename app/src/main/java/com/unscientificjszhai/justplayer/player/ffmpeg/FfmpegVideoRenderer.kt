@@ -48,6 +48,20 @@ internal data class FfmpegVideoConfig(
 )
 
 /**
+ * 描述软解视频帧槽执行一次帧上传/渲染后的结果状态。
+ */
+internal enum class SoftwareFrameRenderResult {
+    /** 帧已成功上传并提交至渲染表面，渲染器可通知首帧并释放原生帧。 */
+    RENDERED,
+
+    /** 渲染表面或 OpenGL 管线尚未就绪，帧未被消费，渲染器应保留当前待呈现帧等待下次重试。 */
+    NOT_READY,
+
+    /** 渲染管线已尝试消费该帧但上传或绘制失败，渲染器应释放当前帧继续解码后续帧。 */
+    FAILED,
+}
+
+/**
  * 接收 FFmpeg 视频软解帧并交由 OpenGL ES 2 YUV 管线渲染的外部帧槽接口。
  */
 internal interface FfmpegVideoFrameSink {
@@ -55,9 +69,9 @@ internal interface FfmpegVideoFrameSink {
      * 将指定原生解码器句柄当前待显示的视频帧上传并提交至渲染表面。
      *
      * @param nativeDecoderHandle 持有待渲染视频帧的 FFmpeg 视频解码器原生句柄。
-     * @return 帧成功上传并提交显示时返回真。
+     * @return 本次渲染尝试的结果状态，明确区分已呈现、暂未就绪与失败。
      */
-    fun renderSoftwareFrame(nativeDecoderHandle: Long): Boolean
+    fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult
 }
 
 /**
@@ -316,40 +330,86 @@ internal class FfmpegVideoRenderer(
         if (waitingForClock) return false
 
         val isLateDrop = renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US
-        val sink = frameSink
-        val surface = outputSurface
-        val surfaceUnavailable = sink == null && (surface == null || !surface.isValid)
-        if (isPrerollFrame || isLateDrop || surfaceUnavailable) {
+        if (isPrerollFrame || isLateDrop) {
             FfmpegLibrary.dropVideoFrame(handle)
             hasPendingFrame = false
             if (isLateDrop) counters.droppedBufferCount++
             return true
         }
+        val sink = frameSink
+        val surface = outputSurface
+        return if (sink != null) {
+            handleSoftwareSinkResult(
+                handle = handle,
+                result = sink.renderSoftwareFrame(handle),
+                renderOutput = surface ?: sink,
+            )
+        } else {
+            renderPendingFrameToDirectSurface(handle, surface)
+        }
+    }
 
-        val ok =
-            if (sink != null) {
-                sink.renderSoftwareFrame(handle).also { rendered ->
-                    if (!rendered) {
-                        FfmpegLibrary.dropVideoFrame(handle)
-                    }
-                }
-            } else {
-                FfmpegLibrary.renderVideoFrameToSurface(handle, checkNotNull(surface), config.toneMapHdrToSdr)
-            }
+    private fun renderPendingFrameToDirectSurface(
+        handle: Long,
+        surface: Surface?,
+    ): Boolean {
+        if (surface == null || !surface.isValid) {
+            if (!renderedFirstFrame) return false
+            FfmpegLibrary.dropVideoFrame(handle)
+            hasPendingFrame = false
+            return true
+        }
+        val ok = FfmpegLibrary.renderVideoFrameToSurface(handle, surface, config.toneMapHdrToSdr)
         hasPendingFrame = false
         if (ok) {
-            notifyFrameRendered(surface ?: checkNotNull(sink))
+            notifyFrameRendered(surface)
         }
         return true
     }
+
+    /**
+     * 根据软解帧槽返回的结果更新待呈现帧状态并在帧已消费时由播放线程统一释放原生帧。
+     *
+     * @param handle 当前视频解码器原生句柄。
+     * @param result 帧槽本次尝试渲染的结果状态。
+     * @param renderOutput 用于首帧回调的输出对象标识。
+     * @param dropFrame 释放当前待呈现原生帧的回调，默认调用 [FfmpegLibrary.dropVideoFrame]。
+     * @return 当前帧已被消费且可继续解码下一帧时返回真；输出暂未就绪需保留重试时返回假。
+     */
+    internal fun handleSoftwareSinkResult(
+        handle: Long,
+        result: SoftwareFrameRenderResult,
+        renderOutput: Any,
+        dropFrame: (Long) -> Unit = FfmpegLibrary::dropVideoFrame,
+    ): Boolean =
+        when (result) {
+            SoftwareFrameRenderResult.RENDERED -> {
+                dropFrame(handle)
+                hasPendingFrame = false
+                notifyFrameRendered(renderOutput)
+                true
+            }
+
+            SoftwareFrameRenderResult.NOT_READY -> false
+
+            SoftwareFrameRenderResult.FAILED -> {
+                dropFrame(handle)
+                hasPendingFrame = false
+                true
+            }
+        }
 
     private fun notifyFrameRendered(renderOutput: Any) {
         counters.renderedOutputBufferCount++
         if (!renderedFirstFrame) {
             renderedFirstFrame = true
             resetTargetPositionUs = C.TIME_UNSET
-            val renderTimeMs = SystemClock.elapsedRealtime()
-            eventHandler?.post { eventListener?.onRenderedFirstFrame(renderOutput, renderTimeMs) }
+            val handler = eventHandler
+            val listener = eventListener
+            if (handler != null && listener != null) {
+                val renderTimeMs = SystemClock.elapsedRealtime()
+                handler.post { listener.onRenderedFirstFrame(renderOutput, renderTimeMs) }
+            }
         }
     }
 

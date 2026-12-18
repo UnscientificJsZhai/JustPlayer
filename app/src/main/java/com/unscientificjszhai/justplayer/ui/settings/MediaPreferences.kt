@@ -13,6 +13,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -42,6 +44,7 @@ import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 
 private val SubtitleFontSizesSp = listOf(12, 16, 20, 24, 28, 32, 40, 48)
+private const val DISABLED_CONTENT_ALPHA = 0.38f
 
 /**
  * 显示全局播放偏好，并将用户更改发送给设置视图模型。
@@ -274,6 +277,7 @@ internal fun ToggleSetting(
  * @param label 将选项值转换为用户可读的名称。
  * @param supportingText 可选的自定义副标题，为空时展示当前选中项的 [label] 文本。
  * @param dismissIcon 调用方提供的取消图标，默认显示文字按钮。
+ * @param enabled 是否允许用户点击修改该设置项，默认为真。
  * @param select 用户确认某个选项时接收该值。
  */
 @Composable
@@ -284,15 +288,26 @@ internal fun <T> ChoiceSetting(
     label: @Composable (T) -> String,
     supportingText: String? = null,
     @DrawableRes dismissIcon: Int? = null,
+    enabled: Boolean = true,
     select: (T) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val itemColors =
+        if (enabled) {
+            ListItemDefaults.colors()
+        } else {
+            ListItemDefaults.colors(
+                headlineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_CONTENT_ALPHA),
+                supportingColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = DISABLED_CONTENT_ALPHA),
+            )
+        }
     ListItem(
         headlineContent = { Text(title) },
         supportingContent = { Text(supportingText ?: label(selected)) },
-        modifier = Modifier.clickable { open = true },
+        colors = itemColors,
+        modifier = Modifier.clickable(enabled = enabled) { open = true },
     )
-    if (open) {
+    if (open && enabled) {
         AlertDialog(
             onDismissRequest = { open = false },
             title = { Text(title) },

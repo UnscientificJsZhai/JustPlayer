@@ -7,6 +7,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 验证 FFmpeg 视频软解映射（含 AV1 `libdav1d`）、YUV 着色器参数契约与渲染器辅助逻辑。 */
@@ -118,7 +119,7 @@ class FfmpegVideoCodecTest {
     fun ffmpegVideoRenderer_supportsFormat_rejectsNonVideoAndConstructsWithOptionalFrameSink() {
         val fakeSink =
             object : FfmpegVideoFrameSink {
-                override fun renderSoftwareFrame(nativeDecoderHandle: Long): Boolean = true
+                override fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult = SoftwareFrameRenderResult.RENDERED
             }
         val glRenderer =
             FfmpegVideoRenderer(
@@ -149,5 +150,47 @@ class FfmpegVideoCodecTest {
             androidx.media3.common.C.FORMAT_UNSUPPORTED_TYPE,
             androidx.media3.exoplayer.RendererCapabilities.getFormatSupport(fallbackRenderer.supportsFormat(audioFormat)),
         )
+    }
+
+    /** 软解帧槽返回 `NOT_READY` 时不得丢弃待呈现帧，返回 `FAILED` 与 `RENDERED` 时由播放线程唯一释放该帧。 */
+    @Test
+    fun handleSoftwareSinkResult_retainsFrameWhenNotReadyAndDropsOnlyWhenConsumed() {
+        val droppedHandles = mutableListOf<Long>()
+        val renderer =
+            FfmpegVideoRenderer(
+                eventHandler = null,
+                eventListener = null,
+                config = FfmpegVideoConfig(),
+            )
+
+        assertFalse(
+            renderer.handleSoftwareSinkResult(
+                handle = 101L,
+                result = SoftwareFrameRenderResult.NOT_READY,
+                renderOutput = "sink",
+                dropFrame = droppedHandles::add,
+            ),
+        )
+        assertTrue(droppedHandles.isEmpty())
+
+        assertTrue(
+            renderer.handleSoftwareSinkResult(
+                handle = 101L,
+                result = SoftwareFrameRenderResult.FAILED,
+                renderOutput = "sink",
+                dropFrame = droppedHandles::add,
+            ),
+        )
+        assertEquals(listOf(101L), droppedHandles)
+
+        assertTrue(
+            renderer.handleSoftwareSinkResult(
+                handle = 202L,
+                result = SoftwareFrameRenderResult.RENDERED,
+                renderOutput = "sink",
+                dropFrame = droppedHandles::add,
+            ),
+        )
+        assertEquals(listOf(101L, 202L), droppedHandles)
     }
 }

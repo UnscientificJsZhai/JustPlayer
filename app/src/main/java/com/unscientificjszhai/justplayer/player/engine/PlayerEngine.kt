@@ -72,6 +72,7 @@ data class ActiveDecoderInfo(
  * @property positionMs 界面展示的播放位置，单位为毫秒；暂停定位时可以先于已确认位置更新。
  * @property durationMs 已知的媒体时长，单位为毫秒。
  * @property seekable 当前输入是否支持时间定位。
+ * @property canResume 当前媒体输入是否支持从非零位置重建会话并恢复进度；仅顺序读取且无完整缓存的远端流为假。
  * @property buffering 引擎报告的缓冲百分比。
  * @property audioTracks 已发现的音频轨道。
  * @property subtitleTracks 已发现的字幕轨道。
@@ -92,6 +93,7 @@ data class PlaybackSessionState(
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val seekable: Boolean = false,
+    val canResume: Boolean = true,
     val buffering: Float = 0f,
     val audioTracks: List<EngineTrack> = emptyList(),
     val subtitleTracks: List<EngineTrack> = emptyList(),

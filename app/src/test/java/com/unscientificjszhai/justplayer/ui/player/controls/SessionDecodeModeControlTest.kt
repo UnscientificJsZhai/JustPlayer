@@ -20,14 +20,20 @@ import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
 import com.unscientificjszhai.justplayer.player.engine.FrameStepUnavailableReason
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
+import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -202,6 +208,53 @@ class SessionDecodeModeControlTest {
             assertEquals(engine.currentMediaInfo, controls.state.value.info)
         }
 
+    /** 顺序流且播放位置大于零时派发单会话解码模式命令，确认控制层拦截该命令以防中断播放。 */
+    @Test
+    fun playbackControls_sequentialNonResumableStreamAfterStart_blocksSessionDecodeModeAction() =
+        runTest {
+            val engine = FakePlayerEngine()
+            engine.state.value = PlaybackSessionState(status = PlaybackStatus.PLAYING, positionMs = 3_000L, canResume = false)
+            val controls = createControls(engine, backgroundScope)
+
+            controls.dispatch(ControlAction.SessionDecodeMode(VideoDecodeMode.SOFTWARE_ONLY))
+
+            assertTrue(engine.sessionDecodeModeCalls.isEmpty())
+        }
+
+    /** 处于逐帧查看模式并呈现某帧时切换解码模式，确认保持逐帧模式并清除旧帧快照以与重建位置同步。 */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun playbackControls_sessionDecodeModeDuringFrameStep_keepsModeAndClearsStaleFrameLabel() =
+        runTest {
+            val engine = FakePlayerEngine()
+            engine.state.value =
+                PlaybackSessionState(
+                    status = PlaybackStatus.PAUSED,
+                    positionMs = 4_000L,
+                    durationMs = 10_000L,
+                    seekable = true,
+                    canResume = true,
+                )
+            engine.enterFrameStepResult =
+                FrameStepResult.Success(presentedPtsUs = 4_000_000L, atFirstFrame = false, atLastFrame = false)
+            val controlScope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
+            try {
+                val controls = createControls(engine, controlScope)
+
+                controls.dispatch(ControlAction.ToggleFrameStepMode)
+                assertTrue(controls.state.value.frameStepEnabled)
+                assertEquals(engine.enterFrameStepResult, controls.state.value.frame)
+
+                controls.dispatch(ControlAction.SessionDecodeMode(VideoDecodeMode.SOFTWARE_ONLY))
+
+                assertEquals(listOf(VideoDecodeMode.SOFTWARE_ONLY), engine.sessionDecodeModeCalls)
+                assertTrue(controls.state.value.frameStepEnabled)
+                assertNull(controls.state.value.frame)
+            } finally {
+                controlScope.cancel()
+            }
+        }
+
     private fun createControls(
         engine: FakePlayerEngine,
         scope: CoroutineScope,
@@ -287,6 +340,10 @@ class SessionDecodeModeControlTest {
         override val state = MutableStateFlow(PlaybackSessionState())
         val sessionDecodeModeCalls = mutableListOf<VideoDecodeMode?>()
         var currentMediaInfo: String = ""
+        var enterFrameStepResult: FrameStepResult =
+            FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+
+        override suspend fun enterFrameStepMode(): FrameStepResult = enterFrameStepResult
 
         override fun setSessionDecodeMode(mode: VideoDecodeMode?) {
             sessionDecodeModeCalls += mode
@@ -312,8 +369,7 @@ class SessionDecodeModeControlTest {
             precise: Boolean,
         ) = Unit
 
-        override suspend fun step(direction: FrameStepDirection): FrameStepResult =
-            FrameStepResult.Unavailable(direction, FrameStepUnavailableReason.ENGINE_DECODE_RESTRICTED)
+        override suspend fun step(direction: FrameStepDirection): FrameStepResult = enterFrameStepResult
 
         override fun stop() = Unit
 

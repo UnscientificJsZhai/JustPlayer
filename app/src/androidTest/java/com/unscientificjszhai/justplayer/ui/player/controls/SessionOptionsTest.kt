@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -332,5 +333,47 @@ class SessionOptionsTest {
         compose.runOnIdle {
             assertEquals(2, actions.count { it == ControlAction.MediaInfo })
         }
+    }
+
+    /** 顺序流且播放位置大于零时，“解码模式（当前视频）”入口应展示受限说明并禁用点击，避免切换中断播放。 */
+    @Test
+    fun playerOptionsSheet_sequentialStreamAfterStart_disablesSessionDecodeModeSwitch() {
+        val state =
+            PlayerUiState(
+                playback =
+                    PlaybackSessionState(
+                        status = PlaybackStatus.PLAYING,
+                        positionMs = 5_000L,
+                        canResume = false,
+                        decoderInfo =
+                            ActiveDecoderInfo(
+                                effectiveMode = VideoDecodeMode.HARDWARE_PREFER,
+                                videoDecoderName = "FFmpeg (h264)",
+                                videoIsHardware = false,
+                            ),
+                    ),
+            )
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state = state,
+                control = ControlState(),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
+            )
+        }
+
+        compose
+            .onNodeWithText("解码模式（当前视频）")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        compose
+            .onNodeWithText("硬件优先 · 视频：FFmpeg (h264) · 顺序流播放中暂不支持切换")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        compose.runOnIdle { assertTrue(actions.isEmpty()) }
     }
 }

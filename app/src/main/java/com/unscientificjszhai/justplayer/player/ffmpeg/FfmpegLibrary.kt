@@ -252,9 +252,10 @@ object FfmpegLibrary {
 
     /**
      * 将 FFmpeg 视频解码器当前就绪帧的 Y/U/V 三平面零拷贝上传至 OpenGL ES 2 纹理，
-     * 并回填供片元着色器使用的 10 项渲染参数，上传完成后立即释放该原生帧引用。
+     * 并回填供片元着色器使用的 10 项渲染参数。
      *
-     * 调用方需确保当前线程已绑定有效的 EGL 上下文，且三个纹理 ID 均为已创建的 `GL_TEXTURE_2D`。
+     * 调用方需确保当前线程已绑定有效的 EGL 上下文、三个纹理 ID 均为已创建的 `GL_TEXTURE_2D`，
+     * 且在上传同步返回后由播放线程统一调用 [dropVideoFrame] 释放该原生帧引用，保持单一所有权。
      *
      * @param handle 原生视频解码器句柄。
      * @param texY 亮度（Y）平面目标纹理 ID。
@@ -279,28 +280,23 @@ object FfmpegLibrary {
         if (!nativePrepareVideoFrameYuvPlanes(handle, planeBuffers, planeInfo, outParams)) {
             return false
         }
-        return try {
-            val yBuf = planeBuffers[0]
-            val uBuf = planeBuffers[1]
-            val vBuf = planeBuffers[2]
-            if (yBuf == null || uBuf == null || vBuf == null) {
-                false
-            } else {
-                val texWidthY = planeInfo[PLANE_INFO_TEX_WIDTH_Y]
-                val texHeightY = planeInfo[PLANE_INFO_TEX_HEIGHT_Y]
-                val texWidthUv = planeInfo[PLANE_INFO_TEX_WIDTH_UV]
-                val texHeightUv = planeInfo[PLANE_INFO_TEX_HEIGHT_UV]
-                val glFormat = resolveYuvPlaneGlFormat(planeInfo[PLANE_INFO_IS_16BIT_LE] != 0)
-                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-                uploadPlaneTexture(texY, glFormat, texWidthY, texHeightY, yBuf)
-                uploadPlaneTexture(texU, glFormat, texWidthUv, texHeightUv, uBuf)
-                uploadPlaneTexture(texV, glFormat, texWidthUv, texHeightUv, vBuf)
-                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, DEFAULT_GL_UNPACK_ALIGNMENT)
-                true
-            }
-        } finally {
-            nativeDropVideoFrame(handle)
+        val yBuf = planeBuffers[0]
+        val uBuf = planeBuffers[1]
+        val vBuf = planeBuffers[2]
+        if (yBuf == null || uBuf == null || vBuf == null) {
+            return false
         }
+        val texWidthY = planeInfo[PLANE_INFO_TEX_WIDTH_Y]
+        val texHeightY = planeInfo[PLANE_INFO_TEX_HEIGHT_Y]
+        val texWidthUv = planeInfo[PLANE_INFO_TEX_WIDTH_UV]
+        val texHeightUv = planeInfo[PLANE_INFO_TEX_HEIGHT_UV]
+        val glFormat = resolveYuvPlaneGlFormat(planeInfo[PLANE_INFO_IS_16BIT_LE] != 0)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        uploadPlaneTexture(texY, glFormat, texWidthY, texHeightY, yBuf)
+        uploadPlaneTexture(texU, glFormat, texWidthUv, texHeightUv, uBuf)
+        uploadPlaneTexture(texV, glFormat, texWidthUv, texHeightUv, vBuf)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, DEFAULT_GL_UNPACK_ALIGNMENT)
+        return true
     }
 
     /**
