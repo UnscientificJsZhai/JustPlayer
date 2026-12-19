@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
-import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.net.Uri
 import android.os.Build
@@ -25,6 +24,7 @@ import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -36,10 +36,13 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DecoderCounters
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -55,11 +58,15 @@ import com.unscientificjszhai.justplayer.domain.model.LanAccessIssue
 import com.unscientificjszhai.justplayer.domain.model.LanLoginTarget
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
 import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCase
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegContainerExtractor
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoFrameSink
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
+import com.unscientificjszhai.justplayer.player.ffmpeg.SoftwareFrameRenderResult
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -130,6 +137,187 @@ private data class BufferedRangesSnapshot(
 /** 软件音量基准百分比，100 表示不额外放大也不衰减。 */
 internal const val UNITY_VOLUME_PERCENT = 100
 
+/**
+ * 封装混合编解码路由中的解码器分类、静默热回退条件、音频下混检测及管线信息格式化逻辑。
+ */
+internal object HybridDecodePolicy {
+    /** OpenGL ES 2.0 渲染路径展示文本。 */
+    internal const val RENDER_PATH_OPENGL = "OpenGL ES 2.0"
+
+    /** Android SurfaceControl 硬件直出路径展示文本。 */
+    internal const val RENDER_PATH_DIRECT_SURFACE = "Android Surface 直出"
+
+    private const val STEREO_CHANNEL_COUNT = 2
+    private val SOFTWARE_DECODER_TOKENS =
+        listOf("FFmpeg", "JustPlayerFfmpeg", "c2.android.", "OMX.google.", "goldfish", "ranchu")
+
+    /** 触发硬件优先模式下静默会话热回退的视频解码错误码集合。 */
+    internal val SILENT_FALLBACK_ERROR_CODES =
+        setOf(
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        )
+
+    /**
+     * 判断解码器名称是否属于本应用的 FFmpeg 软解器。
+     *
+     * @param decoderName `AnalyticsListener` 上报的解码器名称。
+     * @return 为 FFmpeg 软解器时返回真。
+     */
+    internal fun isFfmpegDecoderName(decoderName: String?): Boolean {
+        val name = decoderName?.trim().orEmpty()
+        return name.startsWith("FFmpeg", ignoreCase = true) ||
+            name.startsWith("JustPlayerFfmpeg", ignoreCase = true)
+    }
+
+    /**
+     * 判断视频解码器名称是否属于真实芯片硬件解码器。
+     *
+     * @param decoderName `AnalyticsListener` 上报的视频解码器名称。
+     * @return 名称非空且不含 FFmpeg、系统软解及模拟器前缀时返回真。
+     */
+    internal fun isHardwareVideoDecoderName(decoderName: String?): Boolean {
+        val name = decoderName?.trim().orEmpty()
+        return name.isNotEmpty() && SOFTWARE_DECODER_TOKENS.none { token -> name.contains(token, ignoreCase = true) }
+    }
+
+    /**
+     * 判断当前播放异常是否应触发「硬件优先」模式下的当前会话静默软解热回退。
+     *
+     * @param effectiveMode 当前会话生效的主解码模式。
+     * @param alreadyFallbackActive 当前会话是否已经触发过软解回退。
+     * @param isRendererError 异常是否属于 `ExoPlaybackException.TYPE_RENDERER`。
+     * @param isVideoRenderer 异常来源是否为视频渲染器。
+     * @param isFfmpegRenderer 异常来源是否已为 FFmpeg 渲染器。
+     * @param errorCode Media3 [PlaybackException.errorCode]。
+     * @return 应原位重建软解管线且不改用户档位、不弹窗提示时返回真。
+     */
+    internal fun shouldTriggerSilentVideoFallback(
+        effectiveMode: VideoDecodeMode,
+        alreadyFallbackActive: Boolean,
+        isRendererError: Boolean,
+        isVideoRenderer: Boolean,
+        isFfmpegRenderer: Boolean,
+        errorCode: Int,
+    ): Boolean {
+        if (effectiveMode != VideoDecodeMode.HARDWARE_PREFER || alreadyFallbackActive) return false
+        if (!isRendererError || !isVideoRenderer || isFfmpegRenderer) return false
+        return errorCode in SILENT_FALLBACK_ERROR_CODES
+    }
+
+    /**
+     * 解析当前视频渲染路径的可读名称。
+     *
+     * @param hasActiveVideoDecoder 是否已初始化活跃视频解码器。
+     * @param audioOnly 当前是否处于仅音频播放状态。
+     * @param useOpenGl 当前视频表面是否运行于 OpenGL ES 2 管线。
+     * @return 对应的渲染路径文案；无活跃视频输出时返回空。
+     */
+    internal fun resolveVideoRenderPath(
+        hasActiveVideoDecoder: Boolean,
+        audioOnly: Boolean,
+        useOpenGl: Boolean,
+    ): String? =
+        if (!hasActiveVideoDecoder || audioOnly) {
+            null
+        } else if (useOpenGl) {
+            RENDER_PATH_OPENGL
+        } else {
+            RENDER_PATH_DIRECT_SURFACE
+        }
+
+    /**
+     * 判定当前 FFmpeg 音频输出是否由多声道经 ITU-R BS.775 下混为立体声。
+     *
+     * @param audioIsFfmpeg 当前音频解码器是否为 FFmpeg 软解。
+     * @param sourceChannels 源音频轨声道数。
+     * @param outputChannels 实际输出到 AudioTrack 的声道数。
+     * @return FFmpeg 将超过 2 声道的音轨下混输出为 2 声道时返回真。
+     */
+    internal fun resolveAudioStereoDownmixed(
+        audioIsFfmpeg: Boolean,
+        sourceChannels: Int,
+        outputChannels: Int,
+    ): Boolean = audioIsFfmpeg && sourceChannels > STEREO_CHANNEL_COUNT && outputChannels == STEREO_CHANNEL_COUNT
+
+    /**
+     * 解析单会话重建播放器（如切换解码模式或刷新管线设置）时应保留的起始位置，单位毫秒。
+     *
+     * 当独立的逐帧预览画面可见时，优先采用 [visibleFrameUs]（已呈现帧时间戳），避免回退到
+     * 进入逐帧模式前 ExoPlayer 的旧时钟位置。
+     *
+     * @param visibleFrameUs 逐帧预览或单帧暂停画面可见时的当前帧时间戳（微秒），不可见时传空。
+     * @param pausedSeekMs 暂停态尚未落盘的手动定位目标位置，单位毫秒。
+     * @param exoPositionMs 底层 ExoPlayer 当前回报的播放位置，单位毫秒。
+     * @param confirmedPositionMs 状态流中已确认的输出位置，单位毫秒。
+     * @param statePositionMs 状态流中当前展示的界面位置，单位毫秒。
+     * @return 用于重建播放器的目标位置（非负毫秒）。
+     */
+    internal fun resolveSessionRebuildPositionMs(
+        visibleFrameUs: Long?,
+        pausedSeekMs: Long?,
+        exoPositionMs: Long?,
+        confirmedPositionMs: Long?,
+        statePositionMs: Long,
+    ): Long {
+        if (visibleFrameUs != null) {
+            return (visibleFrameUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+        }
+        if (pausedSeekMs != null) {
+            return pausedSeekMs.coerceAtLeast(0L)
+        }
+        return exoPositionMs?.takeIf { it > 0L }
+            ?: confirmedPositionMs
+            ?: statePositionMs.coerceAtLeast(0L)
+    }
+
+    /**
+     * 判断当前媒体输入在指定播放位置是否支持无损重建播放器会话。
+     *
+     * 对于仅支持顺序读取且无完整本地缓存的远端流（[canResume] 为假），一旦播放位置大于零，
+     * 重建会话无法恢复至原位置，必须禁止静默重建以免触发播放失败。
+     *
+     * @param canResume 媒体输入是否支持按非零偏移恢复读取。
+     * @param positionMs 目标重建位置，单位毫秒。
+     * @return 可安全重建会话且不中断播放时返回真。
+     */
+    internal fun canRebuildSessionAtPosition(
+        canResume: Boolean,
+        positionMs: Long,
+    ): Boolean = canResume || positionMs <= 0L
+
+    /**
+     * 将 [ActiveDecoderInfo] 格式化为「媒体信息」面板展示的当前解码管线明细行。
+     *
+     * @param info 当前会话实时追踪的解码器与渲染后端信息。
+     * @return 带标题的明细文本行列表；音视频解码器均未初始化时返回空列表。
+     */
+    internal fun formatDecoderPipelineLines(info: ActiveDecoderInfo): List<String> {
+        val lines = mutableListOf<String>()
+        info.videoDecoderName?.takeIf(String::isNotBlank)?.let { decoderName ->
+            val typeLabel =
+                when {
+                    info.videoIsHardware -> "硬件加速"
+                    isFfmpegDecoderName(decoderName) -> "FFmpeg 软件解码"
+                    else -> "软件解码"
+                }
+            val fallbackSuffix = if (info.autoFallbackTriggered) "（已自动退避）" else ""
+            val renderSuffix = info.videoRenderPath?.let { " · 渲染：$it" }.orEmpty()
+            lines += "视频解码：$decoderName · $typeLabel$fallbackSuffix$renderSuffix"
+        }
+        info.audioDecoderName?.takeIf(String::isNotBlank)?.let { decoderName ->
+            val pcmLabel = if (info.audioOutputFloat) "32-bit Float PCM" else "16-bit PCM"
+            val downmixLabel = if (info.audioStereoDownmixed) "ITU 立体声下混" else "原生声道输出"
+            lines += "音频解码：$decoderName · $pcmLabel · $downmixLabel"
+        }
+        if (lines.isEmpty()) return emptyList()
+        return listOf("当前解码管线：") + lines
+    }
+}
+
 private val EXTENSION_TO_CONTAINER_MIME =
     mapOf(
         "mp4" to "video/mp4",
@@ -178,6 +366,20 @@ private val CONTAINER_MIME_LABELS =
         "video/quicktime" to "QuickTime",
         "video/3gpp" to "3GP",
     )
+
+/**
+ * 在重建 ExoPlayer 会话前暂存待保留的音视频与字幕轨道覆盖项。
+ *
+ * @property video 已选视频轨覆盖，为空时不强制覆盖。
+ * @property audio 已选音轨覆盖，为空时不强制覆盖。
+ * @property subtitle 已选内嵌字幕轨覆盖，为空时不强制覆盖。
+ */
+@OptIn(UnstableApi::class)
+private data class PreservedTrackOverrides(
+    val video: TrackSelectionOverride? = null,
+    val audio: TrackSelectionOverride? = null,
+    val subtitle: TrackSelectionOverride? = null,
+)
 
 /**
  * 索引 Media3 单条轨道在 [Tracks.Group] 中的位置与媒体格式。
@@ -229,17 +431,23 @@ class ExoFfmpegPlayerEngine
         private val externalSubtitles = ExternalSubtitleStore()
         private val externalAudios = ExternalAudioStore()
         private val activeSeekGuard = ActiveSeekGuard()
+        private val faultIsolator = TrackFaultIsolator()
         private val frames = FrameStepController(this)
 
+        @Volatile
         private var exoPlayer: ExoPlayer? = null
         private var trackSelector: DefaultTrackSelector? = null
         private var subtitleRenderer: JustPlayerSubtitleRenderer? = null
+
+        @Volatile
         private var surfaceManager: GlVideoSurfaceManager? = null
         private var currentOptions: ExoFfmpegOptions? = null
         private var input: PlaybackInput? = null
         private var videoView: SurfaceView? = null
         private var subtitleView: SurfaceView? = null
         private var settings = AppSettings()
+
+        @Volatile
         private var generation = 0
         private var openedSource: MediaSource? = null
 
@@ -249,6 +457,17 @@ class ExoFfmpegPlayerEngine
 
         private var videoDecoderCounters: DecoderCounters? = null
         private var videoDecoderIsHardware = false
+        private var sessionDecodeModeOverride: VideoDecodeMode? = null
+        private var sessionVideoFallbackActive = false
+
+        @Volatile
+        private var softwareVideoRequiresOpenGl = false
+        private var activeVideoDecoderName: String? = null
+        private var activeAudioDecoderName: String? = null
+        private var activeAudioIsFfmpeg = false
+        private var activeAudioOutputFloat = false
+        private var activeAudioStereoDownmixed = false
+        private var activeAudioSourceChannels = Format.NO_VALUE
         private var lastDisplayedPictures = 0L
         private var lastPlayedAudioBuffers = 0L
         private var firstFrameRendered = false
@@ -259,9 +478,13 @@ class ExoFfmpegPlayerEngine
         private var pausedSeekMs: Long? = null
         private var initialPausedPositionMs: Long? = null
         private var pausedVideoSwitchTimeUs: Long? = null
+
+        @Volatile
         private var audioOnly = false
         private var videoDisabledForBackground = false
         private var restorePausedFrameOnSurface = false
+
+        @Volatile
         private var videoOutputSuspended = false
         private var suspendedPositionMs: Long? = null
         private var suspendedFrameUs: Long? = null
@@ -369,6 +592,31 @@ class ExoFfmpegPlayerEngine
             }
 
         @SuppressLint("SyntheticAccessor")
+        private val ffmpegVideoFrameSink =
+            object : FfmpegVideoFrameSink {
+                override fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult {
+                    val manager = surfaceManager
+                    if (manager == null || !manager.isOpenGlEnabled) {
+                        val postedGen = generation
+                        val postedSession = exoPlayer
+                        if (!softwareVideoRequiresOpenGl && !audioOnly && !videoOutputSuspended && postedSession != null) {
+                            mainHandler.post { ensureOpenGlSurfaceManagerForSoftwareVideo(postedGen, postedSession) }
+                        }
+                        return SoftwareFrameRenderResult.NOT_READY
+                    }
+                    return when (
+                        manager.renderYuvFrame { texY, texU, texV, outParams ->
+                            FfmpegLibrary.uploadVideoFrameToGlTextures(nativeDecoderHandle, texY, texU, texV, outParams)
+                        }
+                    ) {
+                        YuvFrameRenderResult.RENDERED -> SoftwareFrameRenderResult.RENDERED
+                        YuvFrameRenderResult.NOT_READY -> SoftwareFrameRenderResult.NOT_READY
+                        YuvFrameRenderResult.FAILED -> SoftwareFrameRenderResult.FAILED
+                    }
+                }
+            }
+
+        @SuppressLint("SyntheticAccessor")
         private val playerListener =
             object : Player.Listener {
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -391,7 +639,7 @@ class ExoFfmpegPlayerEngine
                 }
 
                 override fun onRenderedFirstFrame() {
-                    if (currentOptions?.useOpenGlRenderer == true && !audioOnly && surfaceManager != null) {
+                    if (effectiveUseOpenGlRenderer() && !audioOnly && surfaceManager != null) {
                         return
                     }
                     firstFrameRendered = true
@@ -407,6 +655,10 @@ class ExoFfmpegPlayerEngine
 
                 override fun onPlayerError(error: PlaybackException) {
                     if (recoverFromExternalAudioFailure()) return
+                    if (recoverFromSubtitleRendererError(error)) return
+                    if (recoverFromAudioRendererError(error)) return
+                    if (recoverFromVideoRendererError(error)) return
+                    if (recoverFromContainerParseError(error)) return
                     activeSeekGuard.clear()
                     failed(error)
                 }
@@ -428,11 +680,91 @@ class ExoFfmpegPlayerEngine
                     initializedTimestampMs: Long,
                     initializationDurationMs: Long,
                 ) {
-                    videoDecoderIsHardware =
-                        !decoderName.startsWith("JustPlayerFfmpeg", ignoreCase = true) &&
-                        !decoderName.contains("c2.android.", ignoreCase = true) &&
-                        !decoderName.contains("OMX.google.", ignoreCase = true)
+                    activeVideoDecoderName = decoderName
+                    videoDecoderIsHardware = HybridDecodePolicy.isHardwareVideoDecoderName(decoderName)
+                    if (HybridDecodePolicy.isFfmpegDecoderName(decoderName)) {
+                        ensureOpenGlSurfaceManagerForSoftwareVideo()
+                    } else {
+                        softwareVideoRequiresOpenGl = false
+                        val canUseDirectSurface = !audioOnly && !videoOutputSuspended && videoView != null
+                        if (canUseDirectSurface &&
+                            currentOptions?.useOpenGlRenderer == false &&
+                            surfaceManager?.isOpenGlEnabled == true
+                        ) {
+                            setupSurfaceManager(useOpenGl = false)
+                        }
+                        publishDecoderInfo()
+                    }
                     updateShaderToneMapping()
+                }
+
+                override fun onVideoDisabled(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderCounters: DecoderCounters,
+                ) {
+                    videoDecoderCounters = null
+                    activeVideoDecoderName = null
+                    videoDecoderIsHardware = false
+                    softwareVideoRequiresOpenGl = false
+                    publishDecoderInfo()
+                }
+
+                override fun onAudioDecoderInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderName: String,
+                    initializedTimestampMs: Long,
+                    initializationDurationMs: Long,
+                ) {
+                    activeAudioDecoderName = decoderName
+                    activeAudioIsFfmpeg = HybridDecodePolicy.isFfmpegDecoderName(decoderName)
+                    publishDecoderInfo()
+                }
+
+                override fun onAudioInputFormatChanged(
+                    eventTime: AnalyticsListener.EventTime,
+                    format: Format,
+                    decoderReuseEvaluation: DecoderReuseEvaluation?,
+                ) {
+                    if (format.channelCount != Format.NO_VALUE && format.channelCount > 0) {
+                        activeAudioSourceChannels = format.channelCount
+                    }
+                }
+
+                override fun onAudioTrackInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioTrackConfig: AudioSink.AudioTrackConfig,
+                ) {
+                    activeAudioOutputFloat = audioTrackConfig.encoding == C.ENCODING_PCM_FLOAT
+                    val outputChannels = Integer.bitCount(audioTrackConfig.channelConfig)
+                    val sourceChannels =
+                        activeAudioSourceChannels.takeIf { it > 0 }
+                            ?: resolveSelectedAudioSourceChannels()
+                    activeAudioStereoDownmixed =
+                        HybridDecodePolicy.resolveAudioStereoDownmixed(
+                            audioIsFfmpeg = activeAudioIsFfmpeg,
+                            sourceChannels = sourceChannels,
+                            outputChannels = outputChannels,
+                        )
+                    publishDecoderInfo()
+                }
+
+                override fun onAudioSinkError(
+                    eventTime: AnalyticsListener.EventTime,
+                    audioSinkError: Exception,
+                ) {
+                    RedactingLogger.w("HybridDecode", "音频输出槽异常：${audioSinkError.javaClass.simpleName}")
+                }
+
+                override fun onAudioDisabled(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderCounters: DecoderCounters,
+                ) {
+                    activeAudioDecoderName = null
+                    activeAudioIsFfmpeg = false
+                    activeAudioOutputFloat = false
+                    activeAudioStereoDownmixed = false
+                    activeAudioSourceChannels = Format.NO_VALUE
+                    publishDecoderInfo()
                 }
             }
 
@@ -465,9 +797,22 @@ class ExoFfmpegPlayerEngine
                 ResolveResumeActionUseCase.replaced(previous.signature, source.signature)
             ) {
                 resetSessionPreferences()
+            } else if (current.value.status == PlaybackStatus.ERROR) {
+                faultIsolator.reset()
             }
             openedSource = source
-            current.value = PlaybackSessionState(PlaybackStatus.OPENING, positionMs = positionMs, ioBuffering = true)
+            current.value =
+                PlaybackSessionState(
+                    status = PlaybackStatus.OPENING,
+                    positionMs = positionMs,
+                    ioBuffering = true,
+                    decoderInfo =
+                        ActiveDecoderInfo(
+                            effectiveMode = resolveEffectiveDecodeMode(),
+                            isSessionOverridden = sessionDecodeModeOverride != null,
+                            autoFallbackTriggered = sessionVideoFallbackActive,
+                        ),
+                )
             val prepared = PlaybackInput()
             try {
                 withOperationFailure(
@@ -494,13 +839,24 @@ class ExoFfmpegPlayerEngine
                     if (opening != generation) return
                     input = prepared
                     launchContainerFontExtraction(opening, prepared)
-                    if (prepared.videoDisplayWidth > 0 && prepared.videoDisplayHeight > 0 && current.value.videoWidth == 0) {
-                        current.value =
-                            current.value.copy(
-                                videoWidth = prepared.videoDisplayWidth,
-                                videoHeight = prepared.videoDisplayHeight,
-                            )
-                    }
+                    val initialVideoW =
+                        if (prepared.videoDisplayWidth > 0 && current.value.videoWidth == 0) {
+                            prepared.videoDisplayWidth
+                        } else {
+                            current.value.videoWidth
+                        }
+                    val initialVideoH =
+                        if (prepared.videoDisplayHeight > 0 && current.value.videoHeight == 0) {
+                            prepared.videoDisplayHeight
+                        } else {
+                            current.value.videoHeight
+                        }
+                    current.value =
+                        current.value.copy(
+                            canResume = prepared.canResume,
+                            videoWidth = initialVideoW,
+                            videoHeight = initialVideoH,
+                        )
                     startPlayer(positionMs, paused = !playRequested)
                 }
             } finally {
@@ -538,6 +894,9 @@ class ExoFfmpegPlayerEngine
             selectedVideoId = null
             selectedSubtitleId = null
             explicitSubtitle = false
+            sessionDecodeModeOverride = null
+            sessionVideoFallbackActive = false
+            faultIsolator.reset()
             speed = 1f
             timeStretchOverride = null
             audioDelay = 0L
@@ -550,18 +909,21 @@ class ExoFfmpegPlayerEngine
         private fun startPlayer(
             positionMs: Long,
             paused: Boolean,
+            preserveTrackOverrides: Boolean = true,
+            exactInitialSeek: Boolean = false,
+            displayPositionMs: Long? = null,
         ) {
             val sourceInput = checkNotNull(input)
             if (videoOutputSuspended) {
                 suspendedPositionMs = positionMs
                 return
             }
+            val preserved = capturePreservedTrackOverrides(preserveTrackOverrides)
             resetForPlayerStart(positionMs, paused)
             if (positionMs > 0 && !sourceInput.canResume) {
                 resumeUnavailable()
                 return
             }
-            val automaticDecoder = sourceInput.videoMime?.let(::hasHardwareDecoder) ?: true
             val desiredStretch = timeStretchOverride ?: settings.advanced.timeStretchingAudio
             val options =
                 ExoFfmpegOptionsMapper.map(
@@ -569,9 +931,12 @@ class ExoFfmpegPlayerEngine
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
                     hdrContent = sourceInput.hdrSource || (!sourceInput.exact && sourceInput.videoMime == null),
-                    automaticHardwareAvailable = automaticDecoder,
+                    sessionDecodeModeOverride = sessionDecodeModeOverride,
+                    sessionVideoFallbackActive = sessionVideoFallbackActive,
+                    sessionAudioFallbackToFfmpeg = faultIsolator.audioFallbackToFfmpeg,
                 )
             currentOptions = options
+            publishDecoderInfo()
             releaseExoPlayer()
             audioEffectsProcessor.resetPlayedBufferCount()
             audioEffectsProcessor.setEqualizer(equalizer)
@@ -581,9 +946,10 @@ class ExoFfmpegPlayerEngine
             trackSelector = selector
             val loadControl = buildLoadControl(options.cachingMs)
             val renderersFactory =
-                ExoFfmpegRenderersFactory(
+                HybridRenderersFactory(
                     context = context,
                     options = options,
+                    videoFrameSink = ffmpegVideoFrameSink,
                     audioEffectsProcessor = audioEffectsProcessor,
                     audioDelayUsProvider = { audioDelay },
                     subtitleDelayUsProvider = { subtitleDelay },
@@ -600,17 +966,9 @@ class ExoFfmpegPlayerEngine
             exoPlayer = session
             session.addListener(playerListener)
             session.addAnalyticsListener(analyticsListener)
-            session.setSeekParameters(if (options.fastSeek) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
+            session.setSeekParameters(if (exactInitialSeek || !options.fastSeek) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC)
             session.playbackParameters = PlaybackParameters(speed, if (desiredStretch) 1f else speed)
-            if (audioOnly) {
-                selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
-            }
-            if (explicitSubtitle && (selectedSubtitleId == null || activeExternalSubtitle() != null)) {
-                selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-            }
-            if (selectedAudioId == "-1") {
-                selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
-            }
+            applyInitialTrackSelectorParameters(selector, preserved)
 
             val mediaSource = buildMediaSource(sourceInput)
             if (positionMs > 0L) {
@@ -620,10 +978,42 @@ class ExoFfmpegPlayerEngine
             } else {
                 session.setMediaSource(mediaSource)
             }
+            if (paused && displayPositionMs != null) {
+                pausedSeekMs = displayPositionMs
+                initialPausedPositionMs = displayPositionMs
+                current.value =
+                    current.value.copy(
+                        status = PlaybackStatus.PAUSED,
+                        positionMs = displayPositionMs,
+                        confirmedPositionMs = displayPositionMs,
+                    )
+            }
             setupSurfaceManager(options.useOpenGlRenderer)
             session.playWhenReady = !paused && (videoView != null || audioOnly)
             session.prepare()
             startProgressPolling(session)
+        }
+
+        private fun capturePreservedTrackOverrides(preserveTrackOverrides: Boolean): PreservedTrackOverrides {
+            if (!preserveTrackOverrides) return PreservedTrackOverrides()
+            val video =
+                selectedVideoId?.let { videoTracksById[it] }?.let {
+                    TrackSelectionOverride(it.group.mediaTrackGroup, it.trackIndex)
+                }
+            val audio =
+                selectedAudioId
+                    ?.takeIf { it != "-1" }
+                    ?.let { audioTracksById[it] }
+                    ?.let { TrackSelectionOverride(it.group.mediaTrackGroup, it.trackIndex) }
+            val subtitle =
+                if (explicitSubtitle && activeExternalSubtitle() == null) {
+                    selectedSubtitleId
+                        ?.let { embeddedSubtitlesById[it] }
+                        ?.let { TrackSelectionOverride(it.group.mediaTrackGroup, it.trackIndex) }
+                } else {
+                    null
+                }
+            return PreservedTrackOverrides(video = video, audio = audio, subtitle = subtitle)
         }
 
         private fun buildLoadControl(cachingMs: Int): DefaultLoadControl {
@@ -709,16 +1099,21 @@ class ExoFfmpegPlayerEngine
                         Triple(url, httpFactory, exactSeekable)
                     }
                 }
+            val preferFfmpegExtractor = faultIsolator.preferFfmpegExtractor
             val extractors =
                 ExtractorsFactory {
                     val base =
-                        defaultFactory.createExtractors() +
-                            FfmpegContainerExtractor(
-                                dataSourceFactory = dataSourceFactory,
-                                streamUri = uri,
-                                exactSeekable = seekable,
-                                fileNameHint = fileNameHint,
-                            )
+                        orderContainerExtractors(
+                            defaultExtractors = defaultFactory.createExtractors(),
+                            ffmpegExtractor =
+                                FfmpegContainerExtractor(
+                                    dataSourceFactory = dataSourceFactory,
+                                    streamUri = uri,
+                                    exactSeekable = seekable,
+                                    fileNameHint = fileNameHint,
+                                ),
+                            preferFfmpegExtractor = preferFfmpegExtractor,
+                        )
                     if (onSeekMap != null) {
                         Array(base.size) { idx -> SeekMapCapturingExtractor(base[idx], onSeekMap) }
                     } else {
@@ -781,6 +1176,287 @@ class ExoFfmpegPlayerEngine
             }
         }
 
+        private fun resolveEffectiveDecodeMode(): VideoDecodeMode =
+            sessionDecodeModeOverride ?: settings.playback.decodeMode
+
+        private fun effectiveUseOpenGlRenderer(): Boolean =
+            softwareVideoRequiresOpenGl || (currentOptions?.useOpenGlRenderer == true)
+
+        private fun ensureOpenGlSurfaceManagerForSoftwareVideo(
+            expectedGeneration: Int? = null,
+            expectedSession: ExoPlayer? = null,
+        ) {
+            val activeSession = exoPlayer ?: return
+            if (expectedGeneration != null && generation != expectedGeneration) return
+            if (expectedSession != null && activeSession !== expectedSession) return
+            softwareVideoRequiresOpenGl = true
+            if (!audioOnly && !videoOutputSuspended && videoView != null && surfaceManager?.isOpenGlEnabled != true) {
+                setupSurfaceManager(useOpenGl = true)
+            }
+            publishDecoderInfo()
+        }
+
+        private fun resetActiveDecoderTracking() {
+            videoDecoderCounters = null
+            videoDecoderIsHardware = false
+            softwareVideoRequiresOpenGl = false
+            activeVideoDecoderName = null
+            activeAudioDecoderName = null
+            activeAudioIsFfmpeg = false
+            activeAudioOutputFloat = false
+            activeAudioStereoDownmixed = false
+            activeAudioSourceChannels = Format.NO_VALUE
+        }
+
+        private fun resolveSelectedAudioSourceChannels(): Int {
+            val selectedRef =
+                selectedAudioId?.let { audioTracksById[it] }
+                    ?: audioTracksById.values.firstOrNull { it.group.isTrackSelected(it.trackIndex) }
+            return selectedRef?.format?.channelCount?.takeIf { it > 0 } ?: Format.NO_VALUE
+        }
+
+        private fun publishDecoderInfo() {
+            val renderPath =
+                HybridDecodePolicy.resolveVideoRenderPath(
+                    hasActiveVideoDecoder = activeVideoDecoderName != null,
+                    audioOnly = audioOnly,
+                    useOpenGl = effectiveUseOpenGlRenderer(),
+                )
+            val nextInfo =
+                ActiveDecoderInfo(
+                    effectiveMode = resolveEffectiveDecodeMode(),
+                    isSessionOverridden = sessionDecodeModeOverride != null,
+                    autoFallbackTriggered = sessionVideoFallbackActive,
+                    videoDecoderName = activeVideoDecoderName,
+                    videoIsHardware = videoDecoderIsHardware,
+                    audioDecoderName = activeAudioDecoderName,
+                    audioIsFfmpeg = activeAudioIsFfmpeg,
+                    audioOutputFloat = activeAudioOutputFloat,
+                    audioStereoDownmixed = activeAudioStereoDownmixed,
+                    videoRenderPath = renderPath,
+                )
+            if (current.value.decoderInfo != nextInfo) {
+                current.value = current.value.copy(decoderInfo = nextInfo)
+            }
+        }
+
+        private fun applyInitialTrackSelectorParameters(
+            selector: DefaultTrackSelector,
+            preserved: PreservedTrackOverrides,
+        ) {
+            val builder = selector.buildUponParameters()
+            var modified = false
+            if (audioOnly) {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                modified = true
+            } else if (preserved.video != null) {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                builder.setOverrideForType(preserved.video)
+                modified = true
+            }
+            if (faultIsolator.audioDisabledByFault || selectedAudioId == "-1") {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                modified = true
+            } else if (preserved.audio != null) {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                builder.setOverrideForType(preserved.audio)
+                modified = true
+            }
+            if (faultIsolator.subtitlesDisabledByFault ||
+                (explicitSubtitle && (selectedSubtitleId == null || activeExternalSubtitle() != null))
+            ) {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                modified = true
+            } else if (preserved.subtitle != null) {
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                builder.setOverrideForType(preserved.subtitle)
+                modified = true
+            }
+            if (modified) {
+                selector.parameters = builder.build()
+            }
+        }
+
+        private fun resolveRecoveryPositionMs(session: ExoPlayer): Long =
+            session.currentPosition.takeIf { it > 0L }
+                ?: current.value.confirmedPositionMs
+                ?: current.value.positionMs.coerceAtLeast(0L)
+
+        private fun resolveErrorTrackType(
+            session: ExoPlayer,
+            exoError: ExoPlaybackException,
+        ): Int {
+            val rendererIndex = exoError.rendererIndex
+            if (rendererIndex in 0 until session.rendererCount) {
+                val type = session.getRendererType(rendererIndex)
+                if (type != C.TRACK_TYPE_NONE && type != C.TRACK_TYPE_UNKNOWN) return type
+            }
+            val mime = exoError.rendererFormat?.sampleMimeType
+            val typeByMime =
+                when {
+                    MimeTypes.isVideo(mime) -> C.TRACK_TYPE_VIDEO
+                    MimeTypes.isAudio(mime) -> C.TRACK_TYPE_AUDIO
+                    MimeTypes.isText(mime) -> C.TRACK_TYPE_TEXT
+                    else -> C.TRACK_TYPE_UNKNOWN
+                }
+            if (typeByMime != C.TRACK_TYPE_UNKNOWN) return typeByMime
+            val name = exoError.rendererName.orEmpty()
+            return when {
+                name.contains("Subtitle", ignoreCase = true) || name.contains("Text", ignoreCase = true) -> C.TRACK_TYPE_TEXT
+                name.contains("Audio", ignoreCase = true) -> C.TRACK_TYPE_AUDIO
+                name.contains("Video", ignoreCase = true) -> C.TRACK_TYPE_VIDEO
+                else -> C.TRACK_TYPE_UNKNOWN
+            }
+        }
+
+        private fun recoverFromSubtitleRendererError(error: PlaybackException): Boolean {
+            val exoError = error as? ExoPlaybackException ?: return false
+            val session = exoPlayer ?: return false
+            if (input == null || exoError.type != ExoPlaybackException.TYPE_RENDERER) return false
+            if (resolveErrorTrackType(session, exoError) != C.TRACK_TYPE_TEXT) return false
+            val currentSubId =
+                selectedSubtitleId?.takeIf { it in embeddedSubtitlesById }
+                    ?: embeddedSubtitlesById.values.firstOrNull { it.group.isTrackSelected(it.trackIndex) }?.id
+            faultIsolator.onSubtitleRendererError(currentSubId) ?: return false
+            RedactingLogger.w(
+                "FaultIsolation",
+                "字幕轨道解码异常（track=${currentSubId ?: "unknown"}，code=${error.errorCode}），已静默隔离字幕保障音视频播放",
+            )
+            explicitSubtitle = true
+            selectedSubtitleId = null
+            lastEmbeddedDoc = null
+            lastEmbeddedCues = emptyList()
+            lastBitmapCues = emptyList()
+            subtitleOverlayRenderer.clearSurface(subtitleView)
+            activeSeekGuard.clear()
+            startPlayer(resolveRecoveryPositionMs(session), paused = !playRequested)
+            return true
+        }
+
+        private fun recoverFromAudioRendererError(error: PlaybackException): Boolean {
+            val exoError = error as? ExoPlaybackException ?: return false
+            val session = exoPlayer ?: return false
+            if (input == null || exoError.type != ExoPlaybackException.TYPE_RENDERER) return false
+            if (resolveErrorTrackType(session, exoError) != C.TRACK_TYPE_AUDIO) return false
+            val isFfmpegRenderer = exoError.rendererName?.contains("Ffmpeg", ignoreCase = true) == true
+            val currentAudioId =
+                selectedAudioId?.takeIf { it != "-1" && it in audioTracksById }
+                    ?: audioTracksById.values.firstOrNull { it.group.isTrackSelected(it.trackIndex) }?.id
+                    ?: audioTracksById.keys.firstOrNull { it !in faultIsolator.failedAudioTrackIds }
+            val recovery =
+                faultIsolator.onAudioRendererError(
+                    errorCode = error.errorCode,
+                    isFfmpegRenderer = isFfmpegRenderer,
+                    alreadyPreferFfmpegAudio = currentOptions?.preferFfmpegAudio == true,
+                    ffmpegAvailable = FfmpegLibrary.isAvailable(),
+                    currentTrackId = currentAudioId,
+                    candidateTrackIds = audioTracksById.keys.toList(),
+                    canMuteAudio = !audioOnly,
+                ) ?: return false
+            when (recovery) {
+                TrackFaultRecovery.FallbackAudioToFfmpeg -> {
+                    RedactingLogger.w(
+                        "FaultIsolation",
+                        "系统音频解码异常（code=${error.errorCode}），当前会话静默退避至 FFmpeg 音频软解",
+                    )
+                }
+
+                is TrackFaultRecovery.SwitchAudioTrack -> {
+                    RedactingLogger.w(
+                        "FaultIsolation",
+                        "音频轨道解码异常（track=${currentAudioId ?: "unknown"}），自动切换至健康音轨 ${recovery.nextTrackId}",
+                    )
+                    selectedAudioId = recovery.nextTrackId
+                }
+
+                TrackFaultRecovery.DisableAudioTrack -> {
+                    RedactingLogger.w(
+                        "FaultIsolation",
+                        "全部音频轨道均解码失败（code=${error.errorCode}），已静音隔离音频以保持视频正常播放",
+                    )
+                    selectedAudioId = "-1"
+                }
+
+                else -> return false
+            }
+            activeSeekGuard.clear()
+            startPlayer(resolveRecoveryPositionMs(session), paused = !playRequested)
+            return true
+        }
+
+        private fun recoverFromVideoRendererError(error: PlaybackException): Boolean {
+            if (recoverFromHardwareVideoDecoderError(error)) return true
+            val exoError = error as? ExoPlaybackException ?: return false
+            val session = exoPlayer ?: return false
+            if (input == null || exoError.type != ExoPlaybackException.TYPE_RENDERER) return false
+            if (resolveErrorTrackType(session, exoError) != C.TRACK_TYPE_VIDEO) return false
+            val currentVideoId =
+                selectedVideoId?.takeIf { it in videoTracksById }
+                    ?: activeVideoId?.takeIf { it in videoTracksById }
+                    ?: videoTracksById.values.firstOrNull { it.group.isTrackSelected(it.trackIndex) }?.id
+                    ?: videoTracksById.keys.firstOrNull { it !in faultIsolator.failedVideoTrackIds }
+            val recovery =
+                faultIsolator.onVideoRendererError(
+                    currentTrackId = currentVideoId,
+                    candidateTrackIds = videoTracksById.keys.toList(),
+                    effectiveMode = resolveEffectiveDecodeMode(),
+                ) as? TrackFaultRecovery.SwitchVideoTrack ?: return false
+            RedactingLogger.w(
+                "FaultIsolation",
+                "视频轨道解码失败（track=${currentVideoId ?: "unknown"}，code=${error.errorCode}），切换至备用视频轨 ${recovery.nextTrackId}",
+            )
+            selectedVideoId = recovery.nextTrackId
+            if (recovery.resetVideoFallback) {
+                sessionVideoFallbackActive = false
+            }
+            activeSeekGuard.clear()
+            startPlayer(resolveRecoveryPositionMs(session), paused = !playRequested)
+            return true
+        }
+
+        private fun recoverFromContainerParseError(error: PlaybackException): Boolean {
+            val session = exoPlayer ?: return false
+            if (input == null) return false
+            faultIsolator.onContainerParseError(error.errorCode, FfmpegLibrary.isAvailable()) ?: return false
+            RedactingLogger.w(
+                "FaultIsolation",
+                "默认容器提取器解析失败（code=${error.errorCode}），当前会话优先使用 FFmpeg 容器解复用重试",
+            )
+            activeSeekGuard.clear()
+            startPlayer(resolveRecoveryPositionMs(session), paused = !playRequested, preserveTrackOverrides = false)
+            return true
+        }
+
+        private fun recoverFromHardwareVideoDecoderError(error: PlaybackException): Boolean {
+            val exoError = error as? ExoPlaybackException ?: return false
+            val session = exoPlayer ?: return false
+            if (input == null) return false
+            val isVideoRenderer = resolveErrorTrackType(session, exoError) == C.TRACK_TYPE_VIDEO
+            val isNonHardwareRenderer =
+                exoError.rendererName?.contains("Ffmpeg", ignoreCase = true) == true ||
+                    exoError.rendererName == FALLBACK_SYSTEM_VIDEO_RENDERER_NAME
+            val shouldFallback =
+                HybridDecodePolicy.shouldTriggerSilentVideoFallback(
+                    effectiveMode = resolveEffectiveDecodeMode(),
+                    alreadyFallbackActive = sessionVideoFallbackActive,
+                    isRendererError = exoError.type == ExoPlaybackException.TYPE_RENDERER,
+                    isVideoRenderer = isVideoRenderer,
+                    isFfmpegRenderer = isNonHardwareRenderer,
+                    errorCode = error.errorCode,
+                )
+            if (!shouldFallback) return false
+            val resumePosMs = resolveRecoveryPositionMs(session)
+            val resumePaused = !playRequested
+            RedactingLogger.w(
+                "HybridDecode",
+                "硬件视频解码异常（code=${error.errorCode}），当前会话静默退避至 FFmpeg 软解",
+            )
+            sessionVideoFallbackActive = true
+            activeSeekGuard.clear()
+            startPlayer(resumePosMs, paused = resumePaused)
+            return true
+        }
+
         private fun updateShaderToneMapping() {
             val options = currentOptions ?: return
             surfaceManager?.setShaderToneMappingEnabled(options.toneMapHdrToSdr && videoDecoderIsHardware)
@@ -806,8 +1482,7 @@ class ExoFfmpegPlayerEngine
             videoTracksById = emptyMap()
             audioTracksById = emptyMap()
             embeddedSubtitlesById = emptyMap()
-            videoDecoderCounters = null
-            videoDecoderIsHardware = false
+            resetActiveDecoderTracking()
             firstFrameRendered = false
             lastEmbeddedDoc = null
             lastEmbeddedCues = emptyList()
@@ -822,13 +1497,6 @@ class ExoFfmpegPlayerEngine
             pausedVideoSwitchTimeUs = null
             awaitingStartOutputMs = null
         }
-
-        private fun hasHardwareDecoder(mime: String): Boolean =
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                !codec.isEncoder && codec.isHardwareAccelerated &&
-                    !codec.name.contains("goldfish", true) && !codec.name.contains("ranchu", true) &&
-                    codec.supportedTypes.any { it.equals(mime, true) }
-            }
 
         private fun hdrDisplay(): Boolean {
             val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return false
@@ -875,7 +1543,7 @@ class ExoFfmpegPlayerEngine
             subtitles: SurfaceView,
         ) {
             if (!audioOnly && !videoOutputSuspended && surfaceManager == null && currentOptions != null) {
-                setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                setupSurfaceManager(effectiveUseOpenGlRenderer())
             }
             if (video.holder.surface.isValid && subtitles.holder.surface.isValid) onSurfacesReady()
         }
@@ -894,7 +1562,7 @@ class ExoFfmpegPlayerEngine
         private fun bindVideoSurfaceManager(video: SurfaceView) {
             if (audioOnly || videoOutputSuspended) return
             if (surfaceManager == null && currentOptions != null) {
-                setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                setupSurfaceManager(effectiveUseOpenGlRenderer())
             } else {
                 surfaceManager?.attach(video)
             }
@@ -996,10 +1664,11 @@ class ExoFfmpegPlayerEngine
             } else {
                 restoreVideoTrack()
                 if (!videoOutputSuspended && currentOptions != null) {
-                    setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                    setupSurfaceManager(effectiveUseOpenGlRenderer())
                 }
                 onSurfacesReady()
             }
+            publishDecoderInfo()
         }
 
         override fun setVideoOutputSuspended(suspended: Boolean) {
@@ -1053,7 +1722,7 @@ class ExoFfmpegPlayerEngine
             val exactFrame = suspendedFrameUs
             suspendedFrameUs = null
             if (position == null || input == null) {
-                if (currentOptions != null && !audioOnly) setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                if (currentOptions != null && !audioOnly) setupSurfaceManager(effectiveUseOpenGlRenderer())
                 onSurfacesReady()
                 return
             }
@@ -1061,7 +1730,7 @@ class ExoFfmpegPlayerEngine
                 startPlayer(position, paused = true)
             } else {
                 restoreVideoTrack()
-                if (currentOptions != null && !audioOnly) setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                if (currentOptions != null && !audioOnly) setupSurfaceManager(effectiveUseOpenGlRenderer())
                 exoPlayer?.seekTo(position)
             }
             if (exoPlayer != null && canStep) {
@@ -1558,7 +2227,7 @@ class ExoFfmpegPlayerEngine
 
         private fun videoDisplayedPictures(): Long {
             val glCount = surfaceManager?.renderedFrameCount ?: 0L
-            if (currentOptions?.useOpenGlRenderer == true) return glCount
+            if (effectiveUseOpenGlRenderer()) return glCount
             val codecCount = videoDecoderCounters?.renderedOutputBufferCount?.toLong() ?: 0L
             return max(glCount, codecCount)
         }
@@ -1945,7 +2614,7 @@ class ExoFfmpegPlayerEngine
             if (!audioOnly) {
                 restoreVideoTrack()
                 if (surfaceManager == null && currentOptions != null) {
-                    setupSurfaceManager(currentOptions!!.useOpenGlRenderer)
+                    setupSurfaceManager(effectiveUseOpenGlRenderer())
                 }
             }
             return false
@@ -2230,6 +2899,7 @@ class ExoFfmpegPlayerEngine
 
         override fun selectAudio(id: String) {
             selectedAudioId = id
+            faultIsolator.onUserSelectedAudio(id)
             val selector = trackSelector ?: return
             if (id == "-1") {
                 selector.parameters = selector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
@@ -2251,6 +2921,7 @@ class ExoFfmpegPlayerEngine
         override fun selectSubtitle(id: String?) {
             explicitSubtitle = true
             selectedSubtitleId = id
+            faultIsolator.onUserSelectedSubtitle(id)
             val selector = trackSelector
             val external = id?.let(externalSubtitles::findById)
             if (selector != null) {
@@ -3134,9 +3805,69 @@ class ExoFfmpegPlayerEngine
             refreshActiveSubtitleSurface()
         }
 
+        override fun setSessionDecodeMode(mode: VideoDecodeMode?) {
+            if (sessionDecodeModeOverride == mode && !sessionVideoFallbackActive) return
+            val session = exoPlayer
+            val sourceInput = input
+            if (session != null && sourceInput != null) {
+                rebuildSessionAtCurrentPosition(
+                    session = session,
+                    sourceInput = sourceInput,
+                    beforeRestart = {
+                        sessionDecodeModeOverride = mode
+                        sessionVideoFallbackActive = false
+                    },
+                )
+            } else {
+                sessionDecodeModeOverride = mode
+                sessionVideoFallbackActive = false
+                publishDecoderInfo()
+            }
+        }
+
+        private fun rebuildSessionAtCurrentPosition(
+            session: ExoPlayer,
+            sourceInput: PlaybackInput,
+            beforeRestart: () -> Unit = {},
+        ): Boolean {
+            val frameStepVisible = frameStepModeActive || showingSingleFrame || pausedLayer?.isRevealed == true
+            val presentedUs = frames.presented
+            val visibleFrameUs = if (frameStepVisible) (presentedUs ?: pausedVideoSwitchTimeUs) else null
+            val targetMs =
+                HybridDecodePolicy.resolveSessionRebuildPositionMs(
+                    visibleFrameUs = visibleFrameUs,
+                    pausedSeekMs = pausedSeekMs,
+                    exoPositionMs = session.currentPosition,
+                    confirmedPositionMs = current.value.confirmedPositionMs,
+                    statePositionMs = current.value.positionMs,
+                )
+            if (!HybridDecodePolicy.canRebuildSessionAtPosition(sourceInput.canResume, targetMs)) {
+                return false
+            }
+            val nextPts = presentedUs?.let { pts -> windowPts.firstOrNull { it > pts } }
+            val seekPosMs =
+                if (frameStepVisible && presentedUs != null) {
+                    calibratedFrameSeekMs(presentedUs, nextPts)
+                } else {
+                    targetMs
+                }
+            val paused = !playRequested
+            beforeRestart()
+            startPlayer(
+                positionMs = seekPosMs,
+                paused = paused,
+                exactInitialSeek = frameStepVisible || paused,
+                displayPositionMs = targetMs.takeIf { paused },
+            )
+            return true
+        }
+
         override fun updateSettings(settings: AppSettings) {
             val previous = this.settings
             this.settings = settings
+            if (previous.playback.decodeMode != settings.playback.decodeMode) {
+                sessionVideoFallbackActive = false
+            }
             val session = exoPlayer ?: return
             val sourceInput = input ?: return
             val oldOptions = currentOptions
@@ -3147,21 +3878,27 @@ class ExoFfmpegPlayerEngine
                 } else {
                     timeStretchOverride ?: settings.advanced.timeStretchingAudio
                 }
-            val automaticDecoder = sourceInput.videoMime?.let(::hasHardwareDecoder) ?: true
             val newOptions =
                 ExoFfmpegOptionsMapper.map(
                     settings = settings.copy(advanced = settings.advanced.copy(timeStretchingAudio = desiredStretch)),
                     isLan = openedSource is MediaSource.LanVideo,
                     hdrDisplay = hdrDisplay(),
                     hdrContent = sourceInput.hdrSource || (!sourceInput.exact && sourceInput.videoMime == null),
-                    automaticHardwareAvailable = automaticDecoder,
+                    sessionDecodeModeOverride = sessionDecodeModeOverride,
+                    sessionVideoFallbackActive = sessionVideoFallbackActive,
+                    sessionAudioFallbackToFfmpeg = faultIsolator.audioFallbackToFfmpeg,
                 )
-            if (hasPipelineOptionsChanged(oldOptions, newOptions)) {
-                val pos = session.currentPosition.coerceAtLeast(0L).takeIf { it > 0L } ?: current.value.positionMs
-                startPlayer(pos, paused = !playRequested)
+            val pipelineChanged = hasPipelineOptionsChanged(oldOptions, newOptions)
+            if (pipelineChanged && rebuildSessionAtCurrentPosition(session, sourceInput)) {
                 return
             }
-            currentOptions = newOptions
+            currentOptions =
+                if (pipelineChanged && oldOptions != null) {
+                    oldOptions.copy(fastSeek = newOptions.fastSeek)
+                } else {
+                    newOptions
+                }
+            publishDecoderInfo()
             session.setSeekParameters(if (newOptions.fastSeek) SeekParameters.CLOSEST_SYNC else SeekParameters.EXACT)
             session.playbackParameters = PlaybackParameters(speed, if (desiredStretch) 1f else speed)
             lastExternalRenderKey = null
@@ -3175,17 +3912,7 @@ class ExoFfmpegPlayerEngine
         private fun hasPipelineOptionsChanged(
             old: ExoFfmpegOptions?,
             next: ExoFfmpegOptions,
-        ): Boolean =
-            old != null &&
-                (
-                    old.hardwareEnabled != next.hardwareEnabled ||
-                        old.forceHardware != next.forceHardware ||
-                        old.useOpenGlRenderer != next.useOpenGlRenderer ||
-                        old.deblockingMode != next.deblockingMode ||
-                        old.frameSkipEnabled != next.frameSkipEnabled ||
-                        old.toneMapHdrToSdr != next.toneMapHdrToSdr ||
-                        old.cachingMs != next.cachingMs
-                )
+        ): Boolean = old != null && old.copy(fastSeek = next.fastSeek) != next
 
         override fun mediaInfo(): String {
             if (exoPlayer == null) return ""
@@ -3196,6 +3923,7 @@ class ExoFfmpegPlayerEngine
                     ?: EXTENSION_TO_CONTAINER_MIME[openedSource?.displayName?.substringAfterLast('.', "")?.lowercase()]
             val container = formatContainerDisplayName(rawContainer)
             val header = listOfNotNull("容器：$container", input?.colorDescription)
+            val pipelineLines = HybridDecodePolicy.formatDecoderPipelineLines(current.value.decoderInfo)
             val videos =
                 videoTracksById.values.map { ref ->
                     val fmt = ref.format
@@ -3217,6 +3945,7 @@ class ExoFfmpegPlayerEngine
                 }
             return buildList {
                 addAll(header)
+                addAll(pipelineLines)
                 addAll(videos)
                 addAll(audios)
                 addAll(subs)
@@ -3299,6 +4028,10 @@ class ExoFfmpegPlayerEngine
             videoDisabledForBackground = false
             restorePausedFrameOnSurface = false
             selectedVideoId = null
+            sessionDecodeModeOverride = null
+            sessionVideoFallbackActive = false
+            faultIsolator.reset()
+            resetActiveDecoderTracking()
             frameRequest?.cancel()
             frames.reset()
             showingSingleFrame = false

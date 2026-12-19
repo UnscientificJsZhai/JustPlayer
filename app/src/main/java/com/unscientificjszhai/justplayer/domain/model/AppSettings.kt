@@ -8,8 +8,24 @@ private const val MINIMUM_PLAYBACK_BRIGHTNESS = .01f
 /** 应用主题使用系统明暗设置或固定浅色、深色的策略。 */
 enum class ThemeMode { FOLLOW_SYSTEM, LIGHT, DARK }
 
-/** 选择视频解码与输出是否使用硬件加速。 */
-enum class HardwareAccelerationMode { AUTOMATIC, DISABLED, DECODING_ONLY, FULL }
+/**
+ * 视频与混合管线的主解码策略。
+ */
+enum class VideoDecodeMode {
+    /**
+     * 硬件优先（默认）：
+     * 优先选用 SoC 真实硬件解码器；无对应硬件解码器（如 Hi10P、VC-1、无硬解芯片上的 AV1）
+     * 或硬件解码运行异常时，在模式内部静默退避至 FFmpeg（含 libdav1d）软件解码。
+     */
+    HARDWARE_PREFER,
+
+    /**
+     * 软件解码：
+     * 全程禁用硬件视频解码器，音视频统一优先由 FFmpeg（含 libdav1d）软件解码并通过 OpenGL ES 2 渲染，
+     * 专用于规避非标片源硬解驱动花屏/绿边问题，并完整启用去块滤波与跳帧控制。
+     */
+    SOFTWARE_ONLY,
+}
 
 /** 播放器打开视频时采用的屏幕方向策略。 */
 enum class DefaultScreenOrientation { SENSOR_AUTO, LANDSCAPE, PORTRAIT, MATCH_VIDEO }
@@ -48,7 +64,7 @@ data class AppearanceSettings(
 /**
  * 打开视频、切换项目以及离开播放器时使用的全局播放偏好。
  *
- * @property hardwareAcceleration 视频解码及输出的硬件加速策略。
+ * @property decodeMode 视频与混合管线的默认解码模式。
  * @property defaultOrientation 打开视频时的屏幕方向。
  * @property backgroundAction 离开前台时的播放行为。
  * @property resumePolicy 存在历史进度时的起播策略。
@@ -59,7 +75,7 @@ data class AppearanceSettings(
  */
 @Serializable
 data class PlaybackSettings(
-    val hardwareAcceleration: HardwareAccelerationMode = HardwareAccelerationMode.AUTOMATIC,
+    val decodeMode: VideoDecodeMode = VideoDecodeMode.HARDWARE_PREFER,
     val defaultOrientation: DefaultScreenOrientation = DefaultScreenOrientation.MATCH_VIDEO,
     val backgroundAction: BackgroundPlayAction = BackgroundPlayAction.PAUSE_AND_SAVE,
     val resumePolicy: ResumePolicy = ResumePolicy.DIRECT_RESUME,
@@ -137,6 +153,8 @@ data class SubtitleSettings(
  * @property videoRenderer 视频输出后端的选择。
  * @property deblockingMode 解码器的去块滤波策略。
  * @property frameSkipEnabled 连续播放时是否允许解码器跳帧。
+ * @property stereoDownmixEnabled 是否启用多声道音频的 ITU-R BS.775 立体声下混。
+ * @property preferFfmpegAudio 是否优先使用 FFmpeg 软解全部音轨。
  */
 @Serializable
 data class AdvancedPlaybackSettings(
@@ -145,6 +163,8 @@ data class AdvancedPlaybackSettings(
     val videoRenderer: VideoRendererOption = VideoRendererOption.AUTO,
     val deblockingMode: DeblockingMode = DeblockingMode.AUTO,
     val frameSkipEnabled: Boolean = false,
+    val stereoDownmixEnabled: Boolean = false,
+    val preferFfmpegAudio: Boolean = false,
 )
 
 /**

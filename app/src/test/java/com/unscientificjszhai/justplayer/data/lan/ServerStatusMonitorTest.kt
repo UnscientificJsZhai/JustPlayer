@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证已保存服务器的探测范围、认证状态和局域网权限处理。 */
 class ServerStatusMonitorTest {
@@ -47,7 +48,7 @@ class ServerStatusMonitorTest {
                     }
                 }.produceIn(backgroundScope)
             val afterInitial =
-                withTimeout(5_000L) {
+                withTimeout(5_000L.milliseconds) {
                     retries.subscriptionCount.first { it > 0 }
                     snapshots.receiveAsFlow().first { rows -> rows.all { it.status != null } }
                 }
@@ -62,11 +63,11 @@ class ServerStatusMonitorTest {
             probed.clear()
             recoverOffline = true
             retries.emit(configs[2].serverId)
-            val resettingSnapshot = withTimeout(5_000L) { snapshots.receive() }
+            val resettingSnapshot = withTimeout(5_000L.milliseconds) { snapshots.receive() }
             assertEquals(ProbeResult.Online(AuthStatus.AUTHENTICATED), resettingSnapshot[0].status)
             assertEquals(ProbeResult.Online(AuthStatus.REQUIRED), resettingSnapshot[1].status)
             assertNull(resettingSnapshot[2].status)
-            val updated = withTimeout(5_000L) { snapshots.receive() }
+            val updated = withTimeout(5_000L.milliseconds) { snapshots.receive() }
             assertEquals(listOf("offline"), probed)
             assertEquals(
                 listOf(

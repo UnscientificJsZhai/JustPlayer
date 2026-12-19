@@ -2,8 +2,8 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import com.unscientificjszhai.justplayer.domain.model.AppSettings
 import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
-import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoRendererOption
 import kotlin.math.roundToInt
 
@@ -85,11 +85,13 @@ internal fun displaySize(
 }
 
 /**
- * 汇总创建 ExoPlayer 与 FFmpeg 软解会话时需要的全部结构化参数。
+ * 汇总创建 ExoPlayer 与 FFmpeg 混合解码会话时需要的全部结构化参数。
  *
- * @property hardwareEnabled 是否允许使用硬件 MediaCodec 解码器。
- * @property forceHardware 是否优先强制使用硬件解码器（对应 FULL / DECODING_ONLY）。
+ * @property decodeMode 本次会话实际生效的主解码模式。
+ * @property hardwareEnabled 是否允许使用真实硬件 MediaCodec 视频解码器。
  * @property useOpenGlRenderer 是否使用 OpenGL ES 2 渲染管线；为假时直出 Android Surface。
+ * @property stereoDownmixEnabled 是否启用多声道音频 ITU-R BS.775 立体声下混。
+ * @property preferFfmpegAudio 是否优先使用 FFmpeg 软解全部音轨。
  * @property deblockingMode FFmpeg 软解去块滤波级别。
  * @property frameSkipEnabled 是否允许软解跳帧以缓解高负载掉帧。
  * @property cachingMs 本次会话使用的缓冲目标时长，单位为毫秒。
@@ -97,9 +99,11 @@ internal fun displaySize(
  * @property toneMapHdrToSdr 是否需要将 HDR 内容色调映射为 SDR 输出。
  */
 data class ExoFfmpegOptions(
+    val decodeMode: VideoDecodeMode = VideoDecodeMode.HARDWARE_PREFER,
     val hardwareEnabled: Boolean,
-    val forceHardware: Boolean,
     val useOpenGlRenderer: Boolean,
+    val stereoDownmixEnabled: Boolean = false,
+    val preferFfmpegAudio: Boolean = false,
     val deblockingMode: DeblockingMode,
     val frameSkipEnabled: Boolean,
     val cachingMs: Int,
@@ -107,7 +111,7 @@ data class ExoFfmpegOptions(
     val toneMapHdrToSdr: Boolean,
 )
 
-/** 将用户播放偏好、媒体类型与显示能力映射为 ExoPlayer + FFmpeg 播放选项。 */
+/** 将用户播放偏好、媒体类型、会话覆盖与显示能力映射为 ExoPlayer + FFmpeg 混合解码选项。 */
 object ExoFfmpegOptionsMapper {
     /**
      * 本地媒体文件及回环流的预读缓冲时长，单位为毫秒。
@@ -118,11 +122,17 @@ object ExoFfmpegOptionsMapper {
     /**
      * 按本次播放条件选择解码、渲染与缓冲参数。
      *
+     * 当生效模式为 [VideoDecodeMode.SOFTWARE_ONLY] 或当前会话已触发静默软解退避
+     * （[sessionVideoFallbackActive] 为真）时，强制关闭硬件视频解码并启用 OpenGL ES 2 渲染管线，
+     * 确保 GLES2 YUV 着色器就绪承载软解帧。
+     *
      * @param settings 持久化的播放、字幕及高级设置。
      * @param isLan 媒体是否来自局域网共享。
      * @param hdrDisplay 当前显示设备是否支持 HDR10 输出。
      * @param hdrContent 是否识别为 HDR 视频。
-     * @param automaticHardwareAvailable 自动模式下设备是否有合适的硬件解码器。
+     * @param sessionDecodeModeOverride 当前媒体会话临时覆盖的解码模式，空值表示沿用全局设置。
+     * @param sessionVideoFallbackActive 当前媒体会话是否已触发硬件视频解码静默热回退。
+     * @param sessionAudioFallbackToFfmpeg 当前媒体会话是否已触发系统音频向 FFmpeg 音频软解的一级静默回退。
      * @return 本次会话应使用的结构化解码与渲染选项。
      */
     fun map(
@@ -130,17 +140,16 @@ object ExoFfmpegOptionsMapper {
         isLan: Boolean,
         hdrDisplay: Boolean,
         hdrContent: Boolean = false,
-        automaticHardwareAvailable: Boolean = true,
+        sessionDecodeModeOverride: VideoDecodeMode? = null,
+        sessionVideoFallbackActive: Boolean = false,
+        sessionAudioFallbackToFfmpeg: Boolean = false,
     ): ExoFfmpegOptions {
         val normalized = SettingsValues.normalize(settings)
         val advanced = normalized.advanced
-        val hw = normalized.playback.hardwareAcceleration
-        val hardwareEnabled =
-            hw != HardwareAccelerationMode.DISABLED &&
-                (hw != HardwareAccelerationMode.AUTOMATIC || automaticHardwareAvailable)
-        val forceHardware = hw == HardwareAccelerationMode.DECODING_ONLY || hw == HardwareAccelerationMode.FULL
+        val decodeMode = sessionDecodeModeOverride ?: normalized.playback.decodeMode
+        val hardwareEnabled = decodeMode == VideoDecodeMode.HARDWARE_PREFER && !sessionVideoFallbackActive
         val useOpenGlRenderer =
-            when (advanced.videoRenderer) {
+            !hardwareEnabled || when (advanced.videoRenderer) {
                 VideoRendererOption.AUTO -> !(hdrContent && hdrDisplay)
                 VideoRendererOption.OPENGL_ES2 -> true
                 VideoRendererOption.ANDROID_SURFACE -> false
@@ -152,9 +161,11 @@ object ExoFfmpegOptionsMapper {
                 LOCAL_FILE_CACHING_MS
             }
         return ExoFfmpegOptions(
+            decodeMode = decodeMode,
             hardwareEnabled = hardwareEnabled,
-            forceHardware = forceHardware,
             useOpenGlRenderer = useOpenGlRenderer,
+            stereoDownmixEnabled = advanced.stereoDownmixEnabled,
+            preferFfmpegAudio = advanced.preferFfmpegAudio || sessionAudioFallbackToFfmpeg,
             deblockingMode = advanced.deblockingMode,
             frameSkipEnabled = advanced.frameSkipEnabled,
             cachingMs = cachingMs,

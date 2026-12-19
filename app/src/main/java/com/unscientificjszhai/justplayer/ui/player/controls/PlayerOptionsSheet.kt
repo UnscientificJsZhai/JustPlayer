@@ -52,7 +52,11 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.engine.ActiveDecoderInfo
+import com.unscientificjszhai.justplayer.player.engine.HybridDecodePolicy
+import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.PlayerIntent
@@ -63,6 +67,7 @@ import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 import com.unscientificjszhai.justplayer.ui.player.playbackTime
 import com.unscientificjszhai.justplayer.ui.settings.ChoiceSetting
 import com.unscientificjszhai.justplayer.ui.settings.ToggleSetting
+import com.unscientificjszhai.justplayer.ui.settings.decodeModeLabelRes
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -146,7 +151,7 @@ internal fun PlayerOptionsSheet(
     val latestDispatch by rememberUpdatedState(dispatch)
     val latestClose by rememberUpdatedState(close)
     val send = remember { { action: ControlAction -> latestDispatch(PlayerIntent.Control(action)) } }
-    LaunchedEffect(panel) {
+    LaunchedEffect(panel, state.playback.decoderInfo) {
         if (panel == Panel.MEDIA) send(ControlAction.MediaInfo)
     }
     val hasAudio = state.playback.audioTracks.any { it.id != "-1" }
@@ -192,9 +197,8 @@ internal fun PlayerOptionsSheet(
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
                     when (currentPanel) {
                         Panel.OPTIONS -> PlaybackOptions(
-                            loop = control.loop,
-                            stopAfterCurrent = control.stopAfterCurrent,
-                            hasAudio = hasAudio,
+                            playback = state.playback,
+                            control = control,
                             openPanel = openPanel,
                             send = send,
                             openSettings = openSettings,
@@ -249,18 +253,51 @@ private fun OptionsHeader(title: String, showBack: Boolean, back: () -> Unit) {
 
 @Composable
 private fun PlaybackOptions(
-    loop: Boolean,
-    stopAfterCurrent: Boolean,
-    hasAudio: Boolean,
+    playback: PlaybackSessionState,
+    control: ControlState,
     openPanel: (Panel) -> Unit,
     send: (ControlAction) -> Unit,
     openSettings: () -> Unit,
 ) {
+    val decoderInfo = playback.decoderInfo
+    val hasAudio = playback.audioTracks.any { it.id != "-1" }
+    val canSwitchDecodeMode = HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)
     val panels = listOf(Panel.PICTURE, Panel.EQUALIZER, Panel.TIMING, Panel.LISTS, Panel.MEDIA)
     val entries = panels.map { panel -> OptionEntry(panel.label, panel.icon, panel != Panel.EQUALIZER || hasAudio) { openPanel(panel) } }
     OptionsEntries(entries + OptionEntry(R.string.settings, R.drawable.ic_settings, true, openSettings))
-    ToggleSetting(stringResource(R.string.single_loop), loop) { send(ControlAction.ToggleLoop) }
-    ToggleSetting(stringResource(R.string.sleep_after_current), stopAfterCurrent) {
+    val summaryLabels =
+        DecodeModeSummaryLabels(
+            hardwarePrefer = stringResource(R.string.decode_mode_hardware_prefer),
+            softwareOnly = stringResource(R.string.decode_mode_software_only),
+            videoPrefix = stringResource(R.string.decoder_summary_video_prefix),
+            audioPrefix = stringResource(R.string.decoder_summary_audio_prefix),
+            videoHardware = stringResource(R.string.decoder_summary_video_hardware),
+            videoSoftware = stringResource(R.string.decoder_summary_video_software),
+            audioSystem = stringResource(R.string.decoder_summary_audio_system),
+            ffmpeg = stringResource(R.string.decoder_summary_ffmpeg),
+        )
+    val decodeModeSummary = formatSessionDecodeModeSummary(decoderInfo, summaryLabels)
+    val decodeModeSupportingText =
+        if (canSwitchDecodeMode) {
+            decodeModeSummary
+        } else {
+            "$decodeModeSummary · ${stringResource(R.string.session_decode_mode_unavailable_sequential)}"
+        }
+    ChoiceSetting(
+        title = stringResource(R.string.session_decode_mode),
+        selected = decoderInfo.effectiveMode,
+        options = VideoDecodeMode.entries,
+        label = { stringResource(decodeModeLabelRes(it)) },
+        supportingText = decodeModeSupportingText,
+        dismissIcon = R.drawable.ic_close,
+        enabled = canSwitchDecodeMode,
+    ) { mode ->
+        if (mode != decoderInfo.effectiveMode || decoderInfo.autoFallbackTriggered) {
+            send(ControlAction.SessionDecodeMode(mode))
+        }
+    }
+    ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
+    ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
         send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
     }
 }
@@ -695,3 +732,99 @@ internal fun scaleLabel(mode: VideoScaleMode): Int =
         VideoScaleMode.RATIO_16_9 -> R.string.scale_16_9
         VideoScaleMode.RATIO_4_3 -> R.string.scale_4_3
     }
+
+/**
+ * 格式化「解码模式（当前视频）」实时副标题所需的本地化标签集合。
+ *
+ * @property hardwarePrefer 硬件优先模式文案。
+ * @property softwareOnly 软件解码模式文案。
+ * @property videoPrefix 视频解码器段前缀。
+ * @property audioPrefix 音频解码器段前缀。
+ * @property videoHardware 真实硬件视频解码器分类名。
+ * @property videoSoftware 非 FFmpeg 软件视频解码器分类名。
+ * @property audioSystem 系统音频解码器分类名。
+ * @property ffmpeg FFmpeg 软解器统一前缀。
+ */
+internal data class DecodeModeSummaryLabels(
+    val hardwarePrefer: String = "硬件优先",
+    val softwareOnly: String = "软件解码",
+    val videoPrefix: String = "视频",
+    val audioPrefix: String = "音频",
+    val videoHardware: String = "硬件",
+    val videoSoftware: String = "软件",
+    val audioSystem: String = "系统",
+    val ffmpeg: String = "FFmpeg",
+)
+
+/**
+ * 将当前会话的 [ActiveDecoderInfo] 格式化为「更多操作」一级面板中的实时副标题。
+ *
+ * 展示当前选定模式与实际工作的音视频解码器简称；解码器未就绪或不存在对应轨道时优雅省略该段，
+ * 避免出现空括号或多余分隔符。
+ *
+ * @param info 引擎实时上报的解码器与渲染管线状态。
+ * @param labels 用于拼装各段文字的本地化标签集合。
+ * @return 可直接展示于列表项 `supportingContent` 的实时状态摘要。
+ */
+internal fun formatSessionDecodeModeSummary(
+    info: ActiveDecoderInfo,
+    labels: DecodeModeSummaryLabels = DecodeModeSummaryLabels(),
+): String {
+    val modeLabel =
+        when (info.effectiveMode) {
+            VideoDecodeMode.HARDWARE_PREFER -> labels.hardwarePrefer
+            VideoDecodeMode.SOFTWARE_ONLY -> labels.softwareOnly
+        }
+    val parts = mutableListOf(modeLabel)
+    formatVideoDecoderShortLabel(info, labels)?.let { videoLabel ->
+        parts += "${labels.videoPrefix}：$videoLabel"
+    }
+    formatAudioDecoderShortLabel(info, labels)?.let { audioLabel ->
+        parts += "${labels.audioPrefix}：$audioLabel"
+    }
+    return parts.joinToString(" · ")
+}
+
+private fun formatVideoDecoderShortLabel(
+    info: ActiveDecoderInfo,
+    labels: DecodeModeSummaryLabels,
+): String? {
+    val rawName = info.videoDecoderName?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return when {
+        info.videoIsHardware -> "${labels.videoHardware} ($rawName)"
+        HybridDecodePolicy.isFfmpegDecoderName(rawName) -> normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
+        else -> "${labels.videoSoftware} ($rawName)"
+    }
+}
+
+private fun formatAudioDecoderShortLabel(
+    info: ActiveDecoderInfo,
+    labels: DecodeModeSummaryLabels,
+): String? {
+    val rawName = info.audioDecoderName?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return if (info.audioIsFfmpeg || HybridDecodePolicy.isFfmpegDecoderName(rawName)) {
+        normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
+    } else {
+        "${labels.audioSystem} ($rawName)"
+    }
+}
+
+private fun normalizeFfmpegDecoderLabel(
+    rawName: String,
+    ffmpegLabel: String,
+): String {
+    val openIndex = rawName.indexOf('(')
+    val closeIndex = rawName.lastIndexOf(')')
+    val hasParentheses = openIndex in 0..<closeIndex
+    return when {
+        rawName.startsWith("FFmpeg", ignoreCase = true) && hasParentheses -> {
+            val codec = rawName.substring(openIndex + 1, closeIndex).trim()
+            if (codec.isNotEmpty()) "$ffmpegLabel ($codec)" else ffmpegLabel
+        }
+
+        rawName.startsWith("FFmpeg", ignoreCase = true) ||
+            rawName.startsWith("JustPlayerFfmpeg", ignoreCase = true) -> ffmpegLabel
+
+        else -> "$ffmpegLabel ($rawName)"
+    }
+}

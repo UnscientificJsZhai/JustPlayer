@@ -99,8 +99,7 @@ internal class PausedFrameRenderer(
             waiter = deferred
         }
         val ready = withTimeoutOrNull(DECODE_WAIT_TIMEOUT_MS.milliseconds) { waiter.await() } == true
-        if (!ready || closed) return false
-        return synchronized(cacheLock) { !closed && drawCachedFrameLocked(targetUs) }
+        return !(!ready || closed) && synchronized(cacheLock) { !closed && drawCachedFrameLocked(targetUs) }
     }
 
     private fun drawCachedFrameLocked(targetUs: Long): Boolean {
@@ -355,8 +354,7 @@ internal class PausedFrameRenderer(
             return true
         }
         val missing = required.filterNot(::isAlreadyCached).sorted()
-        if (missing.isEmpty()) return true
-        return decodePriorityTarget(targetUs, missing, ptsSnapshot)
+        return missing.isEmpty() || decodePriorityTarget(targetUs, missing, ptsSnapshot)
     }
 
     private fun decodePriorityTarget(targetUs: Long, missing: List<Long>, ptsSnapshot: List<Long>): Boolean {
@@ -460,9 +458,8 @@ internal class PausedFrameRenderer(
         captureTargets: Set<Long>,
         continueSequentially: Boolean,
         stopOnHighPriority: Boolean,
-    ): Boolean {
-        if (closed || captureTargets.isEmpty()) return false
-        return try {
+    ): Boolean =
+        !(closed || captureTargets.isEmpty()) && try {
             ensureInitialized()
             val source = checkNotNull(extractor)
             val frameCapturer = checkNotNull(capturer)
@@ -499,7 +496,6 @@ internal class PausedFrameRenderer(
             releaseDecoderOnly()
             false
         }
-    }
 
     private fun restartDecode(
         source: MediaExtractor,

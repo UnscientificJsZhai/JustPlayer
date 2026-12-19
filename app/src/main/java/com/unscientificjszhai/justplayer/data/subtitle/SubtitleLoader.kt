@@ -140,14 +140,12 @@ class SubtitleLoader
             }
         }
 
-        private fun canListPhysicalDirectory(dir: File): Boolean {
-            if (isAppPrivateDirectory(dir)) return true
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        private fun canListPhysicalDirectory(dir: File): Boolean =
+            isAppPrivateDirectory(dir) || if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Environment.isExternalStorageManager()
             } else {
                 context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
             }
-        }
 
         private fun isAppPrivateDirectory(dir: File): Boolean {
             val target = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)

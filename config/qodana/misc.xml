@@ -2,6 +2,7 @@
 <project version="4">
   <!-- Keep the cached Gradle module model available to Qodana. -->
   <component name="ExternalStorageConfigurationManager" enabled="true" />
+  <component name="ProjectRootManager" version="2" project-jdk-name="jbr-25" project-jdk-type="JavaSDK" />
   <component name="EntryPointsManager">
     <list size="4">
       <item index="0" class="java.lang.String" itemvalue="dagger.Module" />

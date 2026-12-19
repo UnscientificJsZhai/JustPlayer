@@ -17,6 +17,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证独立播放列表管理视图模型在切换列表与并发查询时的状态清理和动作防护逻辑。 */
 class PlaylistsViewModelTest {
@@ -36,7 +37,7 @@ class PlaylistsViewModelTest {
 
             val secondId = repository.secondItem.playlistId
             model.dispatch(PlaylistsIntent.Select(secondId))
-            withTimeout(5_000L) { repository.queryStarted.await() }
+            withTimeout(5_000L.milliseconds) { repository.queryStarted.await() }
             assertEquals(secondId, model.uiState.value.selectedId)
             assertTrue(model.uiState.value.items.isEmpty())
 

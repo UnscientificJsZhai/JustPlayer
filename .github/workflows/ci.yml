@@ -58,11 +58,12 @@ jobs:
           install-sdk: 'true'
           install-ndk: 'true'
 
-      - name: Cache native FFmpeg and libass builds
+      - name: Cache native FFmpeg, dav1d, and libass builds
         uses: actions/cache@v6.1.0
         with:
           path: |
-            .gradle/ffmpeg-cache/install-lgpl21-v2/x86_64
+            .gradle/ffmpeg-cache/dav1d-v1/x86_64
+            .gradle/ffmpeg-cache/install-lgpl21-v3/x86_64
             .gradle/ffmpeg-cache/libass-stack-v1/x86_64
           key: native-deps-${{ runner.os }}-x86_64-ndk28.2.13676358-cmake3.31.6-${{ hashFiles('app/src/main/cpp/CMakeLists.txt') }}
 
@@ -180,6 +181,7 @@ jobs:
           pr-mode: false
           use-annotations: false
           post-pr-comment: false
+          additional-cache-key: qodana-2026.3-refs/heads/${{ github.event.repository.default_branch }}
           cache-default-branch-only: true
 
       - name: Upload reports

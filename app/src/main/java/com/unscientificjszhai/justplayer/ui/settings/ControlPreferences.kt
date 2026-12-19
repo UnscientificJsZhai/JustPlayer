@@ -101,6 +101,20 @@ internal fun AdvancedPreferences(
             },
         )
     }) { value -> dispatch(SettingsIntent.Advanced { it.copy(deblockingMode = value) }) }
+    ToggleSetting(
+        title = stringResource(R.string.stereo_downmix),
+        checked = advanced.stereoDownmixEnabled,
+        supportingText = stringResource(R.string.stereo_downmix_summary),
+    ) { value ->
+        dispatch(SettingsIntent.Advanced { it.copy(stereoDownmixEnabled = value) })
+    }
+    ToggleSetting(
+        title = stringResource(R.string.prefer_ffmpeg_audio),
+        checked = advanced.preferFfmpegAudio,
+        supportingText = stringResource(R.string.prefer_ffmpeg_audio_summary),
+    ) { value ->
+        dispatch(SettingsIntent.Advanced { it.copy(preferFfmpegAudio = value) })
+    }
     ToggleSetting(stringResource(R.string.preserve_audio_pitch), advanced.timeStretchingAudio) { value ->
         dispatch(SettingsIntent.Advanced { it.copy(timeStretchingAudio = value) })
     }

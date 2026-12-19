@@ -13,6 +13,7 @@ import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
 import com.unscientificjszhai.justplayer.domain.model.SettingsValues
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,10 +41,20 @@ class SettingsDataStoreTest {
             val expected =
                 AppSettings(
                     appearance = AppearanceSettings(themeMode = ThemeMode.DARK, showAllFolders = true),
-                    playback = PlaybackSettings(defaultOrientation = DefaultScreenOrientation.LANDSCAPE, fastSeekEnabled = true),
+                    playback =
+                        PlaybackSettings(
+                            decodeMode = VideoDecodeMode.SOFTWARE_ONLY,
+                            defaultOrientation = DefaultScreenOrientation.LANDSCAPE,
+                            fastSeekEnabled = true,
+                        ),
                     control = ControlSettings(holdForDoubleSpeed = true),
                     subtitle = SubtitleSettings(preferredLanguageTag = "ja", fontSizeSp = 24),
-                    advanced = AdvancedPlaybackSettings(networkCachingMs = 3000),
+                    advanced =
+                        AdvancedPlaybackSettings(
+                            networkCachingMs = 3000,
+                            stereoDownmixEnabled = true,
+                            preferFfmpegAudio = true,
+                        ),
                 )
             val writerJob = SupervisorJob()
             val writer = createStore(CoroutineScope(writerJob + Dispatchers.IO))
@@ -130,6 +141,25 @@ class SettingsDataStoreTest {
                     .first()
                     .appearance.themeMode,
             )
+        }
+
+    /** 读取仅包含旧字段名且缺失新解码模式与音频开关的 JSON 时，安全忽略未知键并回退默认值。 */
+    @Test
+    fun legacyJsonWithRemovedHardwareField_fallsBackToNewDefaultsCleanly() =
+        runTest {
+            val data = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+            data.edit {
+                it[stringPreferencesKey("global_settings")] =
+                    """{"playback":{"hardwareAcceleration":"FULL","fastSeekEnabled":true},"advanced":{"networkCachingMs":800}}"""
+            }
+
+            val store = SettingsDataStore(data)
+            val loaded = store.settings.first()
+            assertEquals(VideoDecodeMode.HARDWARE_PREFER, loaded.playback.decodeMode)
+            assertEquals(true, loaded.playback.fastSeekEnabled)
+            assertEquals(800, loaded.advanced.networkCachingMs)
+            assertEquals(false, loaded.advanced.stereoDownmixEnabled)
+            assertEquals(false, loaded.advanced.preferFfmpegAudio)
         }
 
     private fun createStore(scope: CoroutineScope) = SettingsDataStore(PreferenceDataStoreFactory.create(scope = scope) { file })
