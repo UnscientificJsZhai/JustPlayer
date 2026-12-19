@@ -149,14 +149,10 @@ object ExoFfmpegOptionsMapper {
         val decodeMode = sessionDecodeModeOverride ?: normalized.playback.decodeMode
         val hardwareEnabled = decodeMode == VideoDecodeMode.HARDWARE_PREFER && !sessionVideoFallbackActive
         val useOpenGlRenderer =
-            if (!hardwareEnabled) {
-                true
-            } else {
-                when (advanced.videoRenderer) {
-                    VideoRendererOption.AUTO -> !(hdrContent && hdrDisplay)
-                    VideoRendererOption.OPENGL_ES2 -> true
-                    VideoRendererOption.ANDROID_SURFACE -> false
-                }
+            !hardwareEnabled || when (advanced.videoRenderer) {
+                VideoRendererOption.AUTO -> !(hdrContent && hdrDisplay)
+                VideoRendererOption.OPENGL_ES2 -> true
+                VideoRendererOption.ANDROID_SURFACE -> false
             }
         val cachingMs =
             if (isLan) {

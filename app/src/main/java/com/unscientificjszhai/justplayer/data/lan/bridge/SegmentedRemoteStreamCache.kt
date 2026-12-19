@@ -352,14 +352,12 @@ class SegmentedRemoteStreamCache(
      * @param blockIndex 目标缓存块号。
      * @return 已驻留本地且可直接零网络命中时返回 `true`。
      */
-    fun isBlockLocallyCached(blockIndex: Int): Boolean {
-        if (blockIndex !in 0 until totalBlocks) return false
-        return stateLock.withLock {
+    fun isBlockLocallyCached(blockIndex: Int): Boolean =
+        blockIndex in 0 until totalBlocks && stateLock.withLock {
             blockIndex in pinnedBlocks ||
                 blockIndex in ramBlocks ||
                 diskStore.isLocallyCachedLocked(blockIndex)
         }
-    }
 
     /**
      * 返回当前生效的双侧缓存块区间快照，便于验收工具校验覆盖率与动态收缩结果。

@@ -166,7 +166,7 @@ internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory =
     DefaultExtractorsFactory().setSubtitleParserFactory(createFaultTolerantSubtitleParserFactory())
 
 /**
- * 按当前会话容器回退策略排列 Media3 默认提取器与 [FfmpegContainerExtractor] 的探测优先级。
+ * 按当前会话容器回退策略排列 Media3 默认提取器与 [com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegContainerExtractor] 的探测优先级。
  *
  * 常规场景将 Media3 默认提取器置于前排以获得最低开销；当默认提取器解析畸形容器失败并触发
  * 会话级兜底时，将 [ffmpegExtractor] 置于首位交由容错更强的 `libavformat` 接管解复用。
@@ -769,7 +769,7 @@ internal class HybridRenderersFactory(
         out.add(
             DownmixAwareMediaCodecAudioRenderer(
                 context = context,
-                codecAdapterFactory = getCodecAdapterFactory(),
+                codecAdapterFactory = codecAdapterFactory,
                 mediaCodecSelector = mediaCodecSelector,
                 enableDecoderFallback = enableDecoderFallback,
                 eventHandler = eventHandler,
@@ -818,7 +818,7 @@ internal class HybridRenderersFactory(
             out.add(
                 AudioDelayMediaCodecVideoRenderer(
                     context = context,
-                    codecAdapterFactory = getCodecAdapterFactory(),
+                    codecAdapterFactory = codecAdapterFactory,
                     mediaCodecSelector = HardwareOnlyMediaCodecSelector,
                     allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
                     enableDecoderFallback = enableDecoderFallback,
@@ -832,7 +832,7 @@ internal class HybridRenderersFactory(
         out.add(
             AudioDelayMediaCodecVideoRenderer(
                 context = context,
-                codecAdapterFactory = getCodecAdapterFactory(),
+                codecAdapterFactory = codecAdapterFactory,
                 mediaCodecSelector = FallbackSystemVideoMediaCodecSelector(allowHardware = options.hardwareEnabled),
                 allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
                 enableDecoderFallback = enableDecoderFallback,

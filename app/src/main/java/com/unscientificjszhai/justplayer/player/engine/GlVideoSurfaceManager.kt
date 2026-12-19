@@ -430,14 +430,6 @@ internal class GlVideoSurfaceManager(
     }
 
     /**
-     * 在专用 GL 线程上通过 [uploader] 上传 Y/U/V 三平面纹理并按当前画幅缩放配置渲染至窗口表面。
-     *
-     * 若当前实例处于 Android Surface 直出模式（`useOpenGl = false`）或已关闭，将直接安全返回 `false`。
-     *
-     * @param uploader 接收三个已创建的 2D 纹理 ID (`texY`, `texU`, `texV`) 与长度为 10 的参数数组 `outParams` 的上传回调。
-     * @return 帧上传并成功提交显示时为真。
-     */
-    /**
      * 在 OpenGL ES 2 线程上同步上传一帧软解 YUV 三平面并立即渲染至当前目标窗口。
      *
      * 若未启用 OpenGL 管线、实例已关闭、EGL 窗口尚未就绪，或同步等待超时且任务尚未开始，
@@ -688,8 +680,7 @@ internal class GlVideoSurfaceManager(
         val effectiveVideoWidth = videoWidth.takeIf { it > 0 } ?: params.frameSize.width
         val effectiveVideoHeight = videoHeight.takeIf { it > 0 } ?: params.frameSize.height
         prepareViewportAndClearLocked(sw, sh, effectiveVideoWidth, effectiveVideoHeight)
-        if (!yuvPipeline.draw(vertices)) return false
-        return eglSession.swapWindowBuffers()
+        return yuvPipeline.draw(vertices) && eglSession.swapWindowBuffers()
     }
 
     private fun prepareViewportAndClearLocked(
@@ -741,7 +732,7 @@ internal class GlVideoSurfaceManager(
 
     /** 提供与 [PausedVideoLayer] 及 [SubtitleOverlayRenderer] 一致的缩放视口计算、YUV 参数解析与 GL 着色器源码。 */
     internal companion object {
-        /** `renderYuvFrame` 上传回调参数数组长度。 */
+        /** `renderYuvFrame` 上传回调参数数组长度（含索引 9 的预留扩展槽位，与原生 JNI 契约对齐）。 */
         internal const val YUV_PARAM_COUNT = 10
 
         /** Y 平面有效宽比例索引（`width / textureWidthY`）。 */
@@ -770,9 +761,6 @@ internal class GlVideoSurfaceManager(
 
         /** 帧有效像素高度索引。 */
         internal const val YUV_PARAM_HEIGHT = 8
-
-        /** 预留参数槽位索引。 */
-        internal const val YUV_PARAM_RESERVED = 9
 
         /** BT.601 色彩矩阵编码值。 */
         internal const val YUV_COLOR_MATRIX_BT601 = 0

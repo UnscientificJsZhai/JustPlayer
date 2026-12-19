@@ -7,6 +7,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import kotlin.time.Duration.Companion.milliseconds
 
 /** 验证同一服务器的缩略图请求调度与不同服务器之间的并发隔离。 */
 class LanViewportPriorityQueueTest {
@@ -25,14 +26,14 @@ class LanViewportPriorityQueueTest {
                     }
                 }
             }
-            withTimeout(5_000L) { occupied.forEach { it.await() } }
+            withTimeout(5_000L.milliseconds) { occupied.forEach { it.await() } }
             launch { queue.run("nas-a", false) { order += "prefetch" } }
             val cancelled = launch { queue.run("nas-a", true) { order += "cancelled" } }
             launch { queue.run("nas-a", true) { order += "visible" } }
             launch { queue.run("nas-a", true) { order += "latest" } }
             val independent = launch { queue.run("nas-b", true) { order += "independent" } }
             testScheduler.runCurrent()
-            withTimeout(5_000L) { independent.join() }
+            withTimeout(5_000L.milliseconds) { independent.join() }
             assertEquals(listOf("independent"), order)
             cancelled.cancelAndJoin()
             gate.complete(Unit)

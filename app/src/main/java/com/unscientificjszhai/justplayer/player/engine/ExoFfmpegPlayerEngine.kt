@@ -181,8 +181,7 @@ internal object HybridDecodePolicy {
      */
     internal fun isHardwareVideoDecoderName(decoderName: String?): Boolean {
         val name = decoderName?.trim().orEmpty()
-        if (name.isEmpty()) return false
-        return SOFTWARE_DECODER_TOKENS.none { token -> name.contains(token, ignoreCase = true) }
+        return name.isNotEmpty() && SOFTWARE_DECODER_TOKENS.none { token -> name.contains(token, ignoreCase = true) }
     }
 
     /**

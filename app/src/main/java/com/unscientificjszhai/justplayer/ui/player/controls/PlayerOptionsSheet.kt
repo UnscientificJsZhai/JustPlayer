@@ -815,7 +815,7 @@ private fun normalizeFfmpegDecoderLabel(
 ): String {
     val openIndex = rawName.indexOf('(')
     val closeIndex = rawName.lastIndexOf(')')
-    val hasParentheses = openIndex >= 0 && closeIndex > openIndex
+    val hasParentheses = openIndex in 0..<closeIndex
     return when {
         rawName.startsWith("FFmpeg", ignoreCase = true) && hasParentheses -> {
             val codec = rawName.substring(openIndex + 1, closeIndex).trim()

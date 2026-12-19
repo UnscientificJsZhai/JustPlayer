@@ -61,8 +61,8 @@ class PlayerControlInteractionsTest {
             val shrinking = thumbDiameterAfter(slider, 96L)
             val released = thumbDiameterAfter(slider, 200L)
 
-            assertTrue("按下时应逐渐放大", initial < growing && growing < held)
-            assertTrue("松手时应逐渐缩小", held > shrinking && shrinking > released)
+            assertTrue("按下时应逐渐放大", growing in (initial + 1)..<held)
+            assertTrue("松手时应逐渐缩小", shrinking in (released + 1)..<held)
             assertEquals(initial, released)
         } finally {
             compose.mainClock.autoAdvance = true
