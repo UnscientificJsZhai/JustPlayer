@@ -181,6 +181,7 @@ jobs:
           pr-mode: false
           use-annotations: false
           post-pr-comment: false
+          additional-cache-key: qodana-2026.3-refs/heads/${{ github.event.repository.default_branch }}
           cache-default-branch-only: true
 
       - name: Upload reports
