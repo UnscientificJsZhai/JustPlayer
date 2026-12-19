@@ -1,9 +1,9 @@
 <resources>
-    <string name="hardware_mode">硬件加速模式</string>
+    <string name="decode_mode">默认解码模式</string>
+    <string name="decode_mode_hardware_prefer">硬件优先</string>
+    <string name="decode_mode_software_only">软件解码</string>
     <string name="option_auto">自动</string>
     <string name="option_disabled">禁用</string>
-    <string name="option_decode_only">仅硬件解码</string>
-    <string name="option_full_acceleration">完整硬件加速</string>
     <string name="default_orientation">默认播放方向</string>
     <string name="follow_sensor">跟随设备旋转</string>
     <string name="lock_landscape">横屏</string>
@@ -31,6 +31,10 @@
     <string name="deblock_low">低</string>
     <string name="deblock_medium">中</string>
     <string name="deblock_full">全部</string>
+    <string name="stereo_downmix">多声道音频立体声下混</string>
+    <string name="stereo_downmix_summary">将 5.1/7.1 等多声道经 FFmpeg 转为双声道并保护人声对白</string>
+    <string name="prefer_ffmpeg_audio">优先使用 FFmpeg 解码音频</string>
+    <string name="prefer_ffmpeg_audio_summary">开启后全部音轨优先由 FFmpeg 软解，关闭时优先使用系统解码器</string>
     <string name="lan_buffer_duration">局域网播放缓冲</string>
     <string name="cache_milliseconds">%1$d 毫秒</string>
     <string name="cache_hint">请输入 100 到 60000 之间的毫秒数</string>

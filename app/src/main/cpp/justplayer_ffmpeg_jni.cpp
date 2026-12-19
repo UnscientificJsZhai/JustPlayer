@@ -46,9 +46,26 @@ extern "C" {
 namespace {
 
 constexpr const char* kLogTag = "JustPlayerFFmpeg";
-constexpr int kOutputBytesPerSample = 2; // 16-bit PCM
+constexpr int kPcm16BytesPerSample = 2;
+constexpr int kPcmFloatBytesPerSample = 4;
+constexpr int kMaxPassthroughChannels = 8;
+constexpr int kResamplerGuardSamples = 32;
+constexpr size_t kMaxAudioAccumBytes = 64u * 1024u * 1024u;
+constexpr double kItuCenterMixLevel = 0.70710678;
+constexpr double kItuSurroundMixLevel = 0.70710678;
+constexpr double kItuLfeMixLevel = 0.0;
+constexpr double kItuRematrixMaxval = 1.0;
 
-/** 音频软解会话上下文，持有 AVCodecContext、帧缓冲及 SwrContext 重采样器。 */
+constexpr int kYuvParamCount = 10;
+constexpr int kYuvPlaneInfoCount = 5;
+constexpr float kColorMatrixBt601 = 0.0f;
+constexpr float kColorMatrixBt709 = 1.0f;
+constexpr float kColorMatrixBt2020 = 2.0f;
+constexpr float kTransferSdr = 0.0f;
+constexpr float kTransferPq = 1.0f;
+constexpr float kTransferHlg = 2.0f;
+
+/** 音频软解会话上下文，持有 AVCodecContext、帧缓冲、SwrContext 重采样器与动态 PCM 累加池。 */
 struct AudioDecoderContext {
     AVCodecContext* codecCtx = nullptr;
     SwrContext* swrCtx = nullptr;
@@ -59,6 +76,9 @@ struct AudioDecoderContext {
     int configuredInChannels = 0;
     int outSampleRate = 0;
     int outChannels = 0;
+    bool outputFloat = false;
+    bool downmixToStereo = false;
+    std::vector<uint8_t> pcmAccumBuffer;
 
     ~AudioDecoderContext() {
         if (swrCtx != nullptr) {
@@ -76,22 +96,34 @@ struct AudioDecoderContext {
     }
 };
 
-/** 视频软解会话上下文，持有 AVCodecContext、复用帧及 SwsContext 色彩转换器。 */
+/** 视频软解会话上下文，持有 AVCodecContext、复用帧、Surface 回退色彩转换器及 YUV 暂存帧。 */
 struct VideoDecoderContext {
     AVCodecContext* codecCtx = nullptr;
     SwsContext* swsCtx = nullptr;
+    SwsContext* yuvSwsCtx = nullptr;
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
+    AVFrame* yuvStagingFrame = nullptr;
     int swsSrcW = 0;
     int swsSrcH = 0;
     AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
     int swsDstW = 0;
     int swsDstH = 0;
+    int yuvSwsSrcW = 0;
+    int yuvSwsSrcH = 0;
+    AVPixelFormat yuvSwsSrcFmt = AV_PIX_FMT_NONE;
+    AVPixelFormat yuvSwsDstFmt = AV_PIX_FMT_NONE;
     bool hasPendingFrame = false;
 
     ~VideoDecoderContext() {
         if (swsCtx != nullptr) {
             sws_freeContext(swsCtx);
+        }
+        if (yuvSwsCtx != nullptr) {
+            sws_freeContext(yuvSwsCtx);
+        }
+        if (yuvStagingFrame != nullptr) {
+            av_frame_free(&yuvStagingFrame);
         }
         if (frame != nullptr) {
             av_frame_free(&frame);
@@ -103,6 +135,15 @@ struct VideoDecoderContext {
             avcodec_free_context(&codecCtx);
         }
     }
+};
+
+/** 描述平面 YUV 帧在 OpenGL ES 2 中的纹理上传参数与色度尺寸。 */
+struct PlanarYuvLayout {
+    int chromaWidth = 0;
+    int chromaHeight = 0;
+    bool is16BitLe = false;
+    bool isFullRangeFormat = false;
+    float bitDepthMax = 255.0f;
 };
 
 /** 将配置枚举整数转换为 FFmpeg AVDiscard 策略。 */
@@ -143,7 +184,46 @@ bool assignExtraData(JNIEnv* env, AVCodecContext* ctx, jbyteArray extraData) {
     return true;
 }
 
-/** 确保重采样上下文匹配当前解码帧的采样率、声道布局与采样格式。 */
+/** 返回当前音频上下文单个样本占用的字节数（32-bit Float 为 4，16-bit PCM 为 2）。 */
+inline int outputBytesPerSample(const AudioDecoderContext* ctx) {
+    return ctx->outputFloat ? kPcmFloatBytesPerSample : kPcm16BytesPerSample;
+}
+
+/** 计算累加缓冲扩容目标容量，防止 32/64 位整数乘法或加法回绕及超限内存分配。 */
+bool computeSafeAccumTargetSize(
+    size_t currentOffset,
+    int maxOutSamples,
+    int channels,
+    int bytesPerSample,
+    size_t& outTargetSize) {
+    if (maxOutSamples <= 0 || channels <= 0 || bytesPerSample <= 0) {
+        return false;
+    }
+    const uint64_t sampleBytes = static_cast<uint64_t>(channels) * static_cast<uint64_t>(bytesPerSample);
+    const uint64_t neededBytes = static_cast<uint64_t>(maxOutSamples) * sampleBytes;
+    if (neededBytes > kMaxAudioAccumBytes || currentOffset > kMaxAudioAccumBytes - static_cast<size_t>(neededBytes)) {
+        return false;
+    }
+    outTargetSize = currentOffset + static_cast<size_t>(neededBytes);
+    return true;
+}
+
+/** 将当前音频解码上下文确认的采样率、声道数与浮点标识统一回填至 Kotlin 数组。 */
+void fillAudioFormatInfo(JNIEnv* env, const AudioDecoderContext* ctx, jintArray outFormatInfo) {
+    if (outFormatInfo == nullptr) {
+        return;
+    }
+    const jsize infoLen = env->GetArrayLength(outFormatInfo);
+    if (infoLen >= 3) {
+        const jint info[3] = {ctx->outSampleRate, ctx->outChannels, ctx->outputFloat ? 1 : 0};
+        env->SetIntArrayRegion(outFormatInfo, 0, 3, info);
+    } else if (infoLen >= 2) {
+        const jint info[2] = {ctx->outSampleRate, ctx->outChannels};
+        env->SetIntArrayRegion(outFormatInfo, 0, 2, info);
+    }
+}
+
+/** 确保重采样上下文匹配当前解码帧的采样率、声道布局、浮点输出与 ITU-R BS.775 下混配置。 */
 bool ensureAudioResampler(AudioDecoderContext* ctx, const AVFrame* frame) {
     const int inChannels = frame->ch_layout.nb_channels > 0
                                ? frame->ch_layout.nb_channels
@@ -161,23 +241,26 @@ bool ensureAudioResampler(AudioDecoderContext* ctx, const AVFrame* frame) {
         swr_free(&ctx->swrCtx);
     }
 
-    AVChannelLayout inLayout;
+    AVChannelLayout inLayout{};
     if (frame->ch_layout.nb_channels > 0) {
         av_channel_layout_copy(&inLayout, &frame->ch_layout);
     } else {
         av_channel_layout_default(&inLayout, inChannels);
     }
 
-    // 多于 8 声道的音频下混到立体声，避免部分 Android AudioTrack 不支持非常规声道数
-    const int targetChannels = inChannels <= 8 ? inChannels : 2;
-    AVChannelLayout outLayout;
+    // 显式要求立体声下混，或声道数超过 Android AudioTrack 常见上限（8 声道）时，按 ITU-R BS.775 下混到立体声
+    const bool shouldDownmix = (ctx->downmixToStereo && inChannels > 2) || inChannels > kMaxPassthroughChannels;
+    const int targetChannels = shouldDownmix ? 2 : inChannels;
+    const AVSampleFormat targetSampleFmt = ctx->outputFloat ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_S16;
+
+    AVChannelLayout outLayout{};
     av_channel_layout_default(&outLayout, targetChannels);
 
     SwrContext* swr = nullptr;
     const int ret = swr_alloc_set_opts2(
         &swr,
         &outLayout,
-        AV_SAMPLE_FMT_S16,
+        targetSampleFmt,
         inSampleRate,
         &inLayout,
         inFormat,
@@ -188,6 +271,12 @@ bool ensureAudioResampler(AudioDecoderContext* ctx, const AVFrame* frame) {
     av_channel_layout_uninit(&outLayout);
     if (ret < 0 || swr == nullptr) {
         return false;
+    }
+    if (shouldDownmix) {
+        av_opt_set_double(swr, "center_mix_level", kItuCenterMixLevel, 0);
+        av_opt_set_double(swr, "surround_mix_level", kItuSurroundMixLevel, 0);
+        av_opt_set_double(swr, "lfe_mix_level", kItuLfeMixLevel, 0);
+        av_opt_set_double(swr, "rematrix_maxval", kItuRematrixMaxval, 0);
     }
     if (swr_init(swr) < 0) {
         swr_free(&swr);
@@ -200,6 +289,190 @@ bool ensureAudioResampler(AudioDecoderContext* ctx, const AVFrame* frame) {
     ctx->outSampleRate = inSampleRate;
     ctx->outChannels = targetChannels;
     return true;
+}
+
+/** 识别支持零拷贝上传至 OpenGL ES 2 的三平面 YUV 像素格式并计算色度平面尺寸。 */
+bool describePlanarYuvFormat(AVPixelFormat fmt, int width, int height, PlanarYuvLayout& out) {
+    switch (fmt) {
+        case AV_PIX_FMT_YUV420P:
+            out = {(width + 1) / 2, (height + 1) / 2, false, false, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUVJ420P:
+            out = {(width + 1) / 2, (height + 1) / 2, false, true, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUV422P:
+            out = {(width + 1) / 2, height, false, false, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUVJ422P:
+            out = {(width + 1) / 2, height, false, true, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUV444P:
+            out = {width, height, false, false, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUVJ444P:
+            out = {width, height, false, true, 255.0f};
+            return true;
+        case AV_PIX_FMT_YUV420P10LE:
+            out = {(width + 1) / 2, (height + 1) / 2, true, false, 1023.0f};
+            return true;
+        case AV_PIX_FMT_YUV422P10LE:
+            out = {(width + 1) / 2, height, true, false, 1023.0f};
+            return true;
+        case AV_PIX_FMT_YUV444P10LE:
+            out = {width, height, true, false, 1023.0f};
+            return true;
+        case AV_PIX_FMT_YUV420P12LE:
+            out = {(width + 1) / 2, (height + 1) / 2, true, false, 4095.0f};
+            return true;
+        case AV_PIX_FMT_YUV422P12LE:
+            out = {(width + 1) / 2, height, true, false, 4095.0f};
+            return true;
+        case AV_PIX_FMT_YUV444P12LE:
+            out = {width, height, true, false, 4095.0f};
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** 将视频帧的传递函数映射为着色器约定的枚举浮点值（0=SDR, 1=PQ, 2=HLG）。 */
+float resolveTransferCode(const AVFrame* frame) {
+    if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+        return kTransferPq;
+    }
+    if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+        return kTransferHlg;
+    }
+    return kTransferSdr;
+}
+
+/** 将视频帧的色彩矩阵映射为着色器约定的枚举浮点值（0=BT.601, 1=BT.709, 2=BT.2020）。 */
+float resolveColorMatrixCode(const AVFrame* frame, float transferCode) {
+    switch (frame->colorspace) {
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            return kColorMatrixBt2020;
+        case AVCOL_SPC_BT709:
+            return kColorMatrixBt709;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+        case AVCOL_SPC_SMPTE240M:
+        case AVCOL_SPC_FCC:
+            return kColorMatrixBt601;
+        default:
+            if (transferCode != kTransferSdr) {
+                return kColorMatrixBt2020;
+            }
+            return (frame->width >= 1280 || frame->height >= 720) ? kColorMatrixBt709 : kColorMatrixBt601;
+    }
+}
+
+/** 检查三平面 YUV 帧的内存指针与行步长是否满足零拷贝纹理上传前提。 */
+bool canUploadPlanarFrameDirectly(const AVFrame* frame, const PlanarYuvLayout& layout) {
+    if (frame->data[0] == nullptr || frame->data[1] == nullptr || frame->data[2] == nullptr) {
+        return false;
+    }
+    if (frame->linesize[0] <= 0 || frame->linesize[1] <= 0 || frame->linesize[2] <= 0) {
+        return false;
+    }
+    // 着色器共享单个 validRatioUV 参数，因此要求 U/V 两个色度平面行步长一致
+    if (frame->linesize[1] != frame->linesize[2]) {
+        return false;
+    }
+    const int bytesPerTexel = layout.is16BitLe ? 2 : 1;
+    if (layout.is16BitLe && ((frame->linesize[0] % 2) != 0 || (frame->linesize[1] % 2) != 0)) {
+        return false;
+    }
+    const int texWidthY = frame->linesize[0] / bytesPerTexel;
+    const int texWidthUV = frame->linesize[1] / bytesPerTexel;
+    return texWidthY >= frame->width && texWidthUV >= layout.chromaWidth;
+}
+
+/** 将非常规像素格式或异常行步长的帧通过 sws_scale 转为标准三平面 YUV 暂存帧。 */
+const AVFrame* convertFrameToStagingYuv(VideoDecoderContext* ctx, const AVFrame* src, PlanarYuvLayout& outLayout) {
+    const int width = src->width;
+    const int height = src->height;
+    const auto srcFmt = static_cast<AVPixelFormat>(src->format);
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(srcFmt);
+    const bool highBitDepth = desc != nullptr && desc->nb_components > 0 && desc->comp[0].depth > 8;
+    const AVPixelFormat dstFmt = highBitDepth ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
+
+    if (ctx->yuvSwsCtx == nullptr || ctx->yuvSwsSrcW != width || ctx->yuvSwsSrcH != height ||
+        ctx->yuvSwsSrcFmt != srcFmt || ctx->yuvSwsDstFmt != dstFmt) {
+        if (ctx->yuvSwsCtx != nullptr) {
+            sws_freeContext(ctx->yuvSwsCtx);
+        }
+        ctx->yuvSwsCtx = sws_getContext(
+            width,
+            height,
+            srcFmt,
+            width,
+            height,
+            dstFmt,
+            SWS_FAST_BILINEAR,
+            nullptr,
+            nullptr,
+            nullptr);
+        ctx->yuvSwsSrcW = width;
+        ctx->yuvSwsSrcH = height;
+        ctx->yuvSwsSrcFmt = srcFmt;
+        ctx->yuvSwsDstFmt = dstFmt;
+    }
+    if (ctx->yuvSwsCtx == nullptr) {
+        return nullptr;
+    }
+
+    if (ctx->yuvStagingFrame == nullptr) {
+        ctx->yuvStagingFrame = av_frame_alloc();
+        if (ctx->yuvStagingFrame == nullptr) {
+            return nullptr;
+        }
+    }
+    if (ctx->yuvStagingFrame->width != width || ctx->yuvStagingFrame->height != height ||
+        ctx->yuvStagingFrame->format != dstFmt || ctx->yuvStagingFrame->data[0] == nullptr) {
+        av_frame_unref(ctx->yuvStagingFrame);
+        ctx->yuvStagingFrame->width = width;
+        ctx->yuvStagingFrame->height = height;
+        ctx->yuvStagingFrame->format = dstFmt;
+        if (av_frame_get_buffer(ctx->yuvStagingFrame, 32) < 0) {
+            return nullptr;
+        }
+    }
+    if (av_frame_make_writable(ctx->yuvStagingFrame) < 0) {
+        return nullptr;
+    }
+    sws_scale(
+        ctx->yuvSwsCtx,
+        src->data,
+        src->linesize,
+        0,
+        height,
+        ctx->yuvStagingFrame->data,
+        ctx->yuvStagingFrame->linesize);
+
+    const bool srcIsRgbOrPal =
+        desc != nullptr && ((desc->flags & AV_PIX_FMT_FLAG_RGB) != 0 || (desc->flags & AV_PIX_FMT_FLAG_PAL) != 0);
+    const bool srcIsYuvJ = srcFmt == AV_PIX_FMT_YUVJ420P || srcFmt == AV_PIX_FMT_YUVJ422P || srcFmt == AV_PIX_FMT_YUVJ444P;
+    if (srcIsRgbOrPal) {
+        // sws_scale 默认将 RGB/BGR/PAL8 转为 BT.601 Limited Range YUV
+        ctx->yuvStagingFrame->colorspace = AVCOL_SPC_BT470BG;
+        ctx->yuvStagingFrame->color_range = AVCOL_RANGE_MPEG;
+        ctx->yuvStagingFrame->color_trc = AVCOL_TRC_UNSPECIFIED;
+    } else if (srcIsYuvJ) {
+        // sws_scale 将 YUVJ* 转为标准 YUV420P 时自动从 JPEG Full Range 映射至 MPEG Limited Range
+        ctx->yuvStagingFrame->colorspace = src->colorspace;
+        ctx->yuvStagingFrame->color_range = AVCOL_RANGE_MPEG;
+        ctx->yuvStagingFrame->color_trc = src->color_trc;
+    } else {
+        ctx->yuvStagingFrame->colorspace = src->colorspace;
+        ctx->yuvStagingFrame->color_range = src->color_range;
+        ctx->yuvStagingFrame->color_trc = src->color_trc;
+    }
+    if (!describePlanarYuvFormat(dstFmt, width, height, outLayout) ||
+        !canUploadPlanarFrameDirectly(ctx->yuvStagingFrame, outLayout)) {
+        return nullptr;
+    }
+    return ctx->yuvStagingFrame;
 }
 
 /** 将线性通道值按 sRGB/BT.709 OETF 转为 0..255 字节。 */
@@ -350,7 +623,9 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeInitAud
     jstring codecName,
     jint sampleRate,
     jint channelCount,
-    jbyteArray extraData) {
+    jbyteArray extraData,
+    jboolean outputFloat,
+    jboolean downmixToStereo) {
     if (codecName == nullptr) {
         return 0;
     }
@@ -363,6 +638,8 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeInitAud
     }
 
     auto* ctx = new AudioDecoderContext();
+    ctx->outputFloat = (outputFloat == JNI_TRUE);
+    ctx->downmixToStereo = (downmixToStereo == JNI_TRUE);
     ctx->codecCtx = avcodec_alloc_context3(codec);
     ctx->packet = av_packet_alloc();
     ctx->frame = av_frame_alloc();
@@ -385,32 +662,31 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeInitAud
         delete ctx;
         return 0;
     }
+    const int resolvedChannels =
+        ctx->codecCtx->ch_layout.nb_channels > 0 ? ctx->codecCtx->ch_layout.nb_channels : channelCount;
+    const bool willDownmix = (ctx->downmixToStereo && resolvedChannels > 2) || resolvedChannels > kMaxPassthroughChannels;
     ctx->outSampleRate = ctx->codecCtx->sample_rate > 0 ? ctx->codecCtx->sample_rate : sampleRate;
-    ctx->outChannels = ctx->codecCtx->ch_layout.nb_channels > 0 ? ctx->codecCtx->ch_layout.nb_channels : channelCount;
+    ctx->outChannels = willDownmix ? 2 : resolvedChannels;
     return reinterpret_cast<jlong>(ctx);
 }
 
 JNIEXPORT jint JNICALL
-Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeAudio(
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeAudioPacket(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
     jobject inputBuffer,
     jint inputSize,
-    jobject outputBuffer,
-    jint outputCapacity,
     jintArray outFormatInfo) {
     auto* ctx = reinterpret_cast<AudioDecoderContext*>(handle);
-    if (ctx == nullptr || outputBuffer == nullptr || outputCapacity <= 0) {
-        return -1;
-    }
-    auto* outBytes = static_cast<uint8_t*>(env->GetDirectBufferAddress(outputBuffer));
-    if (outBytes == nullptr) {
+    if (ctx == nullptr || ctx->codecCtx == nullptr) {
         return -1;
     }
 
+    ctx->pcmAccumBuffer.clear();
     av_packet_unref(ctx->packet);
-    if (inputBuffer != nullptr && inputSize > 0) {
+    const bool isDrain = (inputBuffer == nullptr || inputSize <= 0);
+    if (!isDrain) {
         auto* inBytes = static_cast<uint8_t*>(env->GetDirectBufferAddress(inputBuffer));
         if (inBytes == nullptr) {
             return -1;
@@ -419,32 +695,47 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
         ctx->packet->size = inputSize;
         const int sendRet = avcodec_send_packet(ctx->codecCtx, ctx->packet);
         if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
-            return sendRet == AVERROR_EOF ? 0 : -2;
+            if (sendRet == AVERROR_EOF) {
+                fillAudioFormatInfo(env, ctx, outFormatInfo);
+                return 0;
+            }
+            return -2;
         }
     } else {
         avcodec_send_packet(ctx->codecCtx, nullptr);
     }
 
-    int totalWritten = 0;
     while (true) {
         const int recvRet = avcodec_receive_frame(ctx->codecCtx, ctx->frame);
         if (recvRet == AVERROR(EAGAIN) || recvRet == AVERROR_EOF) {
             break;
         }
         if (recvRet < 0) {
+            ctx->pcmAccumBuffer.clear();
             return -3;
         }
         if (!ensureAudioResampler(ctx, ctx->frame)) {
             av_frame_unref(ctx->frame);
+            ctx->pcmAccumBuffer.clear();
             return -4;
         }
-        const int remainingBytes = outputCapacity - totalWritten;
-        const int maxOutSamples = remainingBytes / (ctx->outChannels * kOutputBytesPerSample);
-        if (maxOutSamples <= 0) {
+        const int bytesPerSample = outputBytesPerSample(ctx);
+        const int estimatedSamples = swr_get_out_samples(ctx->swrCtx, ctx->frame->nb_samples);
+        const int maxOutSamples = std::max(estimatedSamples, ctx->frame->nb_samples) + kResamplerGuardSamples;
+        if (maxOutSamples <= 0 || ctx->outChannels <= 0) {
             av_frame_unref(ctx->frame);
-            break;
+            continue;
         }
-        uint8_t* dstPlanes[1] = {outBytes + totalWritten};
+        const size_t offset = ctx->pcmAccumBuffer.size();
+        size_t targetSize = 0;
+        if (!computeSafeAccumTargetSize(offset, maxOutSamples, ctx->outChannels, bytesPerSample, targetSize)) {
+            av_frame_unref(ctx->frame);
+            ctx->pcmAccumBuffer.clear();
+            return -6;
+        }
+        ctx->pcmAccumBuffer.resize(targetSize);
+
+        uint8_t* dstPlanes[1] = {ctx->pcmAccumBuffer.data() + offset};
         const int converted = swr_convert(
             ctx->swrCtx,
             dstPlanes,
@@ -453,16 +744,66 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeDecodeA
             ctx->frame->nb_samples);
         av_frame_unref(ctx->frame);
         if (converted < 0) {
+            ctx->pcmAccumBuffer.clear();
             return -5;
         }
-        totalWritten += converted * ctx->outChannels * kOutputBytesPerSample;
+        const size_t actualBytes =
+            static_cast<size_t>(converted) * static_cast<size_t>(ctx->outChannels) * static_cast<size_t>(bytesPerSample);
+        ctx->pcmAccumBuffer.resize(offset + actualBytes);
     }
 
-    if (outFormatInfo != nullptr && env->GetArrayLength(outFormatInfo) >= 2) {
-        jint info[2] = {ctx->outSampleRate, ctx->outChannels};
-        env->SetIntArrayRegion(outFormatInfo, 0, 2, info);
+    // 流末尾冲刷重采样器内部残留延迟样本
+    if (isDrain && ctx->swrCtx != nullptr && ctx->outChannels > 0) {
+        const int pendingSamples = swr_get_out_samples(ctx->swrCtx, 0);
+        if (pendingSamples > 0) {
+            const int bytesPerSample = outputBytesPerSample(ctx);
+            const int maxOutSamples = pendingSamples + kResamplerGuardSamples;
+            const size_t offset = ctx->pcmAccumBuffer.size();
+            size_t targetSize = 0;
+            if (!computeSafeAccumTargetSize(offset, maxOutSamples, ctx->outChannels, bytesPerSample, targetSize)) {
+                ctx->pcmAccumBuffer.clear();
+                return -6;
+            }
+            ctx->pcmAccumBuffer.resize(targetSize);
+            uint8_t* dstPlanes[1] = {ctx->pcmAccumBuffer.data() + offset};
+            const int flushed = swr_convert(ctx->swrCtx, dstPlanes, maxOutSamples, nullptr, 0);
+            if (flushed > 0) {
+                const size_t actualBytes =
+                    static_cast<size_t>(flushed) * static_cast<size_t>(ctx->outChannels) * static_cast<size_t>(bytesPerSample);
+                ctx->pcmAccumBuffer.resize(offset + actualBytes);
+            } else {
+                ctx->pcmAccumBuffer.resize(offset);
+            }
+        }
     }
-    return totalWritten;
+
+    fillAudioFormatInfo(env, ctx, outFormatInfo);
+    return static_cast<jint>(ctx->pcmAccumBuffer.size());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeCopyDecodedAudio(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jobject outputBuffer,
+    jint byteCount) {
+    auto* ctx = reinterpret_cast<AudioDecoderContext*>(handle);
+    if (ctx == nullptr || outputBuffer == nullptr || byteCount <= 0) {
+        return -1;
+    }
+    auto* outBytes = static_cast<uint8_t*>(env->GetDirectBufferAddress(outputBuffer));
+    const jlong outCapacity = env->GetDirectBufferCapacity(outputBuffer);
+    if (outBytes == nullptr || outCapacity <= 0) {
+        return -1;
+    }
+    const size_t toCopy = std::min(
+        {static_cast<size_t>(byteCount), ctx->pcmAccumBuffer.size(), static_cast<size_t>(outCapacity)});
+    if (toCopy > 0) {
+        std::memcpy(outBytes, ctx->pcmAccumBuffer.data(), toCopy);
+    }
+    ctx->pcmAccumBuffer.clear();
+    return static_cast<jint>(toCopy);
 }
 
 JNIEXPORT void JNICALL
@@ -471,8 +812,17 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeFlushAu
     jobject /* thiz */,
     jlong handle) {
     auto* ctx = reinterpret_cast<AudioDecoderContext*>(handle);
-    if (ctx != nullptr && ctx->codecCtx != nullptr) {
-        avcodec_flush_buffers(ctx->codecCtx);
+    if (ctx != nullptr) {
+        ctx->pcmAccumBuffer.clear();
+        if (ctx->swrCtx != nullptr) {
+            swr_free(&ctx->swrCtx);
+            ctx->configuredInSampleRate = 0;
+            ctx->configuredInFormat = AV_SAMPLE_FMT_NONE;
+            ctx->configuredInChannels = 0;
+        }
+        if (ctx->codecCtx != nullptr) {
+            avcodec_flush_buffers(ctx->codecCtx);
+        }
     }
 }
 
@@ -563,7 +913,7 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeSendVid
     ctx->packet->data = data;
     ctx->packet->size = inputSize;
     ctx->packet->pts = ptsUs;
-    ctx->packet->dts = ptsUs;
+    ctx->packet->dts = AV_NOPTS_VALUE;
     const int ret = avcodec_send_packet(ctx->codecCtx, ctx->packet);
     if (ret == AVERROR(EAGAIN)) {
         return 1;
@@ -615,6 +965,99 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeReceive
         env->SetLongArrayRegion(outMeta, 0, 6, meta);
     }
     return 1;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativePrepareVideoFrameYuvPlanes(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jobjectArray outPlaneBuffers,
+    jintArray outPlaneInfo,
+    jfloatArray outParams) {
+    auto* ctx = reinterpret_cast<VideoDecoderContext*>(handle);
+    if (ctx == nullptr || !ctx->hasPendingFrame || ctx->frame == nullptr) {
+        return JNI_FALSE;
+    }
+    if (outPlaneBuffers == nullptr || outPlaneInfo == nullptr || outParams == nullptr) {
+        return JNI_FALSE;
+    }
+    if (env->GetArrayLength(outPlaneBuffers) < 3 || env->GetArrayLength(outPlaneInfo) < kYuvPlaneInfoCount ||
+        env->GetArrayLength(outParams) < kYuvParamCount) {
+        return JNI_FALSE;
+    }
+
+    const int width = ctx->frame->width;
+    const int height = ctx->frame->height;
+    if (width <= 0 || height <= 0) {
+        return JNI_FALSE;
+    }
+
+    PlanarYuvLayout layout{};
+    const auto srcFmt = static_cast<AVPixelFormat>(ctx->frame->format);
+    const AVFrame* activeFrame = nullptr;
+    if (describePlanarYuvFormat(srcFmt, width, height, layout) && canUploadPlanarFrameDirectly(ctx->frame, layout)) {
+        activeFrame = ctx->frame;
+    } else {
+        activeFrame = convertFrameToStagingYuv(ctx, ctx->frame, layout);
+    }
+    if (activeFrame == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const int bytesPerTexel = layout.is16BitLe ? 2 : 1;
+    const int texWidthY = activeFrame->linesize[0] / bytesPerTexel;
+    const int texWidthUV = activeFrame->linesize[1] / bytesPerTexel;
+    const jlong yBytes = static_cast<jlong>(activeFrame->linesize[0]) * static_cast<jlong>(height);
+    const jlong uBytes = static_cast<jlong>(activeFrame->linesize[1]) * static_cast<jlong>(layout.chromaHeight);
+    const jlong vBytes = static_cast<jlong>(activeFrame->linesize[2]) * static_cast<jlong>(layout.chromaHeight);
+    if (texWidthY <= 0 || texWidthUV <= 0 || yBytes <= 0 || uBytes <= 0 || vBytes <= 0) {
+        return JNI_FALSE;
+    }
+
+    jobject yBuf = env->NewDirectByteBuffer(activeFrame->data[0], yBytes);
+    jobject uBuf = env->NewDirectByteBuffer(activeFrame->data[1], uBytes);
+    jobject vBuf = env->NewDirectByteBuffer(activeFrame->data[2], vBytes);
+    if (yBuf == nullptr || uBuf == nullptr || vBuf == nullptr) {
+        if (yBuf != nullptr) env->DeleteLocalRef(yBuf);
+        if (uBuf != nullptr) env->DeleteLocalRef(uBuf);
+        if (vBuf != nullptr) env->DeleteLocalRef(vBuf);
+        return JNI_FALSE;
+    }
+
+    env->SetObjectArrayElement(outPlaneBuffers, 0, yBuf);
+    env->SetObjectArrayElement(outPlaneBuffers, 1, uBuf);
+    env->SetObjectArrayElement(outPlaneBuffers, 2, vBuf);
+    env->DeleteLocalRef(yBuf);
+    env->DeleteLocalRef(uBuf);
+    env->DeleteLocalRef(vBuf);
+
+    const jint planeInfo[kYuvPlaneInfoCount] = {
+        texWidthY,
+        height,
+        texWidthUV,
+        layout.chromaHeight,
+        layout.is16BitLe ? 1 : 0,
+    };
+    env->SetIntArrayRegion(outPlaneInfo, 0, kYuvPlaneInfoCount, planeInfo);
+
+    const float transferCode = resolveTransferCode(activeFrame);
+    const float colorMatrixCode = resolveColorMatrixCode(activeFrame, transferCode);
+    const bool isFullRange = layout.isFullRangeFormat || activeFrame->color_range == AVCOL_RANGE_JPEG;
+    const jfloat params[kYuvParamCount] = {
+        static_cast<float>(width) / static_cast<float>(texWidthY),
+        static_cast<float>(layout.chromaWidth) / static_cast<float>(texWidthUV),
+        layout.is16BitLe ? 1.0f : 0.0f,
+        layout.bitDepthMax,
+        colorMatrixCode,
+        isFullRange ? 1.0f : 0.0f,
+        transferCode,
+        static_cast<float>(width),
+        static_cast<float>(height),
+        0.0f,
+    };
+    env->SetFloatArrayRegion(outParams, 0, kYuvParamCount, params);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -892,6 +1335,8 @@ const char* mapCodecToMime(AVCodecID codecId, int& outPcmEncoding) {
             return "video/x-vnd.on2.vp8";
         case AV_CODEC_ID_VP9:
             return "video/x-vnd.on2.vp9";
+        case AV_CODEC_ID_AV1:
+            return "video/av01";
         case AV_CODEC_ID_VC1:
             return "video/wvc1";
         case AV_CODEC_ID_WMV3:

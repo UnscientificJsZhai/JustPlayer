@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.ffmpeg
 
+import android.opengl.GLES20
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.MimeTypes
@@ -17,6 +18,47 @@ import java.nio.ByteBuffer
 @Suppress("TooManyFunctions") // 原生 JNI 桥接统一入口集中声明音视频与版本查询方法。
 object FfmpegLibrary {
     private const val TAG = "FfmpegLibrary"
+    private const val YUV_PLANE_COUNT = 3
+    private const val YUV_PLANE_INFO_COUNT = 5
+    private const val PLANE_INFO_TEX_WIDTH_Y = 0
+    private const val PLANE_INFO_TEX_HEIGHT_Y = 1
+    private const val PLANE_INFO_TEX_WIDTH_UV = 2
+    private const val PLANE_INFO_TEX_HEIGHT_UV = 3
+    private const val PLANE_INFO_IS_16BIT_LE = 4
+    private const val DEFAULT_GL_UNPACK_ALIGNMENT = 4
+
+    /** YUV 着色器参数索引：Y 平面水平有效采样比例（`width / textureWidthY`）。 */
+    internal const val YUV_PARAM_VALID_RATIO_Y = 0
+
+    /** YUV 着色器参数索引：UV 平面水平有效采样比例（`chromaWidth / textureWidthUV`）。 */
+    internal const val YUV_PARAM_VALID_RATIO_UV = 1
+
+    /** YUV 着色器参数索引：像素格式是否为 10/12-bit 小端 `GL_LUMINANCE_ALPHA`（`1f` 为真，`0f` 为 8-bit `GL_LUMINANCE`）。 */
+    internal const val YUV_PARAM_IS_16BIT_LE = 2
+
+    /** YUV 着色器参数索引：单分量位深最大值（`255f` / `1023f` / `4095f`）。 */
+    internal const val YUV_PARAM_BIT_DEPTH_MAX = 3
+
+    /** YUV 着色器参数索引：YCbCr 转 RGB 色彩矩阵编码（`0f` = BT.601，`1f` = BT.709，`2f` = BT.2020）。 */
+    internal const val YUV_PARAM_COLOR_MATRIX = 4
+
+    /** YUV 着色器参数索引：亮度与色度是否为全范围（`1f` = Full，`0f` = Limited）。 */
+    internal const val YUV_PARAM_FULL_RANGE = 5
+
+    /** YUV 着色器参数索引：电光传递函数编码（`0f` = SDR，`1f` = PQ ST.2084，`2f` = HLG）。 */
+    internal const val YUV_PARAM_TRANSFER = 6
+
+    /** YUV 着色器参数索引：有效视频帧宽度（像素浮点值）。 */
+    internal const val YUV_PARAM_WIDTH = 7
+
+    /** YUV 着色器参数索引：有效视频帧高度（像素浮点值）。 */
+    internal const val YUV_PARAM_HEIGHT = 8
+
+    /** YUV 着色器参数索引：预留扩展槽位。 */
+    internal const val YUV_PARAM_RESERVED = 9
+
+    /** YUV 着色器参数数组标准长度。 */
+    internal const val YUV_PARAM_COUNT = 10
 
     private val loaded: Boolean =
         try {
@@ -93,6 +135,7 @@ object FfmpegLibrary {
             MimeTypes.VIDEO_H265 -> "hevc"
             MimeTypes.VIDEO_VP8 -> "vp8"
             MimeTypes.VIDEO_VP9 -> "vp9"
+            MimeTypes.VIDEO_AV1 -> "libdav1d"
             MimeTypes.VIDEO_MP4V -> "mpeg4"
             MimeTypes.VIDEO_MPEG2 -> "mpeg2video"
             MimeTypes.VIDEO_MPEG -> "mpeg1video"
@@ -127,21 +170,56 @@ object FfmpegLibrary {
         return hasDecoder(name)
     }
 
+    /**
+     * 初始化 FFmpeg 音频软解会话，支持 32-bit Float 输出与 ITU-R BS.775 立体声下混。
+     *
+     * @param codecName FFmpeg 音频解码器名称。
+     * @param sampleRate 初始采样率（Hz），未知时传 0。
+     * @param channelCount 初始声道数，未知时传 0。
+     * @param extraData 编码器所需的初始化配置字节，可为空。
+     * @param outputFloat 是否优先输出 32-bit Float PCM（为假时输出 16-bit 整型 PCM）。
+     * @param downmixToStereo 多声道源是否通过 ITU-R BS.775 系数下混至立体声。
+     * @return 原生解码器上下文句柄；初始化失败时返回 0。
+     */
+    @Suppress("LongParameterList") // 与 JNI 原生初始化函数签名一一对应。
     internal fun initAudioDecoder(
         codecName: String,
         sampleRate: Int,
         channelCount: Int,
         extraData: ByteArray?,
-    ): Long = nativeInitAudioDecoder(codecName, sampleRate, channelCount, extraData)
+        outputFloat: Boolean = false,
+        downmixToStereo: Boolean = false,
+    ): Long = nativeInitAudioDecoder(codecName, sampleRate, channelCount, extraData, outputFloat, downmixToStereo)
 
-    internal fun decodeAudio(
+    /**
+     * 将单个编码音频包送入原生解码器并累加全部解码重采样后的 PCM 字节，返回本次产出总字节数。
+     *
+     * @param handle 原生音频解码器句柄。
+     * @param inputBuffer 直接字节缓冲区形式的编码输入包；传空表示流末尾冲刷。
+     * @param inputSize 输入包有效字节长度。
+     * @param outFormatInfo 长度不少于 3 的回填数组，依次写入采样率、输出声道数与浮点标识（1/0）。
+     * @return 本次解码产出的 PCM 总字节数；负值表示发生解码错误。
+     */
+    internal fun decodeAudioPacket(
         handle: Long,
         inputBuffer: ByteBuffer?,
         inputSize: Int,
-        outputBuffer: ByteBuffer,
-        outputCapacity: Int,
         outFormatInfo: IntArray,
-    ): Int = nativeDecodeAudio(handle, inputBuffer, inputSize, outputBuffer, outputCapacity, outFormatInfo)
+    ): Int = nativeDecodeAudioPacket(handle, inputBuffer, inputSize, outFormatInfo)
+
+    /**
+     * 将最近一次 [decodeAudioPacket] 累加在原生动态缓冲池中的 PCM 字节拷入目标直接缓冲区。
+     *
+     * @param handle 原生音频解码器句柄。
+     * @param outputBuffer 已按实际产出字节数分配好的直接字节缓冲区。
+     * @param byteCount 期望拷贝的字节数。
+     * @return 实际拷贝写入的字节数；失败返回负值。
+     */
+    internal fun copyDecodedAudio(
+        handle: Long,
+        outputBuffer: ByteBuffer,
+        byteCount: Int,
+    ): Int = nativeCopyDecodedAudio(handle, outputBuffer, byteCount)
 
     internal fun flushAudioDecoder(handle: Long) = nativeFlushAudioDecoder(handle)
 
@@ -171,6 +249,86 @@ object FfmpegLibrary {
         handle: Long,
         outMeta: LongArray,
     ): Int = nativeReceiveVideoFrame(handle, outMeta)
+
+    /**
+     * 将 FFmpeg 视频解码器当前就绪帧的 Y/U/V 三平面零拷贝上传至 OpenGL ES 2 纹理，
+     * 并回填供片元着色器使用的 10 项渲染参数。
+     *
+     * 调用方需确保当前线程已绑定有效的 EGL 上下文、三个纹理 ID 均为已创建的 `GL_TEXTURE_2D`，
+     * 且在上传同步返回后由播放线程统一调用 [dropVideoFrame] 释放该原生帧引用，保持单一所有权。
+     *
+     * @param handle 原生视频解码器句柄。
+     * @param texY 亮度（Y）平面目标纹理 ID。
+     * @param texU 色度（U/Cb）平面目标纹理 ID。
+     * @param texV 色度（V/Cr）平面目标纹理 ID。
+     * @param outParams 长度不少于 [YUV_PARAM_COUNT] 的参数回填数组。
+     * @return 纹理全部上传成功时返回真。
+     */
+    internal fun uploadVideoFrameToGlTextures(
+        handle: Long,
+        texY: Int,
+        texU: Int,
+        texV: Int,
+        outParams: FloatArray,
+    ): Boolean {
+        val hasValidTextures = texY != 0 && texU != 0 && texV != 0
+        if (!loaded || handle == 0L || !hasValidTextures || outParams.size < YUV_PARAM_COUNT) {
+            return false
+        }
+        val planeBuffers = arrayOfNulls<ByteBuffer>(YUV_PLANE_COUNT)
+        val planeInfo = IntArray(YUV_PLANE_INFO_COUNT)
+        if (!nativePrepareVideoFrameYuvPlanes(handle, planeBuffers, planeInfo, outParams)) {
+            return false
+        }
+        val yBuf = planeBuffers[0]
+        val uBuf = planeBuffers[1]
+        val vBuf = planeBuffers[2]
+        if (yBuf == null || uBuf == null || vBuf == null) {
+            return false
+        }
+        val texWidthY = planeInfo[PLANE_INFO_TEX_WIDTH_Y]
+        val texHeightY = planeInfo[PLANE_INFO_TEX_HEIGHT_Y]
+        val texWidthUv = planeInfo[PLANE_INFO_TEX_WIDTH_UV]
+        val texHeightUv = planeInfo[PLANE_INFO_TEX_HEIGHT_UV]
+        val glFormat = resolveYuvPlaneGlFormat(planeInfo[PLANE_INFO_IS_16BIT_LE] != 0)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        uploadPlaneTexture(texY, glFormat, texWidthY, texHeightY, yBuf)
+        uploadPlaneTexture(texU, glFormat, texWidthUv, texHeightUv, uBuf)
+        uploadPlaneTexture(texV, glFormat, texWidthUv, texHeightUv, vBuf)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, DEFAULT_GL_UNPACK_ALIGNMENT)
+        return true
+    }
+
+    /**
+     * 根据 YUV 平面位深标识选择 OpenGL ES 2 纹理格式常量。
+     *
+     * @param is16BitLe 是否为 10/12-bit 小端每像素 2 字节平面布局。
+     * @return 16-bit 小端返回 `GL_LUMINANCE_ALPHA`，8-bit 返回 `GL_LUMINANCE`。
+     */
+    internal fun resolveYuvPlaneGlFormat(is16BitLe: Boolean): Int =
+        if (is16BitLe) GLES20.GL_LUMINANCE_ALPHA else GLES20.GL_LUMINANCE
+
+    private fun uploadPlaneTexture(
+        textureId: Int,
+        glFormat: Int,
+        width: Int,
+        height: Int,
+        buffer: ByteBuffer,
+    ) {
+        buffer.position(0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            glFormat,
+            width,
+            height,
+            0,
+            glFormat,
+            GLES20.GL_UNSIGNED_BYTE,
+            buffer,
+        )
+    }
 
     internal fun renderVideoFrameToSurface(
         handle: Long,
@@ -233,20 +391,27 @@ object FfmpegLibrary {
 
     private external fun nativeHasDecoder(codecName: String): Boolean
 
+    @Suppress("LongParameterList") // 对应 C++ JNI 函数参数表，保持零装箱开销。
     private external fun nativeInitAudioDecoder(
         codecName: String,
         sampleRate: Int,
         channelCount: Int,
         extraData: ByteArray?,
+        outputFloat: Boolean,
+        downmixToStereo: Boolean,
     ): Long
 
-    private external fun nativeDecodeAudio(
+    private external fun nativeDecodeAudioPacket(
         handle: Long,
         inputBuffer: ByteBuffer?,
         inputSize: Int,
-        outputBuffer: ByteBuffer,
-        outputCapacity: Int,
         outFormatInfo: IntArray,
+    ): Int
+
+    private external fun nativeCopyDecodedAudio(
+        handle: Long,
+        outputBuffer: ByteBuffer,
+        byteCount: Int,
     ): Int
 
     private external fun nativeFlushAudioDecoder(handle: Long)
@@ -277,6 +442,13 @@ object FfmpegLibrary {
         handle: Long,
         outMeta: LongArray,
     ): Int
+
+    private external fun nativePrepareVideoFrameYuvPlanes(
+        handle: Long,
+        outPlaneBuffers: Array<ByteBuffer?>,
+        outPlaneInfo: IntArray,
+        outParams: FloatArray,
+    ): Boolean
 
     private external fun nativeRenderVideoFrameToSurface(
         handle: Long,

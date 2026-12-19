@@ -9,6 +9,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.RendererCapabilities
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import java.nio.charset.Charset
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -139,6 +140,7 @@ internal class JustPlayerSubtitleRenderer(
         publishIfChanged(sampleTimeUs, force = true)
     }
 
+    @Suppress("TooGenericExceptionCaught") // 隔离损坏字幕样式头触发的任意解析异常，防止中断音视频播放。
     private fun applyFormat(format: Format) {
         cachedCues.clear()
         sampleOrder = 0
@@ -146,8 +148,17 @@ internal class JustPlayerSubtitleRenderer(
         currentMime = format.sampleMimeType
         if (currentMime == MimeTypes.TEXT_SSA) {
             streamKind = ASS_EVENT_TYPE_ASS
-            val headerStrings = format.initializationData.map(::decodeBytes)
-            documentHeader = SubtitleParser.parseAssHeader(headerStrings)
+            documentHeader =
+                try {
+                    val headerStrings = format.initializationData.map(::decodeBytes)
+                    SubtitleParser.parseAssHeader(headerStrings)
+                } catch (error: RuntimeException) {
+                    RedactingLogger.w(
+                        "SubtitleIsolation",
+                        "字幕轨道样式头解析异常，已降级为空文档：${error.javaClass.simpleName}",
+                    )
+                    SubtitleDocument(format = SubtitleFormatKind.ASS_SSA)
+                }
         } else {
             streamKind = ASS_EVENT_TYPE_SRT
             documentHeader = SubtitleDocument(format = SubtitleFormatKind.PLAIN_TEXT)
@@ -181,21 +192,26 @@ internal class JustPlayerSubtitleRenderer(
         }
     }
 
+    @Suppress("TooGenericExceptionCaught") // 隔离单条损坏字幕包解析异常并跳过该包，保障正常音视频流持续播放。
     private fun consumePacket(buffer: DecoderInputBuffer) {
         val data = buffer.data ?: return
         val length = data.remaining()
         if (length <= 0) return
         val bytes = ByteArray(length)
         data.get(bytes)
-        val raw = decodeBytes(bytes)
-        if (raw.isBlank()) return
-        val startUs = toMediaTimeUs(buffer.timeUs)
-        if (streamKind == ASS_EVENT_TYPE_ASS) {
-            consumeAssPacket(raw, startUs)
-        } else {
-            consumePlainTextPacket(raw, startUs)
+        try {
+            val raw = decodeBytes(bytes)
+            if (raw.isBlank()) return
+            val startUs = toMediaTimeUs(buffer.timeUs)
+            if (streamKind == ASS_EVENT_TYPE_ASS) {
+                consumeAssPacket(raw, startUs)
+            } else {
+                consumePlainTextPacket(raw, startUs)
+            }
+            trimCacheIfNeeded()
+        } catch (error: RuntimeException) {
+            RedactingLogger.w("SubtitleIsolation", "丢弃损坏的内嵌字幕样本：${error.javaClass.simpleName}")
         }
-        trimCacheIfNeeded()
     }
 
     private fun toMediaTimeUs(rendererTimeUs: Long): Long = (rendererTimeUs - streamOffsetUs).coerceAtLeast(0L)

@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.player.engine
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.system.ErrnoException
@@ -10,19 +11,22 @@ import android.system.Os
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.text.Cue
+import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
-import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.exoplayer.metadata.MetadataOutput
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
@@ -34,11 +38,16 @@ import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.Subtitle
+import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoFrameSink
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
 import java.io.File
 import java.io.IOException
@@ -52,23 +61,134 @@ import androidx.media3.extractor.text.SubtitleParser as Media3SubtitleParser
 private const val DEFAULT_ALLOWED_JOINING_TIME_MS = 5_000L
 private const val MAX_DROPPED_FRAMES_TO_NOTIFY = 50
 private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
+private const val STEREO_CHANNEL_COUNT = 2
+private val EXCLUDED_HARDWARE_CODEC_TOKENS = listOf("c2.android.", "OMX.google.", "goldfish", "ranchu")
+
+/** 位于 [FfmpegVideoRenderer] 之后的系统视频解码兜底渲染器名称，供故障回退策略区分真实硬解与系统软解兜底。 */
+internal const val FALLBACK_SYSTEM_VIDEO_RENDERER_NAME = "FallbackSystemMediaCodecVideoRenderer"
+
+/**
+ * 故障隔离字幕解析器包装层，拦截单条损坏字幕样本（如畸形 PGS/DVB/VobSub 位图包）抛出的异常并静默丢弃。
+ *
+ * 防止单个损坏字幕包在容器解封装或 `TextRenderer` 阶段抛出未捕获异常而中断正常视频与音频播放。
+ *
+ * @param delegate 被包装的底层 Media3 字幕解析器。
+ */
+@OptIn(UnstableApi::class)
+internal class SafeSubtitleParser(
+    private val delegate: Media3SubtitleParser,
+) : Media3SubtitleParser {
+    override fun parse(
+        data: ByteArray,
+        outputOptions: Media3SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        parse(data, 0, data.size, outputOptions, output)
+    }
+
+    @Suppress("TooGenericExceptionCaught") // 拦截任意损坏字幕载荷触发的解析异常，保障音视频主链路零传播。
+    override fun parse(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        outputOptions: Media3SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        try {
+            delegate.parse(data, offset, length, outputOptions, output)
+        } catch (error: Exception) {
+            RedactingLogger.w("SubtitleIsolation", "丢弃损坏的容器字幕样本：${error.javaClass.simpleName}")
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // 拦截兼容字幕解析入口的异常并回退为空字幕，防止中断播放。
+    override fun parseToLegacySubtitle(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Subtitle =
+        try {
+            delegate.parseToLegacySubtitle(data, offset, length)
+        } catch (error: Exception) {
+            RedactingLogger.w("SubtitleIsolation", "丢弃损坏的兼容字幕样本：${error.javaClass.simpleName}")
+            EMPTY_LEGACY_SUBTITLE
+        }
+
+    override fun reset() {
+        delegate.reset()
+    }
+
+    override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
+
+    /** 持有在兼容解析路径捕获异常时返回的空字幕占位实例。 */
+    private companion object {
+        val EMPTY_LEGACY_SUBTITLE =
+            object : Subtitle {
+                override fun getNextEventTimeIndex(timeUs: Long): Int = C.INDEX_UNSET
+
+                override fun getEventTimeCount(): Int = 0
+
+                override fun getEventTime(index: Int): Long = 0L
+
+                override fun getCues(timeUs: Long): List<Cue> = emptyList()
+            }
+    }
+}
+
+/**
+ * 构建带故障隔离能力的 Media3 字幕解析器工厂。
+ *
+ * 仅为 [JustPlayerSubtitleRenderer] 接管的文本轨保留原始样本和样式头；其余图形字幕（如 PGS/DVB/VobSub）
+ * 统一经由 [SafeSubtitleParser] 包装，确保单个畸形字幕样本不会导致解封装崩溃。
+ *
+ * @param delegate 底层 Media3 字幕解析器工厂，默认使用 [DefaultSubtitleParserFactory]。
+ * @return 支持选择性透传与异常隔离的字幕解析器工厂。
+ */
+@OptIn(UnstableApi::class)
+internal fun createFaultTolerantSubtitleParserFactory(
+    delegate: Media3SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+): Media3SubtitleParser.Factory =
+    object : Media3SubtitleParser.Factory by delegate {
+        override fun supportsFormat(format: Format): Boolean =
+            format.sampleMimeType !in JustPlayerSubtitleRenderer.SUPPORTED_TEXT_MIMES && delegate.supportsFormat(format)
+
+        override fun create(format: Format): Media3SubtitleParser = SafeSubtitleParser(delegate.create(format))
+    }
 
 /**
  * 仅为 [JustPlayerSubtitleRenderer] 接管的文本轨保留原始样本和样式头。
- * PGS 等图形字幕需在提取时转换为 Media3 cues，供 [TextRenderer] 直接渲染。
+ * PGS 等图形字幕需在提取时经由故障隔离解析器转换为 Media3 cues，供 [TextRenderer] 直接渲染。
  *
  * @return 按内嵌字幕的渲染方式配置的 Media3 提取器工厂。
  */
 @OptIn(UnstableApi::class)
-internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory {
-    val defaultParsers = DefaultSubtitleParserFactory()
-    val subtitleParsers =
-        object : Media3SubtitleParser.Factory by defaultParsers {
-            override fun supportsFormat(format: Format): Boolean =
-                format.sampleMimeType !in JustPlayerSubtitleRenderer.SUPPORTED_TEXT_MIMES && defaultParsers.supportsFormat(format)
+internal fun createPlaybackExtractorsFactory(): DefaultExtractorsFactory =
+    DefaultExtractorsFactory().setSubtitleParserFactory(createFaultTolerantSubtitleParserFactory())
+
+/**
+ * 按当前会话容器回退策略排列 Media3 默认提取器与 [FfmpegContainerExtractor] 的探测优先级。
+ *
+ * 常规场景将 Media3 默认提取器置于前排以获得最低开销；当默认提取器解析畸形容器失败并触发
+ * 会话级兜底时，将 [ffmpegExtractor] 置于首位交由容错更强的 `libavformat` 接管解复用。
+ *
+ * @param defaultExtractors Media3 内置默认提取器数组。
+ * @param ffmpegExtractor FFmpeg 容器解复用器实例。
+ * @param preferFfmpegExtractor 是否将 FFmpeg 解复用器置于首位。
+ * @return 排序后的提取器数组。
+ */
+@OptIn(UnstableApi::class)
+internal fun orderContainerExtractors(
+    defaultExtractors: Array<Extractor>,
+    ffmpegExtractor: Extractor,
+    preferFfmpegExtractor: Boolean,
+): Array<Extractor> =
+    if (preferFfmpegExtractor) {
+        Array(defaultExtractors.size + 1) { index ->
+            if (index == 0) ffmpegExtractor else defaultExtractors[index - 1]
         }
-    return DefaultExtractorsFactory().setSubtitleParserFactory(subtitleParsers)
-}
+    } else {
+        defaultExtractors + ffmpegExtractor
+    }
 
 /**
  * 基于 POSIX `Os.pread` 读取本地或已缓存 [ParcelFileDescriptor] 的 Media3 数据源。
@@ -314,30 +434,179 @@ internal class SeekMapCapturingExtractor(
 }
 
 /**
- * 扩展 Media3 [MediaCodecVideoRenderer]，支持在渲染调度时应用用户的音频延迟偏移。
+ * 严格仅保留真实芯片硬件解码器的 Media3 [MediaCodecSelector]。
+ *
+ * 过滤掉 Android 系统软件解码器（`c2.android.*`、`OMX.google.*`）与模拟器虚拟硬解
+ * （`goldfish`、`ranchu`），使无真硬解支持的编码与模拟器环境稳定交由 [FfmpegVideoRenderer]
+ * （含 `libdav1d`）接管。
+ */
+@OptIn(UnstableApi::class)
+internal object HardwareOnlyMediaCodecSelector : MediaCodecSelector {
+    override fun getDecoderInfos(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean,
+    ): MutableList<MediaCodecInfo> =
+        filterRealHardwareCodecs(
+            MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder),
+        )
+
+    /**
+     * 从候选解码器列表中筛选出真正的芯片硬件解码器，保持原始优先级顺序。
+     *
+     * @param codecs 系统返回的全量解码器信息列表。
+     * @return 仅包含真实硬件解码器的可变列表。
+     */
+    internal fun filterRealHardwareCodecs(codecs: List<MediaCodecInfo>): MutableList<MediaCodecInfo> =
+        codecs.filterTo(ArrayList()) { info -> isRealHardwareCodec(info) }
+
+    /**
+     * 判定单个 [MediaCodecInfo] 是否为可信任的真实硬件解码器。
+     *
+     * @param info Media3 封装的解码器元数据。
+     * @return 满足硬件加速、非纯软解且名称不含系统软解/模拟器前缀时返回真。
+     */
+    internal fun isRealHardwareCodec(info: MediaCodecInfo): Boolean =
+        isRealHardwareCodec(
+            name = info.name,
+            hardwareAccelerated = info.hardwareAccelerated,
+            softwareOnly = info.softwareOnly,
+        )
+
+    /**
+     * 按解码器名称与软硬件属性判定是否为真实硬件解码器。
+     *
+     * @param name 解码器注册名（如 `c2.qti.hevc.decoder`）。
+     * @param hardwareAccelerated 系统声明是否具备硬件加速能力。
+     * @param softwareOnly 系统声明是否为纯软件实现。
+     * @return 属于真实芯片硬件解码器时返回真。
+     */
+    internal fun isRealHardwareCodec(
+        name: String,
+        hardwareAccelerated: Boolean,
+        softwareOnly: Boolean,
+    ): Boolean =
+        hardwareAccelerated &&
+            !softwareOnly &&
+            EXCLUDED_HARDWARE_CODEC_TOKENS.none { token -> name.contains(token, ignoreCase = true) }
+}
+
+/**
+ * 面向 FFmpeg 未覆盖视频编码（如 H.263 `video/3gpp`）的系统解码器兜底选择器。
+ *
+ * 位于 [FfmpegVideoRenderer] 之后作为最后防线：
+ * - 凡 FFmpeg 已支持的格式返回空列表，确保不被系统软解抢占；
+ * - 凡 FFmpeg 未覆盖的格式保留系统解码器（在纯软解或视频退避状态下仅保留系统软解），
+ *   避免 3GP/H.263 等历史格式因无硬件解码且无 FFmpeg 解码器而黑屏。
+ *
+ * @param allowHardware 是否允许放行芯片硬件解码器；为假时仅保留非真实芯片硬解的系统软解器。
+ * @param ffmpegSupportsVideoMime 判定 FFmpeg 是否已支持该视频 MIME 的回调，默认使用 [FfmpegLibrary.supportsVideoMime]。
+ */
+@OptIn(UnstableApi::class)
+internal class FallbackSystemVideoMediaCodecSelector(
+    private val allowHardware: Boolean,
+    private val ffmpegSupportsVideoMime: (String?) -> Boolean = FfmpegLibrary::supportsVideoMime,
+) : MediaCodecSelector {
+    override fun getDecoderInfos(
+        mimeType: String,
+        requiresSecureDecoder: Boolean,
+        requiresTunnelingDecoder: Boolean,
+    ): MutableList<MediaCodecInfo> {
+        if (ffmpegSupportsVideoMime(mimeType)) return ArrayList()
+        return filterFallbackCodecs(
+            codecs = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder),
+            allowHardware = allowHardware,
+        )
+    }
+
+    /** 提供系统兜底视频解码器的筛选辅助函数，便于纯 JVM 单元测试验证过滤规则。 */
+    internal companion object {
+        /**
+         * 按当前模式筛选 FFmpeg 未覆盖格式的系统兜底解码器。
+         *
+         * @param codecs 系统返回的全量解码器信息列表。
+         * @param allowHardware 是否允许包含真实硬件解码器。
+         * @return 符合兜底策略的可变解码器列表。
+         */
+        internal fun filterFallbackCodecs(
+            codecs: List<MediaCodecInfo>,
+            allowHardware: Boolean,
+        ): MutableList<MediaCodecInfo> =
+            codecs.filterTo(ArrayList()) { info ->
+                allowHardware || !HardwareOnlyMediaCodecSelector.isRealHardwareCodec(info)
+            }
+
+        /**
+         * 判断指定视频 MIME 与候选解码器是否应由系统兜底选择器放行。
+         *
+         * @param mimeType 视频轨道的 MIME 类型。
+         * @param decoderName 解码器注册名。
+         * @param hardwareAccelerated 系统声明是否具备硬件加速能力。
+         * @param softwareOnly 系统声明是否为纯软件实现。
+         * @param allowHardware 是否允许放行真实硬件解码器。
+         * @param ffmpegSupportsVideoMime 判定 FFmpeg 是否已覆盖该 MIME 的回调。
+         * @return 应由系统兜底解码器接管时返回真。
+         */
+        internal fun acceptsCodec(
+            mimeType: String?,
+            decoderName: String,
+            hardwareAccelerated: Boolean,
+            softwareOnly: Boolean,
+            allowHardware: Boolean,
+            ffmpegSupportsVideoMime: (String?) -> Boolean = FfmpegLibrary::supportsVideoMime,
+        ): Boolean {
+            if (ffmpegSupportsVideoMime(mimeType)) return false
+            val isRealHw = HardwareOnlyMediaCodecSelector.isRealHardwareCodec(decoderName, hardwareAccelerated, softwareOnly)
+            return allowHardware || !isRealHw
+        }
+    }
+}
+
+/**
+ * 扩展 Media3 [MediaCodecVideoRenderer]，支持音频延迟偏移补偿与高规格 Profile 精确让位。
+ *
+ * 当硬件解码器对高规格 Profile（如 10-bit H.264 Hi10P 或超分辨率）返回
+ * `FORMAT_EXCEEDS_CAPABILITIES` 时，主动降级为 `FORMAT_UNSUPPORTED_SUBTYPE`，防止硬件渲染器
+ * 抢占轨道而阻塞排在第二位的 [FfmpegVideoRenderer]。
  *
  * @param context 应用上下文。
- * @param mediaCodecSelector 解码器选择器（默认或纯软解筛选）。
+ * @param codecAdapterFactory MediaCodec 适配器工厂。
+ * @param mediaCodecSelector 解码器选择器，默认传入 [HardwareOnlyMediaCodecSelector]。
+ * @param allowedJoiningTimeMs 允许追帧加入的最大时长，单位毫秒。
+ * @param enableDecoderFallback 是否允许同硬件解码器列表内顺延回退。
  * @param eventHandler 事件回调处理器。
  * @param eventListener 视频渲染事件监听器。
  * @param audioDelayOffsetUsProvider 提供音频相对画面延迟（微秒）的回调。
+ * @param rendererName 可选的自定义渲染器名称，为空时沿用父类名称。
  */
 @OptIn(UnstableApi::class)
+@Suppress("LongParameterList") // 透传 MediaCodecVideoRenderer 标准构造依赖并附加音频偏移与自定义名称。
 internal class AudioDelayMediaCodecVideoRenderer(
     context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
     mediaCodecSelector: MediaCodecSelector,
+    allowedJoiningTimeMs: Long = DEFAULT_ALLOWED_JOINING_TIME_MS,
+    enableDecoderFallback: Boolean = true,
     eventHandler: Handler?,
     eventListener: VideoRendererEventListener?,
     private val audioDelayOffsetUsProvider: () -> Long,
+    private val rendererName: String? = null,
 ) : MediaCodecVideoRenderer(
         Builder(context)
+            .setCodecAdapterFactory(codecAdapterFactory)
             .setMediaCodecSelector(mediaCodecSelector)
-            .setAllowedJoiningTimeMs(DEFAULT_ALLOWED_JOINING_TIME_MS)
-            .setEnableDecoderFallback(true)
+            .setAllowedJoiningTimeMs(allowedJoiningTimeMs)
+            .setEnableDecoderFallback(enableDecoderFallback)
             .setEventHandler(eventHandler)
             .setEventListener(eventListener)
             .setMaxDroppedFramesToNotify(MAX_DROPPED_FRAMES_TO_NOTIFY),
     ) {
+    override fun getName(): String = rendererName ?: super.getName()
+    override fun supportsFormat(
+        mediaCodecSelector: MediaCodecSelector,
+        format: Format,
+    ): Int = downgradeUnsupportedHardwareProfile(super.supportsFormat(mediaCodecSelector, format))
+
     override fun render(
         positionUs: Long,
         elapsedRealtimeUs: Long,
@@ -345,16 +614,110 @@ internal class AudioDelayMediaCodecVideoRenderer(
         val adjusted = (positionUs + audioDelayOffsetUsProvider()).coerceAtLeast(0L)
         super.render(adjusted, elapsedRealtimeUs)
     }
+
+    /** 提供硬件格式能力判定辅助函数，确保不支持的高规格 Profile 无缝让位软解。 */
+    internal companion object {
+        /**
+         * 将 `FORMAT_EXCEEDS_CAPABILITIES` 降级为 `FORMAT_UNSUPPORTED_SUBTYPE`，其余能力掩码原样保留。
+         *
+         * @param capabilities 父类 [MediaCodecVideoRenderer.supportsFormat] 返回的原始能力位掩码。
+         * @return 规范化后的渲染器支持能力位掩码。
+         */
+        internal fun downgradeUnsupportedHardwareProfile(capabilities: Int): Int =
+            if (RendererCapabilities.getFormatSupport(capabilities) == C.FORMAT_EXCEEDS_CAPABILITIES) {
+                RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+            } else {
+                capabilities
+            }
+    }
 }
 
 /**
- * 按 [ExoFfmpegOptions] 组装 ExoPlayer 渲染器集合的工厂：
- * - 视频：支持硬解优先+FFmpeg 兜底，或纯软解模式（FFmpeg 优先 + 系统纯软解 MediaCodec 兜底 AV1）。
- * - 音频：FFmpeg 软解优先 + MediaCodec 兜底，共用挂载 [AudioEffectsProcessor] 且启用 Sonic 倍速的 [DefaultAudioSink]。
- * - 字幕：自定义 [JustPlayerSubtitleRenderer]（支持 ASS/SSA 矢量与样式）+ 默认 [TextRenderer]（处理图形字幕）。
+ * 扩展 Media3 [MediaCodecAudioRenderer]，支持在开启立体声下混时将多声道音轨精准让位给 FFmpeg。
+ *
+ * 当 [yieldMultiChannelToFfmpeg] 为真且音轨声道数超过 2 且 FFmpeg 支持该编码时，返回
+ * `FORMAT_UNSUPPORTED_SUBTYPE`，确保 5.1/7.1 音轨由 [FfmpegAudioRenderer] 执行 ITU-R BS.775
+ * 下混，而普通双声道 AAC 等音轨仍由系统解码器低功耗处理。
+ *
+ * @param context 应用上下文。
+ * @param codecAdapterFactory MediaCodec 适配器工厂。
+ * @param mediaCodecSelector 音频解码器选择器。
+ * @param enableDecoderFallback 是否允许解码器初始化失败时顺延回退。
+ * @param eventHandler 事件回调处理器。
+ * @param eventListener 音频渲染事件监听器。
+ * @param audioSink 下游音频输出槽。
+ * @param yieldMultiChannelToFfmpeg 是否将超过 2 声道的音轨让位给 FFmpeg 软解下混。
+ * @param ffmpegSupportsAudioMime 判定 FFmpeg 是否支持该音频 MIME 的回调，默认使用 [FfmpegLibrary.supportsAudioMime]。
+ */
+@OptIn(UnstableApi::class)
+internal class DownmixAwareMediaCodecAudioRenderer(
+    context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean = true,
+    eventHandler: Handler?,
+    eventListener: AudioRendererEventListener?,
+    audioSink: AudioSink,
+    private val yieldMultiChannelToFfmpeg: Boolean = false,
+    private val ffmpegSupportsAudioMime: (String?) -> Boolean = FfmpegLibrary::supportsAudioMime,
+) : MediaCodecAudioRenderer(
+        context,
+        codecAdapterFactory,
+        mediaCodecSelector,
+        enableDecoderFallback,
+        eventHandler,
+        eventListener,
+        audioSink,
+    ) {
+    override fun supportsFormat(
+        mediaCodecSelector: MediaCodecSelector,
+        format: Format,
+    ): Int {
+        if (shouldYieldToFfmpeg(format.sampleMimeType, format.channelCount, yieldMultiChannelToFfmpeg, ffmpegSupportsAudioMime)) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        }
+        return super.supportsFormat(mediaCodecSelector, format)
+    }
+
+    /** 提供多声道音轨向 FFmpeg 下混管线让位的纯判定逻辑。 */
+    internal companion object {
+        /**
+         * 判断当前音频轨是否应由系统音频渲染器让位给 [FfmpegAudioRenderer]。
+         *
+         * @param sampleMimeType 音频轨道的 MIME 类型。
+         * @param channelCount 音频轨道声明的声道数。
+         * @param yieldMultiChannelToFfmpeg 是否开启了多声道立体声下混让位。
+         * @param ffmpegSupportsAudioMime 判定 FFmpeg 是否可软解该 MIME 的回调。
+         * @return 需交由 FFmpeg 执行多声道立体声下混时返回真。
+         */
+        internal fun shouldYieldToFfmpeg(
+            sampleMimeType: String?,
+            channelCount: Int,
+            yieldMultiChannelToFfmpeg: Boolean,
+            ffmpegSupportsAudioMime: (String?) -> Boolean = FfmpegLibrary::supportsAudioMime,
+        ): Boolean =
+            yieldMultiChannelToFfmpeg &&
+                channelCount > STEREO_CHANNEL_COUNT &&
+                ffmpegSupportsAudioMime(sampleMimeType)
+    }
+}
+
+/**
+ * 继承 Media3 [DefaultRenderersFactory] 的混合编解码渲染器工厂。
+ *
+ * 严格遵循 Media3 官方 `EXTENSION_RENDERER_MODE_ON` / `EXTENSION_RENDERER_MODE_PREFER` 扩展渲染器
+ * 优先级契约与 `setEnableDecoderFallback(true)`，以类型安全方式直接注入 FFmpeg 软解渲染器：
+ * - 视频：`hardwareEnabled == true` 时依次装配仅真硬解的 [AudioDelayMediaCodecVideoRenderer]、
+ *   [FfmpegVideoRenderer] 与 FFmpeg 未覆盖格式（如 H.263）的系统兜底渲染器；`hardwareEnabled == false`
+ *   时依次装配 [FfmpegVideoRenderer]（含 `libdav1d`）与仅系统软解兜底渲染器。
+ * - 音频：共享禁用浮点直出以保证 [AudioEffectsProcessor]（10 段均衡器与增益）和 Sonic 软件倍速/保调
+ *   处理链始终生效的 [DefaultAudioSink]，按扩展模式决定 [DownmixAwareMediaCodecAudioRenderer] 与
+ *   [FfmpegAudioRenderer] 顺序。
+ * - 字幕：挂载自定义 [JustPlayerSubtitleRenderer]（ASS/SSA 矢量字幕）与 [TextRenderer]（图形字幕）。
  *
  * @param context 应用上下文。
  * @param options 本次播放会话的解码与渲染选项。
+ * @param videoFrameSink 承接 FFmpeg 视频软解 YUV 帧的 OpenGL ES 2 帧槽。
  * @param audioEffectsProcessor 挂载 10 段均衡器、软件音量增益与输出块统计的音频处理器。
  * @param audioDelayUsProvider 实时读取音频延迟偏移（微秒）的回调。
  * @param subtitleDelayUsProvider 实时读取字幕延迟偏移（微秒）的回调。
@@ -364,111 +727,172 @@ internal class AudioDelayMediaCodecVideoRenderer(
  */
 @OptIn(UnstableApi::class)
 @Suppress("LongParameterList") // 聚合单次会话全部渲染管线协作者，避免隐式全局状态。
-internal class ExoFfmpegRenderersFactory(
-    private val context: Context,
+internal class HybridRenderersFactory(
+    context: Context,
     private val options: ExoFfmpegOptions,
+    private val videoFrameSink: FfmpegVideoFrameSink,
     private val audioEffectsProcessor: AudioEffectsProcessor,
     private val audioDelayUsProvider: () -> Long,
     private val subtitleDelayUsProvider: () -> Long,
     private val defaultCharsetProvider: () -> Charset,
     private val onSubtitleRendererCreated: (JustPlayerSubtitleRenderer) -> Unit,
     private val onSubtitleUpdate: (SubtitleDocument?, List<SubtitleCueEvent>, Long) -> Unit,
-) : RenderersFactory {
-    override fun createRenderers(
+) : DefaultRenderersFactory(context) {
+    init {
+        setExtensionRendererMode(resolveExtensionRendererMode(options))
+        setEnableDecoderFallback(true)
+    }
+
+    override fun buildAudioSink(
+        context: Context,
+        enableFloatOutput: Boolean,
+        enableAudioTrackPlaybackParams: Boolean,
+    ): AudioSink =
+        DefaultAudioSink
+            .Builder(context)
+            .setEnableFloatOutput(false)
+            .setAudioProcessors(arrayOf(audioEffectsProcessor))
+            .setEnableAudioOutputPlaybackParameters(false)
+            .build()
+
+    @Suppress("LongParameterList") // 覆写 Media3 DefaultRenderersFactory 标准签名。
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: @ExtensionRendererMode Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
         eventHandler: Handler,
-        videoRendererEventListener: VideoRendererEventListener,
-        audioRendererEventListener: AudioRendererEventListener,
-        textRendererOutput: TextOutput,
-        metadataRendererOutput: MetadataOutput,
-    ): Array<Renderer> {
-        val ffmpegVideoConfig =
-            FfmpegVideoConfig(
-                deblockingMode = options.deblockingMode,
-                frameSkipEnabled = options.frameSkipEnabled,
-                toneMapHdrToSdr = options.toneMapHdrToSdr,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>,
+    ) {
+        out.add(
+            DownmixAwareMediaCodecAudioRenderer(
+                context = context,
+                codecAdapterFactory = getCodecAdapterFactory(),
+                mediaCodecSelector = mediaCodecSelector,
+                enableDecoderFallback = enableDecoderFallback,
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                audioSink = audioSink,
+                yieldMultiChannelToFfmpeg = options.stereoDownmixEnabled,
+            ),
+        )
+        val extensionIndex = resolveAudioExtensionInsertIndex(extensionRendererMode, out.size) ?: return
+        out.add(
+            extensionIndex,
+            FfmpegAudioRenderer(
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                audioSink = audioSink,
+                forceStereoDownmix = options.stereoDownmixEnabled,
+            ),
+        )
+    }
+
+    @Suppress("LongParameterList") // 覆写 Media3 DefaultRenderersFactory 标准签名。
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: @ExtensionRendererMode Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>,
+    ) {
+        val ffmpegRenderer =
+            FfmpegVideoRenderer(
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                config =
+                    FfmpegVideoConfig(
+                        deblockingMode = options.deblockingMode,
+                        frameSkipEnabled = options.frameSkipEnabled,
+                        toneMapHdrToSdr = options.toneMapHdrToSdr,
+                    ),
+                frameSink = videoFrameSink,
+                audioDelayOffsetUsProvider = audioDelayUsProvider,
             )
-        val audioSink: AudioSink =
-            DefaultAudioSink
-                .Builder(context)
-                .setAudioProcessors(arrayOf(audioEffectsProcessor))
-                .setEnableAudioTrackPlaybackParams(false)
-                .build()
-        val subtitleRenderer =
+        if (options.hardwareEnabled) {
+            out.add(
+                AudioDelayMediaCodecVideoRenderer(
+                    context = context,
+                    codecAdapterFactory = getCodecAdapterFactory(),
+                    mediaCodecSelector = HardwareOnlyMediaCodecSelector,
+                    allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                    enableDecoderFallback = enableDecoderFallback,
+                    eventHandler = eventHandler,
+                    eventListener = eventListener,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                ),
+            )
+        }
+        out.add(ffmpegRenderer)
+        out.add(
+            AudioDelayMediaCodecVideoRenderer(
+                context = context,
+                codecAdapterFactory = getCodecAdapterFactory(),
+                mediaCodecSelector = FallbackSystemVideoMediaCodecSelector(allowHardware = options.hardwareEnabled),
+                allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                enableDecoderFallback = enableDecoderFallback,
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                audioDelayOffsetUsProvider = audioDelayUsProvider,
+                rendererName = FALLBACK_SYSTEM_VIDEO_RENDERER_NAME,
+            ),
+        )
+    }
+
+    override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: @ExtensionRendererMode Int,
+        out: ArrayList<Renderer>,
+    ) {
+        out.add(
             JustPlayerSubtitleRenderer(
-                callbackHandler = eventHandler,
+                callbackHandler = Handler(outputLooper),
                 defaultCharsetProvider = defaultCharsetProvider,
                 subtitleDelayUsProvider = subtitleDelayUsProvider,
                 onSubtitleUpdate = onSubtitleUpdate,
-            ).also(onSubtitleRendererCreated)
-
-        val renderers = mutableListOf<Renderer>()
-        if (options.hardwareEnabled) {
-            val selector = if (options.forceHardware) HARDWARE_FIRST_SELECTOR else MediaCodecSelector.DEFAULT
-            renderers +=
-                AudioDelayMediaCodecVideoRenderer(
-                    context = context,
-                    mediaCodecSelector = selector,
-                    eventHandler = eventHandler,
-                    eventListener = videoRendererEventListener,
-                    audioDelayOffsetUsProvider = audioDelayUsProvider,
-                )
-            renderers +=
-                FfmpegVideoRenderer(
-                    eventHandler = eventHandler,
-                    eventListener = videoRendererEventListener,
-                    config = ffmpegVideoConfig,
-                    audioDelayOffsetUsProvider = audioDelayUsProvider,
-                )
-        } else {
-            renderers +=
-                FfmpegVideoRenderer(
-                    eventHandler = eventHandler,
-                    eventListener = videoRendererEventListener,
-                    config = ffmpegVideoConfig,
-                    audioDelayOffsetUsProvider = audioDelayUsProvider,
-                )
-            renderers +=
-                AudioDelayMediaCodecVideoRenderer(
-                    context = context,
-                    mediaCodecSelector = SOFTWARE_ONLY_SELECTOR,
-                    eventHandler = eventHandler,
-                    eventListener = videoRendererEventListener,
-                    audioDelayOffsetUsProvider = audioDelayUsProvider,
-                )
-        }
-        renderers += FfmpegAudioRenderer(eventHandler, audioRendererEventListener, audioSink)
-        renderers +=
-            MediaCodecAudioRenderer(
-                context,
-                MediaCodecSelector.DEFAULT,
-                eventHandler,
-                audioRendererEventListener,
-                audioSink,
-            )
-        renderers += subtitleRenderer
-        renderers += TextRenderer(textRendererOutput, eventHandler.looper)
-        return renderers.toTypedArray()
+            ).also(onSubtitleRendererCreated),
+        )
+        out.add(TextRenderer(output, outputLooper))
     }
 
-    /** 提供按硬解优先或纯软解筛选系统 MediaCodec 的选择器实现。 */
-    private companion object {
-        val HARDWARE_FIRST_SELECTOR =
-            MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-                val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-                all.sortedByDescending { info -> if (isRealHardwareCodec(info)) 1 else 0 }
+    /** 提供扩展渲染器模式决策与音频扩展插入索引计算工具，便于单元测试验证路由契约。 */
+    internal companion object {
+        /**
+         * 根据本次会话解码选项解析 Media3 扩展渲染器优先级模式。
+         *
+         * @param options 当前会话映射后的解码与音频选项。
+         * @return 纯软解或优先 FFmpeg 音频时返回 `EXTENSION_RENDERER_MODE_PREFER`，否则返回 `EXTENSION_RENDERER_MODE_ON`。
+         */
+        internal fun resolveExtensionRendererMode(options: ExoFfmpegOptions): @ExtensionRendererMode Int =
+            if (!options.hardwareEnabled || options.preferFfmpegAudio) {
+                EXTENSION_RENDERER_MODE_PREFER
+            } else {
+                EXTENSION_RENDERER_MODE_ON
             }
 
-        val SOFTWARE_ONLY_SELECTOR =
-            MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-                MediaCodecSelector.DEFAULT
-                    .getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-                    .filter { info -> info.softwareOnly }
+        /**
+         * 根据扩展渲染器模式计算 [FfmpegAudioRenderer] 在音频渲染器队列中的插入位置。
+         *
+         * @param extensionRendererMode 当前生效的 Media3 扩展渲染器模式。
+         * @param currentCount 已添加的基础音频渲染器数量。
+         * @return 插入索引（`PREFER` 为 `0`，`ON` 为末尾）；模式为 `OFF` 时返回空表示不注入。
+         */
+        internal fun resolveAudioExtensionInsertIndex(
+            extensionRendererMode: @ExtensionRendererMode Int,
+            currentCount: Int,
+        ): Int? =
+            when (extensionRendererMode) {
+                EXTENSION_RENDERER_MODE_OFF -> null
+                EXTENSION_RENDERER_MODE_PREFER -> 0
+                else -> currentCount
             }
-
-        private fun isRealHardwareCodec(info: MediaCodecInfo): Boolean =
-            info.hardwareAccelerated &&
-                !info.name.contains("goldfish", ignoreCase = true) &&
-                !info.name.contains("ranchu", ignoreCase = true)
     }
 }
 

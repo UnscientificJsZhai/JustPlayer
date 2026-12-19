@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.settings
 
 import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,6 +13,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -31,16 +34,17 @@ import androidx.compose.ui.unit.dp
 import com.unscientificjszhai.justplayer.R
 import com.unscientificjszhai.justplayer.domain.model.BackgroundPlayAction
 import com.unscientificjszhai.justplayer.domain.model.DefaultScreenOrientation
-import com.unscientificjszhai.justplayer.domain.model.HardwareAccelerationMode
 import com.unscientificjszhai.justplayer.domain.model.PlaybackSettings
 import com.unscientificjszhai.justplayer.domain.model.ResumePolicy
 import com.unscientificjszhai.justplayer.domain.model.SubtitleBackgroundStyle
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.usecase.SubtitleLanguageMatcher
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.player.canRequestPlayerOrientation
 
 private val SubtitleFontSizesSp = listOf(12, 16, 20, 24, 28, 32, 40, 48)
+private const val DISABLED_CONTENT_ALPHA = 0.38f
 
 /**
  * 显示全局播放偏好，并将用户更改发送给设置视图模型。
@@ -53,16 +57,12 @@ internal fun PlaybackPreferences(
     playback: PlaybackSettings,
     dispatch: (SettingsIntent) -> Unit,
 ) {
-    ChoiceSetting(stringResource(R.string.hardware_mode), playback.hardwareAcceleration, HardwareAccelerationMode.entries, label = {
-        stringResource(
-            when (it) {
-                HardwareAccelerationMode.AUTOMATIC -> R.string.option_auto
-                HardwareAccelerationMode.DISABLED -> R.string.option_disabled
-                HardwareAccelerationMode.DECODING_ONLY -> R.string.option_decode_only
-                HardwareAccelerationMode.FULL -> R.string.option_full_acceleration
-            },
-        )
-    }) { value -> dispatch(SettingsIntent.Playback { it.copy(hardwareAcceleration = value) }) }
+    ChoiceSetting(
+        title = stringResource(R.string.decode_mode),
+        selected = playback.decodeMode,
+        options = VideoDecodeMode.entries,
+        label = { stringResource(decodeModeLabelRes(it)) },
+    ) { value -> dispatch(SettingsIntent.Playback { it.copy(decodeMode = value) }) }
     ChoiceSetting(stringResource(R.string.default_orientation), playback.defaultOrientation, DefaultScreenOrientation.entries, label = {
         stringResource(
             when (it) {
@@ -231,21 +231,37 @@ internal fun SubtitlePreferences(
 }
 
 /**
+ * 返回主解码策略对应的本地化名称字符串资源。
+ *
+ * @param mode 视频与混合管线的主解码策略。
+ * @return 对应的字符串资源标识。
+ */
+@StringRes
+internal fun decodeModeLabelRes(mode: VideoDecodeMode): Int =
+    when (mode) {
+        VideoDecodeMode.HARDWARE_PREFER -> R.string.decode_mode_hardware_prefer
+        VideoDecodeMode.SOFTWARE_ONLY -> R.string.decode_mode_software_only
+    }
+
+/**
  * 将标题和开关组成带选择语义的整行设置项。
  *
  * @param title 供界面与辅助服务显示的选项名。
  * @param checked 当前开关是否启用。
+ * @param supportingText 可选的辅助说明文案，为空时不展示副标题。
  * @param change 接收用户希望设置的新值。
  */
 @Composable
 internal fun ToggleSetting(
     title: String,
     checked: Boolean,
+    supportingText: String? = null,
     change: (Boolean) -> Unit,
 ) {
     val toggleState = stringResource(if (checked) R.string.setting_enabled else R.string.setting_disabled)
     ListItem(
         headlineContent = { Text(title) },
+        supportingContent = supportingText?.let { text -> { Text(text) } },
         trailingContent = { Switch(checked, onCheckedChange = null) },
         modifier = Modifier.semantics { stateDescription = toggleState }.toggleable(checked, role = Role.Switch, onValueChange = change),
     )
@@ -259,7 +275,9 @@ internal fun ToggleSetting(
  * @param selected 当前选项值。
  * @param options 可供选择的值，顺序与对话框显示顺序一致。
  * @param label 将选项值转换为用户可读的名称。
+ * @param supportingText 可选的自定义副标题，为空时展示当前选中项的 [label] 文本。
  * @param dismissIcon 调用方提供的取消图标，默认显示文字按钮。
+ * @param enabled 是否允许用户点击修改该设置项，默认为真。
  * @param select 用户确认某个选项时接收该值。
  */
 @Composable
@@ -268,16 +286,28 @@ internal fun <T> ChoiceSetting(
     selected: T,
     options: List<T>,
     label: @Composable (T) -> String,
+    supportingText: String? = null,
     @DrawableRes dismissIcon: Int? = null,
+    enabled: Boolean = true,
     select: (T) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val itemColors =
+        if (enabled) {
+            ListItemDefaults.colors()
+        } else {
+            ListItemDefaults.colors(
+                headlineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_CONTENT_ALPHA),
+                supportingColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = DISABLED_CONTENT_ALPHA),
+            )
+        }
     ListItem(
         headlineContent = { Text(title) },
-        supportingContent = { Text(label(selected)) },
-        modifier = Modifier.clickable { open = true },
+        supportingContent = { Text(supportingText ?: label(selected)) },
+        colors = itemColors,
+        modifier = Modifier.clickable(enabled = enabled) { open = true },
     )
-    if (open) {
+    if (open && enabled) {
         AlertDialog(
             onDismissRequest = { open = false },
             title = { Text(title) },

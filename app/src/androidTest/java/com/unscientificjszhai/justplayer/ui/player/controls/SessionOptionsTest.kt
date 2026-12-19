@@ -1,8 +1,14 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -12,6 +18,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.domain.model.EqualizerPreset
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
+import com.unscientificjszhai.justplayer.player.engine.ActiveDecoderInfo
 import com.unscientificjszhai.justplayer.player.engine.EngineTrack
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
@@ -217,5 +225,155 @@ class SessionOptionsTest {
         compose.runOnIdle {
             assertEquals(listOf(ControlAction.Equalize(native.curve, native), ControlAction.Equalize(custom.curve, custom)), actions)
         }
+    }
+
+    /** 在更多操作一级面板展示实时解码器副标题，点击“解码模式（当前视频）”切换到软件解码后应分发单会话动作。 */
+    @Test
+    fun playerOptionsSheet_sessionDecodeMode_displaysRealtimeSummaryAndDispatchesSessionAction() {
+        val state =
+            PlayerUiState(
+                playback =
+                    PlaybackSessionState(
+                        status = PlaybackStatus.PLAYING,
+                        audioTracks = listOf(EngineTrack("1", "音轨", true)),
+                        decoderInfo =
+                            ActiveDecoderInfo(
+                                effectiveMode = VideoDecodeMode.HARDWARE_PREFER,
+                                videoDecoderName = "c2.qti.hevc.decoder",
+                                videoIsHardware = true,
+                                audioDecoderName = "FFmpeg (eac3)",
+                                audioIsFfmpeg = true,
+                            ),
+                    ),
+            )
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state = state,
+                control = ControlState(),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
+            )
+        }
+
+        compose.onNodeWithText("解码模式（当前视频）").performScrollTo().assertIsDisplayed()
+        compose
+            .onNodeWithText("硬件优先 · 视频：硬件 (c2.qti.hevc.decoder) · 音频：FFmpeg (eac3)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        compose.onNodeWithText("解码模式（当前视频）").performClick()
+        compose.onNodeWithText("硬件优先").assertIsSelected()
+        compose.onNodeWithText("软件解码").assertIsNotSelected().performClick()
+
+        compose.runOnIdle {
+            assertEquals(listOf(ControlAction.SessionDecodeMode(VideoDecodeMode.SOFTWARE_ONLY)), actions)
+        }
+    }
+
+    /** 停留在媒体信息子面板且 `decoderInfo` 更新时，应自动再次分发 `ControlAction.MediaInfo` 刷新解码管线详情。 */
+    @Test
+    fun playerOptionsSheet_mediaInfoPanel_decoderInfoUpdateRefreshesMediaInfo() {
+        var uiState by mutableStateOf(
+            PlayerUiState(
+                playback =
+                    PlaybackSessionState(
+                        status = PlaybackStatus.PLAYING,
+                        decoderInfo =
+                            ActiveDecoderInfo(
+                                effectiveMode = VideoDecodeMode.HARDWARE_PREFER,
+                                autoFallbackTriggered = true,
+                                videoDecoderName = "FFmpeg (libdav1d)",
+                                videoIsHardware = false,
+                                audioDecoderName = "c2.android.opus.decoder",
+                                audioIsFfmpeg = false,
+                            ),
+                    ),
+            ),
+        )
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state = uiState,
+                control = ControlState(info = "当前解码管线：\n视频解码：FFmpeg (libdav1d)"),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
+            )
+        }
+
+        compose
+            .onNodeWithText("硬件优先 · 视频：FFmpeg (libdav1d) · 音频：系统 (c2.android.opus.decoder)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        compose.onNodeWithText("媒体信息").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(1, actions.count { it == ControlAction.MediaInfo })
+        }
+
+        compose.runOnIdle {
+            uiState =
+                uiState.copy(
+                    playback =
+                        uiState.playback.copy(
+                            decoderInfo =
+                                ActiveDecoderInfo(
+                                    effectiveMode = VideoDecodeMode.SOFTWARE_ONLY,
+                                    isSessionOverridden = true,
+                                    videoDecoderName = "FFmpeg (h264)",
+                                    videoIsHardware = false,
+                                    audioDecoderName = "FFmpeg (aac)",
+                                    audioIsFfmpeg = true,
+                                ),
+                        ),
+                )
+        }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            assertEquals(2, actions.count { it == ControlAction.MediaInfo })
+        }
+    }
+
+    /** 顺序流且播放位置大于零时，“解码模式（当前视频）”入口应展示受限说明并禁用点击，避免切换中断播放。 */
+    @Test
+    fun playerOptionsSheet_sequentialStreamAfterStart_disablesSessionDecodeModeSwitch() {
+        val state =
+            PlayerUiState(
+                playback =
+                    PlaybackSessionState(
+                        status = PlaybackStatus.PLAYING,
+                        positionMs = 5_000L,
+                        canResume = false,
+                        decoderInfo =
+                            ActiveDecoderInfo(
+                                effectiveMode = VideoDecodeMode.HARDWARE_PREFER,
+                                videoDecoderName = "FFmpeg (h264)",
+                                videoIsHardware = false,
+                            ),
+                    ),
+            )
+        val actions = mutableListOf<ControlAction>()
+        compose.setContent {
+            PlayerOptionsSheet(
+                state = state,
+                control = ControlState(),
+                dispatch = { if (it is PlayerIntent.Control) actions += it.action },
+                close = {},
+                calibrate = {},
+            )
+        }
+
+        compose
+            .onNodeWithText("解码模式（当前视频）")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        compose
+            .onNodeWithText("硬件优先 · 视频：FFmpeg (h264) · 顺序流播放中暂不支持切换")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        compose.runOnIdle { assertTrue(actions.isEmpty()) }
     }
 }

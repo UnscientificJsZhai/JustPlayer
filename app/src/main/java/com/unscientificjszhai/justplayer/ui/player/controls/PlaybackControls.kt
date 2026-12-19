@@ -18,6 +18,7 @@ import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.PlaylistItem
 import com.unscientificjszhai.justplayer.domain.model.PlaylistSummary
 import com.unscientificjszhai.justplayer.domain.model.RecentPlaybackBrightness
+import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
 import com.unscientificjszhai.justplayer.domain.repository.PlaybackSessionRecord
 import com.unscientificjszhai.justplayer.domain.repository.PlaylistRepository
@@ -25,6 +26,7 @@ import com.unscientificjszhai.justplayer.domain.usecase.ResolveResumeActionUseCa
 import com.unscientificjszhai.justplayer.player.engine.EqualizerManager
 import com.unscientificjszhai.justplayer.player.engine.FrameStepDirection
 import com.unscientificjszhai.justplayer.player.engine.FrameStepResult
+import com.unscientificjszhai.justplayer.player.engine.HybridDecodePolicy
 import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.player.engine.PlayerEngine
@@ -34,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
@@ -51,6 +54,7 @@ private const val UNFOCUSED_BRIGHTNESS_SETTLE_MS = 80L
 private const val DEFAULT_SYSTEM_BRIGHTNESS_INT = 128
 private const val MAX_SYSTEM_BRIGHTNESS_INT = 255
 private const val MAX_SYSTEM_BRIGHTNESS_FLOAT = 255f
+private const val UNLOCK_CONTROLS_TIMEOUT_MS = 5_000
 
 /**
  * 读取系统当前的屏幕亮度值，优先使用线性浮点亮度，不可用时回退到整型系统亮度。
@@ -496,6 +500,15 @@ sealed interface ControlAction {
         val step: Int,
     ) : ControlAction
 
+    /**
+     * 仅为当前打开的视频会话临时切换解码模式，不修改全局设置。
+     *
+     * @property mode 当前视频会话期望采用的解码模式。
+     */
+    data class SessionDecodeMode(
+        val mode: VideoDecodeMode,
+    ) : ControlAction
+
     /** 从引擎刷新当前媒体的格式和轨道说明。 */
     data object MediaInfo : ControlAction
 
@@ -543,9 +556,105 @@ data class PlaybackControlCallbacks(
 )
 
 /**
+ * 抽象系统音量、屏幕亮度、无障碍超时及系统设置监听，便于在纯 JVM 单元测试中替换。
+ */
+internal interface SystemControlGateway {
+    /**
+     * 读取归一化到 `[0.01f, 1f]` 范围内的系统屏幕亮度。
+     *
+     * @return 当前系统屏幕浮点亮度值。
+     */
+    fun readBrightnessFloat(): Float
+
+    /**
+     * 读取整型系统屏幕亮度值。
+     *
+     * @return 范围在 `[1, 255]` 内的整型系统亮度。
+     */
+    fun readBrightnessInt(): Int
+
+    /**
+     * 读取当前输出设备的系统媒体音量百分比。
+     *
+     * @return 范围在 `0..100` 内的媒体音量百分比。
+     */
+    fun readMediaVolumePercent(): Int
+
+    /**
+     * 设置当前输出设备的系统媒体音量百分比。
+     *
+     * @param percent 目标音量百分比，范围为 `0..100`。
+     */
+    fun setMediaVolumePercent(percent: Int)
+
+    /**
+     * 返回锁屏状态下临时解锁入口的建议展示超时。
+     *
+     * @return 结合无障碍设置计算得到的超时时长，单位为毫秒。
+     */
+    fun recommendedUnlockTimeoutMs(): Long
+
+    /**
+     * 监听系统亮度或音量等系统设置变更事件。
+     *
+     * @return 每次系统设置变更时发出的通知流。
+     */
+    fun observeSystemSettingsChanges(): Flow<Unit>
+}
+
+/**
+ * 基于 Android 系统服务的 [SystemControlGateway] 默认实现，负责读写亮度、媒体音量及监听设置变更。
+ *
+ * @param context 用于获取音频、无障碍服务与内容解析器的上下文。
+ */
+private class AndroidSystemControlGateway(
+    context: Context,
+) : SystemControlGateway {
+    private val audio = context.getSystemService(AudioManager::class.java)
+    private val accessibility = context.getSystemService(AccessibilityManager::class.java)
+    private val resolver = context.contentResolver
+
+    override fun readBrightnessFloat(): Float = readSystemScreenBrightness(resolver)
+
+    override fun readBrightnessInt(): Int = readSystemScreenBrightnessInt(resolver)
+
+    override fun readMediaVolumePercent(): Int = systemMediaVolume(audio)
+
+    override fun setMediaVolumePercent(percent: Int) {
+        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (!audio.isVolumeFixed) {
+            audio.setStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                (percent * maximum / UNITY_VOLUME_PERCENT.toFloat()).roundToInt(),
+                0,
+            )
+        }
+    }
+
+    override fun recommendedUnlockTimeoutMs(): Long =
+        accessibility
+            ?.getRecommendedTimeoutMillis(UNLOCK_CONTROLS_TIMEOUT_MS, AccessibilityManager.FLAG_CONTENT_CONTROLS)
+            ?.toLong()
+            ?.coerceAtLeast(UNLOCK_CONTROLS_TIMEOUT_MS.toLong())
+            ?: UNLOCK_CONTROLS_TIMEOUT_MS.toLong()
+
+    override fun observeSystemSettingsChanges(): Flow<Unit> =
+        callbackFlow {
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    trySend(Unit)
+                }
+            }
+            resolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer)
+            trySend(Unit)
+            awaitClose { resolver.unregisterContentObserver(observer) }
+        }
+}
+
+/**
  * 将当前会话的设置面板和手势操作应用到引擎，并协调循环、定时器及播放列表。
  *
- * @param context 用于读取系统媒体音量和屏幕亮度的上下文。
+ * @param system 提供系统媒体音量、屏幕亮度与无障碍超时的网关。
  * @param engine 接受音画调节、定位及逐帧命令的引擎。
  * @param library 存取播放列表和条目的仓库。
  * @param equalizers 管理原生及自定义均衡器预设。
@@ -554,8 +663,8 @@ data class PlaybackControlCallbacks(
  * @param elapsedRealtime 睡眠定时器使用的单调时钟，返回自开机以来的毫秒数。
  */
 @Suppress("LargeClass") // 集中维护单次播放会话的手势、循环、睡眠定时与队列状态机。
-class PlaybackControls(
-    context: Context,
+class PlaybackControls internal constructor(
+    private val system: SystemControlGateway,
     private val engine: PlayerEngine,
     private val library: PlaylistRepository,
     private val equalizers: EqualizerManager,
@@ -563,9 +672,35 @@ class PlaybackControls(
     private val callbacks: PlaybackControlCallbacks,
     private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
 ) {
-    private val audio = context.getSystemService(AudioManager::class.java)
-    private val accessibility = context.getSystemService(AccessibilityManager::class.java)
-    private val resolver = context.contentResolver
+    /**
+     * 使用 Android 上下文创建默认系统网关的播放控制器。
+     *
+     * @param context 用于读取系统媒体音量和屏幕亮度的上下文。
+     * @param engine 接受音画调节、定位及逐帧命令的引擎。
+     * @param library 存取播放列表和条目的仓库。
+     * @param equalizers 管理原生及自定义均衡器预设。
+     * @param scope 绑定当前播放会话的异步任务与定时器。
+     * @param callbacks 交给播放会话处理的媒体切换、保存和记忆操作。
+     * @param elapsedRealtime 睡眠定时器使用的单调时钟，返回自开机以来的毫秒数。
+     */
+    constructor(
+        context: Context,
+        engine: PlayerEngine,
+        library: PlaylistRepository,
+        equalizers: EqualizerManager,
+        scope: CoroutineScope,
+        callbacks: PlaybackControlCallbacks,
+        elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+    ) : this(
+        system = AndroidSystemControlGateway(context),
+        engine = engine,
+        library = library,
+        equalizers = equalizers,
+        scope = scope,
+        callbacks = callbacks,
+        elapsedRealtime = elapsedRealtime,
+    )
+
     private val mutable = MutableStateFlow(ControlState())
     val state = mutable.asStateFlow()
     private var settings = AppSettings()
@@ -588,22 +723,13 @@ class PlaybackControls(
     private var appWindowFocused = true
     private var settlingUnfocusedBrightness = false
     private var focusSettleJob: Job? = null
-    private var baselineSystemBrightness = readSystemScreenBrightness(resolver)
-    private var baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+    private var baselineSystemBrightness = system.readBrightnessFloat()
+    private var baselineSystemBrightnessInt = system.readBrightnessInt()
 
     init {
         refreshSystemLevels()
         scope.launch {
-            callbackFlow {
-                val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-                    override fun onChange(selfChange: Boolean) {
-                        trySend(Unit)
-                    }
-                }
-                resolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer)
-                trySend(Unit)
-                awaitClose { resolver.unregisterContentObserver(observer) }
-            }.collect { onSystemSettingsChanged() }
+            system.observeSystemSettingsChanges().collect { onSystemSettingsChanged() }
         }
         scope.launch { library.playlists.collect { rows -> change { it.copy(playlists = rows) } } }
         scope.launch {
@@ -779,17 +905,17 @@ class PlaybackControls(
     }
 
     private fun refreshSystemLevels() {
-        val brightness = readSystemScreenBrightness(resolver)
-        val volume = systemMediaVolume(audio)
+        val brightness = system.readBrightnessFloat()
+        val volume = system.readMediaVolumePercent()
         baselineSystemBrightness = brightness
-        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+        baselineSystemBrightnessInt = system.readBrightnessInt()
         change { it.copy(brightness = it.windowBrightness ?: brightness, volume = volume) }
     }
 
     private fun onSystemSettingsChanged() {
-        val sysFloat = readSystemScreenBrightness(resolver)
-        val sysInt = readSystemScreenBrightnessInt(resolver)
-        val volume = systemMediaVolume(audio)
+        val sysFloat = system.readBrightnessFloat()
+        val sysInt = system.readBrightnessInt()
+        val volume = system.readMediaVolumePercent()
         val changed = isSystemBrightnessChanged(sysFloat, sysInt)
         val externalChange =
             changed &&
@@ -819,8 +945,8 @@ class PlaybackControls(
                 scope.launch {
                     delay(UNFOCUSED_BRIGHTNESS_SETTLE_MS.milliseconds)
                     if (!appWindowFocused) {
-                        baselineSystemBrightness = readSystemScreenBrightness(resolver)
-                        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+                        baselineSystemBrightness = system.readBrightnessFloat()
+                        baselineSystemBrightnessInt = system.readBrightnessInt()
                         settlingUnfocusedBrightness = false
                     }
                 }
@@ -832,15 +958,15 @@ class PlaybackControls(
         focusSettleJob = null
         appWindowFocused = true
         settlingUnfocusedBrightness = false
-        val sysFloat = readSystemScreenBrightness(resolver)
-        val sysInt = readSystemScreenBrightnessInt(resolver)
+        val sysFloat = system.readBrightnessFloat()
+        val sysInt = system.readBrightnessInt()
         val changedWhileUnfocused = wasUnfocused && !wasSettling && isSystemBrightnessChanged(sysFloat, sysInt)
         baselineSystemBrightness = sysFloat
         baselineSystemBrightnessInt = sysInt
         if (changedWhileUnfocused) {
             clearWindowBrightnessOverride(sysFloat)
         } else {
-            change { it.copy(brightness = it.windowBrightness ?: sysFloat, volume = systemMediaVolume(audio)) }
+            change { it.copy(brightness = it.windowBrightness ?: sysFloat, volume = system.readMediaVolumePercent()) }
         }
     }
 
@@ -851,7 +977,7 @@ class PlaybackControls(
 
     private fun clearWindowBrightnessOverride(
         systemBrightness: Float,
-        volume: Int = systemMediaVolume(audio),
+        volume: Int = system.readMediaVolumePercent(),
     ) {
         brightnessWrite?.cancel()
         inactiveBrightness = null
@@ -982,6 +1108,8 @@ class PlaybackControls(
 
             is ControlAction.Move -> move(action.step)
 
+            is ControlAction.SessionDecodeMode -> changeSessionDecodeMode(action.mode)
+
             ControlAction.MediaInfo -> change { it.copy(info = engine.mediaInfo()) }
 
             is ControlAction.Step -> step(action.direction)
@@ -1023,6 +1151,15 @@ class PlaybackControls(
         }
     }
 
+    private fun changeSessionDecodeMode(mode: VideoDecodeMode?) {
+        val playback = engine.state.value
+        if (!HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)) return
+        if (state.value.frame != null) {
+            resetFrame(keepMode = state.value.frameStepEnabled)
+        }
+        engine.setSessionDecodeMode(mode)
+    }
+
     private fun changeAudioDelay(action: ControlAction.AudioDelay) {
         engine.setAudioDelay(action.us)
         change { it.copy(audioDelayUs = action.us) }
@@ -1031,8 +1168,8 @@ class PlaybackControls(
 
     private fun changeBrightness(action: ControlAction.Brightness) {
         val level = action.value.coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
-        baselineSystemBrightness = readSystemScreenBrightness(resolver)
-        baselineSystemBrightnessInt = readSystemScreenBrightnessInt(resolver)
+        baselineSystemBrightness = system.readBrightnessFloat()
+        baselineSystemBrightnessInt = system.readBrightnessInt()
         change { it.copy(brightness = level, windowBrightness = level) }
         brightnessWrite?.cancel()
         brightnessWrite = scope.launch {
@@ -1176,15 +1313,8 @@ class PlaybackControls(
 
     private fun volume(request: Int) {
         val level = request.coerceIn(0, UNITY_VOLUME_PERCENT)
-        val maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        if (!audio.isVolumeFixed) {
-            audio.setStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                (level * maximum / UNITY_VOLUME_PERCENT.toFloat()).roundToInt(),
-                0,
-            )
-        }
-        change { it.copy(volume = systemMediaVolume(audio)) }
+        system.setMediaVolumePercent(level)
+        change { it.copy(volume = system.readMediaVolumePercent()) }
         feedback(R.string.volume_value)
     }
 
@@ -1227,12 +1357,7 @@ class PlaybackControls(
     private fun showUnlock() {
         change { it.copy(visible = true) }
         hideUnlock?.cancel()
-        val timeoutMs =
-            accessibility
-                ?.getRecommendedTimeoutMillis(5_000, AccessibilityManager.FLAG_CONTENT_CONTROLS)
-                ?.toLong()
-                ?.coerceAtLeast(5_000L)
-                ?: 5_000L
+        val timeoutMs = system.recommendedUnlockTimeoutMs()
         hideUnlock =
             scope.launch {
                 delay(timeoutMs.milliseconds)

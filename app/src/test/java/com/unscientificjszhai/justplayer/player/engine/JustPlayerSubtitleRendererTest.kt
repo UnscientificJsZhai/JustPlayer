@@ -199,6 +199,91 @@ class JustPlayerSubtitleRendererTest {
         assertTrue(buffer.snapshot().second.isEmpty())
     }
 
+    /** 连续推送一个触发解码异常的损坏字幕包与一个合法 UTF-8 字幕包，确认渲染器隔离损坏包且正常渲染后续字幕。 */
+    @Test
+    fun malformedSubtitlePacket_isIsolatedSoSubsequentValidPacketStillRenders() {
+        val updates = mutableListOf<List<SubtitleCueEvent>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { error("模拟损坏字节触发回退字符集异常") },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { _, cues, _ -> updates += cues },
+            )
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build()
+        val malformedBytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x80.toByte())
+        val stream =
+            FakeSubtitleSampleStream(
+                format = format,
+                samples =
+                    listOf(
+                        1_000_000L to malformedBytes,
+                        2_000_000L to "HEALTHY-AFTER-FAULT".toByteArray(),
+                    ),
+            )
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            mediaPeriodId,
+        )
+        renderer.start()
+        renderer.render(2_500_000L, 0L)
+
+        assertEquals("HEALTHY-AFTER-FAULT", updates.last().single().spans.single().text)
+        assertEquals("HEALTHY-AFTER-FAULT", renderer.snapshotAt(2_500_000L).second.single().spans.single().text)
+    }
+
+    /** 推送触发解析异常的 ASS 样式头后继续送入合法 UTF-8 对白样本，确认样式头降级为空文档且不中断播放。 */
+    @Test
+    fun malformedAssHeader_fallsBackToEmptyDocumentWithoutCrashing() {
+        val updates = mutableListOf<Triple<SubtitleDocument?, List<SubtitleCueEvent>, Long>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { error("模拟 ASS 样式头解码异常") },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { doc, cues, timeUs -> updates += Triple(doc, cues, timeUs) },
+            )
+        val malformedHeaderBytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xC0.toByte())
+        val format =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                .setInitializationData(listOf(malformedHeaderBytes))
+                .build()
+        val validLine = "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,RECOVERED-LINE"
+        val stream = FakeSubtitleSampleStream(format, listOf(1_000_000L to validLine.toByteArray()))
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            mediaPeriodId,
+        )
+        renderer.start()
+        renderer.render(1_500_000L, 0L)
+
+        val latest = updates.last()
+        assertEquals(SubtitleFormatKind.ASS_SSA, latest.first?.format)
+        assertEquals("RECOVERED-LINE", latest.second.single().spans.single().text)
+    }
+
     /**
      * 按顺序输出字幕格式与带时间戳原始样本的轻量 [SampleStream] 测试替身。
      *

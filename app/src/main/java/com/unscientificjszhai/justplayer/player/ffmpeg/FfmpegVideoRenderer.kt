@@ -48,14 +48,42 @@ internal data class FfmpegVideoConfig(
 )
 
 /**
- * 基于 FFmpeg `libavcodec` 与 `libswscale` 的 Media3 视频软解渲染器。
+ * 描述软解视频帧槽执行一次帧上传/渲染后的结果状态。
+ */
+internal enum class SoftwareFrameRenderResult {
+    /** 帧已成功上传并提交至渲染表面，渲染器可通知首帧并释放原生帧。 */
+    RENDERED,
+
+    /** 渲染表面或 OpenGL 管线尚未就绪，帧未被消费，渲染器应保留当前待呈现帧等待下次重试。 */
+    NOT_READY,
+
+    /** 渲染管线已尝试消费该帧但上传或绘制失败，渲染器应释放当前帧继续解码后续帧。 */
+    FAILED,
+}
+
+/**
+ * 接收 FFmpeg 视频软解帧并交由 OpenGL ES 2 YUV 管线渲染的外部帧槽接口。
+ */
+internal interface FfmpegVideoFrameSink {
+    /**
+     * 将指定原生解码器句柄当前待显示的视频帧上传并提交至渲染表面。
+     *
+     * @param nativeDecoderHandle 持有待渲染视频帧的 FFmpeg 视频解码器原生句柄。
+     * @return 本次渲染尝试的结果状态，明确区分已呈现、暂未就绪与失败。
+     */
+    fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult
+}
+
+/**
+ * 基于 FFmpeg `libavcodec` 的 Media3 视频软解渲染器。
  *
- * 支持去块滤波级别与跳帧策略透传、10-bit HDR10 → SDR 软解色调映射，
- * 并与 ExoPlayer 媒体时钟同步将解码帧直接渲染至目标 `Surface`。
+ * 支持去块滤波级别与跳帧策略透传；注入 [frameSink] 时优先通过 OpenGL ES 2 YUV 三平面纹理
+ * （8-bit / 10-bit）完成 GPU 色彩转换与 HDR 色调映射，未注入时自动回退至 `ANativeWindow` 软解路径。
  *
- * @param eventHandler 派发视频尺寸与首帧渲染事件的处理器。
- * @param eventListener 接收视频尺寸变化和首帧上屏回调的监听器。
+ * @param eventHandler 派发解码器初始化、视频尺寸与首帧渲染事件的处理器。
+ * @param eventListener 接收解码器初始化、尺寸变化与首帧上屏回调的监听器。
  * @param config 解码线程数、去块、跳帧与 HDR 色调映射配置。
+ * @param frameSink 可选的 OpenGL ES 2 YUV 软解帧槽；为空时回退直接渲染至 `Surface`。
  * @param audioDelayOffsetUsProvider 提供音画同步偏移量（微秒）的回调，用于调整视频释放时机。
  */
 @OptIn(UnstableApi::class)
@@ -63,6 +91,7 @@ internal class FfmpegVideoRenderer(
     private val eventHandler: Handler?,
     private val eventListener: VideoRendererEventListener?,
     private val config: FfmpegVideoConfig,
+    private val frameSink: FfmpegVideoFrameSink? = null,
     private val audioDelayOffsetUsProvider: () -> Long = { 0L },
 ) : BaseRenderer(C.TRACK_TYPE_VIDEO) {
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DIRECT)
@@ -291,7 +320,6 @@ internal class FfmpegVideoRenderer(
     private fun processPendingFrame(effectivePositionUs: Long): Boolean {
         val handle = nativeHandle
         if (handle == 0L) return false
-        val surface = outputSurface
         val isPrerollFrame =
             !renderedFirstFrame &&
                 resetTargetPositionUs != C.TIME_UNSET &&
@@ -300,25 +328,89 @@ internal class FfmpegVideoRenderer(
         val earlyUs = pendingFramePtsUs - effectivePositionUs
         val waitingForClock = !isPrerollFrame && renderedFirstFrame && (state != STATE_STARTED || earlyUs > EARLY_RENDER_THRESHOLD_US)
         if (waitingForClock) return false
-        val shouldDrop = isPrerollFrame || (renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US) || surface == null || !surface.isValid
-        if (shouldDrop) {
+
+        val isLateDrop = renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US
+        if (isPrerollFrame || isLateDrop) {
             FfmpegLibrary.dropVideoFrame(handle)
             hasPendingFrame = false
-            if (renderedFirstFrame && earlyUs < LATE_DROP_THRESHOLD_US) counters.droppedBufferCount++
+            if (isLateDrop) counters.droppedBufferCount++
+            return true
+        }
+        val sink = frameSink
+        val surface = outputSurface
+        return if (sink != null) {
+            handleSoftwareSinkResult(
+                handle = handle,
+                result = sink.renderSoftwareFrame(handle),
+                renderOutput = surface ?: sink,
+            )
+        } else {
+            renderPendingFrameToDirectSurface(handle, surface)
+        }
+    }
+
+    private fun renderPendingFrameToDirectSurface(
+        handle: Long,
+        surface: Surface?,
+    ): Boolean {
+        if (surface == null || !surface.isValid) {
+            if (!renderedFirstFrame) return false
+            FfmpegLibrary.dropVideoFrame(handle)
+            hasPendingFrame = false
             return true
         }
         val ok = FfmpegLibrary.renderVideoFrameToSurface(handle, surface, config.toneMapHdrToSdr)
         hasPendingFrame = false
         if (ok) {
-            counters.renderedOutputBufferCount++
-            if (!renderedFirstFrame) {
-                renderedFirstFrame = true
-                resetTargetPositionUs = C.TIME_UNSET
-                val renderTimeMs = SystemClock.elapsedRealtime()
-                eventHandler?.post { eventListener?.onRenderedFirstFrame(surface, renderTimeMs) }
-            }
+            notifyFrameRendered(surface)
         }
         return true
+    }
+
+    /**
+     * 根据软解帧槽返回的结果更新待呈现帧状态并在帧已消费时由播放线程统一释放原生帧。
+     *
+     * @param handle 当前视频解码器原生句柄。
+     * @param result 帧槽本次尝试渲染的结果状态。
+     * @param renderOutput 用于首帧回调的输出对象标识。
+     * @param dropFrame 释放当前待呈现原生帧的回调，默认调用 [FfmpegLibrary.dropVideoFrame]。
+     * @return 当前帧已被消费且可继续解码下一帧时返回真；输出暂未就绪需保留重试时返回假。
+     */
+    internal fun handleSoftwareSinkResult(
+        handle: Long,
+        result: SoftwareFrameRenderResult,
+        renderOutput: Any,
+        dropFrame: (Long) -> Unit = FfmpegLibrary::dropVideoFrame,
+    ): Boolean =
+        when (result) {
+            SoftwareFrameRenderResult.RENDERED -> {
+                dropFrame(handle)
+                hasPendingFrame = false
+                notifyFrameRendered(renderOutput)
+                true
+            }
+
+            SoftwareFrameRenderResult.NOT_READY -> false
+
+            SoftwareFrameRenderResult.FAILED -> {
+                dropFrame(handle)
+                hasPendingFrame = false
+                true
+            }
+        }
+
+    private fun notifyFrameRendered(renderOutput: Any) {
+        counters.renderedOutputBufferCount++
+        if (!renderedFirstFrame) {
+            renderedFirstFrame = true
+            resetTargetPositionUs = C.TIME_UNSET
+            val handler = eventHandler
+            val listener = eventListener
+            if (handler != null && listener != null) {
+                val renderTimeMs = SystemClock.elapsedRealtime()
+                handler.post { listener.onRenderedFirstFrame(renderOutput, renderTimeMs) }
+            }
+        }
     }
 
     private fun openDecoder(format: Format) {
@@ -340,6 +432,7 @@ internal class FfmpegVideoRenderer(
         val skipIdct = if (config.frameSkipEnabled) 1 else -1
         val width = max(0, format.width)
         val height = max(0, format.height)
+        val startTimestampMs = SystemClock.elapsedRealtime()
         val handle =
             FfmpegLibrary.initVideoDecoder(
                 codecName = codecName,
@@ -362,6 +455,8 @@ internal class FfmpegVideoRenderer(
                 ExoPlaybackException.TYPE_RENDERER,
             )
         }
+        val initializedTimestampMs = SystemClock.elapsedRealtime()
+        val elapsedMs = (initializedTimestampMs - startTimestampMs).coerceAtLeast(0L)
         nativeHandle = handle
         hasBufferedPacket = false
         hasPendingFrame = false
@@ -369,6 +464,10 @@ internal class FfmpegVideoRenderer(
         inputStreamEnded = false
         outputStreamEnded = false
         renderedFirstFrame = false
+        val decoderName = formatVideoDecoderName(codecName)
+        eventHandler?.post {
+            eventListener?.onVideoDecoderInitialized(decoderName, initializedTimestampMs, elapsedMs)
+        }
     }
 
     private fun releaseDecoder() {
@@ -382,8 +481,16 @@ internal class FfmpegVideoRenderer(
         }
     }
 
-    /** 辅助拼接视频初始化配置数据并转换去块滤波策略。 */
+    /** 辅助构造解码器名称、拼接视频初始化配置数据并转换去块滤波策略。 */
     internal companion object {
+        /**
+         * 构造面向日志与控制面板展示的规范化 FFmpeg 视频解码器名称。
+         *
+         * @param codecName FFmpeg 视频解码器标识（如 `libdav1d`、`hevc`、`h264`）。
+         * @return 统一格式的展示名称 `FFmpeg (<codecName>)`。
+         */
+        internal fun formatVideoDecoderName(codecName: String): String = "FFmpeg ($codecName)"
+
         internal fun mergeVideoExtraData(initializationData: List<ByteArray>): ByteArray? {
             if (initializationData.isEmpty()) return null
             if (initializationData.size == 1) return initializationData.first()

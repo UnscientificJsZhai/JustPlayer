@@ -1,69 +1,71 @@
 cmake_minimum_required(VERSION 3.22.1)
 project("justplayer_ffmpeg_jni" LANGUAGES C CXX)
 
-# 严格使用官方 FFmpeg 9.1 源码包并以纯 LGPL-2.1 动态库模式交叉编译
-set(FFMPEG_VERSION "9.1")
-set(FFMPEG_URL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz")
-set(FFMPEG_SHA256 "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433")
-
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 set(FFMPEG_CACHE_ROOT "${REPO_ROOT}/.gradle/ffmpeg-cache")
-set(FFMPEG_TARBALL "${FFMPEG_CACHE_ROOT}/ffmpeg-${FFMPEG_VERSION}.tar.xz")
-set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/install-lgpl21-v2/${ANDROID_ABI}")
-set(FFMPEG_LIB_DIR "${FFMPEG_INSTALL_DIR}/lib")
-set(FFMPEG_INC_DIR "${FFMPEG_INSTALL_DIR}/include")
-
-set(FFMPEG_SHARED_LIBS
-    "${FFMPEG_LIB_DIR}/libavutil.so"
-    "${FFMPEG_LIB_DIR}/libswresample.so"
-    "${FFMPEG_LIB_DIR}/libswscale.so"
-    "${FFMPEG_LIB_DIR}/libavcodec.so"
-    "${FFMPEG_LIB_DIR}/libavformat.so"
-)
-
 file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}")
-# 多 ABI 与 Debug/Release 并行配置 CMake 时通过文件锁串行化同 ABI 编译，避免临时文件竞态
-file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY)
-set(FFMPEG_READY TRUE)
-foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
-    if(NOT EXISTS "${_lib}")
-        set(FFMPEG_READY FALSE)
-    endif()
-endforeach()
-if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h")
-    set(FFMPEG_READY FALSE)
-endif()
 
-if(NOT FFMPEG_READY)
-    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY)
-    if(NOT EXISTS "${FFMPEG_TARBALL}")
-        set(_tmp_tarball "${FFMPEG_TARBALL}.${ANDROID_ABI}.${CMAKE_BUILD_TYPE}.tmp")
-        message(STATUS "正在下载官方 FFmpeg ${FFMPEG_VERSION} 源码包...")
-        file(DOWNLOAD "${FFMPEG_URL}" "${_tmp_tarball}"
-            EXPECTED_HASH "SHA256=${FFMPEG_SHA256}"
-            SHOW_PROGRESS
-            STATUS _dl_status
-        )
-        list(GET _dl_status 0 _dl_code)
-        if(NOT _dl_code EQUAL 0)
-            file(REMOVE "${_tmp_tarball}")
-            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
-            message(FATAL_ERROR "下载 FFmpeg ${FFMPEG_VERSION} 失败：${_dl_status}")
+# 共享源码包下载与 SHA-256 严格校验工具函数
+function(justplayer_ensure_tarball _name _tarball _url _fallback_url _sha256 _lock_path)
+    if(NOT EXISTS "${_tarball}")
+        set(_tmp "${_tarball}.${ANDROID_ABI}.${CMAKE_BUILD_TYPE}.tmp")
+        set(_candidate_urls "${_url}")
+        if(NOT "${_fallback_url}" STREQUAL "")
+            list(APPEND _candidate_urls "${_fallback_url}")
         endif()
-        file(RENAME "${_tmp_tarball}" "${FFMPEG_TARBALL}")
+
+        set(_downloaded FALSE)
+        set(_last_error "")
+        list(LENGTH _candidate_urls _url_count)
+        set(_url_index 0)
+        foreach(_candidate IN LISTS _candidate_urls)
+            math(EXPR _url_index "${_url_index} + 1")
+            file(REMOVE "${_tmp}")
+            if(_url_index EQUAL 1)
+                message(STATUS "正在下载 ${_name} 源码包...")
+            else()
+                message(STATUS "${_name} 主地址下载或校验失败，尝试备用镜像...")
+            endif()
+            file(DOWNLOAD "${_candidate}" "${_tmp}"
+                SHOW_PROGRESS
+                STATUS _dl_status
+            )
+            list(GET _dl_status 0 _dl_code)
+            if(_dl_code EQUAL 0 AND EXISTS "${_tmp}")
+                file(SHA256 "${_tmp}" _actual_sha256)
+                if("${_actual_sha256}" STREQUAL "${_sha256}")
+                    set(_downloaded TRUE)
+                    break()
+                else()
+                    set(_last_error "SHA256 不匹配（期望 ${_sha256}，实际 ${_actual_sha256}）")
+                    file(REMOVE "${_tmp}")
+                endif()
+            else()
+                set(_last_error "${_dl_status}")
+                file(REMOVE "${_tmp}")
+            endif()
+        endforeach()
+
+        if(NOT _downloaded)
+            file(REMOVE "${_tmp}")
+            if(NOT "${_lock_path}" STREQUAL "")
+                file(LOCK "${_lock_path}" DIRECTORY RELEASE)
+            endif()
+            message(FATAL_ERROR "下载 ${_name} 失败（已尝试 ${_url_count} 个地址）：${_last_error}")
+        endif()
+        file(RENAME "${_tmp}" "${_tarball}")
     else()
-        file(SHA256 "${FFMPEG_TARBALL}" _actual_sha256)
-        if(NOT "${_actual_sha256}" STREQUAL "${FFMPEG_SHA256}")
-            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-            file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
-            message(FATAL_ERROR "缓存的 FFmpeg 源码包 SHA256 不匹配：${_actual_sha256}")
+        file(SHA256 "${_tarball}" _actual_sha256)
+        if(NOT "${_actual_sha256}" STREQUAL "${_sha256}")
+            if(NOT "${_lock_path}" STREQUAL "")
+                file(LOCK "${_lock_path}" DIRECTORY RELEASE)
+            endif()
+            message(FATAL_ERROR "缓存的 ${_name} 源码包 SHA256 不匹配：${_actual_sha256}")
         endif()
     endif()
-    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
-endif()
+endfunction()
 
-# 共享 NDK 工具链与并发度变量（供 FFmpeg 与 libass 技术栈共同复用）
+# 共享 NDK 工具链与并发度变量（供 dav1d、FFmpeg 与 libass 技术栈共同复用）
 set(NATIVE_API_LEVEL 29)
 set(TOOLCHAIN_BIN "${ANDROID_TOOLCHAIN_ROOT}/bin")
 set(TOOLCHAIN_SYSROOT "${ANDROID_TOOLCHAIN_ROOT}/sysroot")
@@ -79,7 +81,7 @@ elseif(ANDROID_ABI STREQUAL "x86_64")
     set(FF_CPU "x86-64")
     set(AUTOTOOLS_HOST "x86_64-linux-android")
     set(FF_TRIPLE "${AUTOTOOLS_HOST}${NATIVE_API_LEVEL}")
-    find_program(NASM_EXECUTABLE NAMES nasm)
+    find_program(NASM_EXECUTABLE NAMES nasm HINTS "/usr/bin" "/usr/local/bin" "/opt/homebrew/bin" NO_CMAKE_FIND_ROOT_PATH)
     if(NASM_EXECUTABLE)
         list(APPEND FF_EXTRA_CONFIG_ARGS "--x86asmexe=${NASM_EXECUTABLE}")
     else()
@@ -125,7 +127,582 @@ if(NPROC EQUAL 0)
     set(NPROC 4)
 endif()
 
+# ==============================================================================
+# 原生 dav1d 1.5.3 (BSD 2-Clause，静态 PIC 库 libdav1d.a，供 FFmpeg 纯 LGPL-2.1 链接)
+# ==============================================================================
+set(DAV1D_VERSION "1.5.3")
+set(DAV1D_URL "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz")
+set(DAV1D_FALLBACK_URL "https://download.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz")
+set(DAV1D_SHA256 "732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011")
+set(DAV1D_TARBALL "${FFMPEG_CACHE_ROOT}/dav1d-${DAV1D_VERSION}.tar.xz")
+set(DAV1D_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/dav1d-v1/${ANDROID_ABI}")
+set(DAV1D_LIB_DIR "${DAV1D_INSTALL_DIR}/lib")
+set(DAV1D_INC_DIR "${DAV1D_INSTALL_DIR}/include")
+set(DAV1D_PC_FILE "${DAV1D_LIB_DIR}/pkgconfig/dav1d.pc")
+
+file(LOCK "${FFMPEG_CACHE_ROOT}/dav1d-build-${ANDROID_ABI}.lock" DIRECTORY)
+set(DAV1D_READY TRUE)
+foreach(_dav1d_artifact IN ITEMS
+    "${DAV1D_LIB_DIR}/libdav1d.a"
+    "${DAV1D_PC_FILE}"
+    "${DAV1D_INC_DIR}/dav1d/dav1d.h"
+    "${DAV1D_INC_DIR}/dav1d/version.h"
+)
+    if(NOT EXISTS "${_dav1d_artifact}")
+        set(DAV1D_READY FALSE)
+    endif()
+endforeach()
+
+if(NOT DAV1D_READY)
+    file(LOCK "${FFMPEG_CACHE_ROOT}/dav1d-download.lock" DIRECTORY)
+    justplayer_ensure_tarball(
+        "dav1d ${DAV1D_VERSION}"
+        "${DAV1D_TARBALL}"
+        "${DAV1D_URL}"
+        "${DAV1D_FALLBACK_URL}"
+        "${DAV1D_SHA256}"
+        "${FFMPEG_CACHE_ROOT}/dav1d-download.lock"
+    )
+    file(LOCK "${FFMPEG_CACHE_ROOT}/dav1d-download.lock" DIRECTORY RELEASE)
+
+    set(DAV1D_BUILD_WORK "${CMAKE_CURRENT_BINARY_DIR}/dav1d-work")
+    file(REMOVE_RECURSE "${DAV1D_BUILD_WORK}")
+    file(MAKE_DIRECTORY "${DAV1D_BUILD_WORK}")
+
+    message(STATUS "正在解压 dav1d ${DAV1D_VERSION} 源码...")
+    file(ARCHIVE_EXTRACT INPUT "${DAV1D_TARBALL}" DESTINATION "${DAV1D_BUILD_WORK}")
+    set(DAV1D_SRC_DIR "${DAV1D_BUILD_WORK}/dav1d-${DAV1D_VERSION}")
+    set(DAV1D_CMAKE_DIR "${DAV1D_BUILD_WORK}/dav1d-cmake")
+    set(DAV1D_OBJ_DIR "${DAV1D_BUILD_WORK}/build-${ANDROID_ABI}")
+    set(DAV1D_STAGING_DIR "${DAV1D_BUILD_WORK}/staging-${ANDROID_ABI}")
+    file(MAKE_DIRECTORY "${DAV1D_CMAKE_DIR}")
+    file(MAKE_DIRECTORY "${DAV1D_STAGING_DIR}")
+
+    # 若 x86_64 检测到 NASM，则验证其版本 >= 2.14，否则自动回退纯 C 构建
+    set(DAV1D_NASM_EXECUTABLE "")
+    if(ANDROID_ABI STREQUAL "x86_64" AND NASM_EXECUTABLE)
+        execute_process(
+            COMMAND "${NASM_EXECUTABLE}" "-v"
+            OUTPUT_VARIABLE _nasm_ver_out
+            ERROR_QUIET
+            RESULT_VARIABLE _nasm_ver_res
+        )
+        if(_nasm_ver_res EQUAL 0 AND _nasm_ver_out MATCHES "NASM version ([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+            if(CMAKE_MATCH_1 VERSION_GREATER_EQUAL "2.14")
+                set(DAV1D_NASM_EXECUTABLE "${NASM_EXECUTABLE}")
+            endif()
+        endif()
+    endif()
+
+    # 生成无 meson 依赖的内嵌 CMake 构建规则，使用 NDK Clang + Ninja 直接编译 libdav1d.a
+    file(WRITE "${DAV1D_CMAKE_DIR}/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.22.1)
+project(dav1d LANGUAGES C ASM)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+if(NOT DAV1D_SRC_DIR OR NOT DAV1D_VERSION)
+    message(FATAL_ERROR "缺少 DAV1D_SRC_DIR 或 DAV1D_VERSION 参数")
+endif()
+
+# 使用函数而非宏调用 try_compile，避免反斜杠被二次展开导致内联汇编探针断行
+function(dav1d_probe_c_asm _name _asm_code _out_var)
+    set(_src "${CMAKE_CURRENT_BINARY_DIR}/probes/${_name}.c")
+    file(WRITE "${_src}" "int main(void) { __asm__ (${_asm_code}); return 0; }\n")
+    try_compile(_ok "${CMAKE_CURRENT_BINARY_DIR}/probes/build_${_name}" SOURCES "${_src}")
+    set(${_out_var} "${_ok}" PARENT_SCOPE)
+endfunction()
+
+set(ARCH_AARCH64 0)
+set(ARCH_ARM 0)
+set(ARCH_X86 0)
+set(ARCH_X86_64 0)
+set(ARCH_X86_32 0)
+set(HAVE_ASM 0)
+set(HAVE_GETAUXVAL 0)
+set(HAVE_AS_ARCH_DIRECTIVE 0)
+set(AS_ARCH_LEVEL "")
+set(HAVE_AS_ARCHEXT_DOTPROD_DIRECTIVE 0)
+set(HAVE_AS_ARCHEXT_I8MM_DIRECTIVE 0)
+set(HAVE_AS_ARCHEXT_SVE_DIRECTIVE 0)
+set(HAVE_AS_ARCHEXT_SVE2_DIRECTIVE 0)
+set(HAVE_DOTPROD 0)
+set(HAVE_I8MM 0)
+set(HAVE_SVE 0)
+set(HAVE_SVE2 0)
+set(DAV1D_EXTRA_C_FLAGS "")
+
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(ARCH_AARCH64 1)
+    set(HAVE_ASM 1)
+    set(HAVE_GETAUXVAL 1)
+    list(APPEND DAV1D_EXTRA_C_FLAGS "-fno-align-functions")
+
+    dav1d_probe_c_asm(arch_v8 "\".arch armv8-a\\n\"" DAV1D_HAVE_AS_ARCH)
+    if(DAV1D_HAVE_AS_ARCH)
+        set(HAVE_AS_ARCH_DIRECTIVE 1)
+        set(AS_ARCH_LEVEL "armv8-a")
+        foreach(_level IN ITEMS "armv8.2-a" "armv8.4-a" "armv8.6-a")
+            string(REPLACE "." "_" _lvl_id "${_level}")
+            string(REPLACE "-" "_" _lvl_id "${_lvl_id}")
+            dav1d_probe_c_asm("arch_${_lvl_id}" "\".arch ${_level}\\n\"" "DAV1D_ARCH_${_lvl_id}")
+            if(DAV1D_ARCH_${_lvl_id})
+                set(AS_ARCH_LEVEL "${_level}")
+            endif()
+        endforeach()
+        dav1d_probe_c_asm(arch_crc "\".arch ${AS_ARCH_LEVEL}+crc\\n\"" DAV1D_ARCH_PLUS_CRC)
+        if(DAV1D_ARCH_PLUS_CRC)
+            set(AS_ARCH_LEVEL "${AS_ARCH_LEVEL}+crc")
+        endif()
+    endif()
+
+    set(_arch_prefix "")
+    if(HAVE_AS_ARCH_DIRECTIVE)
+        set(_arch_prefix "\".arch ${AS_ARCH_LEVEL}\\n\"")
+    endif()
+
+    set(_ext_names dotprod i8mm sve sve2)
+    set(_ext_instr_dotprod "udot v0.4s, v0.16b, v0.16b")
+    set(_ext_instr_i8mm    "usdot v0.4s, v0.16b, v0.16b")
+    set(_ext_instr_sve     "whilelt p0.s, x0, x1")
+    set(_ext_instr_sve2    "sqrdmulh z0.s, z0.s, z0.s")
+
+    foreach(_ext IN LISTS _ext_names)
+        string(TOUPPER "${_ext}" _EXT)
+        dav1d_probe_c_asm(
+            "archext_${_ext}"
+            "${_arch_prefix} \".arch_extension ${_ext}\\n\""
+            "DAV1D_ARCHEXT_${_EXT}_DIR"
+        )
+        set(_ext_dir_str "")
+        if(DAV1D_ARCHEXT_${_EXT}_DIR)
+            set(HAVE_AS_ARCHEXT_${_EXT}_DIRECTIVE 1)
+            set(_ext_dir_str "\".arch_extension ${_ext}\\n\"")
+        endif()
+        dav1d_probe_c_asm(
+            "instr_${_ext}"
+            "${_arch_prefix} ${_ext_dir_str} \"${_ext_instr_${_ext}}\\n\""
+            "DAV1D_HAVE_${_EXT}_INSTR"
+        )
+        if(DAV1D_HAVE_${_EXT}_INSTR)
+            set(HAVE_${_EXT} 1)
+        endif()
+    endforeach()
+elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(ARCH_ARM 1)
+    set(HAVE_ASM 1)
+    set(HAVE_GETAUXVAL 1)
+    list(APPEND DAV1D_EXTRA_C_FLAGS "-fno-align-functions")
+elseif(ANDROID_ABI STREQUAL "x86_64")
+    set(ARCH_X86 1)
+    set(ARCH_X86_64 1)
+    if(DAV1D_NASM_EXECUTABLE)
+        set(HAVE_ASM 1)
+    endif()
+else()
+    message(FATAL_ERROR "dav1d 构建不支持的 Android ABI：${ANDROID_ABI}")
+endif()
+
+set(_as_arch_level_line "")
+if(HAVE_AS_ARCH_DIRECTIVE AND NOT "${AS_ARCH_LEVEL}" STREQUAL "")
+    set(_as_arch_level_line "#define AS_ARCH_LEVEL ${AS_ARCH_LEVEL}\n")
+endif()
+
+set(_pic_line "")
+if(ARCH_AARCH64 OR ARCH_ARM)
+    set(_pic_line "#define PIC 3\n")
+endif()
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/vcs_version.h"
+    "/* auto-generated, do not edit */\n#define DAV1D_VERSION \"${DAV1D_VERSION}\"\n"
+)
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/config.h"
+"/* auto-generated for Android NDK build */\n"
+"#define CONFIG_8BPC 1\n"
+"#define CONFIG_16BPC 1\n"
+"#define CONFIG_LOG 1\n"
+"#define CONFIG_MACOS_KPERF 0\n"
+"#define TRIM_DSP_FUNCTIONS 1\n"
+"#define HAVE_ASM ${HAVE_ASM}\n"
+"#define ENDIANNESS_BIG 0\n"
+"#define ARCH_AARCH64 ${ARCH_AARCH64}\n"
+"#define ARCH_ARM ${ARCH_ARM}\n"
+"#define ARCH_X86 ${ARCH_X86}\n"
+"#define ARCH_X86_64 ${ARCH_X86_64}\n"
+"#define ARCH_X86_32 ${ARCH_X86_32}\n"
+"#define ARCH_PPC64LE 0\n"
+"#define ARCH_RISCV 0\n"
+"#define ARCH_RV32 0\n"
+"#define ARCH_RV64 0\n"
+"#define ARCH_LOONGARCH 0\n"
+"#define ARCH_LOONGARCH32 0\n"
+"#define ARCH_LOONGARCH64 0\n"
+"#define HAVE_CLOCK_GETTIME 1\n"
+"#define HAVE_POSIX_MEMALIGN 1\n"
+"#define HAVE_MEMALIGN 1\n"
+"#define HAVE_ALIGNED_ALLOC 1\n"
+"#define HAVE_DLSYM 0\n"
+"#define HAVE_SYS_TYPES_H 1\n"
+"#define HAVE_UNISTD_H 1\n"
+"#define HAVE_IO_H 0\n"
+"#define HAVE_PTHREAD_NP_H 0\n"
+"#define HAVE_GETAUXVAL ${HAVE_GETAUXVAL}\n"
+"#define HAVE_ELF_AUX_INFO 0\n"
+"#define HAVE_PTHREAD_GETAFFINITY_NP 0\n"
+"#define HAVE_PTHREAD_SETAFFINITY_NP 0\n"
+"#define HAVE_PTHREAD_SETNAME_NP 1\n"
+"#define HAVE_PTHREAD_SET_NAME_NP 0\n"
+"#define HAVE_C11_GENERIC 1\n"
+"#define HAVE_AS_FUNC 0\n"
+"#define HAVE_AS_ARCH_DIRECTIVE ${HAVE_AS_ARCH_DIRECTIVE}\n"
+"${_as_arch_level_line}"
+"${_pic_line}"
+"#define HAVE_AS_ARCHEXT_DOTPROD_DIRECTIVE ${HAVE_AS_ARCHEXT_DOTPROD_DIRECTIVE}\n"
+"#define HAVE_AS_ARCHEXT_I8MM_DIRECTIVE ${HAVE_AS_ARCHEXT_I8MM_DIRECTIVE}\n"
+"#define HAVE_AS_ARCHEXT_SVE_DIRECTIVE ${HAVE_AS_ARCHEXT_SVE_DIRECTIVE}\n"
+"#define HAVE_AS_ARCHEXT_SVE2_DIRECTIVE ${HAVE_AS_ARCHEXT_SVE2_DIRECTIVE}\n"
+"#define HAVE_DOTPROD ${HAVE_DOTPROD}\n"
+"#define HAVE_I8MM ${HAVE_I8MM}\n"
+"#define HAVE_SVE ${HAVE_SVE}\n"
+"#define HAVE_SVE2 ${HAVE_SVE2}\n"
+)
+
+set(DAV1D_COMMON_SOURCES
+    "${DAV1D_SRC_DIR}/src/cdf.c"
+    "${DAV1D_SRC_DIR}/src/cpu.c"
+    "${DAV1D_SRC_DIR}/src/ctx.c"
+    "${DAV1D_SRC_DIR}/src/data.c"
+    "${DAV1D_SRC_DIR}/src/decode.c"
+    "${DAV1D_SRC_DIR}/src/dequant_tables.c"
+    "${DAV1D_SRC_DIR}/src/getbits.c"
+    "${DAV1D_SRC_DIR}/src/intra_edge.c"
+    "${DAV1D_SRC_DIR}/src/itx_1d.c"
+    "${DAV1D_SRC_DIR}/src/lf_mask.c"
+    "${DAV1D_SRC_DIR}/src/lib.c"
+    "${DAV1D_SRC_DIR}/src/log.c"
+    "${DAV1D_SRC_DIR}/src/mem.c"
+    "${DAV1D_SRC_DIR}/src/msac.c"
+    "${DAV1D_SRC_DIR}/src/obu.c"
+    "${DAV1D_SRC_DIR}/src/pal.c"
+    "${DAV1D_SRC_DIR}/src/picture.c"
+    "${DAV1D_SRC_DIR}/src/qm.c"
+    "${DAV1D_SRC_DIR}/src/ref.c"
+    "${DAV1D_SRC_DIR}/src/refmvs.c"
+    "${DAV1D_SRC_DIR}/src/scan.c"
+    "${DAV1D_SRC_DIR}/src/tables.c"
+    "${DAV1D_SRC_DIR}/src/thread_task.c"
+    "${DAV1D_SRC_DIR}/src/warpmv.c"
+    "${DAV1D_SRC_DIR}/src/wedge.c"
+)
+
+set(DAV1D_TMPL_SOURCES
+    "${DAV1D_SRC_DIR}/src/cdef_apply_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/cdef_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/fg_apply_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/filmgrain_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/ipred_prepare_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/ipred_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/itx_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/lf_apply_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/loopfilter_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/looprestoration_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/lr_apply_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/mc_tmpl.c"
+    "${DAV1D_SRC_DIR}/src/recon_tmpl.c"
+)
+
+set(DAV1D_ARCH_SOURCES "")
+set(DAV1D_NASM_OBJS "")
+
+if(HAVE_ASM)
+    if(ARCH_AARCH64)
+        list(APPEND DAV1D_ARCH_SOURCES
+            "${DAV1D_SRC_DIR}/src/arm/cpu.c"
+            "${DAV1D_SRC_DIR}/src/arm/64/itx.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/looprestoration_common.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/msac.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/refmvs.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/cdef.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/filmgrain.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/ipred.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/loopfilter.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/looprestoration.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/mc.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/mc_dotprod.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/cdef16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/filmgrain16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/ipred16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/itx16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/loopfilter16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/looprestoration16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/mc16.S"
+            "${DAV1D_SRC_DIR}/src/arm/64/mc16_sve.S"
+        )
+    elseif(ARCH_ARM)
+        list(APPEND DAV1D_ARCH_SOURCES
+            "${DAV1D_SRC_DIR}/src/arm/cpu.c"
+            "${DAV1D_SRC_DIR}/src/arm/32/itx.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/looprestoration_common.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/msac.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/refmvs.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/cdef.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/filmgrain.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/ipred.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/loopfilter.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/looprestoration.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/mc.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/cdef16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/filmgrain16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/ipred16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/itx16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/loopfilter16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/looprestoration16.S"
+            "${DAV1D_SRC_DIR}/src/arm/32/mc16.S"
+        )
+    elseif(ARCH_X86_64)
+        list(APPEND DAV1D_ARCH_SOURCES "${DAV1D_SRC_DIR}/src/x86/cpu.c")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/config.asm"
+            "%define private_prefix dav1d\n"
+            "%define ARCH_X86_64 1\n"
+            "%define ARCH_X86_32 0\n"
+            "%define PIC 1\n"
+            "%define FORCE_VEX_ENCODING 0\n"
+            "%define STACK_ALIGNMENT 16\n"
+        )
+        set(DAV1D_X86_ASM_FILES
+            cpuid.asm
+            msac.asm
+            pal.asm
+            refmvs.asm
+            itx_avx512.asm
+            cdef_avx2.asm
+            itx_avx2.asm
+            cdef_sse.asm
+            itx_sse.asm
+            cdef_avx512.asm
+            filmgrain_avx512.asm
+            ipred_avx512.asm
+            loopfilter_avx512.asm
+            looprestoration_avx512.asm
+            mc_avx512.asm
+            filmgrain_avx2.asm
+            ipred_avx2.asm
+            loopfilter_avx2.asm
+            looprestoration_avx2.asm
+            mc_avx2.asm
+            filmgrain_sse.asm
+            ipred_sse.asm
+            loopfilter_sse.asm
+            looprestoration_sse.asm
+            mc_sse.asm
+            cdef16_avx512.asm
+            filmgrain16_avx512.asm
+            ipred16_avx512.asm
+            itx16_avx512.asm
+            loopfilter16_avx512.asm
+            looprestoration16_avx512.asm
+            mc16_avx512.asm
+            cdef16_avx2.asm
+            filmgrain16_avx2.asm
+            ipred16_avx2.asm
+            itx16_avx2.asm
+            loopfilter16_avx2.asm
+            looprestoration16_avx2.asm
+            mc16_avx2.asm
+            cdef16_sse.asm
+            filmgrain16_sse.asm
+            ipred16_sse.asm
+            itx16_sse.asm
+            loopfilter16_sse.asm
+            looprestoration16_sse.asm
+            mc16_sse.asm
+        )
+        foreach(_asm_file IN LISTS DAV1D_X86_ASM_FILES)
+            get_filename_component(_asm_base "${_asm_file}" NAME_WE)
+            set(_asm_src "${DAV1D_SRC_DIR}/src/x86/${_asm_file}")
+            set(_asm_obj "${CMAKE_CURRENT_BINARY_DIR}/nasm_objs/${_asm_base}.o")
+            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/nasm_objs")
+            add_custom_command(
+                OUTPUT "${_asm_obj}"
+                COMMAND "${DAV1D_NASM_EXECUTABLE}"
+                    -f elf64
+                    -I "${DAV1D_SRC_DIR}/src/"
+                    -I "${CMAKE_CURRENT_BINARY_DIR}/"
+                    "${_asm_src}"
+                    -o "${_asm_obj}"
+                DEPENDS "${_asm_src}" "${CMAKE_CURRENT_BINARY_DIR}/config.asm"
+                COMMENT "NASM ${_asm_file}"
+            )
+            list(APPEND DAV1D_NASM_OBJS "${_asm_obj}")
+        endforeach()
+    endif()
+endif()
+
+set(DAV1D_INCLUDE_DIRS
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${DAV1D_SRC_DIR}"
+    "${DAV1D_SRC_DIR}/include"
+    "${DAV1D_SRC_DIR}/include/dav1d"
+)
+
+set(DAV1D_COMMON_C_FLAGS
+    -D_GNU_SOURCE
+    -O3
+    -DNDEBUG
+    -fPIC
+    -fvisibility=hidden
+    -fomit-frame-pointer
+    -ffast-math
+    ${DAV1D_EXTRA_C_FLAGS}
+)
+
+foreach(_bpc IN ITEMS 8 16)
+    add_library("dav1d_bitdepth_${_bpc}" OBJECT ${DAV1D_TMPL_SOURCES})
+    target_include_directories("dav1d_bitdepth_${_bpc}" PRIVATE ${DAV1D_INCLUDE_DIRS})
+    target_compile_definitions("dav1d_bitdepth_${_bpc}" PRIVATE "BITDEPTH=${_bpc}")
+    target_compile_options("dav1d_bitdepth_${_bpc}" PRIVATE ${DAV1D_COMMON_C_FLAGS})
+endforeach()
+
+add_library(dav1d STATIC
+    ${DAV1D_COMMON_SOURCES}
+    ${DAV1D_ARCH_SOURCES}
+    ${DAV1D_NASM_OBJS}
+    $<TARGET_OBJECTS:dav1d_bitdepth_8>
+    $<TARGET_OBJECTS:dav1d_bitdepth_16>
+)
+target_include_directories(dav1d PRIVATE ${DAV1D_INCLUDE_DIRS})
+target_compile_options(dav1d PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:${DAV1D_COMMON_C_FLAGS}>
+    $<$<COMPILE_LANGUAGE:ASM>:-fPIC>
+)
+
+install(TARGETS dav1d ARCHIVE DESTINATION lib)
+install(FILES
+    "${DAV1D_SRC_DIR}/include/dav1d/common.h"
+    "${DAV1D_SRC_DIR}/include/dav1d/data.h"
+    "${DAV1D_SRC_DIR}/include/dav1d/dav1d.h"
+    "${DAV1D_SRC_DIR}/include/dav1d/headers.h"
+    "${DAV1D_SRC_DIR}/include/dav1d/picture.h"
+    "${DAV1D_SRC_DIR}/include/dav1d/version.h"
+    DESTINATION include/dav1d
+)
+]=])
+
+    set(DAV1D_CMAKE_EXTRA_ARGS "")
+    if(ANDROID_ABI STREQUAL "x86_64" AND NOT "${DAV1D_NASM_EXECUTABLE}" STREQUAL "")
+        list(APPEND DAV1D_CMAKE_EXTRA_ARGS "-DDAV1D_NASM_EXECUTABLE=${DAV1D_NASM_EXECUTABLE}")
+    endif()
+
+    message(STATUS "正在编译 dav1d ${DAV1D_VERSION} (${ANDROID_ABI}, 8-bit + 16-bit)...")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            -S "${DAV1D_CMAKE_DIR}"
+            -B "${DAV1D_OBJ_DIR}"
+            -G Ninja
+            "-DCMAKE_MAKE_PROGRAM=${NINJA_EXECUTABLE}"
+            "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+            "-DANDROID_ABI=${ANDROID_ABI}"
+            "-DANDROID_PLATFORM=android-${NATIVE_API_LEVEL}"
+            "-DANDROID_STL=c++_static"
+            "-DCMAKE_BUILD_TYPE=Release"
+            "-DCMAKE_INSTALL_PREFIX=${DAV1D_STAGING_DIR}"
+            "-DDAV1D_SRC_DIR=${DAV1D_SRC_DIR}"
+            "-DDAV1D_VERSION=${DAV1D_VERSION}"
+            ${DAV1D_CMAKE_EXTRA_ARGS}
+        RESULT_VARIABLE _dav1d_cfg_res
+    )
+    if(NOT _dav1d_cfg_res EQUAL 0)
+        message(FATAL_ERROR "dav1d CMake 配置失败，退出码：${_dav1d_cfg_res}")
+    endif()
+
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${DAV1D_OBJ_DIR}" --parallel "${NPROC}"
+        RESULT_VARIABLE _dav1d_build_res
+    )
+    if(NOT _dav1d_build_res EQUAL 0)
+        message(FATAL_ERROR "dav1d 编译失败，退出码：${_dav1d_build_res}")
+    endif()
+
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" --install "${DAV1D_OBJ_DIR}"
+        RESULT_VARIABLE _dav1d_install_res
+    )
+    if(NOT _dav1d_install_res EQUAL 0)
+        message(FATAL_ERROR "dav1d 安装失败，退出码：${_dav1d_install_res}")
+    endif()
+
+    # 生成与位置无关的本地 dav1d.pc 供 FFmpeg pkg-config 包装脚本读取
+    file(MAKE_DIRECTORY "${DAV1D_STAGING_DIR}/lib/pkgconfig")
+    file(WRITE "${DAV1D_STAGING_DIR}/lib/pkgconfig/dav1d.pc"
+"prefix=\${pcfiledir}/../..
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: libdav1d
+Description: AV1 decoding library
+Version: ${DAV1D_VERSION}
+Libs: -L\${libdir} -ldav1d -lm
+Cflags: -I\${includedir}
+"
+    )
+
+    file(REMOVE_RECURSE "${DAV1D_INSTALL_DIR}")
+    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/dav1d-v1")
+    file(RENAME "${DAV1D_STAGING_DIR}" "${DAV1D_INSTALL_DIR}")
+    file(REMOVE_RECURSE "${DAV1D_BUILD_WORK}")
+endif()
+file(LOCK "${FFMPEG_CACHE_ROOT}/dav1d-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
+
+# ==============================================================================
+# 严格使用官方 FFmpeg 9.1 源码包并以纯 LGPL-2.1 动态库模式交叉编译（内置 libdav1d）
+# ==============================================================================
+set(FFMPEG_VERSION "9.1")
+set(FFMPEG_URL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz")
+set(FFMPEG_SHA256 "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433")
+
+set(FFMPEG_TARBALL "${FFMPEG_CACHE_ROOT}/ffmpeg-${FFMPEG_VERSION}.tar.xz")
+set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/install-lgpl21-v3/${ANDROID_ABI}")
+set(FFMPEG_LIB_DIR "${FFMPEG_INSTALL_DIR}/lib")
+set(FFMPEG_INC_DIR "${FFMPEG_INSTALL_DIR}/include")
+
+set(FFMPEG_SHARED_LIBS
+    "${FFMPEG_LIB_DIR}/libavutil.so"
+    "${FFMPEG_LIB_DIR}/libswresample.so"
+    "${FFMPEG_LIB_DIR}/libswscale.so"
+    "${FFMPEG_LIB_DIR}/libavcodec.so"
+    "${FFMPEG_LIB_DIR}/libavformat.so"
+)
+
+# 多 ABI 与 Debug/Release 并行配置 CMake 时通过文件锁串行化同 ABI 编译，避免临时文件竞态
+file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY)
+set(FFMPEG_READY TRUE)
+foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
+    if(NOT EXISTS "${_lib}")
+        set(FFMPEG_READY FALSE)
+    endif()
+endforeach()
+if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h")
+    set(FFMPEG_READY FALSE)
+endif()
+
 if(NOT FFMPEG_READY)
+    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY)
+    justplayer_ensure_tarball(
+        "FFmpeg ${FFMPEG_VERSION}"
+        "${FFMPEG_TARBALL}"
+        "${FFMPEG_URL}"
+        ""
+        "${FFMPEG_SHA256}"
+        "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock"
+    )
+    file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-download.lock" DIRECTORY RELEASE)
+
     set(FFMPEG_BUILD_WORK "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-work")
     file(REMOVE_RECURSE "${FFMPEG_BUILD_WORK}")
     file(MAKE_DIRECTORY "${FFMPEG_BUILD_WORK}")
@@ -139,11 +716,96 @@ if(NOT FFMPEG_READY)
     set(FFMPEG_STAGING_DIR "${FFMPEG_BUILD_WORK}/staging-${ANDROID_ABI}")
     file(MAKE_DIRECTORY "${FFMPEG_STAGING_DIR}")
 
+    # 生成无外部依赖的极简 pkg-config 包装脚本，仅向 FFmpeg 暴露本地静态编译的 dav1d
+    set(FFMPEG_PKG_CONFIG_WRAPPER "${FFMPEG_BUILD_WORK}/dav1d-pkg-config.sh")
+    file(WRITE "${FFMPEG_PKG_CONFIG_WRAPPER}"
+"#!/bin/sh
+set -eu
+
+DAV1D_PREFIX=\"${DAV1D_INSTALL_DIR}\"
+DAV1D_PC=\"${DAV1D_PC_FILE}\"
+DAV1D_VER=\"${DAV1D_VERSION}\"
+
+MODE=\"\"
+VAR_NAME=\"\"
+PKG_SPEC=\"\"
+
+for arg in \"\$@\"; do
+    case \"\$arg\" in
+        --version)
+            printf '%s\\n' '0.29.2'
+            exit 0
+            ;;
+        --exists)
+            MODE=\"exists\"
+            ;;
+        --cflags)
+            MODE=\"cflags\"
+            ;;
+        --cflags-only-I)
+            MODE=\"cflags-only-I\"
+            ;;
+        --libs|--libs-only-l|--libs-only-L)
+            MODE=\"libs\"
+            ;;
+        --modversion)
+            MODE=\"modversion\"
+            ;;
+        --variable=*)
+            MODE=\"variable\"
+            VAR_NAME=\"\${arg#--variable=}\"
+            ;;
+        --print-errors|--short-errors|--silence-errors|--static|--errors-to-stdout)
+            ;;
+        --*)
+            ;;
+        *)
+            if [ -z \"\$PKG_SPEC\" ]; then
+                PKG_SPEC=\"\$arg\"
+            fi
+            ;;
+    esac
+done
+
+PKG_NAME=\"\${PKG_SPEC%% *}\"
+if [ \"\$PKG_NAME\" != \"dav1d\" ] || [ ! -f \"\$DAV1D_PC\" ] || [ ! -f \"\$DAV1D_PREFIX/lib/libdav1d.a\" ]; then
+    exit 1
+fi
+
+case \"\$MODE\" in
+    exists)
+        exit 0
+        ;;
+    cflags|cflags-only-I)
+        printf '%s\\n' \"-I\$DAV1D_PREFIX/include\"
+        ;;
+    libs)
+        printf '%s\\n' \"-L\$DAV1D_PREFIX/lib -ldav1d -lm\"
+        ;;
+    modversion)
+        printf '%s\\n' \"\$DAV1D_VER\"
+        ;;
+    variable)
+        case \"\$VAR_NAME\" in
+            includedir) printf '%s\\n' \"\$DAV1D_PREFIX/include\" ;;
+            libdir) printf '%s\\n' \"\$DAV1D_PREFIX/lib\" ;;
+            prefix|exec_prefix) printf '%s\\n' \"\$DAV1D_PREFIX\" ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+"
+    )
+    file(CHMOD "${FFMPEG_PKG_CONFIG_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
     set(FFMPEG_DECODERS
-        "h264,hevc,vp8,vp9,mpeg4,mpeg2video,mpeg1video,msmpeg4v2,msmpeg4v3,vc1,wmv3,mjpeg,dnxhd,prores,aac,aac_latm,ac3,eac3,dca,truehd,mlp,flac,alac,opus,vorbis,mp3,mp3float,mp2,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
+        "h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v2,msmpeg4v3,vc1,wmv3,mjpeg,dnxhd,prores,aac,aac_latm,ac3,eac3,dca,truehd,mlp,flac,alac,opus,vorbis,mp3,mp3float,mp2,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
     )
     set(FFMPEG_PARSERS
-        "h264,hevc,vp8,vp9,mpeg4video,mpegvideo,vc1,mjpeg,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
+        "h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,mjpeg,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
     )
     set(FFMPEG_DEMUXERS
         "mxf,asf,avi,flv,matroska,mov,mpegps,mpegts,ogg,wav"
@@ -152,7 +814,7 @@ if(NOT FFMPEG_READY)
         "h264_mp4toannexb,hevc_mp4toannexb"
     )
 
-    message(STATUS "正在以严格 LGPL-2.1 模式配置 FFmpeg ${FFMPEG_VERSION} (${ANDROID_ABI})...")
+    message(STATUS "正在以严格 LGPL-2.1 模式配置 FFmpeg ${FFMPEG_VERSION} (${ANDROID_ABI}, 启用 libdav1d)...")
     execute_process(
         COMMAND "${FFMPEG_SRC_DIR}/configure"
             "--prefix=${FFMPEG_STAGING_DIR}"
@@ -166,6 +828,7 @@ if(NOT FFMPEG_READY)
             "--nm=${FF_NM}"
             "--ranlib=${FF_RANLIB}"
             "--strip=${FF_STRIP}"
+            "--pkg-config=${FFMPEG_PKG_CONFIG_WRAPPER}"
             "--sysroot=${TOOLCHAIN_SYSROOT}"
             "--extra-cflags=-O3 -fPIC"
             "--extra-ldflags=-Wl,-z,max-page-size=16384"
@@ -176,6 +839,7 @@ if(NOT FFMPEG_READY)
             "--disable-static"
             "--disable-autodetect"
             "--enable-zlib"
+            "--enable-libdav1d"
             "--disable-programs"
             "--disable-doc"
             "--disable-avdevice"
@@ -218,7 +882,7 @@ if(NOT FFMPEG_READY)
 
     # 将编好的产物原子化同步至持久缓存目录，支持增量复用与 clean 后免重编
     file(REMOVE_RECURSE "${FFMPEG_INSTALL_DIR}")
-    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/install-lgpl21-v2")
+    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/install-lgpl21-v3")
     file(RENAME "${FFMPEG_STAGING_DIR}" "${FFMPEG_INSTALL_DIR}")
     file(REMOVE_RECURSE "${FFMPEG_BUILD_WORK}")
 endif()
@@ -256,41 +920,6 @@ set(ASS_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/libass-stack-v1/${ANDROID_ABI}")
 set(ASS_LIB_DIR "${ASS_INSTALL_DIR}/lib")
 set(ASS_INC_DIR "${ASS_INSTALL_DIR}/include")
 
-function(justplayer_ensure_tarball _name _tarball _url _fallback_url _sha256)
-    if(NOT EXISTS "${_tarball}")
-        set(_tmp "${_tarball}.${ANDROID_ABI}.${CMAKE_BUILD_TYPE}.tmp")
-        message(STATUS "正在下载 ${_name} 源码包...")
-        file(DOWNLOAD "${_url}" "${_tmp}"
-            EXPECTED_HASH "SHA256=${_sha256}"
-            SHOW_PROGRESS
-            STATUS _dl_status
-        )
-        list(GET _dl_status 0 _dl_code)
-        if(NOT _dl_code EQUAL 0 AND NOT "${_fallback_url}" STREQUAL "")
-            file(REMOVE "${_tmp}")
-            message(STATUS "${_name} 主地址下载失败，尝试备用镜像...")
-            file(DOWNLOAD "${_fallback_url}" "${_tmp}"
-                EXPECTED_HASH "SHA256=${_sha256}"
-                SHOW_PROGRESS
-                STATUS _dl_status
-            )
-            list(GET _dl_status 0 _dl_code)
-        endif()
-        if(NOT _dl_code EQUAL 0)
-            file(REMOVE "${_tmp}")
-            file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY RELEASE)
-            message(FATAL_ERROR "下载 ${_name} 失败：${_dl_status}")
-        endif()
-        file(RENAME "${_tmp}" "${_tarball}")
-    else()
-        file(SHA256 "${_tarball}" _actual_sha256)
-        if(NOT "${_actual_sha256}" STREQUAL "${_sha256}")
-            file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY RELEASE)
-            message(FATAL_ERROR "缓存的 ${_name} 源码包 SHA256 不匹配：${_actual_sha256}")
-        endif()
-    endif()
-endfunction()
-
 file(LOCK "${FFMPEG_CACHE_ROOT}/libass-build-${ANDROID_ABI}.lock" DIRECTORY)
 set(LIBASS_STACK_READY TRUE)
 foreach(_artifact IN ITEMS
@@ -307,10 +936,10 @@ endforeach()
 
 if(NOT LIBASS_STACK_READY)
     file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY)
-    justplayer_ensure_tarball("FreeType ${FREETYPE_VERSION}" "${FREETYPE_TARBALL}" "${FREETYPE_URL}" "${FREETYPE_FALLBACK_URL}" "${FREETYPE_SHA256}")
-    justplayer_ensure_tarball("FriBidi ${FRIBIDI_VERSION}" "${FRIBIDI_TARBALL}" "${FRIBIDI_URL}" "" "${FRIBIDI_SHA256}")
-    justplayer_ensure_tarball("HarfBuzz ${HARFBUZZ_VERSION}" "${HARFBUZZ_TARBALL}" "${HARFBUZZ_URL}" "" "${HARFBUZZ_SHA256}")
-    justplayer_ensure_tarball("libass ${LIBASS_VERSION}" "${LIBASS_TARBALL}" "${LIBASS_URL}" "" "${LIBASS_SHA256}")
+    justplayer_ensure_tarball("FreeType ${FREETYPE_VERSION}" "${FREETYPE_TARBALL}" "${FREETYPE_URL}" "${FREETYPE_FALLBACK_URL}" "${FREETYPE_SHA256}" "${FFMPEG_CACHE_ROOT}/libass-download.lock")
+    justplayer_ensure_tarball("FriBidi ${FRIBIDI_VERSION}" "${FRIBIDI_TARBALL}" "${FRIBIDI_URL}" "" "${FRIBIDI_SHA256}" "${FFMPEG_CACHE_ROOT}/libass-download.lock")
+    justplayer_ensure_tarball("HarfBuzz ${HARFBUZZ_VERSION}" "${HARFBUZZ_TARBALL}" "${HARFBUZZ_URL}" "" "${HARFBUZZ_SHA256}" "${FFMPEG_CACHE_ROOT}/libass-download.lock")
+    justplayer_ensure_tarball("libass ${LIBASS_VERSION}" "${LIBASS_TARBALL}" "${LIBASS_URL}" "" "${LIBASS_SHA256}" "${FFMPEG_CACHE_ROOT}/libass-download.lock")
     file(LOCK "${FFMPEG_CACHE_ROOT}/libass-download.lock" DIRECTORY RELEASE)
 
     set(ASS_BUILD_WORK "${CMAKE_CURRENT_BINARY_DIR}/libass-work")
