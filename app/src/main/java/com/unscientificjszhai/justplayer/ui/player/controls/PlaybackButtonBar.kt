@@ -32,7 +32,7 @@ internal fun PlaybackButtonBar(
     onIntent: (PlayerIntent) -> Unit,
 ) {
     val playback = state.playback
-    val showSeek = playback.seekable && state.settings.control.showSeekStepButtons
+    val showSeek = state.settings.control.showSeekStepButtons
     val isPlaying = playback.status == PlaybackStatus.PLAYING || playback.status == PlaybackStatus.BUFFERING
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Layout(
@@ -49,19 +49,19 @@ internal fun PlaybackButtonBar(
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 AccessibleIconButton(
-                    R.drawable.ic_skip_previous,
+                    R.drawable.ic_skip_previous_rounded,
                     R.string.previous_video,
                     enabled = control.adjacentMedia(-1) != null,
                 ) {
                     onIntent(PlayerIntent.Control(ControlAction.Move(-1)))
                 }
                 if (showSeek) {
-                    AccessibleIconButton(R.drawable.ic_replay_10, R.string.rewind_video) {
+                    AccessibleIconButton(R.drawable.ic_fast_rewind, R.string.rewind_video, enabled = playback.seekable) {
                         onIntent(PlayerIntent.Seek(playback.positionMs - QUICK_SEEK_STEP_MS))
                     }
                 }
                 AccessibleIconButton(
-                    icon = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
+                    icon = if (isPlaying) R.drawable.ic_pause_rounded else R.drawable.ic_play_rounded,
                     label = if (isPlaying) R.string.pause_video else R.string.play_video,
                     modifier = Modifier.size(64.dp),
                     enabled = isPlaying || playback.status == PlaybackStatus.PAUSED || playback.status == PlaybackStatus.COMPLETED,
@@ -75,12 +75,12 @@ internal fun PlaybackButtonBar(
                         ),
                 ) { onIntent(PlayerIntent.TogglePlay) }
                 if (showSeek) {
-                    AccessibleIconButton(R.drawable.ic_forward_10, R.string.forward_video) {
+                    AccessibleIconButton(R.drawable.ic_fast_forward, R.string.forward_video, enabled = playback.seekable) {
                         onIntent(PlayerIntent.Seek(playback.positionMs + QUICK_SEEK_STEP_MS))
                     }
                 }
                 AccessibleIconButton(
-                    R.drawable.ic_skip_next,
+                    R.drawable.ic_skip_next_rounded,
                     R.string.next_video,
                     enabled = control.adjacentMedia(1) != null,
                 ) {
@@ -89,7 +89,7 @@ internal fun PlaybackButtonBar(
             }
             FlowRow(horizontalArrangement = Arrangement.End) {
                 AccessibleIconButton(
-                    icon = R.drawable.ic_aspect_ratio,
+                    icon = R.drawable.ic_aspect_ratio_rounded,
                     label = R.string.picture_scale,
                     stateLabel = stringResource(scaleLabel(control.scale)),
                     modifier = Modifier.testTag("player-aspect-ratio"),
