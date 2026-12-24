@@ -91,7 +91,7 @@ private enum class Panel(
     @get:DrawableRes val icon: Int,
 ) {
     OPTIONS(R.string.more_player, R.drawable.ic_more_horiz),
-    PICTURE(R.string.picture_controls, R.drawable.ic_aspect_ratio),
+    PICTURE(R.string.picture_controls, R.drawable.ic_aspect_ratio_rounded),
     TIMING(R.string.timing_controls, R.drawable.ic_access_time),
     EQUALIZER(R.string.equalizer, R.drawable.ic_equalizer),
     LISTS(R.string.playlists, R.drawable.ic_playlist),
