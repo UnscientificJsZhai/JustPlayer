@@ -651,7 +651,7 @@ private fun UnlockBackdropButton(
     ) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
             AccessibleIconButton(
-                R.drawable.ic_lock_open,
+                R.drawable.ic_lock_open_rounded,
                 R.string.unlock_controls,
                 modifier = Modifier.testTag(tag),
                 stateLabel = stringResource(R.string.controls_locked),

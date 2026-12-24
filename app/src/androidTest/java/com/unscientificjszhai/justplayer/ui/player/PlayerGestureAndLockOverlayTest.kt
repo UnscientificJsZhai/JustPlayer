@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -38,6 +40,7 @@ import com.unscientificjszhai.justplayer.player.engine.PlaybackSessionState
 import com.unscientificjszhai.justplayer.player.engine.PlaybackStatus
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlAction
 import com.unscientificjszhai.justplayer.ui.player.controls.ControlState
+import com.unscientificjszhai.justplayer.ui.player.controls.PlaybackButtonBar
 import com.unscientificjszhai.justplayer.ui.player.controls.PlayerGestures
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -159,6 +162,41 @@ class PlayerGestureAndLockOverlayTest {
         assertTrue(row.last().right <= scrim.right - with(contentDensity) { 16.dp.toPx() } + 1f)
         assertTrue("宽屏控件应在同一行", row.all { kotlin.math.abs(it.center.y - row.first().center.y) <= 1f })
         assertTrue("宽屏按钮不应重叠", row.zipWithNext().all { (a, b) -> a.right <= b.left + 1f })
+    }
+
+    /** 打开视频时快退和快进应可见但不可点击，支持定位后点击两者应分别跳转前后 10 秒。 */
+    @Test
+    fun playbackButtonBar_openingToSeekable_enablesVisibleTenSecondButtons() {
+        var playback by mutableStateOf(PlaybackSessionState(PlaybackStatus.OPENING))
+        val intents = mutableListOf<PlayerIntent>()
+        compose.setContent { PlaybackButtonBar(PlayerUiState(playback = playback), ControlState(), intents::add) }
+        val rewind = compose.onNodeWithContentDescription("快退 10 秒")
+        val forward = compose.onNodeWithContentDescription("快进 10 秒")
+
+        rewind.assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        forward.assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        compose.runOnIdle {
+            assertTrue(intents.isEmpty())
+            playback = PlaybackSessionState(PlaybackStatus.PLAYING, 30_000L, 60_000L, true)
+        }
+
+        rewind.assertIsEnabled().performClick()
+        forward.assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf(PlayerIntent.Seek(20_000L), PlayerIntent.Seek(40_000L)), intents) }
+    }
+
+    /** 关闭定长跳转按钮设置后，打开可定位的视频也不应显示快退和快进按钮。 */
+    @Test
+    fun playbackButtonBar_seekButtonsTurnedOff_hidesBothButtons() {
+        val state =
+            PlayerUiState(
+                playback = PlaybackSessionState(PlaybackStatus.PLAYING, 30_000L, 60_000L, true),
+                settings = AppSettings(control = ControlSettings(showSeekStepButtons = false)),
+            )
+        compose.setContent { PlaybackButtonBar(state, ControlState()) {} }
+
+        compose.onNodeWithContentDescription("快退 10 秒").assertDoesNotExist()
+        compose.onNodeWithContentDescription("快进 10 秒").assertDoesNotExist()
     }
 
     /** 未绑定播放队列且无同目录相邻视频时，底栏上一项与下一项按钮均应禁用。 */
