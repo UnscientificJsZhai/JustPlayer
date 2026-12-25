@@ -126,13 +126,7 @@ fun PlayerGestures(
     var pinching by remember { mutableStateOf(false) }
     var ripple by remember { mutableStateOf<DoubleTapSeekRipple?>(null) }
     var rippleSeq by remember { mutableLongStateOf(0L) }
-    if (holding && control.isHoldDoubleSpeedActive) {
-        val view = LocalView.current
-        DisposableEffect(view) {
-            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            onDispose { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE) }
-        }
-    }
+    if (holding && control.isHoldDoubleSpeedActive) VirtualKeyHapticEffect()
     LaunchedEffect(control.locked, preferences.doubleTapGestureEnabled, seekable) {
         if (control.locked || !preferences.doubleTapGestureEnabled || !seekable) {
             ripple = null
@@ -194,6 +188,16 @@ fun PlayerGestures(
                 if (ripple?.id == active.id) ripple = null
             }
         }
+    }
+}
+
+/** 在长按操作生效和结束时各触发一次虚拟按键触感。 */
+@Composable
+internal fun VirtualKeyHapticEffect() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        onDispose { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE) }
     }
 }
 
