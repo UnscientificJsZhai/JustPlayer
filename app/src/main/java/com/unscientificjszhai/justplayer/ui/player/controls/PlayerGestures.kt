@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.ui.player.controls
 
 import android.media.AudioManager
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -23,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -50,6 +52,7 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -123,6 +126,7 @@ fun PlayerGestures(
     var pinching by remember { mutableStateOf(false) }
     var ripple by remember { mutableStateOf<DoubleTapSeekRipple?>(null) }
     var rippleSeq by remember { mutableLongStateOf(0L) }
+    if (holding && control.isHoldDoubleSpeedActive) VirtualKeyHapticEffect()
     LaunchedEffect(control.locked, preferences.doubleTapGestureEnabled, seekable) {
         if (control.locked || !preferences.doubleTapGestureEnabled || !seekable) {
             ripple = null
@@ -184,6 +188,16 @@ fun PlayerGestures(
                 if (ripple?.id == active.id) ripple = null
             }
         }
+    }
+}
+
+/** 在长按操作生效和结束时各触发一次虚拟按键触感。 */
+@Composable
+internal fun VirtualKeyHapticEffect() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        onDispose { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE) }
     }
 }
 
