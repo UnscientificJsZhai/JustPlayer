@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,18 +64,32 @@ fun FrameControls(
     val status = describeFramePosition(reason, success != null, pending, at)
     var repeating by remember { mutableStateOf<FrameStepDirection?>(null) }
     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+        fun canStepIn(direction: FrameStepDirection): Boolean {
+            val atBoundary =
+                if (direction == FrameStepDirection.FORWARD) {
+                    success?.atLastFrame == true
+                } else {
+                    atFirst && unavailable == null
+                }
+            return session.seekable && unavailable?.direction != direction && !atBoundary
+        }
+        val activeRepeat = repeating?.takeIf(::canStepIn)
         listOf(FrameStepDirection.BACKWARD, FrameStepDirection.FORWARD).forEach { direction ->
-            val forward = direction == FrameStepDirection.FORWARD
-            if (forward) Text(status)
-            // 渲染期间保持长按的箭头可用，避免每次步进都取消手势。
-            val canStep = if (repeating == null) !pending else repeating == direction
-            val atBoundary = if (forward) success?.atLastFrame == true else atFirst && unavailable == null
+            if (direction == FrameStepDirection.FORWARD) Text(status)
+            // 渲染期间保持长按的箭头可用，避免每次步进都取消手势；抵达边界后立即放开反方向按钮。
+            val canStep = if (activeRepeat == null) !pending else activeRepeat == direction
             FrameStepButton(
                 direction = direction,
-                enabled = session.seekable && canStep && unavailable?.direction != direction && !atBoundary,
+                enabled = canStepIn(direction) && canStep,
                 pending = pending,
                 status = status,
-                onRepeatChanged = { repeating = if (it) direction else null },
+                onRepeatChanged = { active ->
+                    if (active) {
+                        repeating = direction
+                    } else if (repeating == direction) {
+                        repeating = null
+                    }
+                },
                 onStep = { send(PlayerIntent.Control(ControlAction.Step(direction))) },
             )
         }
@@ -95,7 +110,11 @@ private fun FrameStepButton(
     if (held) VirtualKeyHapticEffect()
     val canRepeat by rememberUpdatedState(enabled)
     val busy by rememberUpdatedState(pending)
+    val repeatChanged by rememberUpdatedState(onRepeatChanged)
     val step by rememberUpdatedState(onStep)
+    LaunchedEffect(enabled) {
+        if (!enabled) repeatChanged(false)
+    }
     val label = if (pending) stringResource(R.string.frame_seeking) else status
     AccessibleIconButton(
         if (forward) R.drawable.ic_frame_next else R.drawable.ic_frame_prev,
@@ -107,17 +126,14 @@ private fun FrameStepButton(
                 val pointerId = awaitFrameHold() ?: return@awaitEachGesture
                 held = true
                 try {
-                    onRepeatChanged(true)
-                    try {
-                        while (canRepeat) {
-                            // 渲染慢时跳过本次请求，避免松手后继续执行积压的步进。
-                            if (!busy) step()
-                            if (releasedBeforeNextStep(pointerId)) return@awaitEachGesture
+                    repeatChanged(true)
+                    val released =
+                        try {
+                            repeatFrameSteps(pointerId, { canRepeat }, { busy }, { step() })
+                        } finally {
+                            repeatChanged(false)
                         }
-                    } finally {
-                        onRepeatChanged(false)
-                    }
-                    awaitFrameRelease(pointerId)
+                    if (!released) awaitFrameRelease(pointerId)
                 } finally {
                     held = false
                 }
@@ -127,6 +143,20 @@ private fun FrameStepButton(
         enabled = enabled,
         onClick = onStep,
     )
+}
+
+private suspend fun AwaitPointerEventScope.repeatFrameSteps(
+    pointerId: PointerId,
+    canRepeat: () -> Boolean,
+    isBusy: () -> Boolean,
+    onStep: () -> Unit,
+): Boolean {
+    while (canRepeat()) {
+        // 渲染慢时跳过本次请求，避免松手后继续执行积压的步进。
+        if (!isBusy()) onStep()
+        if (releasedBeforeNextStep(pointerId)) return true
+    }
+    return false
 }
 
 // 长按生效前保留按钮单击和控制条横向滚动，滑出按钮时取消识别。

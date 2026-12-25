@@ -28,7 +28,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 在可控虚拟时钟上验证无状态 [FrameControls] 的长按连发、渲染背压、首帧禁用与取消停止行为。 */
+/** 在可控虚拟时钟上验证无状态 [FrameControls] 的长按连发、按键触感、滑出保持、渲染背压、边界禁用与取消停止行为。 */
 @RunWith(AndroidJUnit4::class)
 class FrameControlsTest {
     @get:Rule
@@ -147,7 +147,7 @@ class FrameControlsTest {
         compose.runOnIdle {
             control = control.copy(frame = FrameStepResult.Success(0L, atFirstFrame = true, atLastFrame = false))
         }
-        compose.mainClock.advanceTimeBy(500L)
+        compose.mainClock.advanceTimeByFrame()
         previous.assertIsNotEnabled()
         compose.onNodeWithContentDescription("下一帧").assertIsEnabled()
         previous.performTouchInput { moveBy(Offset(width * 2f, 0f)) }
@@ -171,9 +171,10 @@ class FrameControlsTest {
             val end = FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.AT_LAST_FRAME)
             control = control.copy(frame = end)
         }
-        compose.mainClock.advanceTimeBy(500L)
+        compose.mainClock.advanceTimeByFrame()
         next.assertIsNotEnabled()
         compose.onNodeWithContentDescription("上一帧").assertIsEnabled()
+        compose.mainClock.advanceTimeBy(500L)
         assertEquals(listOf(forward), sent)
         assertEquals(listOf(HapticFeedbackConstants.VIRTUAL_KEY), feedback)
 
