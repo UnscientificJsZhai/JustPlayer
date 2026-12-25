@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.data.lan
 
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionRequired
 import com.unscientificjszhai.justplayer.domain.model.LanCredentials
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
@@ -108,30 +109,44 @@ interface LanProtocolClient {
     fun probe(
         server: LanServerConfig,
         credentials: LanCredentials?,
-    ): ProbeResult =
-        try {
-            probeEndpoint(server, credentials)
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Online(AuthStatus.AUTHENTICATED)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: AuthenticationRequired) {
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Online(if (credentials == null) AuthStatus.REQUIRED else AuthStatus.REJECTED)
-        } catch (_: ShareUnavailable) {
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Online(AuthStatus.SHARE_UNAVAILABLE)
-        } catch (_: SmbShareEnumerationUnavailable) {
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Online(AuthStatus.SHARE_UNAVAILABLE)
-        } catch (_: javax.net.ssl.SSLException) {
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Offline("证书不受信任或主机名不匹配")
-        } catch (_: Exception) {
-            com.unscientificjszhai.justplayer.domain.model.ProbeResult
-                .Offline("无法连接到共享目录")
-        }
+    ): ProbeResult = classifyProbe(credentials) { probeEndpoint(server, credentials) }
 }
+
+/**
+ * 执行探测操作并将结果或协议异常归类为对应的 [ProbeResult]。
+ *
+ * @param credentials 本次探测使用的登录凭据，匿名或未保存密码时为空。
+ * @param probe 实际发起协议连通性与认证检查的操作。
+ * @return 区分在线认证状态、需要局域网权限或离线的探测结果。
+ */
+internal inline fun classifyProbe(
+    credentials: LanCredentials?,
+    probe: () -> Unit,
+): ProbeResult =
+    try {
+        probe()
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Online(AuthStatus.AUTHENTICATED)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: LanPermissionRequired) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult.PermissionRequired
+    } catch (_: AuthenticationRequired) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Online(if (credentials == null) AuthStatus.REQUIRED else AuthStatus.REJECTED)
+    } catch (_: ShareUnavailable) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Online(AuthStatus.SHARE_UNAVAILABLE)
+    } catch (_: SmbShareEnumerationUnavailable) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Online(AuthStatus.SHARE_UNAVAILABLE)
+    } catch (_: javax.net.ssl.SSLException) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Offline("证书不受信任或主机名不匹配")
+    } catch (_: Exception) {
+        com.unscientificjszhai.justplayer.domain.model.ProbeResult
+            .Offline("无法连接到共享目录")
+    }
 
 /**
  * 按斜杠拆分共享相对路径，拒绝目录跳转、反斜杠及控制字符。

@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.unscientificjszhai.justplayer.R
+import com.unscientificjszhai.justplayer.core.permissions.isLanHost
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
@@ -88,6 +89,7 @@ import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
  * @param modifier 应用于表单外层的布局修饰符。
  * @param iconActions 使用图标显示确认与取消动作。
  * @param cancelEnabled 验证期间可取消，配置开始写入后关闭取消入口。
+ * @param hasLanPermission 当前是否具备局域网访问权限。
  * @param onIntent 接收表单提交、凭据清理、删除及关闭动作。
  */
 @Composable
@@ -100,6 +102,7 @@ internal fun ServerEditor(
     modifier: Modifier = Modifier,
     iconActions: Boolean = false,
     cancelEnabled: Boolean = true,
+    hasLanPermission: Boolean = true,
     onIntent: (ServersIntent) -> Unit,
 ) {
     val details = rememberServerEndpoint(initial, login)
@@ -159,7 +162,9 @@ internal fun ServerEditor(
         if (login) {
             Text(initial.displayName, style = MaterialTheme.typography.titleMedium)
         } else {
-            ServerBasicFields(details, endpoint, busy, submit)
+            ServerBasicFields(details, endpoint, busy, submit, hasLanPermission) {
+                onIntent(ServersIntent.Authorize)
+            }
         }
         error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         if (!login) AnonymousAccessSwitch(credentials.anonymous, enabled = !busy) { credentials.anonymous = it }
@@ -335,6 +340,8 @@ private fun ServerBasicFields(
     validation: ServerEndpointValidation,
     busy: Boolean,
     submit: () -> Unit,
+    hasLanPermission: Boolean,
+    onAuthorize: () -> Unit,
 ) {
     ServerTextField(
         value = fields.address,
@@ -352,6 +359,9 @@ private fun ServerBasicFields(
         error = validation.addressError,
         onDone = submit,
     )
+    if (!hasLanPermission && validation.parsed?.host?.let(::isLanHost) == true) {
+        LanPermissionHint(enabled = !busy, onAuthorize = onAuthorize)
+    }
     ProtocolPicker(validation.protocol, enabled = !busy) { next ->
         val prefix =
             when (next) {
@@ -362,6 +372,27 @@ private fun ServerBasicFields(
             }
         if (fields.address.contains("://")) fields.address = prefix + "://" + fields.address.substringAfter("://")
         fields.protocol = next
+    }
+}
+
+@Composable
+private fun LanPermissionHint(enabled: Boolean, onAuthorize: () -> Unit) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                stringResource(R.string.lan_address_hint),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            TextButton(onClick = onAuthorize, enabled = enabled) { Text(stringResource(R.string.lan_authorize)) }
+        }
     }
 }
 

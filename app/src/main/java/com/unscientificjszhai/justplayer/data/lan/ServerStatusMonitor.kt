@@ -4,8 +4,9 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionRequired
+import com.unscientificjszhai.justplayer.core.permissions.withServerAccess
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
@@ -47,24 +48,21 @@ import kotlin.time.Duration.Companion.milliseconds
 typealias MonitoredServer = com.unscientificjszhai.justplayer.domain.model.MonitoredServer
 
 /**
- * 先发布待探测列表，取得权限后并发探测。每得到一个结果便更新并发布快照，快照沿用原配置顺序，支持按标识单独重探。
+ * 先发布待探测列表，按服务器分别检查权限并并发探测。每得到一个结果便更新并发布快照，快照沿用原配置顺序，支持按标识单独重探。
  *
  * @param saved 需要探测的服务器列表。
- * @param permitted 每次启动探测前检查局域网权限的函数。
  * @param retryServerIds 请求单独重新探测的服务器标识流。
  * @param probe 探测单台已保存服务器的操作。
  * @return 从待探测状态开始逐项更新的服务器列表流。
  */
 internal fun probeSavedServers(
     saved: List<LanServerConfig>,
-    permitted: () -> Boolean,
     retryServerIds: Flow<String> = emptyFlow(),
     probe: suspend (LanServerConfig) -> ProbeResult,
 ): Flow<List<MonitoredServer>> =
     channelFlow {
         var current = saved.map { MonitoredServer(it, null) }
         send(current)
-        if (!permitted()) return@channelFlow
         val limiter = Semaphore(4)
         val lock = Mutex()
         val jobs = mutableMapOf<String, Job>()
@@ -78,11 +76,12 @@ internal fun probeSavedServers(
                 launch {
                     val result =
                         limiter.withPermit {
-                            if (!permitted()) return@launch
                             try {
                                 probe(config)
                             } catch (cancel: CancellationException) {
                                 throw cancel
+                            } catch (_: LanPermissionRequired) {
+                                ProbeResult.PermissionRequired
                             } catch (_: Exception) {
                                 ProbeResult.Offline("无法连接到共享目录")
                             }
@@ -101,7 +100,7 @@ internal fun probeSavedServers(
         launch {
             retryServerIds.collect { serverId ->
                 val index = saved.indexOfFirst { it.serverId == serverId }
-                if (index < 0 || !permitted()) return@collect
+                if (index < 0) return@collect
                 val config = saved[index]
                 lock.withLock {
                     current = current.toMutableList().apply { set(index, MonitoredServer(config, null)) }
@@ -130,7 +129,7 @@ class ServerStatusMonitor
         @ApplicationContext context: Context,
         saved: SavedLanServers,
         clients: LanClientRegistry,
-        permissions: LanPermissionManager,
+        permissions: LanAccessChecker,
         @IoDispatcher io: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
     ) : LanServerMonitor {
@@ -142,12 +141,15 @@ class ServerStatusMonitor
                 .flatMapLatest { configs ->
                     probeSavedServers(
                         configs,
-                        { permissions.currentState() == LanPermissionState.GRANTED },
                         serverRetries,
                     ) { listed ->
                         val (config, credentials) = saved.access(listed.serverId)
-                        permissions.requireAccess()
-                        clients[config.protocol].probe(config, credentials)
+                        val client = clients[config.protocol]
+                        classifyProbe(credentials) {
+                            permissions.withServerAccess(config.host) {
+                                client.probeEndpoint(config, credentials)
+                            }
+                        }
                     }
                 }.flowOn(io)
                 .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)

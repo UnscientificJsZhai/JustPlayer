@@ -1195,15 +1195,16 @@ private fun LanPlaybackRecovery(
 ) {
     LanServersHost(onOpen = { if (it is LanFolderRoute && it.serverId == target.serverId) retry() }) { servers, dispatch ->
         var awaitingPermission by rememberSaveable(target) { mutableStateOf(false) }
-        LaunchedEffect(target, servers.permission) {
-            if (servers.permission != LanPermissionState.GRANTED) {
+        val needsPermission = error == R.string.lan_permission_needed && servers.permission != LanPermissionState.GRANTED
+        LaunchedEffect(target, needsPermission) {
+            if (needsPermission) {
                 awaitingPermission = true
             } else if (awaitingPermission) {
                 awaitingPermission = false
                 retry()
             }
         }
-        if (servers.permission != LanPermissionState.GRANTED) {
+        if (needsPermission) {
             LanPermissionActions(servers.permission, dispatch)
         } else {
             Text(stringResource(error))

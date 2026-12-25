@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
 import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.withServerAccess
 import com.unscientificjszhai.justplayer.core.security.CredentialVault
 import com.unscientificjszhai.justplayer.core.security.credentialBinding
 import com.unscientificjszhai.justplayer.data.local.db.LanServerDao
@@ -146,13 +147,14 @@ class SavedLanServers
             secret: String?,
             target: LanLoginTarget,
         ) {
-            permissions.requireAccess()
             val client = clients[config.protocol]
             val credentials = secret?.let { LanCredentials(config.username, it) }
-            if (target.isFile) {
-                client.verifyFile(config, checkNotNull(credentials), target.relativePath)
-            } else {
-                client.verify(config, credentials, target.relativePath)
+            permissions.withServerAccess(config.host) {
+                if (target.isFile) {
+                    client.verifyFile(config, checkNotNull(credentials), target.relativePath)
+                } else {
+                    client.verify(config, credentials, target.relativePath)
+                }
             }
         }
 

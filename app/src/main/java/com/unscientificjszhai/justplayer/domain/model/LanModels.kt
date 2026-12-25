@@ -77,6 +77,9 @@ enum class AuthStatus { AUTHENTICATED, REQUIRED, REJECTED, SHARE_UNAVAILABLE }
 
 /** 对已添加共享服务器进行连通性及凭据探测的结果。 */
 sealed interface ProbeResult {
+    /** 已确认该服务器需要局域网权限，等待用户主动授权。 */
+    data object PermissionRequired : ProbeResult
+
     /**
      * 已与服务器通信，可根据认证状态决定是否提示登录。
      *

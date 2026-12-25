@@ -5,7 +5,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.navigation.toRoute
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.di.ApplicationScope
@@ -69,7 +69,7 @@ data class LanDirectoryState(
 class LanFolderViewModel internal constructor(
     savedState: SavedStateHandle,
     private val browser: LanFileBrowserRepository,
-    private val permissions: LanPermissionManager,
+    private val permissions: LanAccessChecker,
     private val thumbnails: LanThumbnailRepository,
     private val settings: SettingsRepository = SettingsRepository.inMemory(),
     private val watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
@@ -100,7 +100,7 @@ class LanFolderViewModel internal constructor(
     constructor(
         savedState: SavedStateHandle,
         browser: LanFileBrowserRepository,
-        permissions: LanPermissionManager,
+        permissions: LanAccessChecker,
         thumbnails: LanThumbnailRepository,
         settings: SettingsRepository,
         watchHistory: WatchHistoryRepository,
@@ -166,14 +166,7 @@ class LanFolderViewModel internal constructor(
 
     private fun reload(showRefreshing: Boolean) {
         listing?.cancel()
-        val permission = permissions.currentState()
-        lastPermission = permission
-        if (permission != LanPermissionState.GRANTED) {
-            loaded = false
-            rawNodes = emptyList()
-            updateState { LanDirectoryState(FolderState(route.title, sortOption = currentSort)) }
-            return
-        }
+        lastPermission = permissions.currentState()
         listing =
             viewModelScope.launch {
                 updateState {
