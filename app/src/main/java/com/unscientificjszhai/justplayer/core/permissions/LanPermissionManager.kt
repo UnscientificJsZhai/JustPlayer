@@ -27,7 +27,7 @@ class LanPermissionManager
          *
          * @return 可用于请求授权或显示设置引导的权限状态。
          */
-        fun currentState(): LanPermissionState =
+        override fun currentState(): LanPermissionState =
             when {
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN || context.checkSelfPermission(
                     PERMISSION,
@@ -39,13 +39,8 @@ class LanPermissionManager
             }
 
         /** 记录应用已经向系统请求过局域网访问权限。 */
-        fun markRequested() {
+        override fun markRequested() {
             history.edit { putBoolean("requested_lan", true) }
-        }
-
-        /** 在连接共享服务器前检查局域网权限，缺少权限时抛出安全异常。 */
-        override fun requireAccess() {
-            if (currentState() != LanPermissionState.GRANTED) throw SecurityException("需要局域网访问权限")
         }
 
         /** 定义系统局域网运行时权限的名称。 */

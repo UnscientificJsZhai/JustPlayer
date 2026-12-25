@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.ui.lan
 
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -10,9 +11,11 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
+import com.unscientificjszhai.justplayer.domain.model.AuthStatus
 import com.unscientificjszhai.justplayer.domain.model.LanProtocol
 import com.unscientificjszhai.justplayer.domain.model.LanServerConfig
 import com.unscientificjszhai.justplayer.domain.model.MonitoredServer
+import com.unscientificjszhai.justplayer.domain.model.ProbeResult
 import com.unscientificjszhai.justplayer.ui.home.HomeScreen
 import com.unscientificjszhai.justplayer.ui.home.HomeState
 import org.junit.Assert.assertEquals
@@ -53,6 +56,25 @@ class LanManagementPermissionTest {
         compose.onNodeWithText("打开系统应用设置").performClick()
 
         compose.runOnIdle { assertEquals(listOf(ServersIntent.OpenSettings), intents) }
+    }
+
+    /** 同时保存公网和局域网服务器时，缺少局域网权限不影响公网浏览。 */
+    @Test
+    fun homeLanSection_mixedServers_onlyLocalRowRequestsPermission() {
+        val intents = mutableListOf<ServersIntent>()
+        val publicServer =
+            MonitoredServer(
+                sampleServer.copy(serverId = "public", displayName = "远程服务器", host = "files.example.com"),
+                ProbeResult.Online(AuthStatus.AUTHENTICATED),
+            )
+        val state = ServersState(LanPermissionState.NOT_REQUESTED, listOf(MonitoredServer(sampleServer, null), publicServer))
+        compose.setContent {
+            LazyColumn { lanServerItems(state, false, {}, intents::add) }
+        }
+
+        compose.onNodeWithText("远程服务器", useUnmergedTree = true).performTouchInput { click() }
+        compose.onNodeWithText("卧室 NAS", useUnmergedTree = true).performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(ServersIntent.Browse(publicServer), ServersIntent.Authorize), intents) }
     }
 
     /** 首页局域网服务器遇撤权时，展示权限提示，点击服务器标题分发 `Authorize`。 */

@@ -3,8 +3,10 @@ package com.unscientificjszhai.justplayer.ui.lan
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.viewModelScope
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionRequired
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
+import com.unscientificjszhai.justplayer.core.permissions.isLanHost
 import com.unscientificjszhai.justplayer.core.withOperationFailure
 import com.unscientificjszhai.justplayer.data.lan.ShareUnavailable
 import com.unscientificjszhai.justplayer.domain.model.AuthStatus
@@ -25,6 +27,7 @@ import com.unscientificjszhai.justplayer.ui.navigation.AppDestination
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import com.unscientificjszhai.justplayer.ui.navigation.LanServersManageRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,7 +66,31 @@ data class ServersState(
     val error: Int? = null,
     val showPermissionPrompt: Boolean = false,
     val offlineServerIds: Set<String> = emptySet(),
-) : UiState
+) : UiState {
+    /**
+     * 判断指定已探测服务器当前是否需要向用户请求局域网访问权限。
+     *
+     * @param server 待判断的已保存服务器及其最近一次探测结果。
+     * @return 当局域网权限未授予，且该服务器为局域网主机或探测被权限拦截时返回真。
+     */
+    fun needsPermission(server: MonitoredServer): Boolean =
+        permission != LanPermissionState.GRANTED &&
+            (server.status == ProbeResult.PermissionRequired || isLanHost(server.config.host))
+
+    /**
+     * 判断正在浏览的共享目录当前是否需要向用户请求局域网访问权限。
+     *
+     * @param serverId 当前打开目录所属的服务器标识。
+     * @param error 目录读取返回的错误提示资源，无错误时为空。
+     * @return 当局域网权限未授予，且目录已报缺权限错误或对应服务器需局域网权限时返回真。
+     */
+    fun needsPermission(
+        serverId: String,
+        error: Int?,
+    ): Boolean =
+        permission != LanPermissionState.GRANTED &&
+            (error == R.string.lan_permission_needed || servers.any { it.config.serverId == serverId && needsPermission(it) })
+}
 
 /** 表示服务器管理、访问授权和共享浏览操作。 */
 sealed interface ServersIntent : UiIntent {
@@ -100,11 +127,8 @@ sealed interface ServersIntent : UiIntent {
     /** 进入服务器管理列表。 */
     data object Manage : ServersIntent
 
-    /** 点击新增服务器入口：若无局域网权限则先请求授权，授权后自动打开新增窗口。 */
+    /** 直接打开新增表单，在填写地址后按需提示授权。 */
     data object RequestAdd : ServersIntent
-
-    /** 创建一份供新增服务器填写的配置草稿。 */
-    data object Add : ServersIntent
 
     /** 关闭当前可取消的编辑、登录或移除对话框。 */
     data object Dismiss : ServersIntent
@@ -215,9 +239,9 @@ class LanServersViewModel
     constructor(
         private val monitor: LanServerMonitor,
         private val repository: LanServerRepository,
-        private val permissions: LanPermissionManager,
+        private val permissions: LanAccessChecker,
     ) : MviViewModel<ServersState, ServersIntent, ServersEffect>(ServersState(permissions.currentState())) {
-        private var pendingAddAfterPermission = false
+        private var pendingPermission: CompletableDeferred<Boolean>? = null
         private var submission: Job? = null
 
         init {
@@ -229,7 +253,7 @@ class LanServersViewModel
                                 val id = server.config.serverId
                                 when (server.status) {
                                     is ProbeResult.Offline -> id
-                                    is ProbeResult.Online -> null
+                                    is ProbeResult.Online, ProbeResult.PermissionRequired -> null
                                     null -> id.takeIf { it in state.offlineServerIds }
                                 }
                             }
@@ -247,12 +271,24 @@ class LanServersViewModel
         override fun dispatch(intent: ServersIntent) {
             when (intent) {
                 ServersIntent.Refresh -> {
-                    updateState { it.copy(permission = permissions.currentState()) }
+                    val current = permissions.currentState()
+                    updateState {
+                        it.copy(
+                            permission = current,
+                            showPermissionPrompt = it.showPermissionPrompt && current != LanPermissionState.GRANTED,
+                        )
+                    }
                     monitor.refresh()
                 }
 
                 is ServersIntent.Retry -> {
-                    updateState { it.copy(permission = permissions.currentState()) }
+                    val current = permissions.currentState()
+                    updateState {
+                        it.copy(
+                            permission = current,
+                            showPermissionPrompt = it.showPermissionPrompt && current != LanPermissionState.GRANTED,
+                        )
+                    }
                     monitor.refreshServer(intent.serverId)
                 }
 
@@ -264,7 +300,6 @@ class LanServersViewModel
                 is ServersIntent.PermissionResult -> onPermissionResult(intent)
 
                 ServersIntent.DismissPermissionPrompt -> {
-                    pendingAddAfterPermission = false
                     updateState { it.copy(showPermissionPrompt = false) }
                 }
 
@@ -272,9 +307,7 @@ class LanServersViewModel
 
                 ServersIntent.Manage -> sendEffect(ServersEffect.Navigate(LanServersManageRoute))
 
-                ServersIntent.RequestAdd -> requestAdd()
-
-                ServersIntent.Add -> beginAdd()
+                ServersIntent.RequestAdd -> beginAdd()
 
                 ServersIntent.Dismiss -> dismissEditor()
 
@@ -304,31 +337,32 @@ class LanServersViewModel
         private fun onPermissionResult(intent: ServersIntent.PermissionResult) {
             val currentPermission = permissions.currentState()
             val granted = intent.granted || currentPermission == LanPermissionState.GRANTED
-            updateState { it.copy(permission = currentPermission) }
-            monitor.refresh()
-            val shouldOpenAdd = pendingAddAfterPermission
-            pendingAddAfterPermission = false
-            if (granted) {
-                if (shouldOpenAdd) dispatch(ServersIntent.Add)
-            } else {
-                updateState { it.copy(showPermissionPrompt = true) }
+            updateState {
+                it.copy(
+                    permission = if (granted) LanPermissionState.GRANTED else currentPermission,
+                    showPermissionPrompt = !granted,
+                )
             }
+            monitor.refresh()
+            pendingPermission?.complete(granted)
         }
 
-        private fun requestAdd() {
-            val currentPermission = permissions.currentState()
-            updateState { it.copy(permission = currentPermission) }
-            if (currentPermission == LanPermissionState.GRANTED) {
-                dispatch(ServersIntent.Add)
-            } else {
-                pendingAddAfterPermission = true
+        private suspend fun requestConnectionPermission(): Boolean {
+            val result = CompletableDeferred<Boolean>()
+            pendingPermission = result
+            return try {
                 dispatch(ServersIntent.Authorize)
+                result.await()
+            } finally {
+                pendingPermission = null
             }
         }
 
         private fun beginAdd() {
+            val permission = permissions.currentState()
             updateState {
                 it.copy(
+                    permission = permission,
                     editing =
                         LanServerConfig(
                             displayName = "",
@@ -355,7 +389,7 @@ class LanServersViewModel
 
         private fun browseServer(intent: ServersIntent.Browse) {
             val server = intent.server
-            if (uiState.value.permission != LanPermissionState.GRANTED) {
+            if (uiState.value.needsPermission(server)) {
                 dispatch(ServersIntent.Authorize)
             } else if (server.status is ProbeResult.Online) {
                 when (server.status.authStatus) {
@@ -382,11 +416,18 @@ class LanServersViewModel
                 val beginCommit: suspend () -> Unit = {
                     withContext(Dispatchers.Main.immediate) { updateState { it.copy(canCancel = false) } }
                 }
-                val saved =
+                suspend fun connect() =
                     if (intent.existing) {
                         repository.save(intent.config, intent.password, target, requireExisting = true, onCommit = beginCommit)
                     } else {
                         repository.add(intent.config, intent.password, onCommit = beginCommit)
+                    }
+                val saved =
+                    try {
+                        connect()
+                    } catch (_: LanPermissionRequired) {
+                        if (!requestConnectionPermission()) return@mutate
+                        connect()
                     }
                 updateState { it.copy(editing = null, login = null, loginTarget = LanLoginTarget()) }
                 if (intent.openAfter) browse(saved, target.directoryPath)

@@ -109,6 +109,7 @@ fun LanServersHost(
             state.error,
             iconActions = iconLoginActions && state.login != null,
             cancelEnabled = state.canCancel,
+            hasLanPermission = state.permission == LanPermissionState.GRANTED,
             onIntent = model::dispatch,
         )
     }
@@ -163,8 +164,9 @@ internal fun LazyListScope.lanServerItems(
     onIntent: (ServersIntent) -> Unit,
 ) {
     if (state.servers.isEmpty()) return
-    if (state.permission != LanPermissionState.GRANTED) {
-        items(state.servers, key = { "lan-${it.config.serverId}" }) { server ->
+    val (restricted, accessible) = state.servers.partition(state::needsPermission)
+    if (restricted.isNotEmpty()) {
+        items(restricted, key = { "lan-${it.config.serverId}" }) { server ->
             val permissionText =
                 stringResource(
                     if (state.permission == LanPermissionState.NOT_REQUESTED) {
@@ -192,11 +194,10 @@ internal fun LazyListScope.lanServerItems(
                 modifier = Modifier.semantics { stateDescription = permissionText },
             )
         }
-        return
     }
 
-    val online = state.servers.filter { it.status !is ProbeResult.Offline }
-    val offline = state.servers.filter { it.status is ProbeResult.Offline }
+    val online = accessible.filter { it.status !is ProbeResult.Offline }
+    val offline = accessible.filter { it.status is ProbeResult.Offline }
     items(online, key = { "lan-${it.config.serverId}" }) { server ->
         ServerRow(
             server = server,
@@ -275,6 +276,8 @@ private fun ServerRow(
             stringResource(if (permission == LanPermissionState.NOT_REQUESTED) R.string.lan_not_requested else R.string.lan_denied)
         } else {
             when (val probe = server.status) {
+                ProbeResult.PermissionRequired -> stringResource(R.string.lan_permission_row_hint)
+
                 null -> {
                     stringResource(R.string.lan_checking)
                 }
@@ -325,7 +328,7 @@ fun LanServersManageScreen(
             contentPadding = PaddingValues(top = 16.dp, bottom = LocalBottomSystemInset.current + 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (state.permission != LanPermissionState.GRANTED) {
+            if (state.servers.any(state::needsPermission)) {
                 item {
                     Column(Modifier.padding(horizontal = 16.dp)) {
                         LanPermissionActions(state.permission, onIntent)
@@ -341,7 +344,7 @@ fun LanServersManageScreen(
             items(state.servers, key = { it.config.serverId }) { server ->
                 ServerRow(
                     server = server,
-                    permission = state.permission,
+                    permission = if (state.needsPermission(server)) state.permission else LanPermissionState.GRANTED,
                     onClick = { onIntent(ServersIntent.Edit(server.config)) },
                 )
             }

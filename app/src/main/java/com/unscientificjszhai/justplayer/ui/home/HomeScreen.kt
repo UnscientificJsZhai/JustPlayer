@@ -58,7 +58,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unscientificjszhai.justplayer.R
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.MediaPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.launchAllFilesAccessSettings
 import com.unscientificjszhai.justplayer.domain.model.LocalFolderId
@@ -141,7 +140,7 @@ fun HomeDestination(
         HomeScreen(
             state = state,
             onIntent = model::dispatch,
-            refreshingServers = servers.permission == LanPermissionState.GRANTED && servers.servers.any { it.status == null },
+            refreshingServers = servers.servers.any { it.status == null && !servers.needsPermission(it) },
             onRefresh = {
                 model.dispatch(HomeIntent.Refresh)
                 dispatch(ServersIntent.Refresh)

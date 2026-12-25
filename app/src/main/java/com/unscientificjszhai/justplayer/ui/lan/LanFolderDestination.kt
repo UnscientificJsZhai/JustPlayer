@@ -125,7 +125,7 @@ internal fun LanFolderContent(
     thumbnail: suspend (LanRemoteNode, Boolean) -> Bitmap? = { _, _ -> null },
     onLongPressEntry: ((BrowserActionTarget) -> Unit)? = null,
 ) {
-    val hasPermission = servers.permission == LanPermissionState.GRANTED
+    val hasPermission = !servers.needsPermission(serverId, state.error)
     val error =
         if (serverId in servers.offlineServerIds && state.error != R.string.lan_tls_error) {
             R.string.lan_connection_failed
@@ -145,7 +145,14 @@ internal fun LanFolderContent(
         AppPage(state.folder.title, onBack) {
             PullToRefreshBox(
                 isRefreshing = refresh.isRefreshing,
-                onRefresh = { if (hasPermission) refresh.onRefresh() else onServerIntent(ServersIntent.Refresh) },
+                onRefresh = {
+                    if (hasPermission) {
+                        refresh.onRefresh()
+                    } else {
+                        onServerIntent(ServersIntent.Refresh)
+                        onFolderIntent(FolderIntent.Refresh)
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             ) {
                 Box(

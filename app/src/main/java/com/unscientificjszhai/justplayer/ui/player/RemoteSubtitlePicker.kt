@@ -9,7 +9,11 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
@@ -34,7 +38,9 @@ import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiState
 import com.unscientificjszhai.justplayer.ui.components.AccessibleIconButton
 import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
+import com.unscientificjszhai.justplayer.ui.lan.LanServersViewModel
 import com.unscientificjszhai.justplayer.ui.lan.ServersIntent
+import com.unscientificjszhai.justplayer.ui.lan.ServersState
 import com.unscientificjszhai.justplayer.ui.lan.connectionError
 import com.unscientificjszhai.justplayer.ui.navigation.LanFolderRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -147,6 +153,7 @@ class SubtitleBrowserViewModel
  * @param kind 要浏览的轨道文件类型，默认为字幕。
  * @param showRootBack 服务器根目录层级是否渲染内置返回按钮；当外层面板顶栏已提供返回键时传假。
  * @param model 管理当前目录和异步列举操作的视图模型。
+ * @param serversModel 维护服务器列表与局域网授权状态的视图模型。
  */
 @Composable
 fun RemoteSubtitlePicker(
@@ -155,79 +162,123 @@ fun RemoteSubtitlePicker(
     kind: RemoteTrackKind = RemoteTrackKind.SUBTITLE,
     showRootBack: Boolean = true,
     model: SubtitleBrowserViewModel = hiltViewModel(),
+    serversModel: LanServersViewModel = hiltViewModel(),
 ) {
     val state by model.uiState.collectAsStateWithLifecycle()
     val folder = state.folder.takeIf { state.kind == kind }
-    val fileIcon = if (kind == RemoteTrackKind.AUDIO) R.drawable.ic_audiotrack else R.drawable.ic_subtitles
     val loadingRes = if (kind == RemoteTrackKind.AUDIO) R.string.loading_media_folder else R.string.loading_subtitle_folder
     LanServersHost(
         onOpen = { if (it is LanFolderRoute) model.dispatch(SubtitleBrowserIntent.Enter(it, kind)) },
+        model = serversModel,
         iconLoginActions = true,
     ) { servers, handle ->
         if (folder != null || showRootBack) {
             AccessibleIconButton(R.drawable.ic_back, R.string.back) {
-                if (folder == null) {
-                    onClose()
-                } else if (folder.remotePath.isEmpty()) {
-                    model.dispatch(SubtitleBrowserIntent.Servers)
-                } else {
-                    model.dispatch(
-                        SubtitleBrowserIntent.Enter(
-                            folder.copy(remotePath = folder.remotePath.substringBeforeLast('/', "")),
-                            kind,
-                        ),
-                    )
+                when {
+                    folder == null -> onClose()
+                    folder.remotePath.isEmpty() -> model.dispatch(SubtitleBrowserIntent.Servers)
+                    else -> {
+                        val parent = folder.remotePath.substringBeforeLast('/', "")
+                        model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = parent), kind))
+                    }
                 }
             }
         }
-        when {
-            servers.permission != LanPermissionState.GRANTED -> {
-                Text(stringResource(R.string.lan_permission_needed))
-                Row {
-                    AccessibleIconButton(R.drawable.ic_lock_open, R.string.allow_lan) { handle(ServersIntent.Authorize) }
-                    AccessibleIconButton(R.drawable.ic_settings, R.string.system_app_settings) {
-                        handle(ServersIntent.OpenSettings)
-                    }
+        val needsPermission =
+            if (folder == null) {
+                servers.servers.any(servers::needsPermission)
+            } else {
+                servers.needsPermission(folder.serverId, state.error)
+            }
+        var awaitingPermission by rememberSaveable(folder, kind) { mutableStateOf(false) }
+        val grantedAfterPermissionError =
+            state.error == R.string.lan_permission_needed && servers.permission == LanPermissionState.GRANTED
+        val reloadingAfterGrant = folder != null && !needsPermission && (awaitingPermission || grantedAfterPermissionError)
+        LaunchedEffect(folder, kind, needsPermission, servers.permission) {
+            if (folder == null) {
+                awaitingPermission = false
+            } else if (needsPermission) {
+                awaitingPermission = true
+            } else if (awaitingPermission || grantedAfterPermissionError) {
+                awaitingPermission = false
+                model.dispatch(SubtitleBrowserIntent.Enter(folder, kind))
+            }
+        }
+        if (needsPermission) {
+            Text(stringResource(R.string.lan_permission_needed))
+            Row {
+                AccessibleIconButton(R.drawable.ic_lock_open, R.string.allow_lan) { handle(ServersIntent.Authorize) }
+                AccessibleIconButton(R.drawable.ic_settings, R.string.system_app_settings) {
+                    handle(ServersIntent.OpenSettings)
                 }
             }
-
-            folder == null -> {
-                if (servers.servers.isEmpty()) Text(stringResource(R.string.no_servers))
-                servers.servers.forEach { server ->
-                    SubtitleBrowserItem(server.config.displayName, R.drawable.ic_server, enabled = server.status is ProbeResult.Online) {
-                        handle(ServersIntent.Browse(server))
-                    }
-                }
-                AccessibleIconButton(R.drawable.ic_refresh, R.string.refresh_servers) { handle(ServersIntent.Refresh) }
-            }
-
-            else -> {
+        }
+        if (folder == null) {
+            RemoteSubtitleServerList(servers, handle)
+        } else if (!needsPermission) {
+            if (reloadingAfterGrant) {
                 Text(folder.remotePath.ifEmpty { folder.title })
-                state.error?.let {
-                    Text(stringResource(it))
-                    Row {
-                        if (it == R.string.lan_login_failed) {
-                            servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
-                                AccessibleIconButton(R.drawable.ic_lock_open, R.string.login_server) {
-                                    handle(ServersIntent.Authenticate(server.config, LanLoginTarget(folder.remotePath)))
-                                }
-                            }
-                        }
-                        AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_lan) {
-                            model.dispatch(SubtitleBrowserIntent.Enter(folder, kind))
-                        }
+                Text(stringResource(loadingRes))
+            } else {
+                RemoteSubtitleFolderContent(
+                    folder = folder,
+                    state = state,
+                    servers = servers,
+                    onSelect = onSelect,
+                    onEnter = { model.dispatch(SubtitleBrowserIntent.Enter(it, kind)) },
+                    onServerIntent = handle,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteSubtitleServerList(
+    servers: ServersState,
+    onServerIntent: (ServersIntent) -> Unit,
+) {
+    if (servers.servers.isEmpty()) Text(stringResource(R.string.no_servers))
+    servers.servers.filterNot(servers::needsPermission).forEach { server ->
+        SubtitleBrowserItem(server.config.displayName, R.drawable.ic_server, enabled = server.status is ProbeResult.Online) {
+            onServerIntent(ServersIntent.Browse(server))
+        }
+    }
+    AccessibleIconButton(R.drawable.ic_refresh, R.string.refresh_servers) { onServerIntent(ServersIntent.Refresh) }
+}
+
+@Composable
+private fun RemoteSubtitleFolderContent(
+    folder: LanFolderRoute,
+    state: SubtitleBrowserState,
+    servers: ServersState,
+    onSelect: (String, String) -> Unit,
+    onEnter: (LanFolderRoute) -> Unit,
+    onServerIntent: (ServersIntent) -> Unit,
+) {
+    val fileIcon = if (state.kind == RemoteTrackKind.AUDIO) R.drawable.ic_audiotrack else R.drawable.ic_subtitles
+    val loadingRes = if (state.kind == RemoteTrackKind.AUDIO) R.string.loading_media_folder else R.string.loading_subtitle_folder
+    Text(folder.remotePath.ifEmpty { folder.title })
+    state.error?.let {
+        Text(stringResource(it))
+        Row {
+            if (it == R.string.lan_login_failed) {
+                servers.servers.find { server -> server.config.serverId == folder.serverId }?.let { server ->
+                    AccessibleIconButton(R.drawable.ic_lock_open, R.string.login_server) {
+                        onServerIntent(ServersIntent.Authenticate(server.config, LanLoginTarget(folder.remotePath)))
                     }
                 }
-                if (state.loading) Text(stringResource(loadingRes))
-                state.nodes.forEach { node ->
-                    SubtitleBrowserItem(node.name, if (node.directory) R.drawable.ic_folder else fileIcon) {
-                        if (node.directory) {
-                            model.dispatch(SubtitleBrowserIntent.Enter(folder.copy(remotePath = node.relativePath), kind))
-                        } else {
-                            onSelect(LanMediaKey(folder.serverId, node.relativePath).encode(), node.name)
-                        }
-                    }
-                }
+            }
+            AccessibleIconButton(R.drawable.ic_refresh, R.string.retry_lan) { onEnter(folder) }
+        }
+    }
+    if (state.loading) Text(stringResource(loadingRes))
+    state.nodes.forEach { node ->
+        SubtitleBrowserItem(node.name, if (node.directory) R.drawable.ic_folder else fileIcon) {
+            if (node.directory) {
+                onEnter(folder.copy(remotePath = node.relativePath))
+            } else {
+                onSelect(LanMediaKey(folder.serverId, node.relativePath).encode(), node.name)
             }
         }
     }

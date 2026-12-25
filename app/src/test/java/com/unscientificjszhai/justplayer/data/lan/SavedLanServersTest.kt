@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
 import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.security.CredentialVault
 import com.unscientificjszhai.justplayer.core.security.credentialBinding
 import com.unscientificjszhai.justplayer.data.local.db.LanServerDao
@@ -262,14 +263,14 @@ class SavedLanServersTest {
     /**
      * 可切换授权结果的局域网访问检查替身。
      *
-     * @property granted 为假时 [requireAccess] 抛出安全异常。
+     * @property granted 为假时局域网连接检查将抛出安全异常。
      */
     private class FakeLanAccessChecker : LanAccessChecker {
         var granted = true
 
-        override fun requireAccess() {
-            if (!granted) throw SecurityException("需要局域网访问权限")
-        }
+        override fun currentState() = if (granted) LanPermissionState.GRANTED else LanPermissionState.DENIED_OR_REVOKED
+
+        override fun markRequested() = Unit
     }
 
     /**

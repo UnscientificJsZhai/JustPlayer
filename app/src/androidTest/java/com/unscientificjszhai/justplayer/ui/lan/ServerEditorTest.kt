@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
@@ -44,6 +45,34 @@ import org.junit.runner.RunWith
 class ServerEditorTest {
     @get:Rule
     val compose = createComposeRule()
+
+    /** 只有未授权的局域网地址显示按钮，授予权限后仍保留正在编辑的地址。 */
+    @Test
+    fun serverEditor_permissionHintTracksAddressAndGrant() {
+        val initial = LanServerConfig(displayName = "", protocol = LanProtocol.SMB, host = "", shareOrBasePath = "")
+        val intents = mutableListOf<ServersIntent>()
+        val granted = mutableStateOf(false)
+        compose.setContent {
+            ServerEditor(initial, false, false, false, null, hasLanPermission = granted.value, onIntent = intents::add)
+        }
+
+        val address = compose.onNodeWithText("服务器地址")
+        val authorize = compose.onNodeWithText("授权")
+        authorize.assertDoesNotExist()
+        address.performTextReplacement("smb://192.168.1.5/video")
+        authorize.assertIsDisplayed()
+        address.performTextReplacement("https://files.example.com/nas.local")
+        authorize.assertDoesNotExist()
+        address.performTextReplacement("ftp://[fd00::42]:21")
+        compose.runOnIdle { assertTrue(intents.isEmpty()) }
+        authorize.assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(ServersIntent.Authorize), intents)
+            granted.value = true
+        }
+        authorize.assertDoesNotExist()
+        compose.onNodeWithText("ftp://[fd00::42]:21").assertIsDisplayed()
+    }
 
     /** 输入 SMB 地址、关闭匿名开关并填写账号密码后提交，确认分发解析后的主机与账号凭据。 */
     @Test

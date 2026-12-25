@@ -1,6 +1,7 @@
 package com.unscientificjszhai.justplayer.data.lan
 
-import com.unscientificjszhai.justplayer.core.permissions.LanPermissionManager
+import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
+import com.unscientificjszhai.justplayer.core.permissions.withServerAccess
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.LanRemoteNode
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
@@ -21,7 +22,7 @@ class RemoteFiles
     constructor(
         private val servers: SavedLanServers,
         private val clients: LanClientRegistry,
-        private val permissions: LanPermissionManager,
+        private val permissions: LanAccessChecker,
         @param:IoDispatcher private val io: CoroutineDispatcher,
     ) : LanFileBrowserRepository {
         /**
@@ -37,8 +38,9 @@ class RemoteFiles
         ): List<LanRemoteNode> =
             withContext(io) {
                 val (config, credentials) = servers.access(serverId)
-                permissions.requireAccess()
-                clients[config.protocol].list(config, credentials, relativePath)
+                permissions.withServerAccess(config.host) {
+                    clients[config.protocol].list(config, credentials, relativePath)
+                }
             }
 
         /**
@@ -54,8 +56,9 @@ class RemoteFiles
         ): RandomAccessRemoteStream =
             withContext(io) {
                 val (config, credentials) = servers.access(serverId)
-                permissions.requireAccess()
                 require(!file.directory) { "请选择文件" }
-                clients[config.protocol].open(config, credentials, file)
+                permissions.withServerAccess(config.host) {
+                    clients[config.protocol].open(config, credentials, file)
+                }
             }
     }
