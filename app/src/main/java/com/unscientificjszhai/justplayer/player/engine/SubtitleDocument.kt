@@ -1,6 +1,11 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Path
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.StringReader
 import java.util.Locale
 
 private const val DEFAULT_PLAY_RES_X = 384f
@@ -54,7 +59,9 @@ private const val GREEN_SHIFT = 8
 private const val COLOR_WHITE = -0x1
 private const val COLOR_BLACK = -0x1000000
 private const val DEFAULT_PERCENT = 100f
-private const val MAX_STREAM_ASS_PACKETS = 4_096
+private const val MAX_STREAM_ASS_PACKETS = 8_192
+private const val EXPIRED_STREAM_KEEP_MARGIN_MS = 15_000L
+private const val ASS_PEEK_BYTES = 4_096
 private const val MATROSKA_ASS_FIELD_COUNT = 9
 private const val ASS_EFFECT_COLUMN_INDEX = 7
 private const val ASS_TEXT_COLUMN_INDEX = 8
@@ -225,26 +232,55 @@ internal data class AssStreamPacket(
 )
 
 /**
+ * 描述 [EmbeddedAssStreamBuffer.snapshotSince] 返回的增量数据包快照与过期修剪水位线。
+ *
+ * @property flushGeneration 当前流式清空代数，变化表示发生 Seek 重置。
+ * @property prunedBeforeMs 缓冲区已淘汰过期事件的截止时刻（毫秒），供原生 `ass_prune_events` 同步修剪。
+ * @property newPackets 序号严格大于调用方已同步序号的新数据包列表。
+ */
+internal data class AssStreamDelta(
+    val flushGeneration: Long,
+    val prunedBeforeMs: Long,
+    val newPackets: List<AssStreamPacket>,
+)
+
+/**
  * 线程安全地保存流式内嵌 ASS/SSA 轨道的 `CodecPrivate` 头部与原始对白数据包。
  *
- * 纯 Kotlin 实现不依赖 JNI，使 JVM 单元测试可完整验证流式解析与 Seek 清空语义；
- * 在 Android 设备上由 [SubtitleOverlayRenderer] 增量同步给原生 `libass` 轨道。
+ * 使用 `ArrayDeque` 与 `HashSet` 实现 O(1) 去重，容量超限时优先淘汰已过期事件并保留尚未过期的长跨度特效，
+ * 淘汰与清空时同步维护去重表防止内存无限增长；增量同步按单调递增的 [AssStreamPacket.id] 切片，杜绝长流断流。
  *
  * @property codecPrivate 容器提供的原始 ASS/SSA 头部文本（`[Script Info]` 与样式表）。
  */
 internal class EmbeddedAssStreamBuffer(
     val codecPrivate: String,
 ) {
+    /**
+     * 用于 O(1) 去重的流式数据包内容键。
+     *
+     * @property startMs 开始时间，单位毫秒。
+     * @property durationMs 持续时间，单位毫秒。
+     * @property payload 原始载荷文本。
+     */
+    private data class PacketKey(
+        val startMs: Long,
+        val durationMs: Long,
+        val payload: String,
+    )
+
     private val lock = Any()
-    private val packets = mutableListOf<AssStreamPacket>()
+    private val packets = ArrayDeque<AssStreamPacket>()
+    private val seenKeys = HashSet<PacketKey>()
     private var nextPacketId: Long = 1L
+    private var latestStartMs: Long = 0L
+    private var prunedBeforeMs: Long = 0L
 
     @Volatile
     var flushGeneration: Long = 0L
         private set
 
     /**
-     * 追加一条从解复用器收到的流式 ASS/SSA 对白行并去重。
+     * 追加一条从解复用器收到的流式 ASS/SSA 对白行并执行 O(1) 去重。
      *
      * @param rawLine 原始样本行（可为 Media3 合成的 `Dialogue: 0:00:00:00,<dur>,<9字段>` 或标准 `Dialogue:` 行）。
      * @param startUs 样本时间戳起点，单位微秒。
@@ -258,26 +294,26 @@ internal class EmbeddedAssStreamBuffer(
         val clean = rawLine.replace("\u0000", "").trim()
         if (clean.isEmpty() || clean.startsWith("Comment:", ignoreCase = true)) return
         val packet = parseStreamPacket(clean, startUs, fallbackDurationUs)
+        val key = PacketKey(packet.startMs, packet.durationMs, packet.payload)
         synchronized(lock) {
-            val duplicate =
-                packets.any { existing ->
-                    existing.startMs == packet.startMs &&
-                        existing.durationMs == packet.durationMs &&
-                        existing.payload == packet.payload
-                }
-            if (!duplicate) {
-                packets += packet.copy(id = nextPacketId++)
-                while (packets.size > MAX_STREAM_ASS_PACKETS) {
-                    packets.removeAt(0)
-                }
+            if (!seenKeys.add(key)) return
+            packets.addLast(packet.copy(id = nextPacketId++))
+            if (packet.startMs > latestStartMs) {
+                latestStartMs = packet.startMs
+            }
+            if (packets.size > MAX_STREAM_ASS_PACKETS) {
+                evictOverflowLocked()
             }
         }
     }
 
-    /** 清空已缓冲的流式数据包并递增清空代数（用于 Seek 重置）。 */
+    /** 清空已缓冲的流式数据包与去重集合，并递增清空代数（用于 Seek 重置）。 */
     fun flush() {
         synchronized(lock) {
             packets.clear()
+            seenKeys.clear()
+            latestStartMs = 0L
+            prunedBeforeMs = 0L
             flushGeneration++
         }
     }
@@ -294,7 +330,7 @@ internal class EmbeddedAssStreamBuffer(
         }
 
     /**
-     * 返回当前清空代数与已收到数据包列表的只读快照，供渲染器增量推送至原生 `libass`。
+     * 返回当前清空代数与已收到数据包列表的只读快照。
      *
      * @return `(flushGeneration, packets)` 二元组。
      */
@@ -302,6 +338,66 @@ internal class EmbeddedAssStreamBuffer(
         synchronized(lock) {
             flushGeneration to packets.toList()
         }
+
+    /**
+     * 基于单调递增的数据包序号执行 O(log N) 二分切片，仅返回 `id > lastSyncedId` 的新增数据包与修剪水位线。
+     *
+     * @param lastSyncedId 上一次已同步至原生 `libass` 的最大数据包 ID。
+     * @return 含清空代数、过期修剪时刻与增量数据包列表的快照。
+     */
+    fun snapshotSince(lastSyncedId: Long): AssStreamDelta =
+        synchronized(lock) {
+            if (packets.isEmpty() || packets.last().id <= lastSyncedId) {
+                return@synchronized AssStreamDelta(flushGeneration, prunedBeforeMs, emptyList())
+            }
+            val startIdx = findFirstIndexAfter(lastSyncedId)
+            val result = ArrayList<AssStreamPacket>(packets.size - startIdx)
+            for (i in startIdx until packets.size) {
+                result += packets[i]
+            }
+            AssStreamDelta(flushGeneration, prunedBeforeMs, result)
+        }
+
+    private fun findFirstIndexAfter(lastSyncedId: Long): Int {
+        var lo = 0
+        var hi = packets.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (packets[mid].id <= lastSyncedId) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private fun evictOverflowLocked() {
+        val expireCutoff = (latestStartMs - EXPIRED_STREAM_KEEP_MARGIN_MS).coerceAtLeast(0L)
+        if (expireCutoff > 0L) {
+            var evictedExpired = false
+            val kept = ArrayList<AssStreamPacket>(packets.size)
+            for (packet in packets) {
+                if (packet.startMs + packet.durationMs < expireCutoff) {
+                    seenKeys.remove(PacketKey(packet.startMs, packet.durationMs, packet.payload))
+                    evictedExpired = true
+                } else {
+                    kept += packet
+                }
+            }
+            if (evictedExpired) {
+                packets.clear()
+                packets.addAll(kept)
+                if (expireCutoff > prunedBeforeMs) {
+                    prunedBeforeMs = expireCutoff
+                }
+            }
+        }
+        while (packets.size > MAX_STREAM_ASS_PACKETS) {
+            val dropped = packets.removeFirst()
+            seenKeys.remove(PacketKey(dropped.startMs, dropped.durationMs, dropped.payload))
+        }
+    }
 
     private fun parseStreamPacket(
         cleanLine: String,
@@ -379,16 +475,17 @@ internal class EmbeddedAssStreamBuffer(
 }
 
 /**
- * 保存一份完整或流式字幕轨道的脚本头信息、样式表、原文与事件列表。
+ * 保存一份完整、磁盘索引化或流式字幕轨道的脚本头信息、样式表、原文与事件列表。
  *
  * @property format 字幕格式类型。
  * @property playResX 脚本水平分辨率。
  * @property playResY 脚本垂直分辨率。
  * @property styles 已解析的 ASS/SSA 样式映射（按小写名称索引）。
  * @property eventFormatColumns `[Events]` 中 `Format:` 声明的列名序列（小写）。
- * @property cues 已解析的字幕事件列表。
- * @property rawAssScript 完整 ASS/SSA 脚本文本（外挂文件或暂停重建脚本），供原生 `libass` 直接加载。
+ * @property cues 已解析的字幕事件列表（SRT/WebVTT 或内存回退路径使用）。
+ * @property rawAssScript 完整 ASS/SSA 脚本文本（内嵌重建或测试脚本），供原生 `libass` 直接加载。
  * @property assStreamBuffer 流式内嵌 ASS/SSA 轨道数据包缓冲，供原生 `libass` 增量渲染。
+ * @property indexedAssTrack 磁盘支持的零装箱窗口化 ASS/SSA 索引轨道，用于大体积外挂 ASS 字幕。
  */
 internal data class SubtitleDocument(
     val format: SubtitleFormatKind,
@@ -399,17 +496,54 @@ internal data class SubtitleDocument(
     val cues: List<SubtitleCueEvent> = emptyList(),
     val rawAssScript: String? = null,
     val assStreamBuffer: EmbeddedAssStreamBuffer? = null,
+    val indexedAssTrack: IndexedAssTrack? = null,
 ) {
+    private val cueTimelineIndex: TimelineBucketIndex? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (cues.isEmpty()) return@lazy null
+        val starts = IntArray(cues.size)
+        val ends = IntArray(cues.size)
+        for (i in cues.indices) {
+            val cue = cues[i]
+            starts[i] = (cue.startUs / MICROS_PER_MILLISECOND).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            ends[i] = ((cue.endUs + MICROS_PER_MILLISECOND - 1L) / MICROS_PER_MILLISECOND)
+                .coerceIn(0L, Int.MAX_VALUE.toLong())
+                .toInt()
+        }
+        TimelineBucketIndex(starts, ends, cues.size)
+    }
+
     /**
      * 查询指定时刻全部生效的字幕事件，按层级和原始顺序排序。
+     *
+     * 基于懒构建的 [TimelineBucketIndex] 执行 O(1) 时间分桶查询，并在微秒粒度做精确边界验证；
+     * 若文档仅持有磁盘索引轨道 [indexedAssTrack]，则在无 `libass` 回退路径下按需读取当前时刻对白。
      *
      * @param timeUs 媒体时间，单位为微秒。
      * @return 在 [timeUs] 生效的事件列表。
      */
-    fun activeCues(timeUs: Long): List<SubtitleCueEvent> =
-        cues
-            .filter { timeUs in it.startUs until it.endUs }
-            .sortedWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
+    fun activeCues(timeUs: Long): List<SubtitleCueEvent> {
+        if (timeUs < 0L) return emptyList()
+        if (cues.isNotEmpty()) {
+            val index = cueTimelineIndex ?: return emptyList()
+            val timeMs = (timeUs / MICROS_PER_MILLISECOND).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            val candidateIds = index.queryAt(timeMs)
+            if (candidateIds.isEmpty()) return emptyList()
+            val matched = ArrayList<SubtitleCueEvent>(candidateIds.size)
+            for (id in candidateIds) {
+                val cue = cues[id]
+                if (timeUs in cue.startUs until cue.endUs) {
+                    matched += cue
+                }
+            }
+            matched.sortWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
+            return matched
+        }
+        val indexed = indexedAssTrack
+        if (indexed != null) {
+            return indexed.parseActiveCuesFallback(timeUs)
+        }
+        return emptyList()
+    }
 }
 
 /**
@@ -423,6 +557,110 @@ internal object SubtitleParser {
     private val htmlTagRegex = Regex("""</?[^>]+>""")
     private val overrideBlockRegex = Regex("""\{([^}]*)\}""")
     private val drawingTokenRegex = Regex("""[a-zA-Z]|-?\d+(?:\.\d+)?""")
+
+    /**
+     * 从已转码落盘的 UTF-8 外挂字幕文件加载 [SubtitleDocument]。
+     *
+     * 当外挂文件为 ASS/SSA 时，直接通过 [AssFileIndexer] 构建磁盘支持的零装箱 [IndexedAssTrack]，
+     * 避免将百兆脚本文本与数十万条 Kotlin AST 对象驻留 JVM 堆内存；
+     * SRT/WebVTT 则通过流式逐行读取器构建并由 [SubtitleDocument] 按时间分桶索引加速查询。
+     *
+     * @param utf8File 已转码落盘的 UTF-8 字幕文件。
+     * @param extension 文件扩展名提示（如 `ass`、`ssa`、`srt`、`vtt`）。
+     * @param libassAvailable 当前运行环境原生 `libass` 是否可用（预留供测试与回退判定）。
+     * @return 加载完成的字幕文档。
+     */
+    fun loadExternalDocument(
+        utf8File: File,
+        extension: String,
+        libassAvailable: Boolean = LibassBridge.isAvailable(),
+    ): SubtitleDocument {
+        val ext = extension.lowercase(Locale.ROOT)
+        val isAss = ext == "ass" || ext == "ssa" || peekLooksLikeAss(utf8File)
+        if (isAss) {
+            val indexed = AssFileIndexer.index(utf8File)
+            val fallbackCues =
+                if (!libassAvailable && indexed.isSmallEnoughForFullLoad()) {
+                    parseAssDocument(utf8File.readText(Charsets.UTF_8)).cues
+                } else {
+                    emptyList()
+                }
+            return SubtitleDocument(
+                format = SubtitleFormatKind.ASS_SSA,
+                playResX = indexed.playResX,
+                playResY = indexed.playResY,
+                styles = indexed.styles,
+                cues = fallbackCues,
+                indexedAssTrack = indexed,
+            )
+        }
+        return utf8File.bufferedReader(Charsets.UTF_8).use(::parseSrtOrVtt)
+    }
+
+    /**
+     * 逐行流式解析 SRT 或 WebVTT 字符流，避免整文件切分 `lines()` 造成的大列表分配。
+     *
+     * @param reader 已打开的字幕文本缓冲读取器。
+     * @return 解析得到的普通文本字幕文档。
+     */
+    fun parseSrtOrVtt(reader: BufferedReader): SubtitleDocument {
+        val cues = mutableListOf<SubtitleCueEvent>()
+        val bodyBuilder = StringBuilder()
+        var order = 0
+        var line = reader.readLine()
+        while (line != null) {
+            val cleanLine = line.replace("\u0000", "").removePrefix("\uFEFF")
+            val match = srtVttTimeRegex.find(cleanLine)
+            if (match == null) {
+                line = reader.readLine()
+            } else {
+                val startUs =
+                    hmsMillisToUs(
+                        match.groupValues[1].toLongOrNull() ?: 0L,
+                        match.groupValues[2].toLong(),
+                        match.groupValues[3].toLong(),
+                        match.groupValues[4].toLong(),
+                    )
+                val endUs =
+                    hmsMillisToUs(
+                        match.groupValues[5].toLongOrNull() ?: 0L,
+                        match.groupValues[6].toLong(),
+                        match.groupValues[7].toLong(),
+                        match.groupValues[8].toLong(),
+                    )
+                bodyBuilder.setLength(0)
+                line = reader.readLine()
+                while (line != null && line.isNotBlank()) {
+                    if (bodyBuilder.isNotEmpty()) bodyBuilder.append('\n')
+                    bodyBuilder.append(line.replace("\u0000", ""))
+                    line = reader.readLine()
+                }
+                val clean = stripSimpleMarkup(bodyBuilder.toString())
+                if (endUs > startUs && clean.isNotBlank()) {
+                    cues +=
+                        SubtitleCueEvent(
+                            startUs = startUs,
+                            endUs = endUs,
+                            readOrder = order++,
+                            format = SubtitleFormatKind.PLAIN_TEXT,
+                            spans = listOf(SubtitleSpan(text = clean)),
+                        )
+                }
+            }
+        }
+        return SubtitleDocument(format = SubtitleFormatKind.PLAIN_TEXT, cues = cues)
+    }
+
+    private fun peekLooksLikeAss(file: File): Boolean {
+        if (!file.isFile) return false
+        val buf = ByteArray(ASS_PEEK_BYTES)
+        val read = FileInputStream(file).use { it.read(buf) }
+        if (read <= 0) return false
+        val head = String(buf, 0, read, Charsets.UTF_8)
+        return head.contains("[Events]", ignoreCase = true) ||
+            head.contains("[V4+ Styles]", ignoreCase = true) ||
+            head.contains("[V4 Styles]", ignoreCase = true)
+    }
 
     /**
      * 解析完整字幕文本（外挂文件或内嵌重建脚本）。
@@ -598,51 +836,8 @@ internal object SubtitleParser {
         }
     }
 
-    private fun parseSrtOrVtt(text: String): SubtitleDocument {
-        val cues = mutableListOf<SubtitleCueEvent>()
-        val lines = text.replace("\r\n", "\n").replace('\r', '\n').lines()
-        var i = 0
-        var order = 0
-        while (i < lines.size) {
-            val match = srtVttTimeRegex.find(lines[i])
-            if (match == null) {
-                i++
-                continue
-            }
-            val startUs =
-                hmsMillisToUs(
-                    match.groupValues[1].toLongOrNull() ?: 0L,
-                    match.groupValues[2].toLong(),
-                    match.groupValues[3].toLong(),
-                    match.groupValues[4].toLong(),
-                )
-            val endUs =
-                hmsMillisToUs(
-                    match.groupValues[5].toLongOrNull() ?: 0L,
-                    match.groupValues[6].toLong(),
-                    match.groupValues[7].toLong(),
-                    match.groupValues[8].toLong(),
-                )
-            i++
-            val body = mutableListOf<String>()
-            while (i < lines.size && lines[i].isNotBlank()) {
-                body += lines[i]
-                i++
-            }
-            val clean = stripSimpleMarkup(body.joinToString("\n"))
-            if (endUs > startUs && clean.isNotBlank()) {
-                cues +=
-                    SubtitleCueEvent(
-                        startUs = startUs,
-                        endUs = endUs,
-                        readOrder = order++,
-                        format = SubtitleFormatKind.PLAIN_TEXT,
-                        spans = listOf(SubtitleSpan(text = clean)),
-                    )
-            }
-        }
-        return SubtitleDocument(format = SubtitleFormatKind.PLAIN_TEXT, cues = cues)
-    }
+    private fun parseSrtOrVtt(text: String): SubtitleDocument =
+        parseSrtOrVtt(BufferedReader(StringReader(text)))
 
     private fun stripSimpleMarkup(text: String): String =
         htmlTagRegex
@@ -761,6 +956,12 @@ internal object SubtitleParser {
     }
 
     private fun splitColumns(raw: String): List<String> = raw.split(',').map { it.trim().lowercase(Locale.ROOT) }
+
+    internal fun parseAssStyleInternal(
+        rawValues: String,
+        columns: List<String>,
+        legacyV4: Boolean,
+    ): AssStyle? = parseAssStyle(rawValues, columns, legacyV4)
 
     private fun parseAssStyle(
         rawValues: String,

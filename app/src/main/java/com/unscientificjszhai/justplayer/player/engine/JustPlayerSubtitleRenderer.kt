@@ -10,13 +10,14 @@ import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.RendererCapabilities
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
+import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
 import java.nio.charset.Charset
-import java.util.concurrent.CopyOnWriteArrayList
 
 private const val DEFAULT_PLAIN_CUE_DURATION_US = 5_000_000L
 private const val ASS_ANIMATION_BUCKET_US = 20_000L
 private const val MICROS_PER_MILLISECOND = 1_000L
-private const val MAX_CACHED_CUES = 4_096
+private const val MAX_CACHED_CUES = 8_192
+private const val EXPIRED_CUE_KEEP_MARGIN_US = 15_000_000L
 private const val ASS_EVENT_TYPE_SRT = 1
 private const val ASS_EVENT_TYPE_ASS = 2
 
@@ -31,6 +32,7 @@ private const val ASS_EVENT_TYPE_ASS = 2
  * @param defaultCharsetProvider 提供用户配置的非 UTF-8 默认文本编码的回调。
  * @param subtitleDelayUsProvider 提供当前字幕延迟（微秒）的回调。
  * @param onSubtitleUpdate 当前生效字幕集合变更时的回调（文档模板、生效事件列表、采样时刻）。
+ * @param parseAssFallbackCues 收到流式 ASS 样本时是否同步解析 Kotlin 回退事件树；原生 `libass` 可用时默认关闭以节省 CPU 与堆分配。
  */
 @OptIn(UnstableApi::class)
 internal class JustPlayerSubtitleRenderer(
@@ -38,9 +40,10 @@ internal class JustPlayerSubtitleRenderer(
     private val defaultCharsetProvider: () -> Charset,
     private val subtitleDelayUsProvider: () -> Long,
     private val onSubtitleUpdate: (SubtitleDocument?, List<SubtitleCueEvent>, Long) -> Unit,
+    private val parseAssFallbackCues: Boolean = !LibassBridge.isAvailable(),
 ) : BaseRenderer(C.TRACK_TYPE_TEXT) {
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_NORMAL)
-    private val cachedCues = CopyOnWriteArrayList<SubtitleCueEvent>()
+    private val cueBuffer = IndexedStreamCueBuffer()
 
     @Volatile
     private var documentHeader: SubtitleDocument? = null
@@ -91,7 +94,7 @@ internal class JustPlayerSubtitleRenderer(
     ) {
         val mediaPositionUs = toMediaTimeUs(positionUs)
         inputStreamEnded = false
-        cachedCues.clear()
+        cueBuffer.clear()
         documentHeader?.assStreamBuffer?.flush()
         lastPublishedSignature = null
         lastSampleTimeUs = mediaPositionUs
@@ -127,14 +130,14 @@ internal class JustPlayerSubtitleRenderer(
      */
     fun snapshotAt(sampleTimeUs: Long): Pair<SubtitleDocument?, List<SubtitleCueEvent>> {
         val header = documentHeader
-        val active =
-            cachedCues
-                .filter { sampleTimeUs in it.startUs until it.endUs }
-                .sortedWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
-        return header to active
+        return header to cueBuffer.activeAt(sampleTimeUs)
     }
 
-    /** 在字幕延迟或样式变更时，按指定媒体时间强制重推一次内嵌字幕快照。 */
+    /**
+     * 在字幕延迟或样式变更时，按指定媒体时间强制重推一次内嵌字幕快照。
+     *
+     * @param positionUs 当前媒体播放位置，单位微秒。
+     */
     fun refreshAt(positionUs: Long) {
         val sampleTimeUs = positionUs - subtitleDelayUsProvider()
         publishIfChanged(sampleTimeUs, force = true)
@@ -142,7 +145,7 @@ internal class JustPlayerSubtitleRenderer(
 
     @Suppress("TooGenericExceptionCaught") // 隔离损坏字幕样式头触发的任意解析异常，防止中断音视频播放。
     private fun applyFormat(format: Format) {
-        cachedCues.clear()
+        cueBuffer.clear()
         sampleOrder = 0
         lastPublishedSignature = null
         currentMime = format.sampleMimeType
@@ -208,7 +211,6 @@ internal class JustPlayerSubtitleRenderer(
             } else {
                 consumePlainTextPacket(raw, startUs)
             }
-            trimCacheIfNeeded()
         } catch (error: RuntimeException) {
             RedactingLogger.w("SubtitleIsolation", "丢弃损坏的内嵌字幕样本：${error.javaClass.simpleName}")
         }
@@ -224,8 +226,10 @@ internal class JustPlayerSubtitleRenderer(
         val fallbackEndUs = startUs + DEFAULT_PLAIN_CUE_DURATION_US
         for (line in raw.lineSequence()) {
             header.assStreamBuffer?.appendPacket(line, startUs, DEFAULT_PLAIN_CUE_DURATION_US)
-            val cue = SubtitleParser.parseAssSampleLine(header, line, startUs, fallbackEndUs, sampleOrder++) ?: continue
-            addCueDeduplicated(cue)
+            if (parseAssFallbackCues) {
+                val cue = SubtitleParser.parseAssSampleLine(header, line, startUs, fallbackEndUs, sampleOrder++) ?: continue
+                cueBuffer.add(cue)
+            }
         }
     }
 
@@ -242,7 +246,7 @@ internal class JustPlayerSubtitleRenderer(
                     } else {
                         cue.copy(readOrder = sampleOrder++)
                     }
-                addCueDeduplicated(adjusted)
+                cueBuffer.add(adjusted)
             }
             return
         }
@@ -256,25 +260,7 @@ internal class JustPlayerSubtitleRenderer(
                 format = SubtitleFormatKind.PLAIN_TEXT,
                 spans = listOf(SubtitleSpan(text = clean)),
             )
-        addCueDeduplicated(cue)
-    }
-
-    private fun addCueDeduplicated(cue: SubtitleCueEvent) {
-        val exists =
-            cachedCues.any { existing ->
-                existing.startUs == cue.startUs &&
-                    existing.endUs == cue.endUs &&
-                    existing.spans == cue.spans
-            }
-        if (!exists) {
-            cachedCues.add(cue)
-        }
-    }
-
-    private fun trimCacheIfNeeded() {
-        while (cachedCues.size > MAX_CACHED_CUES) {
-            cachedCues.removeAt(0)
-        }
+        cueBuffer.add(cue)
     }
 
     private fun publishIfChanged(
@@ -306,7 +292,7 @@ internal class JustPlayerSubtitleRenderer(
         currentMime = null
         streamKind = 0
         documentHeader = null
-        cachedCues.clear()
+        cueBuffer.clear()
         sampleOrder = 0
         lastPublishedSignature = null
         if (notifyEmpty) {
@@ -340,6 +326,83 @@ internal class JustPlayerSubtitleRenderer(
                 null
             }
         return utf8 ?: String(bytes, defaultCharsetProvider())
+    }
+
+    /**
+     * 线程安全的流式字幕事件缓冲区，提供 O(1) `HashSet` 去重与过期优先淘汰机制，
+     * 淘汰或清空时同步清理去重集合以杜绝长流播放内存泄漏。
+     */
+    private class IndexedStreamCueBuffer {
+        /**
+         * 用于 O(1) 事件去重的内容键。
+         *
+         * @property startUs 开始时间微秒数。
+         * @property endUs 结束时间微秒数。
+         * @property spans 字幕文本与矢量片段列表。
+         */
+        private data class CueKey(
+            val startUs: Long,
+            val endUs: Long,
+            val spans: List<SubtitleSpan>,
+        )
+
+        private val lock = Any()
+        private val cues = ArrayDeque<SubtitleCueEvent>()
+        private val seenKeys = HashSet<CueKey>()
+        private var latestStartUs: Long = 0L
+
+        fun add(cue: SubtitleCueEvent) {
+            val key = CueKey(cue.startUs, cue.endUs, cue.spans)
+            synchronized(lock) {
+                if (!seenKeys.add(key)) return
+                cues.addLast(cue)
+                if (cue.startUs > latestStartUs) {
+                    latestStartUs = cue.startUs
+                }
+                if (cues.size > MAX_CACHED_CUES) {
+                    evictOverflowLocked()
+                }
+            }
+        }
+
+        fun clear() {
+            synchronized(lock) {
+                cues.clear()
+                seenKeys.clear()
+                latestStartUs = 0L
+            }
+        }
+
+        fun activeAt(sampleTimeUs: Long): List<SubtitleCueEvent> =
+            synchronized(lock) {
+                cues
+                    .filter { sampleTimeUs in it.startUs until it.endUs }
+                    .sortedWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
+            }
+
+        private fun evictOverflowLocked() {
+            val expireCutoff = (latestStartUs - EXPIRED_CUE_KEEP_MARGIN_US).coerceAtLeast(0L)
+            if (expireCutoff > 0L) {
+                var evictedAny = false
+                val kept = ArrayList<SubtitleCueEvent>(cues.size)
+                for (cue in cues) {
+                    if (cue.endUs < expireCutoff) {
+                        seenKeys.remove(CueKey(cue.startUs, cue.endUs, cue.spans))
+                        evictedAny = true
+                    } else {
+                        kept += cue
+                    }
+                }
+                if (evictedAny) {
+                    cues.clear()
+                    cues.addAll(kept)
+                }
+            }
+            while (cues.size > MAX_CACHED_CUES) {
+                val dropped = cues.removeFirst()
+                seenKeys.remove(CueKey(dropped.startUs, dropped.endUs, dropped.spans))
+            }
+        }
     }
 
     /** 定义本自定义渲染器接管的文本字幕 MIME 集合及单次读取上限。 */

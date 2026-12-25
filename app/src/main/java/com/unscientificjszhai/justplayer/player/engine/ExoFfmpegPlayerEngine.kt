@@ -496,6 +496,7 @@ class ExoFfmpegPlayerEngine
         private var pauseCaptionRequest: Job? = null
         private var captionCapture: Job? = null
         private var containerFontsJob: Job? = null
+        private var assWindowPrewarmJob: Job? = null
         private var pendingScrubJob: Job? = null
 
         private var scrubbingActive = false
@@ -2425,6 +2426,7 @@ class ExoFfmpegPlayerEngine
             val entry = activeExternalSubtitle() ?: return
             val sampleTimeUs = mediaTimeUs - subtitleDelay
             if (entry.document.format == SubtitleFormatKind.ASS_SSA && LibassBridge.isAvailable()) {
+                scheduleAssWindowPrewarm(entry.document, mediaTimeUs)
                 subtitleOverlayRenderer.renderToSurface(
                     surfaceView = subtitleView,
                     document = entry.document,
@@ -2464,6 +2466,29 @@ class ExoFfmpegPlayerEngine
                 zoom = videoZoom,
                 forceRedraw = forceRedraw,
             )
+        }
+
+        private fun scheduleAssWindowPrewarm(
+            document: SubtitleDocument,
+            mediaTimeUs: Long,
+            force: Boolean = false,
+        ) {
+            if (document.indexedAssTrack == null) return
+            val sampleTimeMs = ((mediaTimeUs - subtitleDelay) / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+            if (!force && assWindowPrewarmJob?.isActive == true) return
+            if (!subtitleOverlayRenderer.needsAssWindowPrewarm(document, sampleTimeMs)) return
+            if (force) assWindowPrewarmJob?.cancel()
+            val targetGen = generation
+            val job =
+                previewScope.launch {
+                    withContext(io) {
+                        if (generation == targetGen) {
+                            subtitleOverlayRenderer.prewarmAssWindow(document, sampleTimeMs)
+                        }
+                    }
+                }
+            assWindowPrewarmJob = job
+            job.invokeOnCompletion { if (assWindowPrewarmJob === job) assWindowPrewarmJob = null }
         }
 
         private fun refreshActiveSubtitleSurface(overridePositionMs: Long? = null) {
@@ -2805,6 +2830,9 @@ class ExoFfmpegPlayerEngine
                     }
                 session.setSeekParameters(seekParam)
                 session.seekTo(time)
+                activeExternalSubtitle()?.let { external ->
+                    scheduleAssWindowPrewarm(external.document, time * MICROS_PER_MILLISECOND, force = true)
+                }
                 if (!playRequested) refreshActiveSubtitleSurface(overridePositionMs = time)
             }
             if (playRequested) return
@@ -2919,6 +2947,8 @@ class ExoFfmpegPlayerEngine
         }
 
         override fun selectSubtitle(id: String?) {
+            assWindowPrewarmJob?.cancel()
+            assWindowPrewarmJob = null
             explicitSubtitle = true
             selectedSubtitleId = id
             faultIsolator.onUserSelectedSubtitle(id)
@@ -2947,6 +2977,10 @@ class ExoFfmpegPlayerEngine
                 current.value.copy(
                     subtitleTracks = current.value.subtitleTracks.map { it.copy(selected = id != null && it.id == id) },
                 )
+            if (external != null && external.document.indexedAssTrack != null) {
+                val posMs = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: current.value.positionMs
+                scheduleAssWindowPrewarm(external.document, posMs * MICROS_PER_MILLISECOND, force = true)
+            }
             if (showingSingleFrame || pausedLayer != null) {
                 refreshPausedSubtitles()
             } else {
@@ -2998,7 +3032,19 @@ class ExoFfmpegPlayerEngine
         ): String? {
             if (exoPlayer == null) return null
             val charset = resolveDefaultSubtitleCharset()
-            val entry = withContext(io) { externalSubtitles.addOrGet(context, uri, charset, displayName) } ?: return null
+            val posMs = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: current.value.positionMs
+            val delayUs = subtitleDelay
+            val entry =
+                withContext(io) {
+                    val loaded = externalSubtitles.addOrGet(context, uri, charset, displayName) ?: return@withContext null
+                    if (loaded.document.indexedAssTrack != null) {
+                        val sampleMs = ((posMs * MICROS_PER_MILLISECOND - delayUs) / MICROS_PER_MILLISECOND).coerceAtLeast(0L)
+                        subtitleOverlayRenderer.prewarmAssWindow(loaded.document, sampleMs)
+                    }
+                    loaded
+                } ?: return null
+            assWindowPrewarmJob?.cancel()
+            assWindowPrewarmJob = null
             explicitSubtitle = true
             selectedSubtitleId = entry.id
             trackSelector?.let { selector ->
@@ -3019,6 +3065,8 @@ class ExoFfmpegPlayerEngine
         override fun removeExternalSubtitle(id: String) {
             if (!externalSubtitles.removeById(id)) return
             if (selectedSubtitleId == id) {
+                assWindowPrewarmJob?.cancel()
+                assWindowPrewarmJob = null
                 explicitSubtitle = true
                 selectedSubtitleId = null
                 trackSelector?.let { selector ->
@@ -3726,15 +3774,63 @@ class ExoFfmpegPlayerEngine
                 },
             ) {
                 if (external != null) {
-                    val active = external.document.activeCues(sampleTimeUs)
-                    return@withOperationFailure subtitleOverlayRenderer.renderToBitmap(
+                    val useLibass = subtitleOverlayRenderer.canUseLibass(external.document)
+                    return@withOperationFailure withContext(io) {
+                        val active = if (useLibass) emptyList() else external.document.activeCues(sampleTimeUs)
+                        subtitleOverlayRenderer.renderToBitmap(
+                            width = outW,
+                            height = outH,
+                            payload =
+                                SubtitleRenderPayload(
+                                    document = external.document,
+                                    activeCues = active,
+                                    bitmapCues = emptyList(),
+                                    sampleTimeUs = sampleTimeUs,
+                                    settings = settings.subtitle,
+                                    storageWidth = videoW,
+                                    storageHeight = videoH,
+                                ),
+                        )
+                    }
+                }
+                val indexed = withContext(io) { input?.indexedCaption(trackId, sampleTimeUs) }
+                if (indexed != null) {
+                    if (indexed.text.isEmpty()) return@withOperationFailure null
+                    return@withOperationFailure withContext(io) {
+                        val doc = SubtitleParser.parse(indexed.text, indexed.extension)
+                        val active =
+                            if (subtitleOverlayRenderer.canUseLibass(doc)) {
+                                emptyList()
+                            } else {
+                                doc.activeCues(indexed.renderTimeUs)
+                            }
+                        subtitleOverlayRenderer.renderToBitmap(
+                            width = outW,
+                            height = outH,
+                            payload =
+                                SubtitleRenderPayload(
+                                    document = doc,
+                                    activeCues = active,
+                                    bitmapCues = emptyList(),
+                                    sampleTimeUs = indexed.renderTimeUs,
+                                    settings = settings.subtitle,
+                                    storageWidth = videoW,
+                                    storageHeight = videoH,
+                                ),
+                        )
+                    }
+                }
+                val (doc, active) = subtitleRenderer?.snapshotAt(sampleTimeUs) ?: (null to emptyList())
+                val bitmapCuesSnapshot = lastBitmapCues
+                withContext(io) {
+                    subtitleOverlayRenderer.renderToBitmap(
                         width = outW,
                         height = outH,
                         payload =
                             SubtitleRenderPayload(
-                                document = external.document,
+                                document = doc,
                                 activeCues = active,
-                                bitmapCues = emptyList(),
+                                bitmapCues = bitmapCuesSnapshot,
                                 sampleTimeUs = sampleTimeUs,
                                 settings = settings.subtitle,
                                 storageWidth = videoW,
@@ -3742,41 +3838,6 @@ class ExoFfmpegPlayerEngine
                             ),
                     )
                 }
-                val indexed = withContext(io) { input?.indexedCaption(trackId, sampleTimeUs) }
-                if (indexed != null) {
-                    if (indexed.text.isEmpty()) return@withOperationFailure null
-                    val doc = SubtitleParser.parse(indexed.text, indexed.extension)
-                    val active = doc.activeCues(indexed.renderTimeUs)
-                    return@withOperationFailure subtitleOverlayRenderer.renderToBitmap(
-                        width = outW,
-                        height = outH,
-                        payload =
-                            SubtitleRenderPayload(
-                                document = doc,
-                                activeCues = active,
-                                bitmapCues = emptyList(),
-                                sampleTimeUs = indexed.renderTimeUs,
-                                settings = settings.subtitle,
-                                storageWidth = videoW,
-                                storageHeight = videoH,
-                            ),
-                    )
-                }
-                val (doc, active) = subtitleRenderer?.snapshotAt(sampleTimeUs) ?: (null to emptyList())
-                subtitleOverlayRenderer.renderToBitmap(
-                    width = outW,
-                    height = outH,
-                    payload =
-                        SubtitleRenderPayload(
-                            document = doc,
-                            activeCues = active,
-                            bitmapCues = lastBitmapCues,
-                            sampleTimeUs = sampleTimeUs,
-                            settings = settings.subtitle,
-                            storageWidth = videoW,
-                            storageHeight = videoH,
-                        ),
-                )
             }
         }
 
@@ -4004,6 +4065,8 @@ class ExoFfmpegPlayerEngine
         private fun releaseSession() {
             containerFontsJob?.cancel()
             containerFontsJob = null
+            assWindowPrewarmJob?.cancel()
+            assWindowPrewarmJob = null
             subtitleOverlayRenderer.resetSession()
             pausedVideoSwitchTimeUs = null
             suspendedPositionMs = null

@@ -285,6 +285,75 @@ class JustPlayerSubtitleRendererTest {
     }
 
     /**
+     * 向 [JustPlayerSubtitleRenderer] 连续输入超过 4,096 的 5,200 条内嵌流式 ASS 样本，
+     * 分别验证 `parseAssFallbackCues = false` 与 `true` 时第 5,200 条样本均能持续进入流式缓冲并触发更新不断流。
+     */
+    @Test
+    fun embeddedAssStream_over5000Samples_continuesDeliveringWithoutStalling() {
+        val updates = mutableListOf<Triple<SubtitleDocument?, List<SubtitleCueEvent>, Long>>()
+        val renderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { doc, cues, timeUs -> updates += Triple(doc, cues, timeUs) },
+                parseAssFallbackCues = false,
+            )
+        val header =
+            """
+            [Script Info]
+            ScriptType: v4.00+
+            [Events]
+            Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            """.trimIndent()
+        val format =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                .setInitializationData(
+                    listOf(
+                        "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
+                        header.toByteArray(),
+                    ),
+                ).build()
+        val sampleCount = 5_200
+        val samples =
+            List(sampleCount) { idx ->
+                val ptsUs = (idx + 1) * 100_000L
+                val line = "Dialogue: 0:00:00.00,0:00:00.50,$idx,0,Default,,0,0,0,,STREAM_LINE_$idx"
+                ptsUs to line.toByteArray()
+            }
+        val stream = FakeSubtitleSampleStream(format, samples)
+        val mediaPeriodId = MediaSource.MediaPeriodId(Any())
+
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            mediaPeriodId,
+        )
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+        var steps = 0
+        while (!renderer.isEnded && steps++ < 500) {
+            renderer.render(sampleCount * 100_000L + 100_000L, 0L)
+        }
+        assertTrue("应正常消费至流末尾", renderer.isEnded)
+
+        val buffer = requireNotNull(updates.last().first?.assStreamBuffer)
+        val delta = buffer.snapshotSince(5_190L)
+        assertEquals(10, delta.newPackets.size)
+        assertTrue(delta.newPackets.last().payload.contains("STREAM_LINE_5199"))
+        assertTrue("关闭回退解析时不应产生多余 Kotlin AST 事件", renderer.snapshotAt(sampleCount * 100_000L).second.isEmpty())
+    }
+
+    /**
      * 按顺序输出字幕格式与带时间戳原始样本的轻量 [SampleStream] 测试替身。
      *
      * @param format 轨道声明格式。

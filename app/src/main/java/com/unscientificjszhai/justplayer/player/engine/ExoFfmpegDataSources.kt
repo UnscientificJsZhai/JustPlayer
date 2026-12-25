@@ -43,6 +43,8 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.Subtitle
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
+import com.unscientificjszhai.justplayer.data.subtitle.SubtitleEncodingConverter
+import com.unscientificjszhai.justplayer.domain.model.MAX_EXTERNAL_SUBTITLE_BYTES
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
@@ -50,17 +52,15 @@ import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoFrameSink
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
-import java.nio.ByteBuffer
 import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import androidx.media3.extractor.text.SubtitleParser as Media3SubtitleParser
 
 private const val DEFAULT_ALLOWED_JOINING_TIME_MS = 5_000L
 private const val MAX_DROPPED_FRAMES_TO_NOTIFY = 50
-private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
 private const val STEREO_CHANNEL_COUNT = 2
 private val EXCLUDED_HARDWARE_CODEC_TOKENS = listOf("c2.android.", "OMX.google.", "goldfish", "ranchu")
 
@@ -932,14 +932,18 @@ internal class ExternalSubtitleStore {
     fun findById(id: String): ExternalSubtitleEntry? = entries.values.firstOrNull { it.id == id }
 
     /**
-     * 从本地文件或 `content://` URI 读取、解码并注册外挂字幕；相同 URI 复用既有标识。
+     * 从本地文件或 `content://` URI 流式转码并构建外挂字幕文档；相同 URI 复用既有标识。
      *
-     * @param context 应用上下文，用于读取 `content://` 流与解析显示文件名。
+     * 若输入 `file://` 已位于应用 `cacheDir/subtitles` 目录（已由 `SubtitleLoader` 完成转码落盘），
+     * 则零拷贝直接复用；所有读取、转码或校验异常安全捕获并返回 `null`。
+     *
+     * @param context 应用上下文，用于读取 `content://` 流、访问缓存目录与解析显示文件名。
      * @param uri 外挂字幕 URI。
      * @param fallbackCharset 非 UTF-8 文件的回退字符集。
      * @param displayName 可选的原始字幕展示名称，为空时由 URI 推断。
-     * @return 注册成功的外挂字幕条目；读取或解析失败时为空。
+     * @return 注册成功的外挂字幕条目；读取、转码或解析失败时为空。
      */
+    @Suppress("TooGenericExceptionCaught") // 保持 PlayerEngine.addSubtitle 失败返回 null 的容错契约。
     fun addOrGet(
         context: Context,
         uri: Uri,
@@ -955,12 +959,9 @@ internal class ExternalSubtitleStore {
                 existing
             }
         }
-        val bytes = readBytes(context, uri)?.takeIf { it.isNotEmpty() && it.size <= MAX_EXTERNAL_SUBTITLE_BYTES } ?: return null
-        val text = decodeSubtitleBytes(bytes, fallbackCharset)
         val resolvedName = preferredName ?: resolveDisplayName(context, uri)
         val extension = resolvedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val document = SubtitleParser.parse(text, extension = extension)
-        if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) return null
+        val document = loadExternalDocumentSafely(context, uri, extension, fallbackCharset) ?: return null
         val id = "ext:${nextIndex++}"
         val formatLabel = TrackMetadataFormatter.formatSubtitleExtension(extension)
         return ExternalSubtitleEntry(
@@ -972,6 +973,23 @@ internal class ExternalSubtitleStore {
         ).also {
             entries[uri] = it
         }
+    }
+
+    @Suppress("TooGenericExceptionCaught") // 捕获解析或转码异常，保持失败返回 null 的容错契约。
+    private fun loadExternalDocumentSafely(
+        context: Context,
+        uri: Uri,
+        extension: String,
+        fallbackCharset: Charset,
+    ): SubtitleDocument? {
+        val utf8File = resolveUtf8SubtitleFile(context, uri, extension, fallbackCharset) ?: return null
+        val document =
+            try {
+                SubtitleParser.loadExternalDocument(utf8File, extension = extension)
+            } catch (_: Exception) {
+                return null
+            }
+        return if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) null else document
     }
 
     /**
@@ -992,36 +1010,57 @@ internal class ExternalSubtitleStore {
         nextIndex = 1
     }
 
-    private fun readBytes(
+    @Suppress("TooGenericExceptionCaught") // 捕获外挂字幕流式转码、编码或体积超限异常并安全返回 null。
+    private fun resolveUtf8SubtitleFile(
         context: Context,
         uri: Uri,
-    ): ByteArray? =
+        extension: String,
+        fallbackCharset: Charset,
+    ): File? =
         try {
+            val cacheDir = File(context.cacheDir, "subtitles")
             when (uri.scheme) {
-                "file" -> File(checkNotNull(uri.path)).takeIf { it.isFile }?.readBytes()
-                "content" -> context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                "file" -> {
+                    val file = uri.path?.let(::File)?.takeIf(File::isFile) ?: return null
+                    if (isInsideDirectory(file, cacheDir)) {
+                        file
+                    } else {
+                        if (file.length() > MAX_EXTERNAL_SUBTITLE_BYTES) return null
+                        SubtitleEncodingConverter.transcodeToUtf8File(
+                            streamOpener = { file.inputStream() },
+                            extension = extension,
+                            fallbackEncoding = fallbackCharset.name(),
+                            cacheDir = cacheDir,
+                            maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                        )
+                    }
+                }
+
+                "content" -> {
+                    SubtitleEncodingConverter.transcodeToUtf8File(
+                        streamOpener = {
+                            context.contentResolver.openInputStream(uri) ?: throw FileNotFoundException("无法打开外挂字幕")
+                        },
+                        extension = extension,
+                        fallbackEncoding = fallbackCharset.name(),
+                        cacheDir = cacheDir,
+                        maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    )
+                }
+
                 else -> null
             }
         } catch (_: Exception) {
             null
         }
 
-    private fun decodeSubtitleBytes(
-        bytes: ByteArray,
-        fallbackCharset: Charset,
-    ): String {
-        val utf8 =
-            try {
-                Charsets.UTF_8
-                    .newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes))
-                    .toString()
-            } catch (_: CharacterCodingException) {
-                null
-            }
-        return utf8 ?: String(bytes, fallbackCharset)
+    private fun isInsideDirectory(
+        file: File,
+        dir: File,
+    ): Boolean {
+        val targetPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        return targetPath.startsWith("$dirPath${File.separator}")
     }
 
     private fun resolveDisplayName(

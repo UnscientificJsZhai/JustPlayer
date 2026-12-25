@@ -187,6 +187,27 @@ object LibassBridge {
     }
 
     /**
+     * 批量向流式轨道推送多条打包好的 9 字段 Matroska ASS 对白块，减少高频 JNI 跨界与锁竞争。
+     *
+     * @param handle 原生会话句柄。
+     * @param utf8Bytes 所有对白块紧凑拼接后的 UTF-8 字节数组。
+     * @param offsetsAndLengths 成对记录每条对白块 `[offset, length]` 的数组。
+     * @param startAndDurationsMs 成对记录每条对白块 `[startMs, durationMs]` 的数组。
+     * @param count 本批有效对白块条数。
+     */
+    internal fun processChunksBatch(
+        handle: Long,
+        utf8Bytes: ByteArray,
+        offsetsAndLengths: IntArray,
+        startAndDurationsMs: LongArray,
+        count: Int,
+    ) {
+        if (handle != 0L && count > 0 && isAvailable()) {
+            nativeProcessChunksBatch(handle, utf8Bytes, offsetsAndLengths, startAndDurationsMs, count)
+        }
+    }
+
+    /**
      * 向流式轨道推送一条完整的 `Dialogue:` 行文本。
      *
      * @param handle 原生会话句柄。
@@ -202,6 +223,22 @@ object LibassBridge {
     }
 
     /**
+     * 原地修剪结束时间早于 [deadlineMs] 的已过期事件并清理对应 `read_order_bitmap` 位，
+     * 同时保留所有尚未过期的事件（含跨全片常驻特效及其塑形缓存）。
+     *
+     * @param handle 原生会话句柄。
+     * @param deadlineMs 过期修剪截止时刻，单位毫秒。
+     */
+    internal fun pruneEvents(
+        handle: Long,
+        deadlineMs: Long,
+    ) {
+        if (handle != 0L && isAvailable()) {
+            nativePruneEvents(handle, deadlineMs)
+        }
+    }
+
+    /**
      * 清空流式轨道中已推送的对白事件，保留脚本头、样式表与已加载字体（用于 Seek 重置）。
      *
      * @param handle 原生会话句柄。
@@ -213,7 +250,7 @@ object LibassBridge {
     }
 
     /**
-     * 在指定时刻渲染当前轨道至预乘 `ARGB_8888` [bitmap]。
+     * 在指定时刻渲染当前轨道至预乘 `ARGB_8888` [bitmap]，并按调用方指定的目标位图脏区参数执行精准擦除。
      *
      * @param handle 原生会话句柄。
      * @param timeMs 媒体采样时刻，单位毫秒。
@@ -224,9 +261,12 @@ object LibassBridge {
      * @param forceRedraw 是否忽略 `libass` 帧未变更优化强制重绘。
      * @param bitmap 尺寸为 `[frameWidth] × [frameHeight]` 的 `ARGB_8888` 可变位图。
      * @param outBounds 长度为 4 的输出数组，渲染成功时依次写入 `[minX, minY, maxX, maxY]`。
+     * @param clearTop 绘制前需要清零的目标位图起始行（含），默认 `0`。
+     * @param clearBottom 绘制前需要清零的目标位图结束行（不含），默认 `0`（不擦除）。
+     * @param fullClearBitmap 为真时整图清零后再合成，默认 `false`。
      * @return [RENDER_UNCHANGED]、[RENDER_EMPTY] 或 [RENDER_DRAWN]。
      */
-    @Suppress("LongParameterList") // 对应单次渲染帧所需的全部尺寸、时间、强制标志与输出缓冲。
+    @Suppress("LongParameterList") // 对应单次渲染帧所需的全部尺寸、时间、脏区擦除与输出缓冲。
     internal fun renderFrame(
         handle: Long,
         timeMs: Long,
@@ -237,6 +277,9 @@ object LibassBridge {
         forceRedraw: Boolean,
         bitmap: Bitmap,
         outBounds: IntArray,
+        clearTop: Int = 0,
+        clearBottom: Int = 0,
+        fullClearBitmap: Boolean = false,
     ): Int {
         if (handle == 0L || !isAvailable()) return RENDER_EMPTY
         return nativeRenderFrame(
@@ -247,6 +290,9 @@ object LibassBridge {
             storageW = storageWidth,
             storageH = storageHeight,
             forceRedraw = forceRedraw,
+            clearTop = clearTop,
+            clearBottom = clearBottom,
+            fullClearBitmap = fullClearBitmap,
             bitmap = bitmap,
             outBounds = outBounds,
         )
@@ -360,9 +406,22 @@ object LibassBridge {
         durationMs: Long,
     )
 
+    private external fun nativeProcessChunksBatch(
+        handle: Long,
+        utf8Bytes: ByteArray,
+        offsetsAndLengths: IntArray,
+        startAndDurationsMs: LongArray,
+        count: Int,
+    )
+
     private external fun nativeProcessDialogue(
         handle: Long,
         lineUtf8: ByteArray,
+    )
+
+    private external fun nativePruneEvents(
+        handle: Long,
+        deadlineMs: Long,
     )
 
     private external fun nativeFlushEvents(handle: Long)
@@ -376,6 +435,9 @@ object LibassBridge {
         storageW: Int,
         storageH: Int,
         forceRedraw: Boolean,
+        clearTop: Int,
+        clearBottom: Int,
+        fullClearBitmap: Boolean,
         bitmap: Bitmap,
         outBounds: IntArray,
     ): Int
