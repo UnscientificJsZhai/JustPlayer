@@ -560,7 +560,7 @@ private fun BoxScope.PlayerFeedbackOverlay(
     val isScrubHud =
         !calibrating &&
             speedPreview == null &&
-            !(control.holdingDoubleSpeed && control.speed == 2f) &&
+            !control.isHoldDoubleSpeedActive &&
             scrubPreviewMs != null
     var lastHud by remember { mutableStateOf<String?>(null) }
     var lastScrubHud by remember { mutableStateOf(false) }
@@ -663,7 +663,7 @@ private fun UnlockBackdropButton(
 
 @Composable
 private fun feedbackText(playback: PlaybackSessionState, control: ControlState, speedPreview: Float?): String? {
-    val speed = speedPreview ?: control.speed.takeIf { control.holdingDoubleSpeed && it == 2f }
+    val speed = speedPreview ?: control.speed.takeIf { control.isHoldDoubleSpeedActive }
     if (speed != null) return stringResource(R.string.speed_multiplier, speed)
     control.scrubPreviewMs?.let { position ->
         val sign = if (control.scrubDeltaMs >= 0L) "+" else "-"

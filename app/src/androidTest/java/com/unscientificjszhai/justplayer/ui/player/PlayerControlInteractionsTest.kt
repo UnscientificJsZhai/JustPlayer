@@ -1,6 +1,8 @@
 package com.unscientificjszhai.justplayer.ui.player
 
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -9,6 +11,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -206,6 +210,44 @@ class PlayerControlInteractionsTest {
                 ),
                 sent,
             )
+        }
+    }
+
+    /** 长按请求等待确认时无触感，两倍速生效与松手时各反馈一次。 */
+    @Test
+    fun playerGestures_longPressPerformsKeyHapticsOnlyAfterDoubleSpeedTakesEffect() {
+        val feedback = mutableListOf<Int>()
+        var control by mutableStateOf(ControlState())
+        var longPressMs = 0L
+        compose.setContent {
+            longPressMs = LocalViewConfiguration.current.longPressTimeoutMillis
+            val context = LocalContext.current
+            val view =
+                remember {
+                    object : View(context) {
+                        override fun performHapticFeedback(feedbackConstant: Int): Boolean = feedback.add(feedbackConstant)
+                    }
+                }
+            CompositionLocalProvider(LocalView provides view) {
+                PlayerGestures(ControlSettings(holdForDoubleSpeed = true), control, 20_000L, 120_000L, true, { intent ->
+                    val hold = (intent as? PlayerIntent.Control)?.action as? ControlAction.HoldDoubleSpeed
+                    if (hold != null) control = control.copy(holdingDoubleSpeed = hold.active)
+                }, playing = true)
+            }
+        }
+
+        val canvas = compose.onNodeWithTag("player-gestures")
+        canvas.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(longPressMs + 50L)
+        compose.runOnIdle {
+            assertTrue(control.holdingDoubleSpeed)
+            assertTrue(feedback.isEmpty())
+            control = control.copy(speed = 2f)
+        }
+        compose.runOnIdle { assertEquals(listOf(HapticFeedbackConstants.VIRTUAL_KEY), feedback) }
+        canvas.performTouchInput { up() }
+        compose.runOnIdle {
+            assertEquals(listOf(HapticFeedbackConstants.VIRTUAL_KEY, HapticFeedbackConstants.VIRTUAL_KEY_RELEASE), feedback)
         }
     }
 

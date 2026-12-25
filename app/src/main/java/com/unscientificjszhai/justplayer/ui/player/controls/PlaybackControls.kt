@@ -132,7 +132,7 @@ private const val MAX_ZOOM_FACTOR = 4.0f
  * @property b A–B 循环的终点毫秒位置，未标记时为空。
  * @property sleepUntil 定时暂停的单调时钟截止时间，单位为毫秒，未设定时为空。
  * @property sleepMinutes 定时开始时选定的总分钟数，零表示未启用。
- * @property holdingDoubleSpeed 长按操作是否正在以两倍速播放。
+ * @property holdingDoubleSpeed 是否已开始长按加速，播放引擎可能尚未确认倍速。
  * @property stopAfterCurrent 当前视频自然结束后是否停止。
  * @property selectedPreset 当前选中的内置或自定义均衡器预设。
  * @property scrubPreviewMs 横向手势拖动预览的目标播放位置，未拖动时为空。
@@ -196,6 +196,10 @@ data class ControlState(
     val message: Int? = null,
     val info: String = "",
 ) {
+    /** 长按两倍速已生效，此时显示倍速提示并触发按键触感。 */
+    val isHoldDoubleSpeedActive: Boolean
+        get() = holdingDoubleSpeed && speed == 2f
+
     /** 按当前条目的主键寻找相邻视频，同一视频可在队列中出现多次。 */
     fun adjacentItem(offset: Int): PlaylistItem? {
         val index = queue.indexOfFirst { it.itemId == itemId }
