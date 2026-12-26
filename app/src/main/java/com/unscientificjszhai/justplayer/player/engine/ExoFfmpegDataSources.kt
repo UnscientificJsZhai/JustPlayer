@@ -43,24 +43,25 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.Subtitle
 import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import com.unscientificjszhai.justplayer.data.lan.bridge.SeekPositionMapper
+import com.unscientificjszhai.justplayer.data.subtitle.SubtitleEncodingConverter
+import com.unscientificjszhai.justplayer.domain.model.MAX_EXTERNAL_SUBTITLE_BYTES
 import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
+import com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegAudioRenderer
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoFrameSink
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
-import java.nio.ByteBuffer
 import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import androidx.media3.extractor.text.SubtitleParser as Media3SubtitleParser
 
 private const val DEFAULT_ALLOWED_JOINING_TIME_MS = 5_000L
 private const val MAX_DROPPED_FRAMES_TO_NOTIFY = 50
-private const val MAX_EXTERNAL_SUBTITLE_BYTES = 16 * 1024 * 1024
 private const val STEREO_CHANNEL_COUNT = 2
 private val EXCLUDED_HARDWARE_CODEC_TOKENS = listOf("c2.android.", "OMX.google.", "goldfish", "ranchu")
 
@@ -914,14 +915,17 @@ internal data class ExternalSubtitleEntry(
 )
 
 /**
- * 管理当前播放会话加载的全部外挂字幕文件，提供 URI 去重、编码自动检测与完整文本解析。
+ * 管理当前播放会话加载的全部外挂字幕文件，提供 URI 去重、编码自动检测、缓存引用计数保护与完整文本解析。
  */
 internal class ExternalSubtitleStore {
+    private val lock = Any()
     private val entries = linkedMapOf<Uri, ExternalSubtitleEntry>()
+    private val pinnedFiles = HashMap<Uri, File>()
     private var nextIndex = 1
+    private var clearGeneration = 0L
 
     /** 返回当前已加载的全部外挂字幕条目，保持添加顺序。 */
-    fun all(): List<ExternalSubtitleEntry> = entries.values.toList()
+    fun all(): List<ExternalSubtitleEntry> = synchronized(lock) { entries.values.toList() }
 
     /**
      * 按轨道标识查找已加载的外挂字幕条目。
@@ -929,16 +933,20 @@ internal class ExternalSubtitleStore {
      * @param id 外挂字幕轨标识。
      * @return 匹配条目，未找到时为空。
      */
-    fun findById(id: String): ExternalSubtitleEntry? = entries.values.firstOrNull { it.id == id }
+    fun findById(id: String): ExternalSubtitleEntry? = synchronized(lock) { entries.values.firstOrNull { it.id == id } }
 
     /**
-     * 从本地文件或 `content://` URI 读取、解码并注册外挂字幕；相同 URI 复用既有标识。
+     * 从本地文件或 `content://` URI 流式转码并构建外挂字幕文档；相同 URI 复用既有标识。
      *
-     * @param context 应用上下文，用于读取 `content://` 流与解析显示文件名。
+     * 若输入 `file://` 已位于应用 `cacheDir/subtitles` 目录（已由 `SubtitleLoader` 完成转码落盘），
+     * 则零拷贝直接复用；成功注册后对其底层缓存文件调用 [SubtitleEncodingConverter.pinCacheFile] 防止被配额修剪误删；
+     * 所有读取、转码或校验异常安全捕获并返回 `null`。
+     *
+     * @param context 应用上下文，用于读取 `content://` 流、访问缓存目录与解析显示文件名。
      * @param uri 外挂字幕 URI。
      * @param fallbackCharset 非 UTF-8 文件的回退字符集。
      * @param displayName 可选的原始字幕展示名称，为空时由 URI 推断。
-     * @return 注册成功的外挂字幕条目；读取或解析失败时为空。
+     * @return 注册成功的外挂字幕条目；读取、转码或解析失败时为空。
      */
     fun addOrGet(
         context: Context,
@@ -947,81 +955,167 @@ internal class ExternalSubtitleStore {
         displayName: String? = null,
     ): ExternalSubtitleEntry? {
         val preferredName = displayName?.takeIf(String::isNotBlank)
-        val existing = entries[uri]
-        if (existing != null) {
-            return if (preferredName != null && existing.label != preferredName) {
-                existing.copy(label = preferredName).also { entries[uri] = it }
-            } else {
-                existing
+        val startClearGen: Long
+        synchronized(lock) {
+            val existing = entries[uri]
+            if (existing != null) {
+                return if (preferredName != null && existing.label != preferredName) {
+                    existing.copy(label = preferredName).also { entries[uri] = it }
+                } else {
+                    existing
+                }
             }
+            startClearGen = clearGeneration
         }
-        val bytes = readBytes(context, uri)?.takeIf { it.isNotEmpty() && it.size <= MAX_EXTERNAL_SUBTITLE_BYTES } ?: return null
-        val text = decodeSubtitleBytes(bytes, fallbackCharset)
         val resolvedName = preferredName ?: resolveDisplayName(context, uri)
         val extension = resolvedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val document = SubtitleParser.parse(text, extension = extension)
-        if (document.cues.isEmpty() && document.format != SubtitleFormatKind.ASS_SSA) return null
-        val id = "ext:${nextIndex++}"
-        val formatLabel = TrackMetadataFormatter.formatSubtitleExtension(extension)
-        return ExternalSubtitleEntry(
-            id = id,
-            uri = uri,
-            label = resolvedName,
-            document = document,
-            formatLabel = formatLabel,
-        ).also {
-            entries[uri] = it
-        }
+        val (utf8File, document) = loadAndPinDocumentSafely(context, uri, extension, fallbackCharset) ?: return null
+        return registerPinnedEntry(uri, resolvedName, extension, utf8File, document, startClearGen)
     }
 
+    @Suppress("TooGenericExceptionCaught") // 捕获解析或转码异常并在失败时对称释放 pin，保持失败返回 null 的容错契约。
+    private fun loadAndPinDocumentSafely(
+        context: Context,
+        uri: Uri,
+        extension: String,
+        fallbackCharset: Charset,
+    ): Pair<File, SubtitleDocument>? {
+        val utf8File = resolveUtf8SubtitleFile(context, uri, extension, fallbackCharset) ?: return null
+        SubtitleEncodingConverter.pinCacheFile(utf8File)
+        val document =
+            try {
+                SubtitleParser.loadExternalDocument(utf8File, extension = extension)
+            } catch (_: SubtitleTooLarge) {
+                SubtitleEncodingConverter.unpinCacheFile(utf8File)
+                RedactingLogger.w("ExternalSubtitleStore", "外挂字幕事件规模超出当前堆内存预算，已拒绝加载并释放缓存保护")
+                return null
+            } catch (e: Exception) {
+                SubtitleEncodingConverter.unpinCacheFile(utf8File)
+                RedactingLogger.w("ExternalSubtitleStore", "解析外挂字幕失败（error=${e.javaClass.simpleName}），已释放缓存保护")
+                return null
+            }
+        if (!document.hasAnyEvents && document.format != SubtitleFormatKind.ASS_SSA) {
+            SubtitleEncodingConverter.unpinCacheFile(utf8File)
+            return null
+        }
+        return utf8File to document
+    }
+
+    @Suppress("LongParameterList") // 锁内一次性核对清空代数、去重并登记缓存文件 pin 映射。
+    private fun registerPinnedEntry(
+        uri: Uri,
+        resolvedName: String,
+        extension: String,
+        utf8File: File,
+        document: SubtitleDocument,
+        startClearGen: Long,
+    ): ExternalSubtitleEntry? =
+        synchronized(lock) {
+            if (clearGeneration != startClearGen) {
+                SubtitleEncodingConverter.unpinCacheFile(utf8File)
+                return@synchronized null
+            }
+            val raced = entries[uri]
+            if (raced != null) {
+                SubtitleEncodingConverter.unpinCacheFile(utf8File)
+                return@synchronized raced
+            }
+            val id = "ext:${nextIndex++}"
+            val formatLabel = TrackMetadataFormatter.formatSubtitleExtension(extension)
+            ExternalSubtitleEntry(
+                id = id,
+                uri = uri,
+                label = resolvedName,
+                document = document,
+                formatLabel = formatLabel,
+            ).also {
+                entries[uri] = it
+                pinnedFiles[uri] = utf8File
+            }
+        }
+
     /**
-     * 按外挂轨道标识移除对应的已加载字幕条目。
+     * 按外挂轨道标识移除对应的已加载字幕条目，并对称释放其底层缓存文件的活跃引用计数。
      *
      * @param id 待移除的外挂字幕轨标识。
      * @return 成功找到并移除时为真。
      */
     fun removeById(id: String): Boolean {
-        val target = entries.entries.firstOrNull { it.value.id == id } ?: return false
-        entries.remove(target.key)
+        val unpinned =
+            synchronized(lock) {
+                val target = entries.entries.firstOrNull { it.value.id == id } ?: return false
+                entries.remove(target.key)
+                pinnedFiles.remove(target.key)
+            }
+        unpinned?.let(SubtitleEncodingConverter::unpinCacheFile)
         return true
     }
 
-    /** 清空全部已加载的外挂字幕条目（切换媒体时调用）。 */
+    /** 清空全部已加载的外挂字幕条目（切换媒体时调用），并对称释放全部缓存文件引用计数。 */
     fun clear() {
-        entries.clear()
-        nextIndex = 1
+        val toUnpin =
+            synchronized(lock) {
+                clearGeneration++
+                val files = pinnedFiles.values.toList()
+                pinnedFiles.clear()
+                entries.clear()
+                nextIndex = 1
+                files
+            }
+        toUnpin.forEach(SubtitleEncodingConverter::unpinCacheFile)
     }
 
-    private fun readBytes(
+    @Suppress("TooGenericExceptionCaught") // 捕获外挂字幕流式转码、编码或体积超限异常并安全返回 null。
+    private fun resolveUtf8SubtitleFile(
         context: Context,
         uri: Uri,
-    ): ByteArray? =
+        extension: String,
+        fallbackCharset: Charset,
+    ): File? =
         try {
+            val cacheDir = File(context.cacheDir, "subtitles")
             when (uri.scheme) {
-                "file" -> File(checkNotNull(uri.path)).takeIf { it.isFile }?.readBytes()
-                "content" -> context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                "file" -> {
+                    val file = uri.path?.let(::File)?.takeIf(File::isFile) ?: return null
+                    if (isInsideDirectory(file, cacheDir)) {
+                        file
+                    } else {
+                        if (file.length() > MAX_EXTERNAL_SUBTITLE_BYTES) return null
+                        SubtitleEncodingConverter.transcodeToUtf8File(
+                            streamOpener = { file.inputStream() },
+                            extension = extension,
+                            fallbackEncoding = fallbackCharset.name(),
+                            cacheDir = cacheDir,
+                            maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                        )
+                    }
+                }
+
+                "content" -> {
+                    SubtitleEncodingConverter.transcodeToUtf8File(
+                        streamOpener = {
+                            context.contentResolver.openInputStream(uri) ?: throw FileNotFoundException("无法打开外挂字幕")
+                        },
+                        extension = extension,
+                        fallbackEncoding = fallbackCharset.name(),
+                        cacheDir = cacheDir,
+                        maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    )
+                }
+
                 else -> null
             }
         } catch (_: Exception) {
             null
         }
 
-    private fun decodeSubtitleBytes(
-        bytes: ByteArray,
-        fallbackCharset: Charset,
-    ): String {
-        val utf8 =
-            try {
-                Charsets.UTF_8
-                    .newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes))
-                    .toString()
-            } catch (_: CharacterCodingException) {
-                null
-            }
-        return utf8 ?: String(bytes, fallbackCharset)
+    private fun isInsideDirectory(
+        file: File,
+        dir: File,
+    ): Boolean {
+        val targetPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val dirPath = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+        return targetPath.startsWith("$dirPath${File.separator}")
     }
 
     private fun resolveDisplayName(

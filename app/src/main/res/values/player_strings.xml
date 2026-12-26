@@ -13,7 +13,7 @@
     <string name="subtitle_login_required">共享需要登录，请检查服务器凭据。</string>
     <string name="subtitle_missing">字幕文件已移除，请重新选择。</string>
     <string name="subtitle_encoding_failed">无法解码字幕文本，请检查字幕编码设置。</string>
-    <string name="subtitle_too_large">字幕文件超过 16 MiB，请选择较小的文件。</string>
+    <string name="subtitle_too_large">字幕文件超过 512 MiB，请选择较小的文件。</string>
     <string name="subtitle_invalid_format">字幕内容损坏或格式无效，视频将继续播放。</string>
     <string name="subtitle_engine_failed">播放器未能挂载所选字幕，请重试或选择其他字幕。</string>
     <string name="subtitle_grant_failed">无法读取所选目录，请重新授权。</string>

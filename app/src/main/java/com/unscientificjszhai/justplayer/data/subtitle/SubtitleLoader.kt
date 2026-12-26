@@ -17,8 +17,10 @@ import com.unscientificjszhai.justplayer.data.local.mediastore.MediaDeduplicator
 import com.unscientificjszhai.justplayer.di.IoDispatcher
 import com.unscientificjszhai.justplayer.domain.model.ExternalSubtitle
 import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
+import com.unscientificjszhai.justplayer.domain.model.MAX_EXTERNAL_SUBTITLE_BYTES
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.MissingExternalSubtitle
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
@@ -29,20 +31,22 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.security.MessageDigest
+import java.util.Locale
 import javax.inject.Inject
 import kotlin.coroutines.CoroutineContext
 
 /** 兼容同包调用方的字幕体积异常别名。 */
 internal typealias SubtitleTooLarge = com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 
+private const val STREAM_COPY_BUFFER_BYTES = 64 * 1024
+
 /**
- * 扫描视频同目录的外挂字幕，并将选定文件转码为播放器可用的字幕缓存。
+ * 扫描视频同目录的外挂字幕，并将选定文件以流式 O(1) 内存转码为播放器可用的 UTF-8 字幕缓存。
  *
  * @param context 提供内容解析器、持久目录授权和缓存目录的应用上下文。
  * @param remote 列出和读取局域网字幕文件的仓库。
@@ -238,9 +242,9 @@ class SubtitleLoader
         }
 
         /**
-         * 读取指定字幕，校验格式并将 UTF-8 文本按内容摘要写入应用缓存，同时保留原始文件名。
+         * 读取指定字幕，校验格式并将 UTF-8 文本以流式恒定内存按内容摘要写入应用缓存，同时保留原始文件名。
          *
-         * @param key 本地字幕的 content URI 或编码后的局域网文件键。
+         * @param key 本地字幕的 content/file URI 或编码后的局域网文件键。
          * @param displayName 内容提供者未返回文件名时使用的备用名称。
          * @param encoding UTF-8 解码失败时尝试的后备字符集。
          * @return 包含缓存文件与原始文件名的已加载字幕。
@@ -252,81 +256,164 @@ class SubtitleLoader
         ): LoadedExternalSubtitle =
             withContext(io) {
                 val loading = currentCoroutineContext()
-                val lanKey = LanMediaKey.parse(key)
-                val (name, bytes) =
-                    if (lanKey != null) {
-                        val parent = lanKey.relativePath.substringBeforeLast('/', "")
-                        val file =
-                            remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
-                                ?: throw MissingExternalSubtitle()
-                        if (file.sizeBytes > MAX_BYTES) throw SubtitleTooLarge()
-                        remote.open(lanKey.serverId, file).use { stream -> file.name to stream.openAt(0).use { it.readBounded(loading) } }
-                    } else {
-                        readLocalSubtitle(key, displayName, loading)
-                    }
-                val extension = name.substringAfterLast('.', "").lowercase()
-                val text = SubtitleEncodingConverter.decode(bytes, extension, encoding).toByteArray()
                 val cache = File(context.cacheDir, "subtitles")
                 if (!cache.isDirectory && !cache.mkdirs()) throw IOException("无法打开字幕缓存")
-                val hash = MessageDigest.getInstance("SHA-256").digest(text).joinToString("") { "%02x".format(it) }
-                val target = File(cache, "$hash.$extension")
-                if (!target.exists()) {
-                    val tmp = File.createTempFile("subtitle", ".tmp", cache)
-                    try {
-                        tmp.writeBytes(text)
-                        if (!tmp.renameTo(target) && !target.exists()) throw IOException("无法写入字幕缓存")
-                    } finally {
-                        tmp.delete()
+                val lanKey = LanMediaKey.parse(key)
+                if (lanKey != null) {
+                    loadLanSubtitle(lanKey, encoding, cache, loading)
+                } else {
+                    loadLocalSubtitle(key, displayName, encoding, cache, loading)
+                }
+            }
+
+        private suspend fun loadLanSubtitle(
+            lanKey: LanMediaKey,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): LoadedExternalSubtitle {
+            val parent = lanKey.relativePath.substringBeforeLast('/', "")
+            val file =
+                remote.list(lanKey.serverId, parent).firstOrNull { !it.directory && it.relativePath == lanKey.relativePath }
+                    ?: throw MissingExternalSubtitle()
+            if (file.sizeBytes > MAX_EXTERNAL_SUBTITLE_BYTES) throw SubtitleTooLarge()
+            val extension = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val target =
+                remote.open(lanKey.serverId, file).use { stream ->
+                    withContext(io) {
+                        transcodeLanStream(stream, extension, encoding, cache, loading)
                     }
                 }
-                LoadedExternalSubtitle(file = target, displayName = name)
-            }
+            return LoadedExternalSubtitle(file = target, displayName = file.name)
+        }
 
-        private fun readLocalSubtitle(key: String, displayName: String?, loading: CoroutineContext): Pair<String, ByteArray> {
+        private fun transcodeLanStream(
+            stream: RandomAccessRemoteStream,
+            extension: String,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): File {
+            if (stream.isExactSeekSupported) {
+                return SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { stream.openAt(0L) },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            }
+            val rawTmp = File.createTempFile("subtitle-raw-", ".tmp", cache)
+            try {
+                stream.openAt(0L).use { input -> copyBoundedToFile(input, rawTmp, loading) }
+                return SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { rawTmp.inputStream() },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            } finally {
+                rawTmp.delete()
+            }
+        }
+
+        private fun loadLocalSubtitle(
+            key: String,
+            displayName: String?,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): LoadedExternalSubtitle {
             val uri = key.toUri()
             return when (uri.scheme) {
-                ContentResolver.SCHEME_FILE -> {
-                    val file = uri.path?.let(::File)?.takeIf(File::isFile) ?: throw MissingExternalSubtitle()
-                    val bytes = file.inputStream().use { it.readBounded(loading) }
-                    (file.name.takeIf(String::isNotBlank) ?: displayName ?: "subtitle") to bytes
+                ContentResolver.SCHEME_FILE -> loadFileSubtitle(uri, displayName, encoding, cache, loading)
+                ContentResolver.SCHEME_CONTENT -> loadContentSubtitle(uri, displayName, encoding, cache, loading)
+                else -> throw IllegalArgumentException("所选字幕来源无效")
+            }
+        }
+
+        private fun loadFileSubtitle(
+            uri: Uri,
+            displayName: String?,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): LoadedExternalSubtitle {
+            val file = uri.path?.let(::File)?.takeIf(File::isFile) ?: throw MissingExternalSubtitle()
+            if (file.length() > MAX_EXTERNAL_SUBTITLE_BYTES) throw SubtitleTooLarge()
+            val name = file.name.takeIf(String::isNotBlank) ?: displayName ?: "subtitle"
+            val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val target =
+                SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { file.inputStream() },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            return LoadedExternalSubtitle(file = target, displayName = name)
+        }
+
+        private fun loadContentSubtitle(
+            uri: Uri,
+            displayName: String?,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): LoadedExternalSubtitle {
+            val (queriedName, queriedSize) = querySubtitleMetadata(uri)
+            if (queriedSize != null && queriedSize > MAX_EXTERNAL_SUBTITLE_BYTES) throw SubtitleTooLarge()
+            val actualName = queriedName ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
+            val extension = actualName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val target =
+                SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { openContentSubtitleStream(uri) },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            return LoadedExternalSubtitle(file = target, displayName = actualName)
+        }
+
+        private fun openContentSubtitleStream(uri: Uri): InputStream =
+            context.contentResolver.openInputStream(uri) ?: throw FileNotFoundException("无法打开字幕")
+
+        private fun querySubtitleMetadata(uri: Uri): Pair<String?, Long?> =
+            context.contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { rows ->
+                    if (!rows.moveToFirst()) throw MissingExternalSubtitle()
+                    val name = if (rows.isNull(0)) null else rows.getString(0)
+                    val size = if (rows.isNull(1)) null else rows.getLong(1)
+                    name to size
+                } ?: (null to null)
+
+        private fun copyBoundedToFile(
+            input: InputStream,
+            target: File,
+            loading: CoroutineContext,
+        ) {
+            val buffer = ByteArray(STREAM_COPY_BUFFER_BYTES)
+            var total = 0L
+            FileOutputStream(target).use { fos ->
+                var done = false
+                while (!done) {
+                    loading.ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) {
+                        done = true
+                    } else if (count > 0) {
+                        total += count.toLong()
+                        if (total > MAX_EXTERNAL_SUBTITLE_BYTES) throw SubtitleTooLarge()
+                        fos.write(buffer, 0, count)
+                    }
                 }
-
-                ContentResolver.SCHEME_CONTENT -> readContentSubtitle(uri, displayName, loading)
-
-                else -> {
-                    throw IllegalArgumentException("所选字幕来源无效")
-                }
             }
-        }
-
-        private fun readContentSubtitle(uri: Uri, displayName: String?, loading: CoroutineContext): Pair<String, ByteArray> {
-            val resolver = context.contentResolver
-            val actualName = querySubtitleName(uri) ?: displayName ?: throw IOException("无法识别所选字幕的文件名")
-            val bytes =
-                resolver.openInputStream(uri)?.use { it.readBounded(loading) } ?: throw FileNotFoundException("无法打开字幕")
-            return actualName to bytes
-        }
-
-        private fun querySubtitleName(uri: Uri): String? =
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
-                if (!rows.moveToFirst()) throw MissingExternalSubtitle()
-                rows.getString(0)
-            }
-
-        private fun InputStream.readBounded(loading: CoroutineContext): ByteArray {
-            val buffer = ByteArray(32 * 1024)
-            val data = ByteArrayOutputStream()
-            while (true) {
-                loading.ensureActive()
-                val count = read(buffer)
-                if (count < 0) return data.toByteArray()
-                if (data.size() + count > MAX_BYTES) throw SubtitleTooLarge()
-                data.write(buffer, 0, count)
-            }
-        }
-
-        /** 定义单个外挂字幕允许读取的最大字节数。 */
-        companion object {
-            private const val MAX_BYTES = 16 * 1024 * 1024
         }
     }

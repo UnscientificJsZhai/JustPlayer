@@ -15,6 +15,7 @@ constexpr const char* kLogTag = "JustPlayerLibass";
 constexpr jint kRenderUnchanged = 0;
 constexpr jint kRenderEmpty = 1;
 constexpr jint kRenderDrawn = 2;
+constexpr int kBitmapCacheLimitMb = 64;
 
 void libassMessageCallback(int level, const char* fmt, va_list args, void* /* data */) {
     // 仅输出严重错误日志，避免常规字体回退与样式提示刷屏。
@@ -58,11 +59,25 @@ struct LibassContext {
     int lastFrameH = 0;
     int lastStorageW = 0;
     int lastStorageH = 0;
-    uint32_t prevBitmapW = 0;
-    uint32_t prevBitmapH = 0;
-    int prevDirtyTop = 0;
-    int prevDirtyBottom = 0;
     bool trackChangedSinceRender = true;
+
+    bool initRendererLocked() {
+        if (library == nullptr) {
+            return false;
+        }
+        renderer = ass_renderer_init(library);
+        if (renderer == nullptr) {
+            return false;
+        }
+        ass_set_hinting(renderer, ASS_HINTING_NONE);
+        ass_set_cache_limits(renderer, 0, kBitmapCacheLimitMb);
+        lastFrameW = 0;
+        lastFrameH = 0;
+        lastStorageW = 0;
+        lastStorageH = 0;
+        applyFontSettingsLocked();
+        return true;
+    }
 
     void applyFontSettingsLocked() {
         if (renderer == nullptr) {
@@ -176,15 +191,12 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeCreateSe
         ass_set_fonts_dir(ctx->library, dir.c_str());
     }
 
-    ctx->renderer = ass_renderer_init(ctx->library);
-    if (ctx->renderer == nullptr) {
+    ctx->defaultFontPath = jstringToStdString(env, defaultFontPath);
+    ctx->defaultFamily = jstringToStdString(env, defaultFamily);
+    if (!ctx->initRendererLocked()) {
         delete ctx;
         return 0L;
     }
-    ass_set_hinting(ctx->renderer, ASS_HINTING_NONE);
-    ctx->defaultFontPath = jstringToStdString(env, defaultFontPath);
-    ctx->defaultFamily = jstringToStdString(env, defaultFamily);
-    ctx->applyFontSettingsLocked();
     return reinterpret_cast<jlong>(ctx);
 }
 
@@ -210,9 +222,18 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeClearFon
         return;
     }
     std::lock_guard<std::mutex> lock(ctx->mutex);
+    // 严格遵守 ass.h 契约：调用 ass_clear_fonts 前必须先释放所有关联的 ASS_Track 与 ASS_Renderer。
+    if (ctx->track != nullptr) {
+        ass_free_track(ctx->track);
+        ctx->track = nullptr;
+    }
+    if (ctx->renderer != nullptr) {
+        ass_renderer_done(ctx->renderer);
+        ctx->renderer = nullptr;
+    }
     if (ctx->library != nullptr) {
         ass_clear_fonts(ctx->library);
-        ctx->applyFontSettingsLocked();
+        ctx->initRendererLocked();
     }
 }
 
@@ -381,6 +402,64 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeProcessC
 }
 
 JNIEXPORT void JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeProcessChunksBatch(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jbyteArray utf8Bytes,
+    jintArray offsetsAndLengths,
+    jlongArray startAndDurationsMs,
+    jint count) {
+    auto* ctx = reinterpret_cast<LibassContext*>(handle);
+    if (ctx == nullptr || utf8Bytes == nullptr || offsetsAndLengths == nullptr ||
+        startAndDurationsMs == nullptr || count <= 0) {
+        return;
+    }
+    const jsize bytesLen = env->GetArrayLength(utf8Bytes);
+    const jsize offsetsLen = env->GetArrayLength(offsetsAndLengths);
+    const jsize timesLen = env->GetArrayLength(startAndDurationsMs);
+    if (bytesLen <= 0 || offsetsLen < count * 2 || timesLen < count * 2) {
+        return;
+    }
+
+    jbyte* rawBytes = env->GetByteArrayElements(utf8Bytes, nullptr);
+    jint* offsets = env->GetIntArrayElements(offsetsAndLengths, nullptr);
+    jlong* times = env->GetLongArrayElements(startAndDurationsMs, nullptr);
+    if (rawBytes != nullptr && offsets != nullptr && times != nullptr) {
+        const char* basePtr = reinterpret_cast<const char*>(rawBytes);
+        std::string scratch;
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (ctx->track != nullptr) {
+            for (jint i = 0; i < count; ++i) {
+                const jint offset = offsets[i * 2];
+                const jint length = offsets[i * 2 + 1];
+                if (offset < 0 || length <= 0 || offset > bytesLen - length) {
+                    continue;
+                }
+                const size_t cleanSize = trimmedByteLength(basePtr + offset, length);
+                if (cleanSize == 0) {
+                    continue;
+                }
+                scratch.assign(basePtr + offset, cleanSize);
+                const long long startMs = static_cast<long long>(times[i * 2]);
+                const long long durationMs = static_cast<long long>(std::max<jlong>(1L, times[i * 2 + 1]));
+                ass_process_chunk(ctx->track, scratch.data(), static_cast<int>(scratch.size()), startMs, durationMs);
+            }
+            ctx->trackChangedSinceRender = true;
+        }
+    }
+    if (times != nullptr) {
+        env->ReleaseLongArrayElements(startAndDurationsMs, times, JNI_ABORT);
+    }
+    if (offsets != nullptr) {
+        env->ReleaseIntArrayElements(offsetsAndLengths, offsets, JNI_ABORT);
+    }
+    if (rawBytes != nullptr) {
+        env->ReleaseByteArrayElements(utf8Bytes, rawBytes, JNI_ABORT);
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeProcessDialogue(
     JNIEnv* env,
     jobject /* thiz */,
@@ -412,6 +491,23 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeProcessD
 }
 
 JNIEXPORT void JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativePruneEvents(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jlong deadlineMs) {
+    auto* ctx = reinterpret_cast<LibassContext*>(handle);
+    if (ctx == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->track != nullptr) {
+        ass_prune_events(ctx->track, static_cast<long long>(deadlineMs));
+        ctx->trackChangedSinceRender = true;
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeFlushEvents(
     JNIEnv* /* env */,
     jobject /* thiz */,
@@ -438,6 +534,9 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeRenderFr
     jint storageW,
     jint storageH,
     jboolean forceRedraw,
+    jint clearTop,
+    jint clearBottom,
+    jboolean fullClearBitmap,
     jobject bitmap,
     jintArray outBounds) {
     auto* ctx = reinterpret_cast<LibassContext*>(handle);
@@ -509,19 +608,16 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeRenderFr
     }
 
     auto* dstBase = static_cast<uint8_t*>(pixels);
-    const bool fullClear = (forceRedraw == JNI_TRUE) ||
-                           ctx->prevBitmapW != info.width ||
-                           ctx->prevBitmapH != info.height;
-    if (fullClear) {
+    if (fullClearBitmap == JNI_TRUE) {
         std::memset(dstBase, 0, static_cast<size_t>(info.stride) * static_cast<size_t>(info.height));
-    } else if (ctx->prevDirtyBottom > ctx->prevDirtyTop) {
-        const int clearTop = std::clamp(ctx->prevDirtyTop, 0, frameH);
-        const int clearBottom = std::clamp(ctx->prevDirtyBottom, clearTop, frameH);
-        if (clearBottom > clearTop) {
+    } else if (clearBottom > clearTop) {
+        const int clampedTop = std::clamp(static_cast<int>(clearTop), 0, frameH);
+        const int clampedBottom = std::clamp(static_cast<int>(clearBottom), clampedTop, frameH);
+        if (clampedBottom > clampedTop) {
             std::memset(
-                dstBase + static_cast<size_t>(clearTop) * static_cast<size_t>(info.stride),
+                dstBase + static_cast<size_t>(clampedTop) * static_cast<size_t>(info.stride),
                 0,
-                static_cast<size_t>(clearBottom - clearTop) * static_cast<size_t>(info.stride));
+                static_cast<size_t>(clampedBottom - clampedTop) * static_cast<size_t>(info.stride));
         }
     }
 
@@ -530,11 +626,6 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_LibassBridge_nativeRenderFr
     }
 
     AndroidBitmap_unlockPixels(env, bitmap);
-
-    ctx->prevBitmapW = info.width;
-    ctx->prevBitmapH = info.height;
-    ctx->prevDirtyTop = minY;
-    ctx->prevDirtyBottom = maxY;
 
     if (outBounds != nullptr && env->GetArrayLength(outBounds) >= 4) {
         const jint bounds[4] = {minX, minY, maxX, maxY};

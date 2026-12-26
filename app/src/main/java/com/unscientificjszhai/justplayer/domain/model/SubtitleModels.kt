@@ -3,6 +3,9 @@ package com.unscientificjszhai.justplayer.domain.model
 import java.io.FileNotFoundException
 import java.io.IOException
 
+/** 单个外挂字幕文件允许流式读取与转码的最大字节数（512 MiB）。 */
+const val MAX_EXTERNAL_SUBTITLE_BYTES: Long = 512L * 1024L * 1024L
+
 /** 提供方已返回目录或文档查询结果，确认其中没有所选字幕。 */
 class MissingExternalSubtitle : FileNotFoundException("所选字幕已移除")
 

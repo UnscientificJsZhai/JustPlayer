@@ -102,8 +102,7 @@ internal class SubtitleOverlayRenderer(
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val fallbackAssDrawer = FallbackCanvasAssDrawer(fillPaint, strokePaint, boxPaint)
 
-    private val surfaceSession = LibassSessionHolder(systemFonts)
-    private val bitmapSession = LibassSessionHolder(systemFonts)
+    private val sharedSession = SharedLibassSession(systemFonts)
     private val fontsVersion = AtomicLong(0L)
 
     @Volatile
@@ -115,31 +114,143 @@ internal class SubtitleOverlayRenderer(
     private var surfaceEmpty = true
 
     /**
-     * 更新当前媒体容器提取出的内封字体附件（如 MKV `Attachments`），供所有 `libass` 会话加载。
+     * 更新当前媒体容器提取出的内封字体附件（如 MKV `Attachments`），供共享 `libass` 会话加载。
+     *
+     * 若新旧字体列表内容完全一致（含同为空列表），直接短路不递增 [fontsVersion]，避免无意义重载已预热轨道。
      *
      * @param fonts 容器提取出的内封字体附件列表。
      */
     fun setContainerFonts(fonts: List<EmbeddedFontAttachment>) {
+        if (fonts == containerFonts) return
         containerFonts = fonts
         fontsVersion.incrementAndGet()
     }
 
-    /** 切换媒体或停止播放时重置所有 `libass` 轨道状态与内封字体缓存。 */
+    /**
+     * 返回当前容器内封字体的单调版本号，供外挂字幕异步加载器区分不同字体代数。
+     *
+     * @return 当前容器字体版本号。
+     */
+    internal fun currentFontsVersion(): Long = fontsVersion.get()
+
+    /** 切换媒体或停止播放时重置共享 `libass` 轨道状态、内封字体缓存与复用位图。 */
     fun resetSession() {
         containerFonts = emptyList()
         fontsVersion.incrementAndGet()
-        surfaceSession.resetTrackAndFonts()
-        bitmapSession.resetTrackAndFonts()
+        sharedSession.resetTrackAndFonts()
         lastSurfaceW = 0
         lastSurfaceH = 0
         lastContentRect.setEmpty()
         surfaceEmpty = true
     }
 
+    /**
+     * 判断指定字幕文档在当前运行环境下是否应交由原生 `libass` 渲染。
+     *
+     * @param document 当前字幕文档模板，可为空。
+     * @return 原生 `libass` 可用且文档包含索引化 ASS、完整 ASS 脚本或流式 ASS 缓冲时返回真。
+     */
+    fun canUseLibass(document: SubtitleDocument?): Boolean =
+        document != null &&
+            document.format == SubtitleFormatKind.ASS_SSA &&
+            (document.indexedAssTrack != null || document.rawAssScript != null || document.assStreamBuffer != null) &&
+            LibassBridge.isAvailable()
+
+    /**
+     * 在后台 IO 线程预热磁盘索引化 ASS 轨道在 [timeMs] 处的时间窗口与脚本内封字体。
+     *
+     * 磁盘读取与 9 字段规范化在共享会话锁外执行，避免存储抖动阻塞主线程渲染。
+     *
+     * @param document 待预热的字幕文档。
+     * @param timeMs 目标采样时刻，单位毫秒。
+     * @param isCancelled 协作式取消检查回调，用于快速中止已过期的后台读盘任务。
+     * @return 本次预热实际向原生会话提交了窗口或字体时返回真。
+     */
+    fun prewarmAssWindow(
+        document: SubtitleDocument,
+        timeMs: Long,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        if (!canUseLibass(document) || document.indexedAssTrack == null) return false
+        return sharedSession.prewarm(
+            document = document,
+            fonts = containerFonts,
+            fontsGen = fontsVersion.get(),
+            timeMs = timeMs.coerceAtLeast(0L),
+            isCancelled = isCancelled,
+        )
+    }
+
+    /**
+     * 规划磁盘索引化 ASS 轨道在 [timeMs] 处的预计加载窗口覆盖区间，供单飞调度器判断是否复用在途预热任务。
+     *
+     * @param document 当前字幕文档。
+     * @param timeMs 目标采样时刻，单位毫秒。
+     * @return 预计覆盖区间，非磁盘索引化 ASS 或会话已关闭时返回空。
+     */
+    internal fun planAssWindowCoverageBounds(
+        document: SubtitleDocument,
+        timeMs: Long,
+    ): IndexedWindowBounds? {
+        if (!canUseLibass(document) || document.indexedAssTrack == null) return null
+        return sharedSession.planTargetCoverageBounds(document, timeMs.coerceAtLeast(0L), fontsVersion.get())
+    }
+
+    /**
+     * 检查磁盘索引化 ASS 轨道在 [timeMs] 处是否需要触发后台窗口预热或因容器字体版本变化重载。
+     *
+     * @param document 当前字幕文档。
+     * @param timeMs 当前采样时刻，单位毫秒。
+     * @return 接近窗口边界、尚未加载当前窗口或容器字体版本变化时返回真。
+     */
+    fun needsAssWindowPrewarm(
+        document: SubtitleDocument,
+        timeMs: Long,
+    ): Boolean {
+        if (!canUseLibass(document) || document.indexedAssTrack == null) return false
+        return sharedSession.needsPrewarm(document, timeMs.coerceAtLeast(0L), fontsVersion.get())
+    }
+
+    /**
+     * 在共享会话的复用离屏位图上执行一次实时 `libass` 帧渲染，供 `SurfaceView` 提交与组件单测验证复用脏区隔离。
+     *
+     * @param document 当前 ASS/SSA 字幕文档。
+     * @param timeMs 媒体采样时刻，单位毫秒。
+     * @param frameWidth 目标渲染画布宽度，单位像素。
+     * @param frameHeight 目标渲染画布高度，单位像素。
+     * @param storageWidth 视频原始显示宽度。
+     * @param storageHeight 视频原始显示高度。
+     * @param forceRedraw 是否强制重绘。
+     * @param allowDiskIo 是否允许同步从磁盘加载窗口与内封字体；主线程实时 `SurfaceView` 渲染必须传 `false`。
+     * @return 渲染状态、复用位图引用与脏矩形边界。
+     */
+    @Suppress("LongParameterList") // 对应单次实时复用位图渲染所需的完整画幅与时间参数。
+    internal fun renderAssReusableFrame(
+        document: SubtitleDocument,
+        timeMs: Long,
+        frameWidth: Int,
+        frameHeight: Int,
+        storageWidth: Int = frameWidth,
+        storageHeight: Int = frameHeight,
+        forceRedraw: Boolean = false,
+        allowDiskIo: Boolean = true,
+    ): LibassRenderResult =
+        sharedSession.renderReusable(
+            document = document,
+            fonts = containerFonts,
+            fontsGen = fontsVersion.get(),
+            timeMs = timeMs.coerceAtLeast(0L),
+            frameW = frameWidth,
+            frameH = frameHeight,
+            storageW = storageWidth.takeIf { it > 0 } ?: frameWidth,
+            storageH = storageHeight.takeIf { it > 0 } ?: frameHeight,
+            forceRedraw = forceRedraw,
+            allowDiskIo = allowDiskIo,
+        )
+
     /** 释放持有的原生 `libass` 句柄与复用位图资源。 */
     override fun close() {
-        surfaceSession.close()
-        bitmapSession.close()
+        sharedSession.close()
     }
 
     /**
@@ -332,7 +443,7 @@ internal class SubtitleOverlayRenderer(
         val storageW = payload.storageWidth.takeIf { it > 0 } ?: width
         val storageH = payload.storageHeight.takeIf { it > 0 } ?: height
         val status =
-            bitmapSession.renderIntoBitmap(
+            sharedSession.renderIntoFreshBitmap(
                 document = checkNotNull(payload.document),
                 fonts = containerFonts,
                 fontsGen = fontsVersion.get(),
@@ -341,7 +452,6 @@ internal class SubtitleOverlayRenderer(
                 frameH = height,
                 storageW = storageW,
                 storageH = storageH,
-                forceRedraw = true,
                 targetBitmap = bitmap,
                 outBounds = IntArray(BOUNDS_ARRAY_SIZE),
             )
@@ -374,12 +484,6 @@ internal class SubtitleOverlayRenderer(
         return bitmap
     }
 
-    private fun canUseLibass(document: SubtitleDocument?): Boolean =
-        document != null &&
-            document.format == SubtitleFormatKind.ASS_SSA &&
-            (document.rawAssScript != null || document.assStreamBuffer != null) &&
-            LibassBridge.isAvailable()
-
     @Suppress("LongParameterList") // 传递单次原生 ASS Surface 合成所需的全部画幅与状态参数。
     private fun renderAssToSurfaceWithLibass(
         view: SurfaceView,
@@ -408,16 +512,15 @@ internal class SubtitleOverlayRenderer(
 
         val (renderW, renderH) = computeCappedAssRenderSize(contentRect, surfaceW, surfaceH)
         val result =
-            surfaceSession.renderReusable(
+            renderAssReusableFrame(
                 document = document,
-                fonts = containerFonts,
-                fontsGen = fontsVersion.get(),
                 timeMs = (sampleTimeUs / MICROS_PER_MILLISECOND).coerceAtLeast(0L),
-                frameW = renderW,
-                frameH = renderH,
-                storageW = videoWidth.takeIf { it > 0 } ?: renderW,
-                storageH = videoHeight.takeIf { it > 0 } ?: renderH,
+                frameWidth = renderW,
+                frameHeight = renderH,
+                storageWidth = videoWidth.takeIf { it > 0 } ?: renderW,
+                storageHeight = videoHeight.takeIf { it > 0 } ?: renderH,
                 forceRedraw = effectiveForce,
+                allowDiskIo = false,
             )
 
         when (result.status) {
@@ -954,36 +1057,182 @@ private class FallbackCanvasAssDrawer(
  * @property bitmap 已绘制预乘像素的可复用位图引用，未绘制时为空。
  * @property bounds 长度为 4 的有效像素边界数组 `[minX, minY, maxX, maxY]`。
  */
-private class LibassRenderResult(
+internal class LibassRenderResult(
     val status: Int,
     val bitmap: Bitmap?,
     val bounds: IntArray,
 )
 
 /**
- * 在 [LibassTrackSync] 之上管理单个原生 `libass` 会话的可复用离屏位图与逐帧渲染，并串行化所有访问。
+ * 在单一共享 [LibassTrackSync] 会话上同时支撑实时 `SurfaceView` 复用位图渲染与暂停/逐帧一次性位图渲染，
+ * 避免双原生会话造成的字体与轨道内存翻倍，同时严格隔离两类位图的脏矩形擦除与重绘状态。
+ *
+ * 实时复用位图独立维护 [reusableDirtyTop] / [reusableDirtyBottom] / [reusableTargetDirty]：
+ * - `renderReusable` 返回 `RENDER_EMPTY` 时保留旧脏区，待下次 `RENDER_DRAWN` 时精确擦除；
+ * - `renderIntoFreshBitmap` 置位 `reusableTargetDirty = true` 且绝不修改复用位图脏区，防止跨位图污染与漏绘；
+ * - 通过 [lifecycleGeneration] 与 [closed] 拒绝锁外 `prewarm` 在会话重置或关闭后提交过期数据，防止原生会话泄漏。
  *
  * @param systemFonts 获取当前会话可用的系统字体。
+ * @param ops 原生会话操作接口，单元测试可替换为记录替身。
+ * @param windowBudget 磁盘索引 ASS 窗口事件数与字节预算，默认使用 [AssWindowBudget.DEFAULT]。
  */
-private class LibassSessionHolder(
+internal class SharedLibassSession(
     systemFonts: () -> LibassSystemFontConfig,
+    ops: LibassSessionOps = NativeLibassSessionOps,
+    windowBudget: AssWindowBudget = AssWindowBudget.DEFAULT,
 ) : Closeable {
-    private val track = LibassTrackSync(systemFonts)
+    private val lock = Any()
+    private val track = LibassTrackSync(systemFonts, ops, windowBudget)
     private var reusableBitmap: Bitmap? = null
+    private var reusableDirtyTop: Int = 0
+    private var reusableDirtyBottom: Int = 0
+    private var reusableTargetDirty: Boolean = true
+    private var lifecycleGeneration: Long = 0L
+    private var closed: Boolean = false
     private val dirtyBounds = IntArray(BOUNDS_ARRAY_SIZE)
 
-    @Synchronized
-    fun resetTrackAndFonts() = track.reset()
-
-    @Synchronized
-    override fun close() {
-        track.release()
-        reusableBitmap?.recycle()
-        reusableBitmap = null
+    /** 切换媒体或停止播放时递增生命周期代数并清空原生字体、轨道状态与复用位图。 */
+    fun resetTrackAndFonts() {
+        synchronized(lock) {
+            if (closed) return
+            lifecycleGeneration++
+            track.reset()
+            reusableBitmap?.recycle()
+            reusableBitmap = null
+            reusableDirtyTop = 0
+            reusableDirtyBottom = 0
+            reusableTargetDirty = true
+        }
     }
 
+    /**
+     * 检查磁盘索引化 ASS 轨道在 [timeMs] 与容器字体版本 [fontsGen] 下是否需要后台预热或重载。
+     *
+     * @param document 当前字幕文档。
+     * @param timeMs 当前采样时刻，单位毫秒。
+     * @param fontsGen 当前容器字体版本号。
+     * @return 会话未关闭且需要预热或字体重载时返回真。
+     */
+    fun needsPrewarm(
+        document: SubtitleDocument,
+        timeMs: Long,
+        fontsGen: Long = 0L,
+    ): Boolean =
+        synchronized(lock) {
+            if (closed) false else track.needsPrewarm(document, timeMs, fontsGen)
+        }
+
+    /**
+     * 规划磁盘索引化 ASS 轨道在 [timeMs] 与容器字体版本 [fontsGen] 下的预计覆盖时间区间，供在途预热复用判定。
+     *
+     * @param document 当前字幕文档。
+     * @param timeMs 目标采样时刻，单位毫秒。
+     * @param fontsGen 当前容器字体版本号。
+     * @return 预计覆盖区间，会话已关闭或非磁盘索引 ASS 时返回空。
+     */
+    fun planTargetCoverageBounds(
+        document: SubtitleDocument,
+        timeMs: Long,
+        fontsGen: Long = 0L,
+    ): IndexedWindowBounds? =
+        synchronized(lock) {
+            if (closed) null else track.planTargetCoverageBounds(document, timeMs, fontsGen)
+        }
+
+    /**
+     * 在锁外执行磁盘读取与 `[Fonts]` 解码，再在锁内校验生命周期代数一致且未关闭后提交至原生 `libass`。
+     *
+     * @param document 待预热的字幕文档。
+     * @param fonts 容器内封字体附件列表。
+     * @param fontsGen 容器字体版本号。
+     * @param timeMs 目标采样时刻，单位毫秒。
+     * @param onAfterDiskLoad 磁盘预读结束后、第二次加锁提交前执行的回调，供单测确定性注入并发重置或关闭。
+     * @param isCancelled 协作式取消检查回调，可在读盘中途或提交前提前放弃过期预热。
+     * @return 本次预热实际向原生会话提交了窗口或内封字体时返回真。
+     */
+    @Suppress("LongParameterList") // 传递锁外预热所需的文档、字体版本、取消检查与测试注入钩子。
+    fun prewarm(
+        document: SubtitleDocument,
+        fonts: List<EmbeddedFontAttachment>,
+        fontsGen: Long,
+        timeMs: Long,
+        onAfterDiskLoad: () -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        val startGen: Long
+        val plan: IndexedWindowLoadPlan?
+        val decodeScriptFonts: Boolean
+        synchronized(lock) {
+            if (closed || isCancelled()) return false
+            startGen = lifecycleGeneration
+            plan = track.planIndexedWindowLoad(document, timeMs, fontsGen)
+            decodeScriptFonts = track.needsScriptFontDecode(document, fontsGen)
+        }
+        val scriptFonts = if (decodeScriptFonts && !isCancelled()) document.indexedAssTrack?.decodeEmbeddedFonts() else null
+        val preloadedWindow =
+            if (plan != null && !isCancelled()) {
+                val batches = plan.track.loadChunksAsBatches(plan.eventIds, track.windowBudget, isCancelled)
+                if (batches == null || isCancelled()) null else PreloadedAssWindow(plan, batches)
+            } else {
+                null
+            }
+        onAfterDiskLoad()
+        if (isCancelled() || (preloadedWindow == null && scriptFonts == null)) return false
+        return synchronized(lock) {
+            if (closed || lifecycleGeneration != startGen || isCancelled()) {
+                false
+            } else {
+                val prepared =
+                    track.prepare(
+                        document = document,
+                        fonts = fonts,
+                        fontsGen = fontsGen,
+                        timeMs = timeMs,
+                        preloadedWindow = preloadedWindow,
+                        preloadedScriptFonts = scriptFonts,
+                        allowDiskIo = false,
+                    )
+                if (prepared != null) {
+                    reusableTargetDirty = true
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /** 永久关闭共享会话并释放原生资源，后续一切渲染与滞后预热提交均会被安全拒绝。 */
+    override fun close() {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            lifecycleGeneration++
+            track.release()
+            reusableBitmap?.recycle()
+            reusableBitmap = null
+            reusableDirtyTop = 0
+            reusableDirtyBottom = 0
+            reusableTargetDirty = true
+        }
+    }
+
+    /**
+     * 在共享会话的复用离屏位图上执行一次实时 `libass` 帧渲染。
+     *
+     * @param document 当前 ASS/SSA 字幕文档。
+     * @param fonts 容器内封字体附件。
+     * @param fontsGen 容器字体版本号。
+     * @param timeMs 采样时刻，单位毫秒。
+     * @param frameW 目标画布宽度，单位像素。
+     * @param frameH 目标画布高度，单位像素。
+     * @param storageW 视频原始存储显示宽度。
+     * @param storageH 视频原始存储显示高度。
+     * @param forceRedraw 是否强制重绘。
+     * @param allowDiskIo 是否允许本次渲染同步执行磁盘读取；实时主线程渲染须为 `false`，窗口未预热时返回 `RENDER_EMPTY`。
+     * @return 渲染状态、复用位图引用与脏矩形边界；会话已关闭或未预热时返回 `RENDER_EMPTY`。
+     */
     @Suppress("LongParameterList") // 集中同步字体、轨道与目标帧尺寸至原生 libass 复用缓冲。
-    @Synchronized
     fun renderReusable(
         document: SubtitleDocument,
         fonts: List<EmbeddedFontAttachment>,
@@ -994,28 +1243,60 @@ private class LibassSessionHolder(
         storageW: Int,
         storageH: Int,
         forceRedraw: Boolean,
+        allowDiskIo: Boolean = false,
     ): LibassRenderResult {
-        val bitmap = ensureReusableBitmap(frameW, frameH)
-        val status =
-            renderIntoBitmapLocked(
-                document = document,
-                fonts = fonts,
-                fontsGen = fontsGen,
-                timeMs = timeMs,
-                frameW = frameW,
-                frameH = frameH,
-                storageW = storageW,
-                storageH = storageH,
-                forceRedraw = forceRedraw,
-                targetBitmap = bitmap,
-                outBounds = dirtyBounds,
-            )
-        return LibassRenderResult(status, bitmap.takeIf { status == LibassBridge.RENDER_DRAWN }, dirtyBounds)
+        synchronized(lock) {
+            if (closed) return LibassRenderResult(LibassBridge.RENDER_EMPTY, null, dirtyBounds)
+            val prepared = track.prepare(document, fonts, fontsGen, timeMs, allowDiskIo = allowDiskIo)
+                ?: return LibassRenderResult(LibassBridge.RENDER_EMPTY, null, dirtyBounds)
+            val (bitmap, fresh) = ensureReusableBitmap(frameW, frameH)
+            if (fresh) {
+                reusableDirtyTop = 0
+                reusableDirtyBottom = 0
+                reusableTargetDirty = true
+            }
+            val effectiveForce = forceRedraw || prepared.forceRedraw || reusableTargetDirty
+            val status =
+                LibassBridge.renderFrame(
+                    handle = prepared.handle,
+                    timeMs = timeMs,
+                    frameWidth = frameW,
+                    frameHeight = frameH,
+                    storageWidth = storageW,
+                    storageHeight = storageH,
+                    forceRedraw = effectiveForce,
+                    bitmap = bitmap,
+                    outBounds = dirtyBounds,
+                    clearTop = if (fresh) 0 else reusableDirtyTop,
+                    clearBottom = if (fresh) 0 else reusableDirtyBottom,
+                    fullClearBitmap = false,
+                )
+            if (status == LibassBridge.RENDER_DRAWN) {
+                reusableDirtyTop = dirtyBounds[BOUNDS_TOP_INDEX]
+                reusableDirtyBottom = dirtyBounds[BOUNDS_BOTTOM_INDEX]
+                reusableTargetDirty = false
+            }
+            return LibassRenderResult(status, bitmap.takeIf { status == LibassBridge.RENDER_DRAWN }, dirtyBounds)
+        }
     }
 
-    @Suppress("LongParameterList") // 供暂停离屏位图渲染直接复用完整同步逻辑。
-    @Synchronized
-    fun renderIntoBitmap(
+    /**
+     * 在一次性新建透明位图上执行暂停或逐帧离屏渲染，置位 [reusableTargetDirty] 且不修改复用位图脏区。
+     *
+     * @param document 当前 ASS/SSA 字幕文档。
+     * @param fonts 容器内封字体附件。
+     * @param fontsGen 容器字体版本号。
+     * @param timeMs 采样时刻，单位毫秒。
+     * @param frameW 目标位图宽度，单位像素。
+     * @param frameH 目标位图高度，单位像素。
+     * @param storageW 视频原始存储显示宽度。
+     * @param storageH 视频原始存储显示高度。
+     * @param targetBitmap 一次性新建的可变目标位图。
+     * @param outBounds 长度为 4 的输出边界数组。
+     * @return 原生渲染状态码；会话已关闭时返回 `RENDER_EMPTY`。
+     */
+    @Suppress("LongParameterList") // 供暂停与逐帧一次性透明位图渲染复用同一原生 libass 会话。
+    fun renderIntoFreshBitmap(
         document: SubtitleDocument,
         fonts: List<EmbeddedFontAttachment>,
         fontsGen: Long,
@@ -1024,61 +1305,42 @@ private class LibassSessionHolder(
         frameH: Int,
         storageW: Int,
         storageH: Int,
-        forceRedraw: Boolean,
-        targetBitmap: Bitmap,
-        outBounds: IntArray,
-    ): Int =
-        renderIntoBitmapLocked(
-            document = document,
-            fonts = fonts,
-            fontsGen = fontsGen,
-            timeMs = timeMs,
-            frameW = frameW,
-            frameH = frameH,
-            storageW = storageW,
-            storageH = storageH,
-            forceRedraw = forceRedraw,
-            targetBitmap = targetBitmap,
-            outBounds = outBounds,
-        )
-
-    @Suppress("LongParameterList") // 锁内完成会话与轨道同步后执行单帧渲染。
-    private fun renderIntoBitmapLocked(
-        document: SubtitleDocument,
-        fonts: List<EmbeddedFontAttachment>,
-        fontsGen: Long,
-        timeMs: Long,
-        frameW: Int,
-        frameH: Int,
-        storageW: Int,
-        storageH: Int,
-        forceRedraw: Boolean,
         targetBitmap: Bitmap,
         outBounds: IntArray,
     ): Int {
-        val prepared = track.prepare(document, fonts, fontsGen) ?: return LibassBridge.RENDER_EMPTY
-        return LibassBridge.renderFrame(
-            handle = prepared.handle,
-            timeMs = timeMs,
-            frameWidth = frameW,
-            frameHeight = frameH,
-            storageWidth = storageW,
-            storageHeight = storageH,
-            forceRedraw = forceRedraw || prepared.forceRedraw,
-            bitmap = targetBitmap,
-            outBounds = outBounds,
-        )
+        synchronized(lock) {
+            if (closed) return LibassBridge.RENDER_EMPTY
+            // 渲染到一次性暂停位图会推进 ASS_Renderer 的帧变更检测状态，必须强制下次实时复用渲染重绘且不改复用脏区。
+            reusableTargetDirty = true
+            val prepared = track.prepare(document, fonts, fontsGen, timeMs) ?: return LibassBridge.RENDER_EMPTY
+            return LibassBridge.renderFrame(
+                handle = prepared.handle,
+                timeMs = timeMs,
+                frameWidth = frameW,
+                frameHeight = frameH,
+                storageWidth = storageW,
+                storageHeight = storageH,
+                forceRedraw = true,
+                bitmap = targetBitmap,
+                outBounds = outBounds,
+                clearTop = 0,
+                clearBottom = 0,
+                fullClearBitmap = false,
+            )
+        }
     }
 
     private fun ensureReusableBitmap(
         width: Int,
         height: Int,
-    ): Bitmap {
+    ): Pair<Bitmap, Boolean> {
         val existing = reusableBitmap
         if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
-            return existing
+            return existing to false
         }
         existing?.recycle()
-        return createBitmap(width, height, Bitmap.Config.ARGB_8888).also { reusableBitmap = it }
+        val created = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        reusableBitmap = created
+        return created to true
     }
 }
