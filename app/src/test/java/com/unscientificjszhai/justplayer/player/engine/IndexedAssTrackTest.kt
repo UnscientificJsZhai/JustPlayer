@@ -1,12 +1,15 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.Locale
 
 /** 验证 [AssFileIndexer] 与 [IndexedAssTrack] 的 64 位偏移索引、自定义列规范化与内封 `[Fonts]` UUdecode 提取。 */
 class IndexedAssTrackTest {
@@ -142,6 +145,214 @@ class IndexedAssTrackTest {
         assertEquals(listOf("pre_font.ttf", "post_font.otf"), decoded.map { it.name })
         assertArrayEquals(fontBeforeBytes, decoded[0].data)
         assertArrayEquals(fontAfterBytes, decoded[1].data)
+    }
+
+    /**
+     * 构造包含单条超过 4 MiB 畸形超长行与 10 条 300 KiB 矢量绘图对白的 ASS 文件，配合较小字节预算执行窗口筛选与流式拆批，
+     * 验证索引自动跳过超长行、选窗受字节硬上限约束截断、拆批产生多个有界批次且单批容量绝不无限翻倍增长。
+     */
+    @Test
+    fun windowByteBudgetAndBoundedBatches_splitsLargeVectorEventsWithoutUnboundedGrowthAndSkipsOversizedLine() {
+        val oversizedPayload = "x".repeat(MAX_SINGLE_ASS_EVENT_BYTES + 256)
+        val mediumVector = "m 0 0 " + "l 12 34 ".repeat(38_000) // ~304 KiB
+        val file = tempFolder.newFile("byte_budget_vector.ass")
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.append("[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n")
+            writer.append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            writer.append("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,").append(oversizedPayload).append('\n')
+            for (i in 0 until 10) {
+                val startSec = i
+                val endSec = i + 2
+                writer.append("Dialogue: 0,0:00:${"%02d".format(startSec)}.00,0:00:${"%02d".format(endSec)}.00,Default,,0,0,0,,")
+                writer.append("{\\p1}").append(mediumVector).append('\n')
+            }
+        }
+
+        val track = AssFileIndexer.index(file)
+        assertEquals("超过 4 MiB 的畸形超长对白行应被索引安全跳过", 10, track.eventCount)
+
+        val smallBudget =
+            AssWindowBudget(
+                targetBytes = 900_000,
+                hardCapBytes = 1_300_000,
+                hardCapEvents = 100,
+                maxBatchBytes = 450_000,
+                maxBatchEvents = 100,
+            )
+        val candidates = track.timelineIndex.queryRange(0, 15_000)
+        val selection =
+            track.selectWindowEvents(
+                candidateIds = candidates,
+                plannedWindow = IndexedWindowBounds(0, 15_000),
+                anchorTimeMs = 0,
+                budget = smallBudget,
+            )
+        assertTrue("总字节数超过 hardCapBytes 时应标记 capped", selection.capped)
+        assertTrue("至少应保留 1 条窗口事件", selection.selectedEventIds.isNotEmpty())
+        assertTrue("截断后的实际覆盖终点应收紧到被舍弃事件的起点", selection.actualWindow.endMs < 15_000)
+        val totalSelectedBytes = selection.selectedEventIds.sumOf { track.byteLengthOf(it).toLong() }
+        assertTrue("选出事件字节总和必须不超过 hardCapBytes", totalSelectedBytes <= smallBudget.hardCapBytes)
+
+        val batches = requireNotNull(track.loadChunksAsBatches(selection.selectedEventIds, budget = smallBudget))
+        assertTrue("多个大矢量事件必须被拆分为多个有界批次", batches.size >= 2)
+        val totalBatchCount = batches.sumOf { it.count }
+        assertEquals("全部选出事件都应完整写入拆分批次", selection.selectedEventIds.size, totalBatchCount)
+        for (batch in batches) {
+            assertTrue(
+                "单个有界批次 UTF-8 缓冲区不得无限翻倍，实际=${batch.utf8Bytes.size}",
+                batch.utf8Bytes.size <= smallBudget.maxBatchBytes * 2,
+            )
+            for (idx in 0 until batch.count) {
+                assertTrue(extractChunk(batch, idx).contains("{\\p1}m 0 0 "))
+            }
+        }
+    }
+
+    /**
+     * 在 `[Fonts]` 与 `[Graphics]` 段中构造恰好以 `[` 开头且以 `]` 结尾的合法 80 字符 UUencode 行与短尾行，
+     * 验证 [AssFileIndexer] 与 [SubtitleParser.parse] 绝不将其误判为新节头，并字节级精确还原完整字体载荷。
+     */
+    @Test
+    fun decodeEmbeddedFonts_uuencodeLinesStartingWithOpenBracketAndEndingWithCloseBracket_decodesBitExact() {
+        // 60 字节恰好编码为 80 字符单行，使首字符为 '[' (58+33=91)、末字符为 ']' (60+33=93)。
+        val fullLineBytes = ByteArray(60) { index -> ((index * 17 + 5) and 0xFF).toByte() }
+        fullLineBytes[0] = (58 shl 2).toByte() // 首字符 6-bit = 58 -> '['
+        fullLineBytes[59] = 60.toByte() // 末字符 6-bit = 60 -> ']'
+        val encodedFullLine = assUuencode(fullLineBytes)
+        assertEquals(80, encodedFullLine.length)
+        assertTrue(encodedFullLine.startsWith("["))
+        assertTrue(encodedFullLine.endsWith("]"))
+
+        // 追加 3 字节整块编出 4 字符短尾行 "[...]"（符合连续字节流 UUencode，仅流尾才可能出现非 4 字符残块）。
+        val shortBracketLineBytes =
+            byteArrayOf(
+                ((58 shl 2) or (32 ushr 4)).toByte(),
+                (((32 and 0x0F) shl 4) or (33 ushr 2)).toByte(),
+                (((33 and 0x03) shl 6) or 60).toByte(),
+            )
+        val encodedShortLine = assUuencode(shortBracketLineBytes)
+        assertEquals(4, encodedShortLine.length)
+        assertTrue(encodedShortLine.startsWith("[") && encodedShortLine.endsWith("]"))
+
+        val expectedFontBytes = fullLineBytes + shortBracketLineBytes
+        val script =
+            buildString {
+                append("[Script Info]\nScriptType: v4.00+\n")
+                append("[Fonts]\nfontname: bracket_uue.ttf\n")
+                append(encodedFullLine).append('\n')
+                append(encodedShortLine).append('\n')
+                append("[Graphics]\nfilename: sprite.bmp\n")
+                append("[FakeGraphicPayloadLine]\n")
+                append("[V4+ Styles]\n")
+                append(
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, " +
+                        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, " +
+                        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+                )
+                append("Style: Default,Sans,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n")
+                append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+                append("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,AFTER_BRACKET_FONTS\n")
+            }
+
+        val file = tempFolder.newFile("bracket_uuencode_font.ass").apply { writeText(script) }
+        val track = AssFileIndexer.index(file)
+        assertEquals(1, track.eventCount)
+        assertEquals(1, track.embeddedFonts.size)
+        val decoded = track.decodeEmbeddedFonts().single()
+        assertEquals("bracket_uue.ttf", decoded.name)
+        assertArrayEquals("含 [ ... ] 行的 UUencode 字体载荷必须逐字节无损还原", expectedFontBytes, decoded.data)
+
+        // 同时验证全量解析器 SubtitleParser.parse 也不会误判 [Fonts]/[Graphics] 内的 [...] 行。
+        val parsed = SubtitleParser.parse(script, "ass")
+        assertEquals(1, parsed.cues.size)
+        assertEquals("AFTER_BRACKET_FONTS", parsed.cues.single().spans.single().text)
+    }
+
+    /**
+     * 向 [AssFileIndexer.index] 注入极小确定性堆预算（`4 MiB`）分别对海量短事件文件与跨多桶刷屏事件建索引，
+     * 并定量校核 `256 MiB` 堆下对 38.2 万行 ASS、110 万行 SRT 与 900 万行 ASS 的预算判定，
+     * 验证超出预算时精准受控抛出 [SubtitleTooLarge] 而绝不触发 `OutOfMemoryError`。
+     */
+    @Test
+    fun index_exceedingInjectedMaxHeapBudget_throwsSubtitleTooLargeWithoutOom() {
+        // 1. 阶段 A：流式扫描扩容阶段拦截（4 MiB 堆 -> 35% 预算 = 1.4 MiB，65,000 行短事件必然超限）。
+        val hugeCountFile = tempFolder.newFile("budget_expand_overflow.ass")
+        hugeCountFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.append("[Script Info]\nScriptType: v4.00+\n[Events]\n")
+            writer.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            for (i in 0 until 65_000) {
+                val startMs = i * 10
+                writer.append("Dialogue: 0,${formatAssMs(startMs)},${formatAssMs(startMs + 10)},Default,,0,0,0,,A\n")
+            }
+        }
+        assertThrows(SubtitleTooLarge::class.java) {
+            AssFileIndexer.index(hugeCountFile, maxHeapBytes = 4L * 1024L * 1024L)
+        }
+
+        // 2. 阶段 B：单轨主表可放进 512 KiB 预算，但跨 4 桶直投放大 flatIds 使 TimelineBucketIndex 分桶前拦截。
+        val bucketExpandFile = tempFolder.newFile("budget_bucket_overflow.ass")
+        bucketExpandFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.append("[Script Info]\nScriptType: v4.00+\n[Events]\n")
+            writer.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            // 18,000 条各跨 4 桶（0s..18s）的事件：主表 20*18k=360 KB < 512 KB，加 flatIds 4*4*18k=288 KB -> 648 KB > 512 KB。
+            for (i in 0 until 18_000) {
+                writer.append("Dialogue: 0,0:00:00.00,0:00:18.00,Default,,0,0,0,,B$i\n")
+            }
+        }
+        assertThrows(SubtitleTooLarge::class.java) {
+            AssFileIndexer.index(bucketExpandFile, maxHeapBytes = 1L * 1024L * 1024L)
+        }
+
+        // 3. 定量验证 256 MiB JVM 堆及 Long.MAX_VALUE 防溢出边界判定：放行 38.2 万行 ASS 与 110 万行 SRT，拒绝 900 万行 ASS。
+        assertEquals(
+            "极大堆输入绝不得发生 Long 乘法溢出变负",
+            256L * 1024L * 1024L,
+            SubtitleIndexMemoryBudget.computeTrackIndexPeakBudgetBytes(Long.MAX_VALUE),
+        )
+        val budget256M = SubtitleIndexMemoryBudget.computeTrackIndexPeakBudgetBytes(256L * 1024L * 1024L)
+        assertTrue(budget256M in 85L * 1024L * 1024L..95L * 1024L * 1024L)
+        // 382,321 行 ASS 扩容与收尾均通过
+        SubtitleIndexMemoryBudget.ensureCompactCopyWithinBudget(currentCap = 524_288, count = 382_321, budgetBytes = budget256M)
+        // 1,100,000 行 SRT 扩容与收尾均通过
+        SubtitleIndexMemoryBudget.ensureCompactCopyWithinBudget(currentCap = 1_179_648, count = 1_100_000, budgetBytes = budget256M)
+        // 9,000,000 行 ASS 在扩容前必被拒绝
+        assertThrows(SubtitleTooLarge::class.java) {
+            SubtitleIndexMemoryBudget.resolveSafeNextCapacity(currentCap = 4_000_000, count = 4_000_000, budgetBytes = budget256M)
+        }
+    }
+
+    private fun formatAssMs(ms: Int): String {
+        val cs = ms / 10
+        val sec = cs / 100
+        return String.format(Locale.ROOT, "%d:%02d:%02d.%02d", sec / 3600, (sec / 60) % 60, sec % 60, cs % 100)
+    }
+
+    private fun IndexedAssTrack.loadChunksIntoBatch(
+        eventIds: IntArray,
+        outBatch: AssChunkBatch,
+        anchorTimeMs: Int = 0,
+    ): Boolean {
+        outBatch.reset()
+        if (eventIds.isEmpty() || !file.isFile) return false
+        val selection =
+            selectWindowEvents(
+                candidateIds = eventIds,
+                plannedWindow = IndexedWindowBounds(0, (maxEndMs.toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()),
+                anchorTimeMs = anchorTimeMs,
+            )
+        val batches = loadChunksAsBatches(selection.selectedEventIds) ?: return selection.capped
+        for (batch in batches) {
+            for (i in 0 until batch.count) {
+                val offset = batch.offsetsAndLengths[i * 2]
+                val length = batch.offsetsAndLengths[i * 2 + 1]
+                val startMs = batch.startAndDurationsMs[i * 2]
+                val durationMs = batch.startAndDurationsMs[i * 2 + 1]
+                val destOffset = outBatch.utf8Length
+                outBatch.appendBytes(batch.utf8Bytes, offset, length)
+                outBatch.commitChunk(destOffset, startMs, durationMs)
+            }
+        }
+        return selection.capped
     }
 
     private fun extractChunk(

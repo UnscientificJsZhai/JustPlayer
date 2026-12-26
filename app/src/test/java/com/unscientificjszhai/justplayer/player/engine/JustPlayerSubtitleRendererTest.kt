@@ -354,6 +354,188 @@ class JustPlayerSubtitleRendererTest {
     }
 
     /**
+     * 模拟播放器位于 `60s` 时提前预缓冲 `60s..90s` 内 9,500 条高密度字幕样本（分别覆盖内嵌 ASS 与内嵌 SRT），
+     * 验证 [EmbeddedAssStreamBuffer] 与 [IndexedStreamCueBuffer] 均按真实采样时刻而非最大预缓冲时间戳驱动淘汰，
+     * 当前 `60s` 正在显示的字幕绝不被误杀。
+     */
+    @Test
+    fun prebuffered30SecondsOver8192Packets_evictsBySampleTimeAndPreservesActive60sSubtitles() {
+        // 1. 内嵌 ASS 路径（同时验证 assStreamBuffer 与 fallback cueBuffer）
+        val assUpdates = mutableListOf<Triple<SubtitleDocument?, List<SubtitleCueEvent>, Long>>()
+        val assRenderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { doc, cues, timeUs -> assUpdates += Triple(doc, cues, timeUs) },
+                parseAssFallbackCues = true,
+            )
+        val assHeader =
+            "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
+                "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+        val assFormat =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.TEXT_SSA)
+                .setInitializationData(
+                    listOf(
+                        "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text".toByteArray(),
+                        assHeader.toByteArray(),
+                    ),
+                ).build()
+        val assSamples =
+            buildList {
+                add(59_800_000L to "Dialogue: 0:00:00.00,0:00:02.00,0,0,Default,,0,0,0,,ACTIVE_ASS_AT_60S".toByteArray())
+                for (i in 1..9_500) {
+                    val ptsUs = 60_500_000L + i * 3_000L
+                    add(ptsUs to "Dialogue: 0:00:00.00,0:00:00.30,$i,0,Default,,0,0,0,,FUTURE_ASS_$i".toByteArray())
+                }
+            }
+        driveRendererAtFixedTime(assRenderer, assFormat, assSamples, fixedPositionUs = 60_000_000L)
+
+        val assBuffer = requireNotNull(assUpdates.last().first?.assStreamBuffer)
+        assertTrue(
+            "60s 正在显示的 ASS 字幕必须保留在 EmbeddedAssStreamBuffer 中",
+            assBuffer.activePacketsAt(60_000L).any { it.payload.contains("ACTIVE_ASS_AT_60S") },
+        )
+        assertTrue(
+            "60s 正在显示的 ASS 字幕必须保留在 IndexedStreamCueBuffer 中",
+            assRenderer.snapshotAt(60_000_000L).second.any { it.spans.single().text == "ACTIVE_ASS_AT_60S" },
+        )
+
+        // 2. 内嵌 SRT 路径
+        val srtUpdates = mutableListOf<List<SubtitleCueEvent>>()
+        val srtRenderer =
+            JustPlayerSubtitleRenderer(
+                callbackHandler = null,
+                defaultCharsetProvider = { StandardCharsets.UTF_8 },
+                subtitleDelayUsProvider = { 0L },
+                onSubtitleUpdate = { _, cues, _ -> srtUpdates += cues },
+            )
+        val srtFormat = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build()
+        val srtSamples =
+            buildList {
+                add(59_800_000L to "ACTIVE_SRT_AT_60S".toByteArray())
+                for (i in 1..9_500) {
+                    val ptsUs = 61_000_000L + i * 3_000L
+                    add(ptsUs to "FUTURE_SRT_$i".toByteArray())
+                }
+            }
+        driveRendererAtFixedTime(srtRenderer, srtFormat, srtSamples, fixedPositionUs = 60_000_000L)
+
+        assertTrue(
+            "60s 正在显示的 SRT 字幕绝不得被预缓冲的 9,500 条未来样本误删",
+            srtRenderer.snapshotAt(60_000_000L).second.any { it.spans.single().text == "ACTIVE_SRT_AT_60S" },
+        )
+    }
+
+    /**
+     * 向配置受控硬上限的 [EmbeddedAssStreamBuffer] 与 [JustPlayerSubtitleRenderer.IndexedStreamCueBuffer]
+     * 连续灌入 200 条全为近场（`sampleTime..sampleTime + 2s`）且长跨度（`60s >= 20s`）的极端溢出事件以及超长单包，
+     * 验证每一步缓冲条数与累计字符数均严格不超过硬上限、超大单包被直接拒绝、`seenKeys` 同步移除且 `prunedBeforeMs` 不越界。
+     */
+    @Test
+    fun embeddedAssAndTextBuffers_allLongSpanNearFieldOverflow_strictlyEnforcesCountAndCharHardCaps() {
+        val hardMaxCount = 64
+        val hardMaxChars = 4_096L
+        val sampleTimeMs = 60_000L
+
+        // 1. EmbeddedAssStreamBuffer 极端溢出验证
+        val assBuffer =
+            EmbeddedAssStreamBuffer(
+                codecPrivate = "[Script Info]",
+                softMaxPackets = 16,
+                hardMaxPackets = hardMaxCount,
+                hardMaxPayloadChars = hardMaxChars,
+                maxSinglePacketChars = 1_024,
+            )
+        assBuffer.advanceSampleTime(sampleTimeMs)
+        // 超出单包限制的畸形包必须直接丢弃
+        assBuffer.appendPacket(
+            rawLine = "999,0,Default,,0,0,0,,${"Z".repeat(2_000)}",
+            startUs = sampleTimeMs * 1_000L,
+            fallbackDurationUs = 60_000_000L,
+        )
+        assertEquals(0, assBuffer.statsForTesting().first)
+
+        for (i in 0 until 200) {
+            val startUs = (sampleTimeMs + (i % 2_000)) * 1_000L // 全部落于近场 [60s, 62s) 且持续 60s（长跨度）
+            val payload = "$i,0,Default,,0,0,0,,${"A".repeat(48)}_$i"
+            assBuffer.appendPacket(payload, startUs = startUs, fallbackDurationUs = 60_000_000L)
+            val (count, chars) = assBuffer.statsForTesting()
+            assertTrue("第 $i 步 ASS 缓冲条数 $count 绝不得超过硬上限 $hardMaxCount", count <= hardMaxCount)
+            assertTrue("第 $i 步 ASS 累计字符 $chars 绝不得超过硬上限 $hardMaxChars", chars <= hardMaxChars)
+        }
+        val assDelta = assBuffer.snapshotSince(0L)
+        assertTrue("终极硬封顶绝不得使 prunedBeforeMs(${assDelta.prunedBeforeMs}) 越过当前采样时刻 $sampleTimeMs", assDelta.prunedBeforeMs <= sampleTimeMs)
+
+        // 2. IndexedStreamCueBuffer 极端溢出验证（同步校验 seenKeys 与 totalCueChars）
+        val cueBuffer =
+            JustPlayerSubtitleRenderer.IndexedStreamCueBuffer(
+                softMaxCues = 16,
+                hardMaxCues = hardMaxCount,
+                hardMaxChars = hardMaxChars,
+                maxSingleCueChars = 1_024,
+            )
+        cueBuffer.advanceSampleTime(sampleTimeMs * 1_000L)
+        cueBuffer.add(
+            SubtitleCueEvent(
+                startUs = sampleTimeMs * 1_000L,
+                endUs = (sampleTimeMs + 60_000L) * 1_000L,
+                readOrder = 0,
+                format = SubtitleFormatKind.PLAIN_TEXT,
+                spans = listOf(SubtitleSpan(text = "Q".repeat(2_000))),
+            ),
+        )
+        assertEquals(0, cueBuffer.statsForTesting().first)
+
+        for (i in 0 until 200) {
+            val startUs = (sampleTimeMs + (i % 2_000)) * 1_000L
+            cueBuffer.add(
+                SubtitleCueEvent(
+                    startUs = startUs,
+                    endUs = startUs + 60_000_000L,
+                    readOrder = i,
+                    format = SubtitleFormatKind.PLAIN_TEXT,
+                    spans = listOf(SubtitleSpan(text = "LONG_CUE_${"B".repeat(52)}_$i")),
+                ),
+            )
+            val (count, seenCount, chars) = cueBuffer.statsForTesting()
+            assertTrue("第 $i 步文本缓冲条数 $count 绝不得超过硬上限 $hardMaxCount", count <= hardMaxCount)
+            assertTrue("第 $i 步文本累计字符 $chars 绝不得超过硬上限 $hardMaxChars", chars <= hardMaxChars)
+            assertEquals("第 $i 步 seenKeys 必须与缓冲条数严格同步防止泄漏", count, seenCount)
+        }
+    }
+
+    private fun driveRendererAtFixedTime(
+        renderer: JustPlayerSubtitleRenderer,
+        format: Format,
+        samples: List<Pair<Long, ByteArray>>,
+        fixedPositionUs: Long,
+    ) {
+        val stream = FakeSubtitleSampleStream(format, samples)
+        renderer.init(0, PlayerId.UNSET, androidx.media3.common.util.Clock.DEFAULT)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(format),
+            stream,
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            MediaSource.MediaPeriodId(Any()),
+        )
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+        var steps = 0
+        while (!renderer.isEnded && steps++ < 1_000) {
+            renderer.render(fixedPositionUs, 0L)
+        }
+        assertTrue("测试流应正常消费完毕", renderer.isEnded)
+    }
+
+    /**
      * 按顺序输出字幕格式与带时间戳原始样本的轻量 [SampleStream] 测试替身。
      *
      * @param format 轨道声明格式。

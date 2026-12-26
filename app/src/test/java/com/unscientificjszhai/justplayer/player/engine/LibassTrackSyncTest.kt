@@ -211,7 +211,7 @@ class LibassTrackSyncTest {
             buffer.appendPacket("$i,0,Default,,0,0,0,,LINE_$i", startUs = startUs, fallbackDurationUs = 1_000_000L)
             if (i % 500 == 0) {
                 ops.events.clear()
-                sync.prepare(doc, emptyList(), fontsGen = 0L)
+                sync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = i * 50L)
                 val pushedThisBatch = ops.events.count { it.startsWith("chunk:") }
                 assertEquals("第 $i 条批次不应漏推任何新包", 500, pushedThisBatch)
                 totalPushed += pushedThisBatch
@@ -309,6 +309,135 @@ class LibassTrackSyncTest {
         ops.clearRecorded()
         sync.prepare(scriptDocument("PAUSED_SIDECAR"), listOf(font("container.ttf")), fontsGen = 1L, timeMs = 1_000L)
         assertTrue("无内封字体文档交替共享会话不得误触发 clearFonts", ops.events.none { it == "clearFonts" })
+    }
+
+    /**
+     * 构造 10s..11s 存在 2,500 条密集特效且 12s..13s 存在尾部对白 `FINAL_LINE` 的窗口化 ASS 文件，
+     * 在严格受限的 [AssWindowBudget] 下验证：
+     * 1. 在 10s 触发硬上限截断后实际覆盖终点收缩至被截断事件起点，`needsPrewarm(12.5s)` 返回真；
+     * 2. 推进至 12.5s 后成功加载并推送 `FINAL_LINE`，绝不静默丢失截断区之后的对白；
+     * 3. 同一毫秒（10.5s）存在超过上限的饱和重叠事件时，连续重复查询同一时刻不会死循环重装。
+     */
+    @Test
+    fun truncatedWindow_shrinksActualCoveredEndSoFinalTrailingDialogueIsLoadedAndRendered() {
+        val denseFile = tempFolder.newFile("truncated_dense.ass")
+        denseFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.append("[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n")
+            writer.append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            // 2,500 条 10.0s..11.0s 密集事件，另有 600 条在 10.5s 同时活跃以触发单毫秒饱和场景。
+            for (i in 0 until 2_500) {
+                val startMs = 10_000 + (i * 1_000) / 2_500
+                val endMs = startMs + 30
+                writer.append("Dialogue: 0,${formatAssMs(startMs)},${formatAssMs(endMs)},Default,,0,0,0,,DENSE_$i\n")
+            }
+            for (i in 0 until 600) {
+                writer.append("Dialogue: 0,0:00:10.40,0:00:10.60,Default,,0,0,0,,SATURATED_$i\n")
+            }
+            writer.append("Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,FINAL_LINE\n")
+        }
+        val track = AssFileIndexer.index(denseFile)
+        val finalReadOrder = track.eventCount - 1
+        val doc = SubtitleDocument(SubtitleFormatKind.ASS_SSA, indexedAssTrack = track)
+
+        val tightBudget =
+            AssWindowBudget(
+                targetBytes = 512 * 1024,
+                hardCapBytes = 1024 * 1024,
+                hardCapEvents = 400,
+                maxBatchBytes = 256 * 1024,
+                maxBatchEvents = 200,
+            )
+        val tightSync = LibassTrackSync({ systemFonts }, ops, tightBudget)
+
+        // 1. 在 10s 加载：超出 400 条硬上限发生截断，绝不得虚标覆盖至 12.5s。
+        tightSync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 10_000L)
+        assertTrue("截断窗口未覆盖 12.5s，needsPrewarm 必须返回真", tightSync.needsPrewarm(doc, 12_500L))
+        assertFalse("10s 截断窗口不应提前宣称已推送 FINAL_LINE", ops.allBatchReadOrders.contains(finalReadOrder))
+
+        // 2. 推进至 12.5s：必须加载并推送 FINAL_LINE。
+        ops.clearRecorded()
+        tightSync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 12_500L)
+        assertTrue("推进至 12.5s 后必须成功灌入 FINAL_LINE", ops.allBatchReadOrders.contains(finalReadOrder))
+
+        // 3. Seek 至单毫秒饱和点 10.5s：首次加载覆盖 [10500, 10501)，同一时刻重复 prepare 不得死循环重装。
+        ops.clearRecorded()
+        tightSync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 10_500L)
+        assertTrue(ops.allBatchReadOrders.isNotEmpty())
+        ops.clearRecorded()
+        tightSync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 10_500L)
+        assertTrue("同一饱和毫秒内重复渲染不得死循环触发 flush/batch", ops.events.isEmpty())
+    }
+
+    /**
+     * 模拟播放器在 `T = 60s` 提前预缓冲 `60s..90s` 间超过 10,000 条密集流式内嵌 ASS 包，
+     * 验证 [EmbeddedAssStreamBuffer] 与 [LibassTrackSync] 严格以真实采样时刻 `60s` 驱动淘汰与 `pruneEvents`，
+     * 绝不因预缓冲未来时间戳误删当前 60s 正在显示的字幕。
+     */
+    @Test
+    fun prebuffered30SecondsOver8192Packets_evictsBySampleTimeAndPreservesActive60sSubtitles() {
+        val buffer = streamBuffer()
+        buffer.advanceSampleTime(60_000L)
+        buffer.appendPacket("1,0,Default,,0,0,0,,ACTIVE_60S_A", startUs = 59_500_000L, fallbackDurationUs = 2_000_000L)
+        buffer.appendPacket("2,0,Default,,0,0,0,,ACTIVE_60S_B", startUs = 60_000_000L, fallbackDurationUs = 1_500_000L)
+        for (i in 0 until 10_000) {
+            val futureStartUs = 60_500_000L + i * 2_900L // 铺满 60.5s..89.5s 未来预缓冲包
+            buffer.appendPacket("${i + 10},0,Default,,0,0,0,,FUTURE_$i", startUs = futureStartUs, fallbackDurationUs = 500_000L)
+        }
+        val doc = streamDocument(buffer)
+
+        sync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 60_000L)
+
+        val activeAt60s = buffer.activePacketsAt(60_000L).map { it.payload }
+        assertTrue("当前 60s 活跃字幕 A 必须保留", activeAt60s.any { it.contains("ACTIVE_60S_A") })
+        assertTrue("当前 60s 活跃字幕 B 必须保留", activeAt60s.any { it.contains("ACTIVE_60S_B") })
+        assertTrue(
+            "pruneEvents 截止时间绝不得超前于当前采样时刻 60s，实际=${ops.pruneDeadlines}",
+            ops.pruneDeadlines.all { it <= 60_000L },
+        )
+    }
+
+    /**
+     * 构造前段稀疏（0..30s，窗口覆盖宽）紧接后段超高密度特效桶（25..31s）的磁盘索引 ASS 文件，
+     * 验证当已覆盖窗口内前方高密度桶导致弹性规划 `plannedEnd <= loadedWindowEndMs` 时：
+     * `needsPrewarm` 与 `planIndexedWindowLoad` 严格一致返回假（避免 50ms 后台协程空转），
+     * 推进至 `plannedEnd > loadedWindowEndMs` 时自动转为真并产出有效滑窗计划。
+     */
+    @Test
+    fun needsPrewarm_matchesPlanIndexedWindowLoadWhenDenseLookaheadShrinksPlannedEnd() {
+        val file = tempFolder.newFile("dense_transition_prewarm.ass")
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            writer.append("[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n")
+            writer.append("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            // 0..10s 极稀疏，10s..14s 超高密度特效（每毫秒 1 条，共 4,000 条）：
+            // 在 T=0 时首窗口可覆盖 [0, 12s)，安全区为 [0, 6s]；
+            // 在 T=7s..9s（位于已覆盖但出安全区的过渡段），因 10s..12s 仍塞满 2,000+ 条导致 plannedEnd == 12s <= curEnd。
+            for (s in 0 until 10) {
+                writer.append("Dialogue: 0,${formatAssMs(s * 1_000)},${formatAssMs(s * 1_000 + 500)},Default,,0,0,0,,SPARSE_$s\n")
+            }
+            for (i in 0 until 4_000) {
+                val startMs = 10_000 + i
+                writer.append("Dialogue: 0,${formatAssMs(startMs)},${formatAssMs(startMs + 20)},Default,,0,0,0,,BURST_$i\n")
+            }
+            writer.append("Dialogue: 0,0:00:25.00,0:00:27.00,Default,,0,0,0,,TAIL_AFTER_BURST\n")
+        }
+        val track = AssFileIndexer.index(file)
+        val doc = SubtitleDocument(SubtitleFormatKind.ASS_SSA, indexedAssTrack = track)
+
+        // 起播加载 T=0 窗口。
+        sync.prepare(doc, emptyList(), fontsGen = 0L, timeMs = 0L)
+
+        // 遍历 7s..15s（全部在安全区右边界之外），逐点断言 needsPrewarm 与 (planIndexedWindowLoad != null) 严格一致。
+        var observedTransitionNoOp = false
+        var observedSlideReady = false
+        for (tMs in 7_000L..15_000L step 500L) {
+            val need = sync.needsPrewarm(doc, tMs)
+            val plan = sync.planIndexedWindowLoad(doc, tMs)
+            assertEquals("时刻 $tMs 处 needsPrewarm 必须与 planIndexedWindowLoad 是否非空严格一致", plan != null, need)
+            if (!need) observedTransitionNoOp = true
+            if (need) observedSlideReady = true
+        }
+        assertTrue("高密度过渡区内应命中至少一次免空转短路", observedTransitionNoOp)
+        assertTrue("推进至计划可扩张处应转为需要预热", observedSlideReady)
     }
 
     /** 重置已有会话时清空原生内封字体，不释放会话。 */
@@ -429,6 +558,7 @@ class LibassTrackSyncTest {
         val events = mutableListOf<String>()
         val pruneDeadlines = mutableListOf<Long>()
         var lastBatchReadOrders: List<Int> = emptyList()
+        val allBatchReadOrders = mutableListOf<Int>()
         val createdWith = mutableListOf<LibassSystemFontConfig>()
         val releasedHandles = mutableListOf<Long>()
 
@@ -436,6 +566,7 @@ class LibassTrackSyncTest {
             events.clear()
             pruneDeadlines.clear()
             lastBatchReadOrders = emptyList()
+            allBatchReadOrders.clear()
         }
 
         override fun createSession(systemFonts: LibassSystemFontConfig): Long {
@@ -501,6 +632,7 @@ class LibassTrackSyncTest {
                 orders += chunk.substringBefore(',').toInt()
             }
             lastBatchReadOrders = orders
+            allBatchReadOrders += orders
         }
 
         override fun processDialogue(

@@ -20,6 +20,7 @@ import com.unscientificjszhai.justplayer.domain.model.LanMediaKey
 import com.unscientificjszhai.justplayer.domain.model.MAX_EXTERNAL_SUBTITLE_BYTES
 import com.unscientificjszhai.justplayer.domain.model.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.MissingExternalSubtitle
+import com.unscientificjszhai.justplayer.domain.model.RandomAccessRemoteStream
 import com.unscientificjszhai.justplayer.domain.model.SubtitleScan
 import com.unscientificjszhai.justplayer.domain.repository.ExternalSubtitleRepository
 import com.unscientificjszhai.justplayer.domain.repository.LanFileBrowserRepository
@@ -279,33 +280,44 @@ class SubtitleLoader
             val extension = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
             val target =
                 remote.open(lanKey.serverId, file).use { stream ->
-                    if (stream.isExactSeekSupported) {
-                        SubtitleEncodingConverter.transcodeToUtf8File(
-                            streamOpener = { stream.openAt(0L) },
-                            extension = extension,
-                            fallbackEncoding = encoding,
-                            cacheDir = cache,
-                            maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
-                            checkCancelled = { loading.ensureActive() },
-                        )
-                    } else {
-                        val rawTmp = File.createTempFile("subtitle-raw-", ".tmp", cache)
-                        try {
-                            stream.openAt(0L).use { input -> copyBoundedToFile(input, rawTmp, loading) }
-                            SubtitleEncodingConverter.transcodeToUtf8File(
-                                streamOpener = { rawTmp.inputStream() },
-                                extension = extension,
-                                fallbackEncoding = encoding,
-                                cacheDir = cache,
-                                maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
-                                checkCancelled = { loading.ensureActive() },
-                            )
-                        } finally {
-                            rawTmp.delete()
-                        }
+                    withContext(io) {
+                        transcodeLanStream(stream, extension, encoding, cache, loading)
                     }
                 }
             return LoadedExternalSubtitle(file = target, displayName = file.name)
+        }
+
+        private fun transcodeLanStream(
+            stream: RandomAccessRemoteStream,
+            extension: String,
+            encoding: String,
+            cache: File,
+            loading: CoroutineContext,
+        ): File {
+            if (stream.isExactSeekSupported) {
+                return SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { stream.openAt(0L) },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            }
+            val rawTmp = File.createTempFile("subtitle-raw-", ".tmp", cache)
+            try {
+                stream.openAt(0L).use { input -> copyBoundedToFile(input, rawTmp, loading) }
+                return SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { rawTmp.inputStream() },
+                    extension = extension,
+                    fallbackEncoding = encoding,
+                    cacheDir = cache,
+                    maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
+                    checkCancelled = { loading.ensureActive() },
+                )
+            } finally {
+                rawTmp.delete()
+            }
         }
 
         private fun loadLocalSubtitle(

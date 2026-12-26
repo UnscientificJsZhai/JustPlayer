@@ -230,16 +230,19 @@ internal data class IndexedWindowBounds(
 )
 
 /**
- * 描述供锁外磁盘预读执行的一次窗口加载计划。
+ * 描述供锁外磁盘预读执行的一次窗口加载计划（已完成双预算筛选与截断边界精确收缩）。
  *
  * @property track 目标磁盘索引化 ASS 轨道。
  * @property mode 本次窗口装载模式。
  * @property anchorTimeMs 规划时的锚点时刻，单位毫秒。
- * @property targetWindow 目标装载窗口 `[startMs, endMs)`。
+ * @property targetWindow 经预算截断收缩后实际无遗漏覆盖的目标窗口 `[startMs, endMs)`。
  * @property expectedWindow 规划时已装入窗口 `[startMs, endMs)`，用于提交前一致性核对。
  * @property pruneBeforeMs 正向滑窗需传给 `pruneEvents` 的截止时刻，无需修剪时为空。
+ * @property reachesTrackEnd 实际装载窗口是否已无遗漏覆盖至轨道末尾。
+ * @property capped 本次筛选是否因条数或字节硬上限丢弃了部分候选事件。
  * @property eventIds 需从磁盘读取的升序事件 ID 数组。
  */
+@Suppress("LongParameterList") // 承载锁外预读与锁内提交所需的完整窗口计划元数据。
 internal class IndexedWindowLoadPlan(
     val track: IndexedAssTrack,
     val mode: IndexedWindowLoadMode,
@@ -247,34 +250,37 @@ internal class IndexedWindowLoadPlan(
     val targetWindow: IndexedWindowBounds,
     val expectedWindow: IndexedWindowBounds,
     val pruneBeforeMs: Int?,
+    val reachesTrackEnd: Boolean,
+    val capped: Boolean,
     val eventIds: IntArray,
 )
 
 /**
- * 保存已在锁外完成磁盘读取与 9 字段规范化的预加载窗口批次。
+ * 保存已在锁外完成有界分批磁盘读取与 9 字段规范化的预加载窗口数据。
  *
  * @property plan 对应的窗口加载计划。
- * @property batch 已打包好的 Matroska Chunk 批次。
- * @property capped 加载过程中是否触发了 32,000 条单窗口硬上限截断。
+ * @property batches 严格受单批上限约束的 Matroska Chunk 批次列表。
  */
 internal class PreloadedAssWindow(
     val plan: IndexedWindowLoadPlan,
-    val batch: AssChunkBatch,
-    val capped: Boolean,
+    val batches: List<AssChunkBatch>,
 )
 
 /**
  * 管理单个原生 `libass` 会话的懒创建、内封字体同步与三种轨道模式（磁盘窗口化 [IndexedAssTrack]、
  * 完整脚本 `rawAssScript` 与流式内嵌 [EmbeddedAssStreamBuffer]）的增量同步，不持有任何位图。
  *
- * 本类不加锁，由调用方保证串行访问；磁盘预读可通过 [planIndexedWindowLoad] 在锁外完成，再传入 [prepare] 提交。
+ * 本类不加锁，由调用方保证串行访问；磁盘预读可通过 [planIndexedWindowLoad] 在锁外分批完成再传入 [prepare] 提交，
+ * 实时主线程路径可传 `allowDiskIo = false` 严格禁止同步读盘。
  *
  * @param systemFonts 创建会话时获取系统字体配置。
  * @param ops 原生会话操作，测试时可替换为替身。
+ * @property windowBudget 窗口条数、字节与单批打包上限配置。
  */
 internal class LibassTrackSync(
     private val systemFonts: () -> LibassSystemFontConfig,
     private val ops: LibassSessionOps = NativeLibassSessionOps,
+    val windowBudget: AssWindowBudget = AssWindowBudget.DEFAULT,
 ) {
     private var handle: Long = 0L
     private var loadedFontsGen: Long = UNSYNCED
@@ -288,22 +294,29 @@ internal class LibassTrackSync(
     private var loadedIndexedTrack: IndexedAssTrack? = null
     private var loadedWindowStartMs: Int = 0
     private var loadedWindowEndMs: Int = 0
+    private var loadedWindowAnchorMs: Int = Int.MIN_VALUE
     private var loadedWindowLookaheadMs: Int = 0
     private var loadedFullTrack: Boolean = false
+    private var loadedWindowReachedEnd: Boolean = false
     private var windowCapped: Boolean = false
-    private val reusableBatch = AssChunkBatch()
+    private val reusableBatch = AssChunkBatch(maxBytes = windowBudget.maxBatchBytes, maxEvents = windowBudget.maxBatchEvents)
 
     /**
      * 按需创建会话，并把容器与脚本内封字体以及当前时刻所需轨道数据同步至原生 `libass`。
      *
+     * 当 [allowDiskIo] 为假（实时主线程 `renderToSurface` 路径）且所需脚本内封字体或磁盘窗口尚未在内存中就绪时，
+     * 直接返回 `null` 而不执行任何磁盘读取。
+     *
      * @param document 待渲染的 ASS/SSA 字幕文档。
      * @param fonts 容器内封字体附件。
      * @param fontsGen 容器字体列表的版本号，变化时才重新注入字体。
-     * @param timeMs 当前媒体采样时刻，单位毫秒，供磁盘窗口化轨道定位时间窗口。
-     * @param preloadedWindow 可选的已在锁外读取好的预热窗口数据。
+     * @param timeMs 当前媒体采样时刻，单位毫秒，供磁盘窗口化轨道与内嵌流定位。
+     * @param preloadedWindow 可选的已在锁外读取好的有界分批预热窗口数据。
      * @param preloadedScriptFonts 可选的已在锁外解码好的脚本 `[Fonts]` 内封字体。
-     * @return 可渲染的会话；会话创建失败、文档无可用轨道或轨道加载失败时为空。
+     * @param allowDiskIo 是否允许同步读取磁盘；主线程实时渲染传 `false`，离屏暂停截图或单测传 `true`。
+     * @return 可渲染的会话；会话创建失败、文档无可用轨道、未就绪且禁读盘或轨道加载失败时为空。
      */
+    @Suppress("LongParameterList") // 聚合单次会话同步所需的文档、字体、时间戳、预加载结果与 IO 策略参数。
     fun prepare(
         document: SubtitleDocument,
         fonts: List<EmbeddedFontAttachment>,
@@ -311,51 +324,79 @@ internal class LibassTrackSync(
         timeMs: Long = 0L,
         preloadedWindow: PreloadedAssWindow? = null,
         preloadedScriptFonts: List<EmbeddedFontAttachment>? = null,
+        allowDiskIo: Boolean = true,
     ): LibassPreparedTrack? {
+        if (!allowDiskIo && !canServeWithoutDiskIo(document, fontsGen, timeMs, preloadedWindow, preloadedScriptFonts)) {
+            return null
+        }
         val sessionHandle = ensureSession()
         if (sessionHandle == 0L) return null
         val fontsUpdated = syncFonts(sessionHandle, document, fonts, fontsGen, preloadedScriptFonts)
-        if (!syncTrack(sessionHandle, document, timeMs, forceReload = fontsUpdated, preloadedWindow = preloadedWindow)) {
+        val synced =
+            syncTrack(
+                sessionHandle = sessionHandle,
+                document = document,
+                timeMs = timeMs,
+                forceReload = fontsUpdated,
+                preloadedWindow = preloadedWindow,
+                allowDiskIo = allowDiskIo,
+            )
+        if (!synced) {
             return null
         }
         return LibassPreparedTrack(sessionHandle, forceRedraw = fontsUpdated)
     }
 
     /**
-     * 判断磁盘索引化 ASS 轨道在 [timeMs] 处是否需要后台提前预热或滑动窗口。
+     * 判断磁盘索引化 ASS 轨道在 [timeMs] 与容器字体版本 [fontsGen] 下是否需要后台提前预热或重载窗口。
+     *
+     * 与 [planIndexedWindowLoad] 共享同一字体版本与窗口规划判定，彻底消除二者分歧引起的空转或漏加载。
      *
      * @param document 当前激活的字幕文档。
      * @param timeMs 当前采样时刻，单位毫秒。
-     * @return 需要触发后台预热时返回真。
+     * @param fontsGen 当前容器字体版本号。
+     * @return 需要触发后台预热或重载时返回真。
      */
     fun needsPrewarm(
         document: SubtitleDocument,
         timeMs: Long,
+        fontsGen: Long = 0L,
     ): Boolean {
-        val track = document.indexedAssTrack ?: return false
-        if (loadedIndexedTrack !== track) return true
-        if (loadedFullTrack) return false
-        if (loadedWindowEndMs <= loadedWindowStartMs) return true
-        val tMs = timeMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-        if (tMs < loadedWindowStartMs) return true
-        val prewarmMargin = (loadedWindowLookaheadMs / PREWARM_MARGIN_DIVISOR).coerceAtLeast(MIN_PREWARM_MARGIN_MS)
-        return tMs > loadedWindowEndMs - prewarmMargin && loadedWindowEndMs <= track.maxEndMs
+        if (document.indexedAssTrack == null) return false
+        if (needsFontResync(document, fontsGen)) return true
+        return planIndexedWindowLoad(document, timeMs, fontsGen) != null
     }
 
     /**
-     * 在不执行任何磁盘读取或 JNI 操作的前提下，基于当前窗口状态规划锁外预读任务。
+     * 预测目标时刻计划装载的窗口覆盖范围，供后台单飞协调器判断是否可复用在途任务。
      *
      * @param document 当前激活的字幕文档。
      * @param timeMs 目标采样时刻，单位毫秒。
-     * @return 需要磁盘加载时返回加载计划；已命中当前窗口或非索引轨道时返回空。
+     * @param fontsGen 当前容器字体版本号。
+     * @return 预计覆盖窗口范围；无需加载或非索引轨道时返回空。
+     */
+    fun planTargetCoverageBounds(
+        document: SubtitleDocument,
+        timeMs: Long,
+        fontsGen: Long = 0L,
+    ): IndexedWindowBounds? = planIndexedWindowLoad(document, timeMs, fontsGen)?.targetWindow
+
+    /**
+     * 在不执行任何磁盘读取或 JNI 操作的前提下，基于当前窗口状态、容器字体版本与双预算策略规划锁外预读任务。
+     *
+     * @param document 当前激活的字幕文档。
+     * @param timeMs 目标采样时刻，单位毫秒。
+     * @param fontsGen 当前容器字体版本号。
+     * @return 需要磁盘加载时返回加载计划；已命中安全区或非索引轨道时返回空。
      */
     fun planIndexedWindowLoad(
         document: SubtitleDocument,
         timeMs: Long,
+        fontsGen: Long = 0L,
     ): IndexedWindowLoadPlan? {
         val track = document.indexedAssTrack ?: return null
         val tMs = timeMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-        val sameTrack = loadedIndexedTrack === track
+        val sameTrack = loadedIndexedTrack === track && !needsFontResync(document, fontsGen)
         if (sameTrack && loadedFullTrack) return null
         return buildIndexedWindowPlan(
             track = track,
@@ -366,14 +407,27 @@ internal class LibassTrackSync(
     }
 
     /**
-     * 判断指定文档的脚本内封 `[Fonts]` 是否尚未注入当前会话，供预热阶段在锁外提前 UUdecode。
+     * 判断指定文档的脚本内封 `[Fonts]` 是否尚未注入当前会话（或因容器字体版本变化需要重新注入），
+     * 供预热阶段在锁外提前 UUdecode，避免锁内磁盘 I/O。
      *
      * @param document 待检查的字幕文档。
+     * @param fontsGen 当前容器字体版本号。
      * @return 需要解码该文档的内封 `[Fonts]` 时返回真。
      */
-    fun needsScriptFontDecode(document: SubtitleDocument): Boolean {
+    fun needsScriptFontDecode(
+        document: SubtitleDocument,
+        fontsGen: Long = 0L,
+    ): Boolean {
         val owner = document.indexedAssTrack?.takeIf { it.hasEmbeddedFonts } ?: return false
-        return loadedScriptFontOwner !== owner
+        return loadedScriptFontOwner !== owner || loadedFontsGen != fontsGen
+    }
+
+    private fun needsFontResync(
+        document: SubtitleDocument,
+        fontsGen: Long,
+    ): Boolean {
+        val scriptFontOwner = document.indexedAssTrack?.takeIf { it.hasEmbeddedFonts }
+        return loadedFontsGen != fontsGen || loadedScriptFontOwner !== scriptFontOwner
     }
 
     /** 切换媒体时清空已注入字体并丢弃轨道同步状态，保留原生会话以便复用。 */
@@ -391,6 +445,47 @@ internal class LibassTrackSync(
         clearSyncState()
     }
 
+    private fun canServeWithoutDiskIo(
+        document: SubtitleDocument,
+        fontsGen: Long,
+        timeMs: Long,
+        preloadedWindow: PreloadedAssWindow?,
+        preloadedScriptFonts: List<EmbeddedFontAttachment>?,
+    ): Boolean {
+        val indexedTrack = document.indexedAssTrack ?: return true
+        val scriptFontOwner = indexedTrack.takeIf { it.hasEmbeddedFonts }
+        val fontsNeedSync = loadedFontsGen != fontsGen || loadedScriptFontOwner !== scriptFontOwner
+        if (fontsNeedSync && scriptFontOwner != null && preloadedScriptFonts == null) return false
+        if (fontsNeedSync && preloadedWindow == null) return false
+        if (preloadedWindow != null) return true
+        val tMs = timeMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        return isTimeCoveredForRender(indexedTrack, tMs)
+    }
+
+    private fun isTimeCoveredForRender(
+        track: IndexedAssTrack,
+        tMs: Int,
+    ): Boolean {
+        if (loadedIndexedTrack !== track) return false
+        if (loadedFullTrack) return true
+        if (loadedWindowEndMs <= loadedWindowStartMs || tMs < loadedWindowStartMs) return false
+        return tMs < loadedWindowEndMs || (loadedWindowReachedEnd && !windowCapped)
+    }
+
+    private fun isTimeInSafeZone(
+        track: IndexedAssTrack,
+        tMs: Int,
+        marginMs: Int,
+    ): Boolean {
+        if (!isTimeCoveredForRender(track, tMs)) return false
+        if (loadedFullTrack || (loadedWindowReachedEnd && !windowCapped)) return true
+        // 单毫秒饱和窗口在同一毫秒内视为安全命中防死循环重装，推进 +1ms 立即触发下一窗口加载。
+        if (windowCapped && loadedWindowEndMs - loadedWindowStartMs == 1) {
+            return tMs == loadedWindowStartMs
+        }
+        return tMs <= maxOf(loadedWindowStartMs, loadedWindowEndMs - marginMs)
+    }
+
     private fun clearSyncState() {
         loadedScriptText = null
         loadedStreamBuffer = null
@@ -406,8 +501,10 @@ internal class LibassTrackSync(
         loadedIndexedTrack = null
         loadedWindowStartMs = 0
         loadedWindowEndMs = 0
+        loadedWindowAnchorMs = Int.MIN_VALUE
         loadedWindowLookaheadMs = 0
         loadedFullTrack = false
+        loadedWindowReachedEnd = false
         windowCapped = false
     }
 
@@ -423,7 +520,6 @@ internal class LibassTrackSync(
         fontsGen: Long,
         preloadedScriptFonts: List<EmbeddedFontAttachment>?,
     ): Boolean {
-        // 仅当轨道实际包含 [Fonts] 时才绑定脚本字体所有权，避免无内封字体的临时文档误触发 clearFonts 重建渲染器。
         val scriptFontOwner = document.indexedAssTrack?.takeIf { it.hasEmbeddedFonts }
         if (loadedFontsGen == fontsGen && loadedScriptFontOwner === scriptFontOwner) return false
         ops.clearFonts(sessionHandle)
@@ -446,56 +542,80 @@ internal class LibassTrackSync(
         return true
     }
 
+    @Suppress("LongParameterList") // 按轨道形态分发字体与事件同步并传递预加载与磁盘策略。
     private fun syncTrack(
         sessionHandle: Long,
         document: SubtitleDocument,
         timeMs: Long,
         forceReload: Boolean,
         preloadedWindow: PreloadedAssWindow?,
+        allowDiskIo: Boolean,
     ): Boolean {
         val indexedTrack = document.indexedAssTrack
         if (indexedTrack != null) {
-            return syncIndexedTrack(sessionHandle, indexedTrack, timeMs, forceReload, preloadedWindow)
+            return syncIndexedTrack(sessionHandle, indexedTrack, timeMs, forceReload, preloadedWindow, allowDiskIo)
         }
         val rawScript = document.rawAssScript
         if (rawScript != null) return syncRawScript(sessionHandle, rawScript, forceReload)
         val streamBuffer = document.assStreamBuffer ?: return false
-        return syncStreamBuffer(sessionHandle, streamBuffer, forceReload)
+        return syncStreamBuffer(sessionHandle, streamBuffer, timeMs, forceReload)
     }
 
+    @Suppress("LongParameterList") // 维护磁盘索引化 ASS 轨道的初始化、预热提交与零 I/O 实时命中逻辑。
     private fun syncIndexedTrack(
         sessionHandle: Long,
         track: IndexedAssTrack,
         timeMs: Long,
         forceReload: Boolean,
         preloadedWindow: PreloadedAssWindow?,
+        allowDiskIo: Boolean,
     ): Boolean {
-        if (loadedIndexedTrack !== track || forceReload) {
-            loadedScriptText = null
-            loadedStreamBuffer = null
-            syncedFlushGen = UNSYNCED
-            lastSyncedPacketId = 0L
-            lastPrunedBeforeMs = 0L
-            clearIndexedTrackState()
-            if (!ops.initStreamTrack(sessionHandle, track.codecPrivateUtf8)) {
-                return false
-            }
-            loadedIndexedTrack = track
+        val needsInit = loadedIndexedTrack !== track || forceReload
+        if (needsInit && !initIndexedNativeTrack(sessionHandle, track, preloadedWindow, allowDiskIo)) {
+            return false
         }
         val tMs = timeMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-        if (preloadedWindow != null && canApplyPreloadedWindow(track, preloadedWindow)) {
-            commitIndexedWindow(sessionHandle, preloadedWindow.plan, preloadedWindow.batch, preloadedWindow.capped)
-            return true
+        return when {
+            preloadedWindow != null && canApplyPreloadedWindow(track, preloadedWindow) -> {
+                commitPreloadedWindow(sessionHandle, preloadedWindow)
+                true
+            }
+
+            !allowDiskIo -> isTimeCoveredForRender(track, tMs)
+
+            else -> {
+                val plan =
+                    buildIndexedWindowPlan(
+                        track = track,
+                        tMs = tMs,
+                        sameTrack = true,
+                        usePrewarmMargin = false,
+                    )
+                if (plan != null) {
+                    commitPlanWithStreamingBatches(sessionHandle, plan)
+                }
+                true
+            }
         }
-        val plan =
-            buildIndexedWindowPlan(
-                track = track,
-                tMs = tMs,
-                sameTrack = true,
-                usePrewarmMargin = false,
-            ) ?: return true
-        val capped = track.loadChunksIntoBatch(plan.eventIds, reusableBatch, anchorTimeMs = plan.anchorTimeMs)
-        commitIndexedWindow(sessionHandle, plan, reusableBatch, capped)
+    }
+
+    private fun initIndexedNativeTrack(
+        sessionHandle: Long,
+        track: IndexedAssTrack,
+        preloadedWindow: PreloadedAssWindow?,
+        allowDiskIo: Boolean,
+    ): Boolean {
+        if (!allowDiskIo && preloadedWindow == null) return false
+        loadedScriptText = null
+        loadedStreamBuffer = null
+        syncedFlushGen = UNSYNCED
+        lastSyncedPacketId = 0L
+        lastPrunedBeforeMs = 0L
+        clearIndexedTrackState()
+        if (!ops.initStreamTrack(sessionHandle, track.codecPrivateUtf8)) {
+            return false
+        }
+        loadedIndexedTrack = track
         return true
     }
 
@@ -511,33 +631,41 @@ internal class LibassTrackSync(
             !(windowCapped && plan.mode == IndexedWindowLoadMode.FORWARD_SLIDE)
     }
 
-    private fun commitIndexedWindow(
+    private fun commitPreloadedWindow(
+        sessionHandle: Long,
+        preloaded: PreloadedAssWindow,
+    ) {
+        val plan = preloaded.plan
+        prepareNativeWindowForCommit(sessionHandle, plan)
+        for (batch in preloaded.batches) {
+            if (batch.count > 0) {
+                ops.processChunksBatch(sessionHandle, batch)
+            }
+        }
+        recordCommittedWindowState(plan)
+    }
+
+    private fun commitPlanWithStreamingBatches(
         sessionHandle: Long,
         plan: IndexedWindowLoadPlan,
-        batch: AssChunkBatch,
-        capped: Boolean,
+    ) {
+        prepareNativeWindowForCommit(sessionHandle, plan)
+        plan.track.streamChunksInBatches(plan.eventIds, reusableBatch) { batch ->
+            if (batch.count > 0) {
+                ops.processChunksBatch(sessionHandle, batch)
+            }
+        }
+        recordCommittedWindowState(plan)
+    }
+
+    private fun prepareNativeWindowForCommit(
+        sessionHandle: Long,
+        plan: IndexedWindowLoadPlan,
     ) {
         when (plan.mode) {
-            IndexedWindowLoadMode.FULL -> {
-                if (batch.count > 0) {
-                    ops.processChunksBatch(sessionHandle, batch)
-                }
-                loadedWindowStartMs = plan.targetWindow.startMs
-                loadedWindowEndMs = plan.targetWindow.endMs
-                loadedWindowLookaheadMs = (plan.targetWindow.endMs - plan.anchorTimeMs).coerceAtLeast(MIN_LOOKAHEAD_MS)
-                loadedFullTrack = true
-                windowCapped = false
-            }
-
+            IndexedWindowLoadMode.FULL -> Unit
             IndexedWindowLoadMode.FORWARD_SLIDE -> {
                 plan.pruneBeforeMs?.let { ops.pruneEvents(sessionHandle, it.toLong()) }
-                if (batch.count > 0) {
-                    ops.processChunksBatch(sessionHandle, batch)
-                }
-                loadedWindowStartMs = plan.targetWindow.startMs
-                loadedWindowEndMs = plan.targetWindow.endMs
-                loadedWindowLookaheadMs = (plan.targetWindow.endMs - plan.anchorTimeMs).coerceAtLeast(MIN_LOOKAHEAD_MS)
-                if (capped) windowCapped = true
             }
 
             IndexedWindowLoadMode.FLUSH_RELOAD -> {
@@ -545,13 +673,28 @@ internal class LibassTrackSync(
                 if (hadLoadedEvents) {
                     ops.flushEvents(sessionHandle)
                 }
-                if (batch.count > 0) {
-                    ops.processChunksBatch(sessionHandle, batch)
-                }
-                loadedWindowStartMs = plan.targetWindow.startMs
-                loadedWindowEndMs = plan.targetWindow.endMs
-                loadedWindowLookaheadMs = (plan.targetWindow.endMs - plan.anchorTimeMs).coerceAtLeast(MIN_LOOKAHEAD_MS)
-                windowCapped = capped
+            }
+        }
+    }
+
+    private fun recordCommittedWindowState(plan: IndexedWindowLoadPlan) {
+        loadedWindowStartMs = plan.targetWindow.startMs
+        loadedWindowEndMs = plan.targetWindow.endMs
+        loadedWindowAnchorMs = plan.anchorTimeMs
+        loadedWindowLookaheadMs = (plan.targetWindow.endMs - plan.anchorTimeMs).coerceAtLeast(MIN_LOOKAHEAD_MS)
+        loadedWindowReachedEnd = plan.reachesTrackEnd
+        when (plan.mode) {
+            IndexedWindowLoadMode.FULL -> {
+                loadedFullTrack = true
+                windowCapped = false
+            }
+
+            IndexedWindowLoadMode.FORWARD_SLIDE -> {
+                if (plan.capped) windowCapped = true
+            }
+
+            IndexedWindowLoadMode.FLUSH_RELOAD -> {
+                windowCapped = plan.capped
             }
         }
     }
@@ -563,70 +706,156 @@ internal class LibassTrackSync(
         usePrewarmMargin: Boolean,
     ): IndexedWindowLoadPlan? {
         if (track.isSmallEnoughForFullLoad()) {
-            if (sameTrack && loadedFullTrack) return null
-            val fullEnd = (track.maxEndMs.toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            val expected = if (sameTrack) IndexedWindowBounds(loadedWindowStartMs, loadedWindowEndMs) else IndexedWindowBounds(0, 0)
-            return IndexedWindowLoadPlan(
-                track = track,
-                mode = IndexedWindowLoadMode.FULL,
-                anchorTimeMs = tMs,
-                targetWindow = IndexedWindowBounds(0, fullEnd.coerceAtLeast(1)),
-                expectedWindow = expected,
-                pruneBeforeMs = null,
-                eventIds = IntArray(track.eventCount) { it },
-            )
+            return buildFullLoadPlan(track, tMs, sameTrack)
         }
         val curStart = if (sameTrack) loadedWindowStartMs else 0
         val curEnd = if (sameTrack) loadedWindowEndMs else 0
-        val hasWindow = sameTrack && curEnd > curStart
         val curLookahead = if (sameTrack) loadedWindowLookaheadMs else 0
-        val margin =
-            if (usePrewarmMargin) {
-                (curLookahead / PREWARM_MARGIN_DIVISOR).coerceAtLeast(MIN_PREWARM_MARGIN_MS)
-            } else {
-                (curLookahead / TRIGGER_MARGIN_DIVISOR).coerceAtLeast(MIN_TRIGGER_MARGIN_MS)
-            }
+        val margin = computeSafeZoneMargin(curStart, curEnd, curLookahead, usePrewarmMargin)
+        val covered = sameTrack && isTimeCoveredForRender(track, tMs)
+        if (sameTrack && shouldSkipPlanInCurrentWindow(track, tMs, margin, covered)) return null
 
-        // Hit：当前时刻完全处于滞回安全区内，零磁盘 I/O。
-        val inSafeZone = hasWindow && tMs >= curStart && (tMs <= curEnd - margin || curEnd > track.maxEndMs)
-        if (inSafeZone) return null
-
-        val plannedRange = track.timelineIndex.planElasticWindow(tMs)
+        val plannedRange = track.timelineIndex.planElasticWindow(tMs, targetBytes = windowBudget.targetBytes)
         val plannedEnd = (plannedRange.last.toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        if (covered && !loadedWindowReachedEnd && plannedEnd <= curEnd) return null
+
+        val expected = IndexedWindowBounds(curStart, curEnd)
+        val slidePlan =
+            if (sameTrack && curEnd > curStart) {
+                tryBuildForwardSlidePlan(track, tMs, curStart, curEnd, curLookahead, margin, plannedRange, plannedEnd, expected)
+            } else {
+                null
+            }
+        val candidate = slidePlan ?: buildFlushReloadPlan(track, tMs, plannedRange.first, plannedEnd, expected)
+        return if (isNoCoverageProgress(covered, curStart, curEnd, candidate)) null else candidate
+    }
+
+    private fun shouldSkipPlanInCurrentWindow(
+        track: IndexedAssTrack,
+        tMs: Int,
+        margin: Int,
+        covered: Boolean,
+    ): Boolean {
+        if (isTimeInSafeZone(track, tMs, margin)) return true
+        // 截断窗口内锚点未前移时直接短路，杜绝同采样时刻自激循环，同时允许持续高密度段在后段提前预热。
+        return windowCapped && covered && loadedWindowAnchorMs != Int.MIN_VALUE && tMs <= loadedWindowAnchorMs
+    }
+
+    private fun isNoCoverageProgress(
+        covered: Boolean,
+        curStart: Int,
+        curEnd: Int,
+        candidate: IndexedWindowLoadPlan,
+    ): Boolean = covered && candidate.targetWindow.startMs >= curStart && candidate.targetWindow.endMs <= curEnd
+
+    private fun computeSafeZoneMargin(
+        curStart: Int,
+        curEnd: Int,
+        curLookahead: Int,
+        usePrewarmMargin: Boolean,
+    ): Int {
+        if (windowCapped && loadedWindowAnchorMs != Int.MIN_VALUE) {
+            val actualAhead = (curEnd - maxOf(curStart, loadedWindowAnchorMs)).coerceAtLeast(1)
+            return if (usePrewarmMargin) actualAhead / PREWARM_MARGIN_DIVISOR else actualAhead / TRIGGER_MARGIN_DIVISOR
+        }
+        return if (usePrewarmMargin) {
+            (curLookahead / PREWARM_MARGIN_DIVISOR).coerceAtLeast(MIN_PREWARM_MARGIN_MS)
+        } else {
+            (curLookahead / TRIGGER_MARGIN_DIVISOR).coerceAtLeast(MIN_TRIGGER_MARGIN_MS)
+        }
+    }
+
+    @Suppress("LongParameterList") // 核算正向滑窗准入条件、存活保留事件预算与零截断增量计划。
+    private fun tryBuildForwardSlidePlan(
+        track: IndexedAssTrack,
+        tMs: Int,
+        curStart: Int,
+        curEnd: Int,
+        curLookahead: Int,
+        margin: Int,
+        plannedRange: IntRange,
+        plannedEnd: Int,
+        expected: IndexedWindowBounds,
+    ): IndexedWindowLoadPlan? {
         val slideBridge = curLookahead.coerceAtLeast(MIN_SLIDE_BRIDGE_MS)
         val canForwardSlide =
-            hasWindow &&
-                !windowCapped &&
+            !windowCapped &&
                 tMs > curEnd - margin &&
                 tMs <= curEnd + slideBridge &&
                 plannedEnd > curEnd
-
-        val expected = IndexedWindowBounds(curStart, curEnd)
-        return if (canForwardSlide) {
-            // 维持滑窗左边界单调不减，防止密度降低时窗口左扩覆盖未加载历史区间。
-            val effectiveNewStart = maxOf(plannedRange.first, curStart)
-            val deltaIds = track.timelineIndex.queryRange(effectiveNewStart, plannedEnd, minStartMs = curEnd)
-            IndexedWindowLoadPlan(
-                track = track,
-                mode = IndexedWindowLoadMode.FORWARD_SLIDE,
-                anchorTimeMs = tMs,
-                targetWindow = IndexedWindowBounds(effectiveNewStart, plannedEnd),
-                expectedWindow = expected,
-                pruneBeforeMs = effectiveNewStart.takeIf { it > curStart },
-                eventIds = deltaIds,
-            )
-        } else {
-            val allIds = track.timelineIndex.queryRange(plannedRange.first, plannedEnd, minStartMs = Int.MIN_VALUE)
-            IndexedWindowLoadPlan(
-                track = track,
-                mode = IndexedWindowLoadMode.FLUSH_RELOAD,
-                anchorTimeMs = tMs,
-                targetWindow = IndexedWindowBounds(plannedRange.first, plannedEnd),
-                expectedWindow = expected,
-                pruneBeforeMs = null,
-                eventIds = allIds,
-            )
+        if (!canForwardSlide) return null
+        val effectiveNewStart = maxOf(plannedRange.first, curStart)
+        val pruneBefore = effectiveNewStart.takeIf { it > curStart }
+        val retained = track.measureRetainedEventsAfterPrune(curStart, curEnd, pruneBefore)
+        val deltaIds = track.timelineIndex.queryRange(effectiveNewStart, plannedEnd, minStartMs = curEnd)
+        var deltaBytes = 0L
+        for (id in deltaIds) {
+            deltaBytes += track.byteLengthOf(id).toLong()
         }
+        val fitsHardBudget =
+            retained.eventCount + deltaIds.size <= windowBudget.hardCapEvents &&
+                retained.totalBytes + deltaBytes <= windowBudget.hardCapBytes
+        if (!fitsHardBudget) return null
+        return IndexedWindowLoadPlan(
+            track = track,
+            mode = IndexedWindowLoadMode.FORWARD_SLIDE,
+            anchorTimeMs = tMs,
+            targetWindow = IndexedWindowBounds(effectiveNewStart, plannedEnd),
+            expectedWindow = expected,
+            pruneBeforeMs = pruneBefore,
+            reachesTrackEnd = plannedEnd > track.maxEndMs,
+            capped = false,
+            eventIds = deltaIds,
+        )
+    }
+
+    private fun buildFullLoadPlan(
+        track: IndexedAssTrack,
+        tMs: Int,
+        sameTrack: Boolean,
+    ): IndexedWindowLoadPlan? {
+        if (sameTrack && loadedFullTrack) return null
+        val fullEnd = (track.maxEndMs.toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val expected = if (sameTrack) IndexedWindowBounds(loadedWindowStartMs, loadedWindowEndMs) else IndexedWindowBounds(0, 0)
+        return IndexedWindowLoadPlan(
+            track = track,
+            mode = IndexedWindowLoadMode.FULL,
+            anchorTimeMs = tMs,
+            targetWindow = IndexedWindowBounds(0, fullEnd.coerceAtLeast(1)),
+            expectedWindow = expected,
+            pruneBeforeMs = null,
+            reachesTrackEnd = true,
+            capped = false,
+            eventIds = IntArray(track.eventCount) { it },
+        )
+    }
+
+    private fun buildFlushReloadPlan(
+        track: IndexedAssTrack,
+        tMs: Int,
+        plannedStart: Int,
+        plannedEnd: Int,
+        expected: IndexedWindowBounds,
+    ): IndexedWindowLoadPlan {
+        val allIds = track.timelineIndex.queryRange(plannedStart, plannedEnd, minStartMs = Int.MIN_VALUE)
+        val selection =
+            track.selectWindowEvents(
+                candidateIds = allIds,
+                plannedWindow = IndexedWindowBounds(plannedStart, plannedEnd),
+                anchorTimeMs = tMs,
+                budget = windowBudget,
+            )
+        return IndexedWindowLoadPlan(
+            track = track,
+            mode = IndexedWindowLoadMode.FLUSH_RELOAD,
+            anchorTimeMs = tMs,
+            targetWindow = selection.actualWindow,
+            expectedWindow = expected,
+            pruneBeforeMs = null,
+            reachesTrackEnd = selection.reachesTrackEnd,
+            capped = selection.capped,
+            eventIds = selection.selectedEventIds,
+        )
     }
 
     private fun syncRawScript(
@@ -649,6 +878,7 @@ internal class LibassTrackSync(
     private fun syncStreamBuffer(
         sessionHandle: Long,
         streamBuffer: EmbeddedAssStreamBuffer,
+        timeMs: Long,
         forceReload: Boolean,
     ): Boolean {
         if (loadedStreamBuffer !== streamBuffer || forceReload) {
@@ -663,6 +893,7 @@ internal class LibassTrackSync(
             lastSyncedPacketId = 0L
             lastPrunedBeforeMs = 0L
         }
+        streamBuffer.advanceSampleTime(timeMs)
         var delta = streamBuffer.snapshotSince(lastSyncedPacketId)
         if (delta.flushGeneration != syncedFlushGen) {
             ops.flushEvents(sessionHandle)
@@ -675,15 +906,22 @@ internal class LibassTrackSync(
             lastPrunedBeforeMs = delta.prunedBeforeMs
         }
         for (packet in delta.newPackets) {
-            val bytes = packet.payload.toByteArray(Charsets.UTF_8)
-            if (packet.isMatroskaChunk) {
-                ops.processChunk(sessionHandle, bytes, packet.startMs, packet.durationMs)
-            } else {
-                ops.processDialogue(sessionHandle, bytes)
-            }
+            dispatchStreamPacket(sessionHandle, packet)
             lastSyncedPacketId = packet.id
         }
         return true
+    }
+
+    private fun dispatchStreamPacket(
+        sessionHandle: Long,
+        packet: AssStreamPacket,
+    ) {
+        val bytes = packet.payload.toByteArray(Charsets.UTF_8)
+        if (packet.isMatroskaChunk) {
+            ops.processChunk(sessionHandle, bytes, packet.startMs, packet.durationMs)
+        } else {
+            ops.processDialogue(sessionHandle, bytes)
+        }
     }
 
     /** 存放表示尚未同步的代数哨兵值。 */

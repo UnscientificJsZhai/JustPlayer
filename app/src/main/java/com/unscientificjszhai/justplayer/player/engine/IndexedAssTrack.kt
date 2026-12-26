@@ -1,17 +1,45 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import com.unscientificjszhai.justplayer.domain.model.SubtitleTooLarge
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import java.util.Arrays
 import java.util.Locale
 
+/** 单条 ASS `Dialogue:` 事件允许索引与读取的最大字节数（4 MiB），超出视为畸形事件安全跳过。 */
+internal const val MAX_SINGLE_ASS_EVENT_BYTES = 4 * 1024 * 1024
+
+/** ASS/SSA/Aegisub 合法标准段标题集合（小写），用于在 `[Fonts]`/`[Graphics]` 段内防 UUencode `[...]` 误判。 */
+internal val KNOWN_ASS_SECTION_HEADERS =
+    setOf(
+        "[script info]",
+        "[v4 styles]",
+        "[v4+ styles]",
+        "[v4++ styles]",
+        "[events]",
+        "[fonts]",
+        "[graphics]",
+        "[aegisub project garbage]",
+        "[aegisub extradata]",
+    )
+
 private const val SMALL_SCRIPT_MAX_EVENTS = 2_500
 private const val SMALL_SCRIPT_MAX_BYTES = 512L * 1024L
-private const val HARD_CAP_WINDOW_EVENTS = 32_000
+private const val DEFAULT_TARGET_WINDOW_BYTES = 8L * 1024L * 1024L
+private const val DEFAULT_HARD_CAP_WINDOW_BYTES = 16L * 1024L * 1024L
+private const val DEFAULT_HARD_CAP_WINDOW_EVENTS = 32_000
+private const val DEFAULT_MAX_BATCH_BYTES = 1 * 1024 * 1024
+private const val DEFAULT_MAX_BATCH_EVENTS = 2_048
+private const val CHUNK_OVERHEAD_RESERVE_BYTES = 64
+private const val PRIORITY_ACTIVE_LONG = 0
+private const val PRIORITY_ACTIVE_SHORT = 1
+private const val PRIORITY_INACTIVE_LONG = 2
+private const val PRIORITY_INACTIVE_SHORT = 3
 private const val LENGTH_BITS = 24
 private const val LENGTH_MASK = 0xFFFFFFL
 private const val OVERSIZED_LENGTH_SENTINEL = 0xFFFFFF
@@ -20,9 +48,12 @@ private const val READ_BUFFER_BYTES = 256 * 1024
 private const val SCAN_BUFFER_BYTES = 64 * 1024
 private const val MAX_LINE_PREVIEW_BYTES = 4_096
 private const val INITIAL_EVENT_CAPACITY = 1_024
+private const val GROWTH_SWITCH_THRESHOLD = 65_536
+private const val OVERSIZED_ENTRY_ESTIMATED_BYTES = 32L
+private const val CHAR_BYTES = 2L
+private const val ASS_BASE_TABLE_BYTES_PER_EVENT = 20L
 private const val INITIAL_BATCH_BYTES = 64 * 1024
 private const val INITIAL_BATCH_EVENTS = 1_024
-private const val MAX_RETAINED_BATCH_BYTES = 8 * 1024 * 1024
 private const val MAX_SINGLE_EMBEDDED_FONT_BYTES = 32 * 1024 * 1024
 private const val MAX_TOTAL_EMBEDDED_FONTS_BYTES = 96 * 1024 * 1024
 private const val UUDECODE_MIN_BYTE = 33
@@ -75,8 +106,72 @@ private const val ASCII_PLUS = 0x2B.toByte()
 private const val BOM_EF = 0xEF
 private const val BOM_BB = 0xBB
 private const val BOM_BF = 0xBF
-private const val SCORE_SHIFT_BITS = 32
-private const val LOW_INT_MASK = 0xFFFFFFFFL
+private const val MAX_CUSTOM_SECTION_HEADER_LEN = 40
+private const val MIN_CUSTOM_SECTION_HEADER_LEN = 3
+
+/**
+ * 依据当前所处段类型判定某 `[...]` 行是否为合法的 ASS/SSA 段标题。
+ *
+ * 在 `[Fonts]` 与 `[Graphics]` 段内严格仅接受 [KNOWN_ASS_SECTION_HEADERS]，
+ * 防止 80 字符 UUencode 数据行恰好以 `[` 开头、`]` 结尾时被误判为新段标题导致字体被腰斩。
+ *
+ * @param trimmedLower 已去首尾空白并转为小写的行文本。
+ * @param currentSection 当前所处段名（小写）。
+ * @return 属于合法段切换标题时返回真。
+ */
+internal fun isRecognizedAssSectionHeader(
+    trimmedLower: String,
+    currentSection: String,
+): Boolean {
+    if (trimmedLower in KNOWN_ASS_SECTION_HEADERS) return true
+    if (currentSection == "[fonts]" || currentSection == "[graphics]") return false
+    if (trimmedLower.length !in MIN_CUSTOM_SECTION_HEADER_LEN..MAX_CUSTOM_SECTION_HEADER_LEN) return false
+    if (!trimmedLower.startsWith('[') || !trimmedLower.endsWith(']')) return false
+    for (i in 1..<(trimmedLower.length - 1)) {
+        val c = trimmedLower[i]
+        val validChar = c.isLetterOrDigit() || c == ' ' || c == '+' || c == '_' || c == '-'
+        if (!validChar) return false
+    }
+    return true
+}
+
+/**
+ * 描述 ASS 磁盘窗口规划、硬上限裁剪与有界分批提交的预算配置，支持单测注入小预算毫秒级复现边界场景。
+ *
+ * @property targetBytes 弹性窗口规划的目标字节预算，默认 8 MiB。
+ * @property hardCapBytes 单窗口允许装载的最大原始事件总字节硬上限，默认 16 MiB。
+ * @property hardCapEvents 单窗口允许装载的最大事件条数硬上限，默认 32,000 条。
+ * @property maxBatchBytes 单个 [AssChunkBatch] 的字节上限，默认 1 MiB。
+ * @property maxBatchEvents 单个 [AssChunkBatch] 的事件条数上限，默认 2,048 条。
+ */
+internal data class AssWindowBudget(
+    val targetBytes: Long = DEFAULT_TARGET_WINDOW_BYTES,
+    val hardCapBytes: Long = DEFAULT_HARD_CAP_WINDOW_BYTES,
+    val hardCapEvents: Int = DEFAULT_HARD_CAP_WINDOW_EVENTS,
+    val maxBatchBytes: Int = DEFAULT_MAX_BATCH_BYTES,
+    val maxBatchEvents: Int = DEFAULT_MAX_BATCH_EVENTS,
+) {
+    /** 提供生产默认窗口与分批预算实例。 */
+    internal companion object {
+        /** 生产环境默认的窗口与批次内存预算。 */
+        val DEFAULT = AssWindowBudget()
+    }
+}
+
+/**
+ * 描述窗口事件预算筛选结果及经被丢弃事件精确收缩后的无遗漏实际覆盖区间。
+ *
+ * @property selectedEventIds 按原始 `ReadOrder` 升序排列的选中事件 ID 数组。
+ * @property actualWindow 保证零遗漏的实际覆盖时间范围 `[startMs, endMs)`。
+ * @property reachesTrackEnd 实际窗口是否已无遗漏覆盖至轨道末尾。
+ * @property capped 是否因触发条数或字节硬上限丢弃了部分候选事件。
+ */
+internal class WindowEventSelection(
+    val selectedEventIds: IntArray,
+    val actualWindow: IndexedWindowBounds,
+    val reachesTrackEnd: Boolean,
+    val capped: Boolean,
+)
 
 /**
  * 描述外挂 ASS/SSA 文件 `[Fonts]` 段中单个内封字体在磁盘上的原始 UUencode 字节区间。
@@ -117,13 +212,17 @@ internal class AssIndexedHeaderMeta(
  * @property endMsArray 各事件生效终点毫秒数组（排他）。
  * @property packedRanges 高 40 位无符号字节偏移、低 24 位字节长度的打包长整型数组。
  * @property oversizedLengths 单行长度达到或超过 16 MiB 时的稀疏长度兜底映射。
- * @property timelineIndex 基于时间区间构建的零装箱两级时间分桶索引。
+ * @property totalEventBytes 全部已索引有效事件的原始字节总和。
+ * @property hasSkippedOversizedEvents 索引阶段是否跳过过超过 [MAX_SINGLE_ASS_EVENT_BYTES] 的超大畸形单行。
+ * @property timelineIndex 基于时间区间与字节长度构建的零装箱两级时间分桶索引。
  */
 internal class AssIndexedEventTable(
     val startMsArray: IntArray,
     val endMsArray: IntArray,
     val packedRanges: LongArray,
     val oversizedLengths: Map<Int, Int>,
+    val totalEventBytes: Long,
+    val hasSkippedOversizedEvents: Boolean,
     val timelineIndex: TimelineBucketIndex,
 )
 
@@ -227,13 +326,20 @@ internal class AssEventColumnMap(
 }
 
 /**
- * 供批量 JNI 通道 `ass_process_chunk` 复用的打包对白块缓冲区。
+ * 供批量 JNI 通道 `ass_process_chunk` 复用的有界打包对白块缓冲区。
  *
- * 将多个规范化的 9 字段 Matroska Chunk 紧凑拼接在单一 [utf8Bytes] 数组中，避免每次推送产生数万次跨 JNI 调用与对象分配。
+ * 将多个规范化的 9 字段 Matroska Chunk 紧凑拼接在受 [maxBytes] / [maxEvents] 严格限制的 [utf8Bytes] 数组中，
+ * 杜绝无上限倍增扩容触发 OOM；仅当空批次接收单条超 `maxBytes` 的合法大事件时按精确需求分配并在 [reset] 时立刻缩回基准容量。
+ *
+ * @property maxBytes 常规批次允许累积的最大字节数上限，默认 1 MiB。
+ * @property maxEvents 单批次允许累积的最大事件条数上限，默认 2,048 条。
  */
-internal class AssChunkBatch {
+internal class AssChunkBatch(
+    val maxBytes: Int = DEFAULT_MAX_BATCH_BYTES,
+    val maxEvents: Int = DEFAULT_MAX_BATCH_EVENTS,
+) {
     /** 所有已打包对白块的连续 UTF-8 字节数组。 */
-    var utf8Bytes: ByteArray = ByteArray(INITIAL_BATCH_BYTES)
+    var utf8Bytes: ByteArray = ByteArray(INITIAL_BATCH_BYTES.coerceAtMost(maxBytes.coerceAtLeast(1)))
         private set
 
     /** [utf8Bytes] 中当前有效字节长度。 */
@@ -241,23 +347,55 @@ internal class AssChunkBatch {
         private set
 
     /** 成对记录每条对白块在 [utf8Bytes] 中的 `[offset, length]`。 */
-    var offsetsAndLengths: IntArray = IntArray(INITIAL_BATCH_EVENTS * 2)
+    var offsetsAndLengths: IntArray = IntArray(INITIAL_BATCH_EVENTS.coerceAtMost(maxEvents.coerceAtLeast(1)) * 2)
         private set
 
     /** 成对记录每条对白块的 `[startMs, durationMs]`。 */
-    var startAndDurationsMs: LongArray = LongArray(INITIAL_BATCH_EVENTS * 2)
+    var startAndDurationsMs: LongArray = LongArray(INITIAL_BATCH_EVENTS.coerceAtMost(maxEvents.coerceAtLeast(1)) * 2)
         private set
 
     /** 当前批次已写入的对白块条数。 */
     var count: Int = 0
         private set
 
-    /** 重置当前批次计数；若上一批突发分配超大缓冲则自动缩容回基准容量。 */
+    /**
+     * 判断当前批次是否还能在不超出 [maxBytes] / [maxEvents] 的前提下容纳预计长度为 [estimatedChunkBytes] 的下一条事件。
+     *
+     * 空批次始终返回真，以允许单条处于 `maxBytes..MAX_SINGLE_ASS_EVENT_BYTES` 之间的合法大矢量事件独立成批。
+     *
+     * @param estimatedChunkBytes 预计写入本条规范化 Chunk 的字节数。
+     * @return 可直接写入当前批次时返回真；需要先切分刷出再开新批时返回假。
+     */
+    fun canAccommodate(estimatedChunkBytes: Int): Boolean {
+        if (count == 0) return true
+        return count < maxEvents && utf8Length + estimatedChunkBytes <= maxBytes
+    }
+
+    /**
+     * 创建仅包含当前有效字节与事件切片的紧凑只读副本，供后台锁外分批收集后安全跨线程提交。
+     *
+     * @return 与当前批次有效内容一致的紧凑 [AssChunkBatch] 副本。
+     */
+    fun snapshotCopy(): AssChunkBatch {
+        val copy =
+            AssChunkBatch(
+                maxBytes = maxOf(maxBytes, utf8Length.coerceAtLeast(1)),
+                maxEvents = maxOf(maxEvents, count.coerceAtLeast(1)),
+            )
+        copy.utf8Bytes = utf8Bytes.copyOf(utf8Length)
+        copy.utf8Length = utf8Length
+        copy.offsetsAndLengths = offsetsAndLengths.copyOf(count * 2)
+        copy.startAndDurationsMs = startAndDurationsMs.copyOf(count * 2)
+        copy.count = count
+        return copy
+    }
+
+    /** 重置当前批次计数；若上一批因超长单条事件分配了大于 [maxBytes] 的缓冲则立即缩回基准容量。 */
     fun reset() {
         utf8Length = 0
         count = 0
-        if (utf8Bytes.size > MAX_RETAINED_BATCH_BYTES) {
-            utf8Bytes = ByteArray(INITIAL_BATCH_BYTES)
+        if (utf8Bytes.size > maxBytes) {
+            utf8Bytes = ByteArray(INITIAL_BATCH_BYTES.coerceAtMost(maxBytes.coerceAtLeast(1)))
         }
     }
 
@@ -342,8 +480,10 @@ internal class AssChunkBatch {
         if (length <= 0) return
         val pairIndex = count * 2
         if (pairIndex + 2 > offsetsAndLengths.size) {
-            offsetsAndLengths = offsetsAndLengths.copyOf(offsetsAndLengths.size shl 1)
-            startAndDurationsMs = startAndDurationsMs.copyOf(startAndDurationsMs.size shl 1)
+            val nextPairs = (offsetsAndLengths.size shl 1).coerceAtMost((maxEvents.coerceAtLeast(1) + 1) * 2)
+            val finalSize = maxOf(nextPairs, pairIndex + 2)
+            offsetsAndLengths = offsetsAndLengths.copyOf(finalSize)
+            startAndDurationsMs = startAndDurationsMs.copyOf(finalSize)
         }
         offsetsAndLengths[pairIndex] = chunkStartOffset
         offsetsAndLengths[pairIndex + 1] = length
@@ -355,10 +495,19 @@ internal class AssChunkBatch {
     private fun ensureUtf8Capacity(additional: Int) {
         val needed = utf8Length + additional
         if (needed <= utf8Bytes.size) return
-        var newCap = utf8Bytes.size.coerceAtLeast(INITIAL_BATCH_BYTES)
-        while (newCap < needed) {
-            newCap = newCap shl 1
-        }
+        val hardCap = maxOf(maxBytes, MAX_SINGLE_ASS_EVENT_BYTES + CHUNK_OVERHEAD_RESERVE_BYTES)
+        check(needed <= hardCap) { "AssChunkBatch 容量超过安全硬上限：$needed > $hardCap" }
+        val newCap =
+            if (needed <= maxBytes) {
+                var cap = utf8Bytes.size.coerceAtLeast(INITIAL_BATCH_BYTES.coerceAtMost(maxBytes))
+                while (cap < needed && cap < maxBytes) {
+                    cap = (cap shl 1).coerceAtMost(maxBytes)
+                }
+                cap.coerceAtLeast(needed)
+            } else {
+                // 单条合法超 maxBytes 事件仅精确分配所需长度，严禁无界倍增扩容。
+                needed
+            }
         utf8Bytes = utf8Bytes.copyOf(newCap)
     }
 }
@@ -367,8 +516,8 @@ internal class AssChunkBatch {
  * 磁盘支持的零装箱索引化 ASS/SSA 轨道。
  *
  * 所有 `Dialogue:` 行仅以原始类型数组记录时间区间与 64 位磁盘字节范围，不驻留对白文本对象；
- * 渲染时按时间窗口通过无常驻 FD 的 `FileChannel` 合并顺序读取并规范化为标准 9 字段 Matroska Chunk，
- * 严格保留原始 0 基 `ReadOrder` 以确保同层叠放与碰撞避让与全量加载 100% 一致。
+ * 渲染时按条数与字节双预算规划时间窗口，并通过无常驻 FD 的 `FileChannel` 合并顺序读取、
+ * 按有界小批次规范化为标准 9 字段 Matroska Chunk，严格保留原始 0 基 `ReadOrder` 以确保同层叠放与碰撞避让一致。
  *
  * @property file 落盘的 UTF-8 ASS/SSA 缓存文件。
  * @property fileSizeBytes 磁盘文件总字节数。
@@ -402,6 +551,12 @@ internal class IndexedAssTrack(
     /** 零装箱两级时间分桶索引。 */
     val timelineIndex: TimelineBucketIndex = eventTable.timelineIndex
 
+    /** 全部已索引有效事件的累计字节数。 */
+    val totalEventBytes: Long = eventTable.totalEventBytes
+
+    /** 索引阶段是否跳过过超过单条上限的超大畸形事件。 */
+    val hasSkippedOversizedEvents: Boolean = eventTable.hasSkippedOversizedEvents
+
     private val startMsArray: IntArray = eventTable.startMsArray
     private val endMsArray: IntArray = eventTable.endMsArray
     private val packedRanges: LongArray = eventTable.packedRanges
@@ -422,9 +577,13 @@ internal class IndexedAssTrack(
     /**
      * 判断当前脚本是否足够小，可直接一次性装入全部事件而无需滑动窗口。
      *
-     * @return 事件数不超过 2,500 且体积不超过 512 KiB 时返回真。
+     * @return 事件数、文件总体积与累计事件字节均处于小脚本阈值内且无超大跳过行时返回真。
      */
-    fun isSmallEnoughForFullLoad(): Boolean = eventCount <= SMALL_SCRIPT_MAX_EVENTS && fileSizeBytes <= SMALL_SCRIPT_MAX_BYTES
+    fun isSmallEnoughForFullLoad(): Boolean =
+        eventCount <= SMALL_SCRIPT_MAX_EVENTS &&
+            fileSizeBytes <= SMALL_SCRIPT_MAX_BYTES &&
+            totalEventBytes <= SMALL_SCRIPT_MAX_BYTES &&
+            !hasSkippedOversizedEvents
 
     /**
      * 读取指定事件在源文件中的 64 位字节偏移。
@@ -462,50 +621,156 @@ internal class IndexedAssTrack(
     fun endMsOf(eventId: Int): Int = endMsArray[eventId]
 
     /**
-     * 从磁盘合并顺序读取 [eventIds] 对应的 `Dialogue:` 行，零字符串分配地规范化为标准 9 字段 Matroska Chunk 写入 [outBatch]。
+     * 按条数与字节数双重硬预算筛选候选事件，并在发生截断时基于全部被丢弃事件的真实时间戳精确收缩实际无遗漏覆盖区间。
      *
-     * 若单窗口瞬时事件数超过硬上限（32,000 条），优先保底保留全部长跨度常驻事件及锚点邻域事件并按 `ReadOrder` 升序重排，
-     * 同时返回 `true` 通知调用方标记窗口截断。
-     *
-     * @param eventIds 按 `ReadOrder` 升序排列且无重的事件 ID 数组。
-     * @param outBatch 用于写入规范化结果的可复用批次缓冲。
-     * @param anchorTimeMs 当前锚点时间（毫秒），仅在触发极端密度硬上限截断时用于优先保留锚点附近事件。
-     * @return 是否触发了 32,000 条单窗口硬上限截断。
+     * @param candidateIds 按 `ReadOrder` 升序排列的窗口候选事件 ID 数组。
+     * @param plannedWindow 初始规划的窗口范围 `[startMs, endMs)`。
+     * @param anchorTimeMs 当前播放或定位锚点时间，单位毫秒。
+     * @param budget 窗口条数与字节数预算配置。
+     * @return 含选中升序事件 ID、收缩后的精确覆盖范围、是否触达轨尾与是否截断标记的筛选结果。
      */
-    fun loadChunksIntoBatch(
+    fun selectWindowEvents(
+        candidateIds: IntArray,
+        plannedWindow: IndexedWindowBounds,
+        anchorTimeMs: Int,
+        budget: AssWindowBudget = AssWindowBudget.DEFAULT,
+    ): WindowEventSelection {
+        if (candidateIds.isEmpty()) {
+            return WindowEventSelection(
+                selectedEventIds = candidateIds,
+                actualWindow = plannedWindow,
+                reachesTrackEnd = plannedWindow.endMs > maxEndMs,
+                capped = false,
+            )
+        }
+        var totalBytes = 0L
+        for (id in candidateIds) {
+            totalBytes += byteLengthOf(id).toLong()
+        }
+        if (candidateIds.size <= budget.hardCapEvents && totalBytes <= budget.hardCapBytes) {
+            return WindowEventSelection(
+                selectedEventIds = candidateIds,
+                actualWindow = plannedWindow,
+                reachesTrackEnd = plannedWindow.endMs > maxEndMs,
+                capped = false,
+            )
+        }
+        return selectCappedWindowEvents(candidateIds, plannedWindow, anchorTimeMs, budget)
+    }
+
+    /**
+     * 以有界小批次流式读取 [eventIds] 并通过 [onBatchReady] 逐批提交给调用方，单批缓冲严格受 [batchBuffer] 上限约束。
+     *
+     * @param eventIds 按 `ReadOrder` 升序排列的待加载事件 ID 数组。
+     * @param batchBuffer 可复用的有界批次缓冲区。
+     * @param isCancelled 协作取消检查回调，用于拖动进度条或切轨时提前中止磁盘读取。
+     * @param onBatchReady 每当批次装满或全部读取完成时执行的提交回调。
+     * @return 完整执行完成返回真；中途被 [isCancelled] 取消或文件不可用时返回假。
+     */
+    fun streamChunksInBatches(
         eventIds: IntArray,
-        outBatch: AssChunkBatch,
-        anchorTimeMs: Int = 0,
+        batchBuffer: AssChunkBatch,
+        isCancelled: () -> Boolean = { false },
+        onBatchReady: (AssChunkBatch) -> Unit,
     ): Boolean {
-        outBatch.reset()
-        if (eventIds.isEmpty() || !file.isFile) return false
-        val capped = eventIds.size > HARD_CAP_WINDOW_EVENTS
-        val selected = if (capped) selectCappedEventIds(eventIds, anchorTimeMs) else eventIds
+        batchBuffer.reset()
+        if (isCancelled()) return false
+        if (eventIds.isEmpty()) return true
+        if (!file.isFile) throw FileNotFoundException("外挂字幕缓存文件不可用")
         val fieldStarts = IntArray(columnMap.columnCount)
         val fieldEnds = IntArray(columnMap.columnCount)
         val sharedReadBuf = ByteArray(READ_BUFFER_BYTES)
+        var cancelled = false
 
         FileChannel.open(file.toPath(), StandardOpenOption.READ).use { channel ->
             var idx = 0
-            while (idx < selected.size) {
-                val groupLastIdx = findCoalescedGroupEnd(selected, idx)
-                val groupStart = byteOffsetOf(selected[idx])
-                val lastId = selected[groupLastIdx]
-                val spanBytes = (byteOffsetOf(lastId) + byteLengthOf(lastId) - groupStart).toInt()
-                val buf = if (spanBytes <= sharedReadBuf.size) sharedReadBuf else ByteArray(spanBytes)
-                val actuallyRead = readFullyFromChannel(channel, groupStart, buf, spanBytes)
-                for (k in idx..groupLastIdx) {
-                    val eventId = selected[k]
-                    val relStart = (byteOffsetOf(eventId) - groupStart).toInt()
-                    val len = byteLengthOf(eventId)
-                    if (relStart >= 0 && relStart + len <= actuallyRead) {
-                        normalizeDialogueToChunk(eventId, buf, relStart, len, outBatch, fieldStarts, fieldEnds)
-                    }
+            while (idx < eventIds.size && !cancelled) {
+                if (isCancelled()) {
+                    cancelled = true
+                } else {
+                    val groupLastIdx = findCoalescedGroupEnd(eventIds, idx)
+                    readAndStreamCoalescedGroup(
+                        channel = channel,
+                        eventIds = eventIds,
+                        firstIdx = idx,
+                        lastIdx = groupLastIdx,
+                        sharedReadBuf = sharedReadBuf,
+                        fieldStarts = fieldStarts,
+                        fieldEnds = fieldEnds,
+                        batchBuffer = batchBuffer,
+                        onBatchReady = onBatchReady,
+                    )
+                    idx = groupLastIdx + 1
                 }
-                idx = groupLastIdx + 1
             }
         }
-        return capped
+        if (cancelled || isCancelled()) {
+            batchBuffer.reset()
+            return false
+        }
+        if (batchBuffer.count > 0) {
+            onBatchReady(batchBuffer)
+            batchBuffer.reset()
+        }
+        return true
+    }
+
+    /**
+     * 在后台锁外读取 [eventIds] 并切分为有界小批次列表（单批字节受 [budget] 约束，总字节受单窗口硬预算约束）。
+     *
+     * @param eventIds 按 `ReadOrder` 升序排列的待加载事件 ID 数组。
+     * @param budget 单批容量预算配置。
+     * @param isCancelled 协作取消检查回调。
+     * @return 有界批次列表；中途取消或文件不可用时返回空。
+     */
+    fun loadChunksAsBatches(
+        eventIds: IntArray,
+        budget: AssWindowBudget = AssWindowBudget.DEFAULT,
+        isCancelled: () -> Boolean = { false },
+    ): List<AssChunkBatch>? {
+        if (eventIds.isEmpty()) return if (isCancelled()) null else emptyList()
+        val batches = mutableListOf<AssChunkBatch>()
+        val scratchBatch = AssChunkBatch(maxBytes = budget.maxBatchBytes, maxEvents = budget.maxBatchEvents)
+        val ok =
+            streamChunksInBatches(
+                eventIds = eventIds,
+                batchBuffer = scratchBatch,
+                isCancelled = isCancelled,
+            ) { ready ->
+                batches += ready.snapshotCopy()
+            }
+        return if (ok) batches else null
+    }
+
+    @Suppress("LongParameterList") // 单次磁盘合并读取块内事件的共享缓冲区、字段解析与批次输出参数。
+    private fun readAndStreamCoalescedGroup(
+        channel: FileChannel,
+        eventIds: IntArray,
+        firstIdx: Int,
+        lastIdx: Int,
+        sharedReadBuf: ByteArray,
+        fieldStarts: IntArray,
+        fieldEnds: IntArray,
+        batchBuffer: AssChunkBatch,
+        onBatchReady: ((AssChunkBatch) -> Unit)?,
+    ) {
+        val groupStart = byteOffsetOf(eventIds[firstIdx])
+        val lastId = eventIds[lastIdx]
+        val spanBytes = (byteOffsetOf(lastId) + byteLengthOf(lastId) - groupStart).toInt()
+        if (spanBytes > MAX_SINGLE_ASS_EVENT_BYTES) return
+        val buf = if (spanBytes <= sharedReadBuf.size) sharedReadBuf else ByteArray(spanBytes)
+        val actuallyRead = readFullyFromChannel(channel, groupStart, buf, spanBytes)
+        for (k in firstIdx..lastIdx) {
+            val eventId = eventIds[k]
+            val len = byteLengthOf(eventId)
+            val relStart = (byteOffsetOf(eventId) - groupStart).toInt()
+            if (len > MAX_SINGLE_ASS_EVENT_BYTES || relStart < 0 || relStart + len > actuallyRead) continue
+            if (onBatchReady != null && !batchBuffer.canAccommodate(len + CHUNK_OVERHEAD_RESERVE_BYTES)) {
+                onBatchReady(batchBuffer)
+                batchBuffer.reset()
+            }
+            normalizeDialogueToChunk(eventId, buf, relStart, len, batchBuffer, fieldStarts, fieldEnds)
+        }
     }
 
     /**
@@ -517,7 +782,8 @@ internal class IndexedAssTrack(
      * @return 解码后的内封字体附件列表。
      */
     fun decodeEmbeddedFonts(): List<EmbeddedFontAttachment> {
-        if (embeddedFonts.isEmpty() || !file.isFile) return emptyList()
+        if (embeddedFonts.isEmpty()) return emptyList()
+        if (!file.isFile) throw FileNotFoundException("外挂字幕缓存文件不可用")
         val result = mutableListOf<EmbeddedFontAttachment>()
         var totalDecoded = 0
         FileChannel.open(file.toPath(), StandardOpenOption.READ).use { channel ->
@@ -558,6 +824,7 @@ internal class IndexedAssTrack(
         FileChannel.open(file.toPath(), StandardOpenOption.READ).use { channel ->
             for (id in ids) {
                 val len = byteLengthOf(id)
+                if (len <= 0 || len > MAX_SINGLE_ASS_EVENT_BYTES) continue
                 val buf = ByteArray(len)
                 val read = readFullyFromChannel(channel, byteOffsetOf(id), buf, len)
                 if (read <= 0) continue
@@ -570,13 +837,117 @@ internal class IndexedAssTrack(
                         fallbackEndUs = endMsArray[id].toLong() * MICROS_PER_MILLISECOND,
                         readOrder = id,
                     )
-                if (cue != null && timeUs in cue.startUs until cue.endUs) {
+                if (cue != null && timeUs in cue.startUs..<cue.endUs) {
                     cues += cue
                 }
             }
         }
         cues.sortWith(compareBy<SubtitleCueEvent> { it.layer }.thenBy { it.readOrder })
         return cues
+    }
+
+    private fun selectCappedWindowEvents(
+        candidateIds: IntArray,
+        plannedWindow: IndexedWindowBounds,
+        anchorTimeMs: Int,
+        budget: AssWindowBudget,
+    ): WindowEventSelection {
+        val rankedIndices =
+            Array(candidateIds.size) { idx -> idx }.also { arr ->
+                arr.sortWith(
+                    compareBy<Int> { priorityTier(candidateIds[it], anchorTimeMs) }
+                        .thenBy { temporalDistanceToAnchor(candidateIds[it], anchorTimeMs) }
+                        .thenBy { candidateIds[it] },
+                )
+            }
+        val selectedMask = BooleanArray(candidateIds.size)
+        val selectedBuf = IntArray(minOf(candidateIds.size, budget.hardCapEvents))
+        var selectedCount = 0
+        var selectedBytes = 0L
+        for (candIdx in rankedIndices) {
+            if (selectedCount >= budget.hardCapEvents) break
+            val id = candidateIds[candIdx]
+            val len = byteLengthOf(id).toLong()
+            if (len > MAX_SINGLE_ASS_EVENT_BYTES.toLong()) continue
+            if (selectedBytes + len <= budget.hardCapBytes || selectedCount == 0) {
+                selectedMask[candIdx] = true
+                selectedBuf[selectedCount++] = id
+                selectedBytes += len
+            }
+        }
+        val selectedIds = selectedBuf.copyOf(selectedCount)
+        Arrays.sort(selectedIds)
+        return shrinkActualWindowForDropped(candidateIds, selectedMask, selectedIds, plannedWindow, anchorTimeMs)
+    }
+
+    private fun priorityTier(
+        eventId: Int,
+        anchorTimeMs: Int,
+    ): Int {
+        val isActive = anchorTimeMs in startMsArray[eventId]..<endMsArray[eventId]
+        val isLong = timelineIndex.isLongSpan(eventId)
+        return when {
+            isLong && isActive -> PRIORITY_ACTIVE_LONG
+            isActive -> PRIORITY_ACTIVE_SHORT
+            isLong -> PRIORITY_INACTIVE_LONG
+            else -> PRIORITY_INACTIVE_SHORT
+        }
+    }
+
+    private fun temporalDistanceToAnchor(
+        eventId: Int,
+        anchorTimeMs: Int,
+    ): Int {
+        val s = startMsArray[eventId]
+        val e = endMsArray[eventId]
+        return when {
+            anchorTimeMs in s..<e -> 0
+            anchorTimeMs < s -> s - anchorTimeMs
+            else -> anchorTimeMs - e + 1
+        }
+    }
+
+    private fun shrinkActualWindowForDropped(
+        candidateIds: IntArray,
+        selectedMask: BooleanArray,
+        selectedIds: IntArray,
+        plannedWindow: IndexedWindowBounds,
+        anchorTimeMs: Int,
+    ): WindowEventSelection {
+        var actualStart = plannedWindow.startMs
+        var actualEnd = plannedWindow.endMs
+        var reachesTrackEnd = plannedWindow.endMs > maxEndMs
+        for (i in candidateIds.indices) {
+            if (selectedMask[i]) continue
+            val id = candidateIds[i]
+            val dStart = startMsArray[id]
+            val dEnd = endMsArray[id]
+            when {
+                dStart > anchorTimeMs -> {
+                    actualEnd = minOf(actualEnd, dStart)
+                    reachesTrackEnd = false
+                }
+
+                dEnd <= anchorTimeMs -> {
+                    actualStart = maxOf(actualStart, dEnd)
+                }
+
+                else -> {
+                    actualStart = anchorTimeMs
+                    actualEnd = minOf(actualEnd, anchorTimeMs + 1)
+                    reachesTrackEnd = false
+                }
+            }
+        }
+        // 安全钳制，保证锚点始终落在实际覆盖窗口 [actualStart, actualEnd) 内。
+        actualStart = actualStart.coerceAtMost(anchorTimeMs)
+        actualEnd = actualEnd.coerceAtLeast(anchorTimeMs + 1)
+        return WindowEventSelection(
+            selectedEventIds = selectedIds,
+            actualWindow = IndexedWindowBounds(actualStart, actualEnd),
+            reachesTrackEnd = reachesTrackEnd,
+            capped = true,
+        )
     }
 
     private fun findCoalescedGroupEnd(
@@ -615,49 +986,6 @@ internal class IndexedAssTrack(
         if (columnMap.effectIndex in cols.indices) cols[columnMap.effectIndex] = "effect"
         if (columnMap.textIndex in cols.indices) cols[columnMap.textIndex] = "text"
         return cols
-    }
-
-    private fun selectCappedEventIds(
-        eventIds: IntArray,
-        anchorTimeMs: Int,
-    ): IntArray {
-        val longIds = IntArray(eventIds.size)
-        var longCount = 0
-        val regularIds = IntArray(eventIds.size)
-        var regularCount = 0
-        for (id in eventIds) {
-            if (timelineIndex.isLongSpan(id)) {
-                longIds[longCount++] = id
-            } else {
-                regularIds[regularCount++] = id
-            }
-        }
-        val selected = IntArray(HARD_CAP_WINDOW_EVENTS)
-        val keepLong = minOf(longCount, HARD_CAP_WINDOW_EVENTS)
-        System.arraycopy(longIds, 0, selected, 0, keepLong)
-        val remainingSlots = HARD_CAP_WINDOW_EVENTS - keepLong
-        if (remainingSlots > 0 && regularCount > 0) {
-            val scored =
-                Array(regularCount) { idx ->
-                    val id = regularIds[idx]
-                    val s = startMsArray[id]
-                    val e = endMsArray[id]
-                    val distance =
-                        when {
-                            anchorTimeMs in s until e -> 0
-                            anchorTimeMs < s -> s - anchorTimeMs
-                            else -> anchorTimeMs - e + 1
-                        }
-                    (distance.toLong() shl SCORE_SHIFT_BITS) or (id.toLong() and LOW_INT_MASK)
-                }
-            Arrays.sort(scored)
-            val takeRegular = minOf(remainingSlots, scored.size)
-            for (i in 0 until takeRegular) {
-                selected[keepLong + i] = scored[i].toInt()
-            }
-        }
-        Arrays.sort(selected)
-        return selected
     }
 
     @Suppress("LongParameterList") // 零分配字节级规范化需要同时接收源切片与复用字段边界数组。
@@ -713,7 +1041,7 @@ internal class IndexedAssTrack(
         appendTrimmedField(outBatch, buf, fieldStarts, fieldEnds, columnMap.effectIndex, defaultZero = false)
         outBatch.appendByte(ASCII_COMMA)
         val textIdx = columnMap.textIndex
-        if (textIdx in 0 until colCount) {
+        if (textIdx in 0..<colCount) {
             val tStart = fieldStarts[textIdx]
             val tEnd = fieldEnds[textIdx]
             if (tEnd > tStart) {
@@ -730,7 +1058,7 @@ internal class IndexedAssTrack(
         start: Int,
         end: Int,
     ): Int {
-        for (p in start until end) {
+        for (p in start..<end) {
             if (buf[p] == ASCII_COLON) return p
         }
         return -1
@@ -858,7 +1186,7 @@ internal class IndexedAssTrack(
             buf: ByteArray,
             length: Int,
         ): Boolean {
-            for (i in 0 until length) {
+            for (i in 0..<length) {
                 val b = buf[i].toInt() and BYTE_MASK
                 if (b !in UUDECODE_MIN_BYTE..UUDECODE_MAX_BYTE) continue
                 group[groupLen++] = b - UUDECODE_MIN_BYTE
@@ -888,20 +1216,66 @@ internal class IndexedAssTrack(
 }
 
 /**
+ * 描述未截断已加载窗口在执行原生修剪后，仍存活于 `libass` 轨道中的保留事件统计。
+ *
+ * @property eventCount 修剪后仍存活的保留事件条数。
+ * @property totalBytes 修剪后仍存活的保留事件原始字节总和。
+ */
+internal data class RetainedWindowStats(
+    val eventCount: Int,
+    val totalBytes: Long,
+)
+
+/**
+ * 统计未截断已加载窗口 `[loadedStartMs, loadedEndMs)` 在执行原生 `ass_prune_events(pruneBeforeMs)` 后，
+ * 仍存活于 `libass` 轨道中的事件条数与原始字节总和。
+ *
+ * 原生修剪仅移除 `endMs < pruneBeforeMs` 的事件，因此精确保留并计入所有 `endMs >= pruneBeforeMs` 的事件。
+ *
+ * @param loadedStartMs 当前已加载窗口起点（毫秒）。
+ * @param loadedEndMs 当前已加载窗口终点（毫秒，排他）。
+ * @param pruneBeforeMs 计划执行的修剪截止时间（毫秒）；为空表示不执行修剪，全部计入。
+ * @return 存活保留事件的条数与字节总和。
+ */
+internal fun IndexedAssTrack.measureRetainedEventsAfterPrune(
+    loadedStartMs: Int,
+    loadedEndMs: Int,
+    pruneBeforeMs: Int?,
+): RetainedWindowStats {
+    if (loadedEndMs <= loadedStartMs || eventCount <= 0) return RetainedWindowStats(0, 0L)
+    val ids = timelineIndex.queryRange(loadedStartMs, loadedEndMs, minStartMs = Int.MIN_VALUE)
+    var keptCount = 0
+    var keptBytes = 0L
+    for (id in ids) {
+        if (pruneBeforeMs == null || endMsOf(id) >= pruneBeforeMs) {
+            keptCount++
+            keptBytes += byteLengthOf(id).toLong()
+        }
+    }
+    return RetainedWindowStats(keptCount, keptBytes)
+}
+
+/**
  * 单遍流式扫描落盘的 UTF-8 ASS/SSA 文件并构建零装箱 [IndexedAssTrack]。
  *
  * 使用 64 KiB 固定读缓冲与 4 KiB 行前缀预览缓冲，正确处理 UTF-8 BOM、跨块 `\r\n`/`\n`/`\r`/无尾换行、
- * 位于 `[Fonts]` 或 `[Events]` 之后的样式表、超长 `\p1` 矢量绘图行以及内封 `[Fonts]` 字节区间提取。
+ * 位于 `[Fonts]` 或 `[Events]` 之后的样式表、超长 `\p1` 矢量绘图行、单行超 4 MiB 畸形跳过、
+ * 动态堆预算上限拦截以及严格遵循 `libass` 契约的 `[Fonts]`/`[Graphics]` 段边界识别。
  */
 internal object AssFileIndexer {
     /**
      * 对已落盘的 UTF-8 ASS/SSA 文件执行单遍流式索引构建。
      *
      * @param utf8File 已转码落盘的 UTF-8 ASS/SSA 文件。
+     * @param maxHeapBytes 进程最大可用堆估算（字节），用于推导建表峰值内存上限，单测可注入受控值。
      * @return 构建完成的磁盘支持索引轨道。
      */
-    fun index(utf8File: File): IndexedAssTrack {
-        val state = ScanState()
+    fun index(
+        utf8File: File,
+        maxHeapBytes: Long = Runtime.getRuntime().maxMemory(),
+    ): IndexedAssTrack {
+        val peakBudgetBytes = SubtitleIndexMemoryBudget.computeTrackIndexPeakBudgetBytes(maxHeapBytes)
+        val state = ScanState(peakBudgetBytes)
         val buffer = ByteArray(SCAN_BUFFER_BYTES)
         var fileOffset = 0L
         var bomHandled = false
@@ -998,21 +1372,24 @@ internal object AssFileIndexer {
         }
         if (trimStart >= trimEnd) return
 
-        // 检查段标题（如 [Script Info]、[V4+ Styles]、[Events]、[Fonts]、[Graphics]）。
+        // 检查段标题：在 [Fonts]/[Graphics] 内仅接受已知合法段头，防止 UUencode `[...]` 80 字符行误切段。
         if (state.previewBuf[trimStart] == '['.code.toByte() &&
             lineLen <= MAX_LINE_PREVIEW_BYTES.toLong() &&
             state.previewBuf[trimEnd - 1] == ']'.code.toByte()
         ) {
             val headerText = String(state.previewBuf, trimStart, trimEnd - trimStart, Charsets.UTF_8)
-            handleSectionHeader(state, headerText, lineStart)
-            return
+            val headerLower = headerText.lowercase(Locale.ROOT)
+            if (isRecognizedAssSectionHeader(headerLower, state.section)) {
+                handleSectionHeader(state, headerText, headerLower, lineStart)
+                return
+            }
         }
 
         when (state.section) {
             "[events]" -> handleEventLine(state, trimStart, trimEnd, lineStart, lineLen)
             "[fonts]" -> handleFontLine(state, trimStart, trimEnd, lineStart, nextLineOffset)
             "[graphics]" -> Unit
-            "[v4+ styles]", "[v4 styles]" -> handleStyleLine(state, trimStart, trimEnd)
+            "[v4+ styles]", "[v4++ styles]", "[v4 styles]" -> handleStyleLine(state, trimStart, trimEnd)
             "[script info]", "" -> handleScriptInfoLine(state, trimStart, trimEnd)
         }
     }
@@ -1020,16 +1397,17 @@ internal object AssFileIndexer {
     private fun handleSectionHeader(
         state: ScanState,
         headerText: String,
+        headerLower: String,
         lineStart: Long,
     ) {
         if (state.section == "[fonts]") {
             state.closeOpenFont(lineStart)
         }
-        state.section = headerText.lowercase(Locale.ROOT)
-        if (state.section == "[v4 styles]") {
+        state.section = headerLower
+        if (headerLower == "[v4 styles]") {
             state.isV4Legacy = true
         }
-        if (state.section == "[v4+ styles]" || state.section == "[v4 styles]") {
+        if (headerLower == "[v4+ styles]" || headerLower == "[v4++ styles]" || headerLower == "[v4 styles]") {
             state.styleSections.append(headerText).append('\n')
         }
     }
@@ -1130,6 +1508,10 @@ internal object AssFileIndexer {
         lineStart: Long,
         lineLen: Long,
     ) {
+        if (lineLen > MAX_SINGLE_ASS_EVENT_BYTES.toLong()) {
+            state.hasSkippedOversizedEvents = true
+            return
+        }
         val map = state.columnMap
         if (map.startIndex < 0 || map.endIndex < 0 || map.columnCount <= 0) return
         var pos = trimStart + "dialogue:".length
@@ -1220,7 +1602,7 @@ internal object AssFileIndexer {
         end: Int,
         target: Byte,
     ): Int {
-        for (p in start until end) {
+        for (p in start..<end) {
             if (buf[p] == target) return p
         }
         return -1
@@ -1231,7 +1613,7 @@ internal object AssFileIndexer {
         start: Int,
         end: Int,
     ): Int {
-        for (p in start until end) {
+        for (p in start..<end) {
             val b = buf[p]
             if (b == ASCII_DOT || b == ASCII_COMMA || b == ASCII_COLON) return p
         }
@@ -1245,7 +1627,7 @@ internal object AssFileIndexer {
     ): Long {
         if (start >= end) return -1L
         var value = 0L
-        for (p in start until end) {
+        for (p in start..<end) {
             val d = buf[p] - ASCII_ZERO
             if (d !in 0..MAX_DECIMAL_DIGIT) return -1L
             value = value * DECIMAL_BASE_LONG + d.toLong()
@@ -1262,12 +1644,12 @@ internal object AssFileIndexer {
         if (len <= 0) return -1L
         val take = minOf(len, MAX_FRACTION_DIGITS)
         var raw = 0L
-        for (i in 0 until take) {
+        for (i in 0..<take) {
             val d = buf[start + i] - ASCII_ZERO
             if (d !in 0..MAX_DECIMAL_DIGIT) return -1L
             raw = raw * DECIMAL_BASE_LONG + d.toLong()
         }
-        for (i in take until len) {
+        for (i in take..<len) {
             val d = buf[start + i] - ASCII_ZERO
             if (d !in 0..MAX_DECIMAL_DIGIT) return -1L
         }
@@ -1278,8 +1660,14 @@ internal object AssFileIndexer {
         }
     }
 
-    /** 保存单遍流式扫描 ASS/SSA 文件过程中的全部可变状态与原始类型事件数组。 */
-    private class ScanState {
+    /**
+     * 保存单遍流式扫描 ASS/SSA 文件过程中的全部可变状态与原始类型事件数组。
+     *
+     * @property peakBudgetBytes 允许的单轨道建索引峰值内存上限（字节）。
+     */
+    private class ScanState(
+        private val peakBudgetBytes: Long,
+    ) {
         val previewBuf = ByteArray(MAX_LINE_PREVIEW_BYTES)
         var previewLength = 0
         var lineStartOffset = 0L
@@ -1291,6 +1679,7 @@ internal object AssFileIndexer {
         var playResY = DEFAULT_PLAY_RES_Y
         var hasScaledBorderAndShadow = false
         var detectedLegacyFfmpeg = false
+        var hasSkippedOversizedEvents = false
         val scriptInfoLines = StringBuilder()
         val styleSections = StringBuilder()
         var styleColumns = emptyList<String>()
@@ -1304,6 +1693,7 @@ internal object AssFileIndexer {
         private var endMsArray = IntArray(INITIAL_EVENT_CAPACITY)
         private var packedRanges = LongArray(INITIAL_EVENT_CAPACITY)
         private val oversizedLengths = mutableMapOf<Int, Int>()
+        private var totalEventBytes = 0L
         private var count = 0
 
         fun closeOpenFont(endOffset: Long) {
@@ -1321,9 +1711,25 @@ internal object AssFileIndexer {
             byteOffset: Long,
             byteLength: Long,
         ) {
-            if (byteLength <= 0L || byteLength > Int.MAX_VALUE.toLong()) return
+            if (byteLength <= 0L || byteLength > MAX_SINGLE_ASS_EVENT_BYTES.toLong()) {
+                if (byteLength > MAX_SINGLE_ASS_EVENT_BYTES.toLong()) hasSkippedOversizedEvents = true
+                return
+            }
             if (count == startMsArray.size) {
-                val nextCap = startMsArray.size shl 1
+                val extraBytes = estimateExtraHeapBytes()
+                val nextCap =
+                    try {
+                        SubtitleIndexMemoryBudget.resolveSafeNextCapacity(
+                            currentCap = startMsArray.size,
+                            count = count,
+                            budgetBytes = peakBudgetBytes,
+                            extraBytes = extraBytes,
+                            growthSwitchThreshold = GROWTH_SWITCH_THRESHOLD,
+                        )
+                    } catch (e: SubtitleTooLarge) {
+                        releaseScanBuffers()
+                        throw e
+                    }
                 startMsArray = startMsArray.copyOf(nextCap)
                 endMsArray = endMsArray.copyOf(nextCap)
                 packedRanges = packedRanges.copyOf(nextCap)
@@ -1331,6 +1737,7 @@ internal object AssFileIndexer {
             val id = count++
             startMsArray[id] = startMs
             endMsArray[id] = endMs
+            totalEventBytes += byteLength
             val lenInt = byteLength.toInt()
             val packedLen =
                 if (lenInt < OVERSIZED_LENGTH_SENTINEL) {
@@ -1342,13 +1749,44 @@ internal object AssFileIndexer {
             packedRanges[id] = (byteOffset shl LENGTH_BITS) or (packedLen.toLong() and LENGTH_MASK)
         }
 
+        private fun estimateExtraHeapBytes(): Long =
+            (scriptInfoLines.length.toLong() + styleSections.length.toLong()) * CHAR_BYTES +
+                oversizedLengths.size.toLong() * OVERSIZED_ENTRY_ESTIMATED_BYTES
+
+        private fun releaseScanBuffers() {
+            startMsArray = IntArray(0)
+            endMsArray = IntArray(0)
+            packedRanges = LongArray(0)
+            oversizedLengths.clear()
+        }
+
         fun buildTrack(
             file: File,
             fileSizeBytes: Long,
         ): IndexedAssTrack {
+            val extraBytes = estimateExtraHeapBytes()
+            try {
+                SubtitleIndexMemoryBudget.ensureCompactCopyWithinBudget(
+                    currentCap = startMsArray.size,
+                    count = count,
+                    budgetBytes = peakBudgetBytes,
+                    extraBytes = extraBytes,
+                )
+            } catch (e: SubtitleTooLarge) {
+                releaseScanBuffers()
+                throw e
+            }
             val finalStarts = startMsArray.copyOf(count)
+            startMsArray = IntArray(0)
             val finalEnds = endMsArray.copyOf(count)
+            endMsArray = IntArray(0)
             val finalRanges = packedRanges.copyOf(count)
+            packedRanges = LongArray(0)
+            val lengths =
+                IntArray(count) { id ->
+                    val raw = (finalRanges[id] and LENGTH_MASK).toInt()
+                    if (raw == OVERSIZED_LENGTH_SENTINEL) oversizedLengths.getValue(id) else raw
+                }
             val headerBuilder = StringBuilder()
             headerBuilder.append("[Script Info]\n")
             headerBuilder.append(scriptInfoLines)
@@ -1361,7 +1799,15 @@ internal object AssFileIndexer {
             }
             headerBuilder.append("\n[Events]\n")
             headerBuilder.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            val index = TimelineBucketIndex(finalStarts, finalEnds, count)
+            val index =
+                TimelineBucketIndex(
+                    startMsArray = finalStarts,
+                    endMsArray = finalEnds,
+                    eventCount = count,
+                    byteLengths = lengths,
+                    peakBudgetBytes = peakBudgetBytes,
+                    baseTableBytes = ASS_BASE_TABLE_BYTES_PER_EVENT * count.toLong() + extraBytes,
+                )
             return IndexedAssTrack(
                 file = file,
                 fileSizeBytes = fileSizeBytes,
@@ -1380,6 +1826,8 @@ internal object AssFileIndexer {
                         endMsArray = finalEnds,
                         packedRanges = finalRanges,
                         oversizedLengths = oversizedLengths.toMap(),
+                        totalEventBytes = totalEventBytes,
+                        hasSkippedOversizedEvents = hasSkippedOversizedEvents,
                         timelineIndex = index,
                     ),
             )

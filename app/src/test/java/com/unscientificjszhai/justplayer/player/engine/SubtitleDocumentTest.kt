@@ -112,7 +112,9 @@ class SubtitleDocumentTest {
 
         val doc = SubtitleParser.loadExternalDocument(srtFile, "srt", libassAvailable = false)
         assertEquals(SubtitleFormatKind.PLAIN_TEXT, doc.format)
-        assertEquals(6_001, doc.cues.size)
+        assertTrue("外挂 SRT 必须改用磁盘索引，主内存 cues 列表须为空", doc.cues.isEmpty())
+        assertTrue("磁盘索引存在事件时 hasAnyEvents 必须为真", doc.hasAnyEvents)
+        assertEquals(6_001, requireNotNull(doc.indexedTextTrack).eventCount)
 
         val atMid = doc.activeCues(3_000_500_000L)
         assertEquals(listOf("FULL_DURATION_SRT", "SRT_LINE_3000"), atMid.map { it.spans.single().text })

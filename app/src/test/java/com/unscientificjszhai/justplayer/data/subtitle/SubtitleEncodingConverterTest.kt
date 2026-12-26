@@ -180,4 +180,73 @@ class SubtitleEncodingConverterTest {
         val remainingFiles = cacheDir.listFiles().orEmpty().filter(File::isFile)
         assertTrue(remainingFiles.isEmpty())
     }
+
+    /**
+     * 在低配额（8 KiB）缓存目录中连续转码落盘超过默认保留数量的多份外挂字幕，对较旧的活跃文件执行单次与双重 pin 保护，
+     * 验证所有已 pin 文件在超出配额和数量上限时绝不被配额修剪误删，引用计数归零 unpin 后可被后续修剪正常回收。
+     */
+    @Test
+    fun transcodeToUtf8File_pinnedCacheFilesSurviveQuotaPruningAndAreCollectedAfterUnpin() {
+        val cacheDir = tempFolder.newFolder("subtitles-pinned-quota")
+        val baseTime = System.currentTimeMillis() - 60_000L
+        val created = mutableListOf<File>()
+
+        fun writeNumberedSubtitle(
+            id: Int,
+            timestampMs: Long,
+        ): File {
+            val content = "1\n00:00:01,000 --> 00:00:03,000\n字幕#$id " + "A".repeat(3_200) + "\n"
+            val out =
+                SubtitleEncodingConverter.transcodeToUtf8File(
+                    streamOpener = { ByteArrayInputStream(content.toByteArray(Charsets.UTF_8)) },
+                    extension = "srt",
+                    fallbackEncoding = "UTF-8",
+                    cacheDir = cacheDir,
+                    maxCacheTotalBytes = 8_000L,
+                )
+            out.setLastModified(timestampMs)
+            return out
+        }
+
+        val pinnedOnce = writeNumberedSubtitle(1, baseTime + 1_000L)
+        val pinnedTwice = writeNumberedSubtitle(2, baseTime + 2_000L)
+        val unpinnedOld = writeNumberedSubtitle(3, baseTime + 3_000L)
+        created += listOf(pinnedOnce, pinnedTwice, unpinnedOld)
+
+        SubtitleEncodingConverter.pinCacheFile(pinnedOnce)
+        SubtitleEncodingConverter.pinCacheFile(pinnedTwice)
+        SubtitleEncodingConverter.pinCacheFile(pinnedTwice)
+        try {
+            // 继续写入 4 份新缓存（时间戳更新），触发超过 4 个文件与 8 KiB 配额的修剪。
+            for (i in 4..7) {
+                created += writeNumberedSubtitle(i, baseTime + i * 1_000L)
+            }
+            assertTrue("单次 pin 的旧文件必须受保护不被驱逐", pinnedOnce.exists())
+            assertTrue("双重 pin 的旧文件必须受保护不被驱逐", pinnedTwice.exists())
+            assertFalse("未 pin 且超出配额的旧文件应被正常驱逐", unpinnedOld.exists())
+
+            // 对双重 pin 文件释放一次引用后仍处于 pinned 状态，继续写入新文件仍不得删除。
+            SubtitleEncodingConverter.unpinCacheFile(pinnedTwice)
+            assertTrue(SubtitleEncodingConverter.isCacheFilePinned(pinnedTwice))
+            created += writeNumberedSubtitle(8, baseTime + 8_000L)
+            assertTrue("引用计数未归零的缓存文件不得被驱逐", pinnedTwice.exists())
+
+            // 全部释放 pin 后再次写入新文件，两个旧文件均应被配额修剪回收。
+            SubtitleEncodingConverter.unpinCacheFile(pinnedOnce)
+            SubtitleEncodingConverter.unpinCacheFile(pinnedTwice)
+            assertFalse(SubtitleEncodingConverter.isCacheFilePinned(pinnedOnce))
+            assertFalse(SubtitleEncodingConverter.isCacheFilePinned(pinnedTwice))
+            created += writeNumberedSubtitle(9, baseTime + 9_000L)
+            assertFalse("unpin 归零后的旧文件应被正常回收", pinnedOnce.exists())
+            assertFalse("unpin 归零后的旧文件应被正常回收", pinnedTwice.exists())
+        } finally {
+            // 防御性清理可能残留的 pin 状态，保持测试严格独立。
+            while (SubtitleEncodingConverter.isCacheFilePinned(pinnedOnce)) {
+                SubtitleEncodingConverter.unpinCacheFile(pinnedOnce)
+            }
+            while (SubtitleEncodingConverter.isCacheFilePinned(pinnedTwice)) {
+                SubtitleEncodingConverter.unpinCacheFile(pinnedTwice)
+            }
+        }
+    }
 }

@@ -37,6 +37,50 @@ internal object SubtitleEncodingConverter {
     private val supportedExtensions = setOf("srt", "vtt", "ass", "ssa")
     private val timestampRegex = Regex("""^\s*(?:\d+:)?\d{2}:\d{2}[.,]\d{3}\s+-->\s+(?:\d+:)?\d{2}:\d{2}[.,]\d{3}""")
     private val dialogueRegex = Regex("""^\s*Dialogue\s*:""", RegexOption.IGNORE_CASE)
+    private val pinLock = Any()
+    private val pinnedCacheCounts = HashMap<String, Int>()
+
+    /**
+     * 增加指定字幕缓存文件的活跃引用计数，防止在会话仍持有该轨道期间被配额修剪误删。
+     *
+     * @param file 需要受保护的 UTF-8 字幕缓存文件。
+     */
+    fun pinCacheFile(file: File) {
+        val key = normalizedCacheKey(file)
+        synchronized(pinLock) {
+            pinnedCacheCounts[key] = (pinnedCacheCounts[key] ?: 0) + 1
+        }
+    }
+
+    /**
+     * 释放指定字幕缓存文件的一次活跃引用计数；计数归零后允许后续配额修剪回收。
+     *
+     * @param file 不再被对应轨道持有的字幕缓存文件。
+     */
+    fun unpinCacheFile(file: File) {
+        val key = normalizedCacheKey(file)
+        synchronized(pinLock) {
+            val current = pinnedCacheCounts[key] ?: return
+            if (current <= 1) {
+                pinnedCacheCounts.remove(key)
+            } else {
+                pinnedCacheCounts[key] = current - 1
+            }
+        }
+    }
+
+    /**
+     * 查询指定字幕缓存文件当前是否仍被任意活跃外挂轨道引用保护。
+     *
+     * @param file 待检查的字幕缓存文件。
+     * @return 活跃引用计数大于 0 时返回真。
+     */
+    fun isCacheFilePinned(file: File): Boolean {
+        val key = normalizedCacheKey(file)
+        synchronized(pinLock) {
+            return (pinnedCacheCounts[key] ?: 0) > 0
+        }
+    }
 
     /**
      * 按字节序标记、UTF-8 和后备编码解码，并校验文本是否符合扩展名对应的字幕格式。
@@ -66,7 +110,7 @@ internal object SubtitleEncodingConverter {
                 maxInputBytes = MAX_EXTERNAL_SUBTITLE_BYTES,
                 checkCancelled = {},
             ) { chars, length ->
-                output.append(chars, 0, length)
+                output.appendRange(chars, 0, length)
             }
         }
         return output.toString()
@@ -82,8 +126,10 @@ internal object SubtitleEncodingConverter {
      * @param cacheDir 存放转码后 UTF-8 字幕文件的缓存目录。
      * @param maxInputBytes 允许读取的原始字节上限，超过后立即抛出 [SubtitleTooLarge]。
      * @param checkCancelled 周期性协作取消检查回调。
+     * @param maxCacheTotalBytes 缓存目录修剪配额上限，默认 1 GiB。
      * @return 校验通过且以内容 SHA-256 命名的 UTF-8 缓存文件。
      */
+    @Suppress("LongParameterList") // 对外提供带默认值的流式转码与缓存配额可选参数。
     fun transcodeToUtf8File(
         streamOpener: () -> InputStream,
         extension: String,
@@ -91,6 +137,7 @@ internal object SubtitleEncodingConverter {
         cacheDir: File,
         maxInputBytes: Long = MAX_EXTERNAL_SUBTITLE_BYTES,
         checkCancelled: () -> Unit = {},
+        maxCacheTotalBytes: Long = CACHE_MAX_TOTAL_BYTES,
     ): File {
         val normalizedExt = normalizeSupportedExtension(extension)
         if (!cacheDir.isDirectory && !cacheDir.mkdirs()) throw IOException("无法打开字幕缓存")
@@ -127,7 +174,7 @@ internal object SubtitleEncodingConverter {
                 throw IOException("无法写入字幕缓存")
             }
             activeTemp = null
-            pruneCacheDir(cacheDir, keepFile = target)
+            pruneCacheDir(cacheDir, keepFile = target, maxCacheTotalBytes = maxCacheTotalBytes)
             return target
         } finally {
             activeTemp?.delete()
@@ -352,6 +399,7 @@ internal object SubtitleEncodingConverter {
     private fun pruneCacheDir(
         cacheDir: File,
         keepFile: File,
+        maxCacheTotalBytes: Long,
     ) {
         val entries = cacheDir.listFiles() ?: return
         val now = System.currentTimeMillis()
@@ -366,21 +414,37 @@ internal object SubtitleEncodingConverter {
                 cachedFiles += file
             }
         }
+        val keepKey = normalizedCacheKey(keepFile)
         cachedFiles.sortByDescending { it.lastModified() }
         var retainedCount = 0
         var retainedBytes = 0L
         for (file in cachedFiles) {
-            val isTarget = file.absolutePath == keepFile.absolutePath
+            val fileKey = normalizedCacheKey(file)
+            val isTarget = fileKey == keepKey
             val size = file.length().coerceAtLeast(0L)
-            val mustKeep = isTarget || retainedCount < CACHE_MIN_RETAIN_FILES || retainedBytes + size <= CACHE_MAX_TOTAL_BYTES
+            val isPinned = isCacheFilePinned(file)
+            val mustKeep = isTarget || isPinned || retainedCount < CACHE_MIN_RETAIN_FILES || retainedBytes + size <= maxCacheTotalBytes
             if (mustKeep) {
                 retainedCount++
                 retainedBytes += size
             } else {
+                deleteIfUnpinned(file, fileKey)
+            }
+        }
+    }
+
+    private fun deleteIfUnpinned(
+        file: File,
+        fileKey: String,
+    ) {
+        synchronized(pinLock) {
+            if ((pinnedCacheCounts[fileKey] ?: 0) == 0) {
                 file.delete()
             }
         }
     }
+
+    private fun normalizedCacheKey(file: File): String = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
 
     /**
      * 记录流起始 4 字节 BOM 探测结果。

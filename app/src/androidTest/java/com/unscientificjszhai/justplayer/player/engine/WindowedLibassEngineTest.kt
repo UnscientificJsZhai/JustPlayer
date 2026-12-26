@@ -1,13 +1,16 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Color
+import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.unscientificjszhai.justplayer.data.subtitle.SubtitleEncodingConverter
 import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassSystemFontConfig
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -202,6 +205,112 @@ class WindowedLibassEngineTest {
             val afterFlush = renderer.renderAssReusableFrame(doc, timeMs = 96_000L, frameWidth = 640, frameHeight = 360)
             assertEquals(LibassBridge.RENDER_DRAWN, afterFlush.status)
             assertTrue("Seek flushEvents 后内封字体必须继续有效渲染可见字形像素", countOpaquePixels(requireNotNull(afterFlush.bitmap)) > 100)
+        }
+    }
+
+    /**
+     * 通过 [ExternalSubtitleStore] 注册两条外挂 ASS 字幕，验证其底层缓存文件自动进入 pin 保护状态，
+     * 移除单条轨道与清空存储后对应缓存文件对称释放 pin 引用计数。
+     */
+    @Test
+    fun externalSubtitleStore_pinsActiveCacheFilesAndUnpinsOnRemoveAndClear() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = ExternalSubtitleStore()
+        val file1 = tempFolder.newFile("pin_store_1.ass").apply {
+            writeText(
+                "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+                    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,PIN_TRACK_1\n",
+            )
+        }
+        val file2 = tempFolder.newFile("pin_store_2.ass").apply {
+            writeText(
+                "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+                    "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,PIN_TRACK_2\n",
+            )
+        }
+        try {
+            val entry1 = requireNotNull(store.addOrGet(context, Uri.fromFile(file1), Charsets.UTF_8, file1.name))
+            val entry2 = requireNotNull(store.addOrGet(context, Uri.fromFile(file2), Charsets.UTF_8, file2.name))
+            val cached1 = requireNotNull(entry1.document.indexedAssTrack).file
+            val cached2 = requireNotNull(entry2.document.indexedAssTrack).file
+
+            assertTrue("已加载轨道 1 缓存文件必须受 pin 保护", SubtitleEncodingConverter.isCacheFilePinned(cached1))
+            assertTrue("已加载轨道 2 缓存文件必须受 pin 保护", SubtitleEncodingConverter.isCacheFilePinned(cached2))
+
+            assertTrue(store.removeById(entry1.id))
+            assertFalse("移除轨道 1 后应释放其 pin 引用", SubtitleEncodingConverter.isCacheFilePinned(cached1))
+            assertTrue("未移除轨道 2 应继续保持 pin 保护", SubtitleEncodingConverter.isCacheFilePinned(cached2))
+
+            store.clear()
+            assertFalse("清空存储后应释放全部 pin 引用", SubtitleEncodingConverter.isCacheFilePinned(cached2))
+        } finally {
+            store.clear()
+        }
+    }
+
+    /**
+     * 通过 [ExternalSubtitleStore] 注册外挂 `.srt` 文件，验证其通过 `hasAnyEvents` 与磁盘索引 [IndexedTextTrack] 正常挂载、
+     * 主内存 `cues` 保持为空、底层缓存文件进入 pin 保护状态且在移除与清空后对称释放。
+     */
+    @Test
+    fun externalSubtitleStore_mountsIndexedSrtWithPinProtectionAndUnpinsOnRemoveAndClear() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = ExternalSubtitleStore()
+        val srtFile =
+            tempFolder.newFile("pin_store_indexed.srt").apply {
+                writeText("1\n00:00:01,000 --> 00:00:03,000\nINDEXED_SRT_LINE\n")
+            }
+        try {
+            val entry = requireNotNull(store.addOrGet(context, Uri.fromFile(srtFile), Charsets.UTF_8, srtFile.name))
+            assertTrue("外挂 SRT 应改用磁盘索引，内存 cues 列表为空", entry.document.cues.isEmpty())
+            assertTrue(entry.document.hasAnyEvents)
+            val textTrack = requireNotNull(entry.document.indexedTextTrack)
+            assertEquals(1, textTrack.eventCount)
+            assertTrue("已挂载 SRT 缓存文件必须受 pin 保护", SubtitleEncodingConverter.isCacheFilePinned(textTrack.file))
+
+            assertTrue(store.removeById(entry.id))
+            assertFalse("移除 SRT 轨道后必须对称释放 pin 引用", SubtitleEncodingConverter.isCacheFilePinned(textTrack.file))
+        } finally {
+            store.clear()
+        }
+    }
+
+    /**
+     * 在真实 Android 环境下验证 [SubtitleOverlayRenderer.setContainerFonts] 对相等字体列表（含空列表）短路不递增版本号，
+     * 并在新容器字体到达后使 `needsAssWindowPrewarm` 自动变真触发重载。
+     */
+    @Test
+    fun setContainerFonts_skipsNoOpBumpAndTriggersPrewarmOnLateFonts() {
+        assumeTrue("需要原生 libass 可用", LibassBridge.isAvailable())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val assFile =
+            tempFolder.newFile("late_fonts_android.ass").apply {
+                writeText(
+                    "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
+                        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+                        "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,ANDROID_FONT_TEST\n",
+                )
+            }
+        val doc = SubtitleParser.loadExternalDocument(assFile, "ass", libassAvailable = true)
+        val lateFont = EmbeddedFontAttachment("late.ttf", byteArrayOf(1, 2, 3))
+
+        SubtitleOverlayRenderer(context).use { renderer ->
+            val v0 = renderer.currentFontsVersion()
+            renderer.setContainerFonts(emptyList())
+            assertEquals("相同空字体列表不得无谓递增版本号", v0, renderer.currentFontsVersion())
+
+            assertTrue(renderer.prewarmAssWindow(doc, timeMs = 1_000L))
+            assertFalse(renderer.needsAssWindowPrewarm(doc, timeMs = 1_000L))
+
+            renderer.setContainerFonts(listOf(lateFont))
+            val v1 = renderer.currentFontsVersion()
+            assertTrue("新容器字体到达必须递增版本号", v1 > v0)
+            assertTrue("容器字体晚到后已预热小脚本必须重新触发预热", renderer.needsAssWindowPrewarm(doc, timeMs = 1_000L))
+
+            renderer.setContainerFonts(listOf(lateFont))
+            assertEquals("重复设置相同字体列表不得再次递增版本号", v1, renderer.currentFontsVersion())
         }
     }
 
