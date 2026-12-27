@@ -63,7 +63,7 @@ jobs:
         with:
           path: |
             .gradle/ffmpeg-cache/dav1d-v1/x86_64
-            .gradle/ffmpeg-cache/install-lgpl21-v3/x86_64
+            .gradle/ffmpeg-cache/install-lgpl21-*/x86_64
             .gradle/ffmpeg-cache/libass-stack-v1/x86_64
           key: native-deps-${{ runner.os }}-x86_64-ndk28.2.13676358-cmake3.31.6-${{ hashFiles('app/src/main/cpp/CMakeLists.txt') }}
 

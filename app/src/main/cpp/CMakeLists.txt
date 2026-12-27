@@ -667,7 +667,31 @@ set(FFMPEG_URL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz")
 set(FFMPEG_SHA256 "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433")
 
 set(FFMPEG_TARBALL "${FFMPEG_CACHE_ROOT}/ffmpeg-${FFMPEG_VERSION}.tar.xz")
-set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/install-lgpl21-v3/${ANDROID_ABI}")
+
+# 仅保留免版税或专利已彻底届满的内置软件解码器；解析器、解复用器与比特流滤镜完整保留供容器探测与提取使用
+set(FFMPEG_DECODERS
+    "vp8,vp9,libdav1d,mjpeg,flac,alac,opus,vorbis,mp3,mp3float,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
+)
+set(FFMPEG_PARSERS
+    "h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,mjpeg,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
+)
+set(FFMPEG_DEMUXERS
+    "mxf,asf,avi,flv,matroska,mov,mpegps,mpegts,ogg,wav"
+)
+set(FFMPEG_BSFS
+    "h264_mp4toannexb,hevc_mp4toannexb"
+)
+
+# 按源码摘要、外部依赖、工具链目标与显式组件清单生成缓存隔离键，避免调整组件清单后串用旧缓存
+set(FFMPEG_CONFIG_SIGNATURE
+    "ffmpeg=${FFMPEG_VERSION};sha256=${FFMPEG_SHA256};dav1d=${DAV1D_VERSION};dav1d_sha256=${DAV1D_SHA256};api=${NATIVE_API_LEVEL};arch=${FF_ARCH};cpu=${FF_CPU};decoders=${FFMPEG_DECODERS};parsers=${FFMPEG_PARSERS};demuxers=${FFMPEG_DEMUXERS};bsfs=${FFMPEG_BSFS};extra=${FF_EXTRA_CONFIG_ARGS}"
+)
+string(SHA256 FFMPEG_CONFIG_HASH "${FFMPEG_CONFIG_SIGNATURE}")
+string(SUBSTRING "${FFMPEG_CONFIG_HASH}" 0 12 FFMPEG_CONFIG_ID)
+set(FFMPEG_CACHE_BUCKET "${FFMPEG_CACHE_ROOT}/install-lgpl21-${FFMPEG_CONFIG_ID}")
+set(FFMPEG_INSTALL_DIR "${FFMPEG_CACHE_BUCKET}/${ANDROID_ABI}")
+set(FFMPEG_MANIFEST_FILE "${FFMPEG_INSTALL_DIR}/build-config.txt")
+set(FFMPEG_BUILD_LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${FFMPEG_CONFIG_ID}-${ANDROID_ABI}.lock")
 set(FFMPEG_LIB_DIR "${FFMPEG_INSTALL_DIR}/lib")
 set(FFMPEG_INC_DIR "${FFMPEG_INSTALL_DIR}/include")
 
@@ -679,16 +703,23 @@ set(FFMPEG_SHARED_LIBS
     "${FFMPEG_LIB_DIR}/libavformat.so"
 )
 
-# 多 ABI 与 Debug/Release 并行配置 CMake 时通过文件锁串行化同 ABI 编译，避免临时文件竞态
-file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY)
+# 多 ABI 与 Debug/Release 并行配置 CMake 时通过按配置隔离的文件锁串行化同 ABI 编译，避免临时文件竞态
+file(LOCK "${FFMPEG_BUILD_LOCK}" DIRECTORY)
 set(FFMPEG_READY TRUE)
 foreach(_lib IN LISTS FFMPEG_SHARED_LIBS)
     if(NOT EXISTS "${_lib}")
         set(FFMPEG_READY FALSE)
     endif()
 endforeach()
-if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h")
+if(NOT EXISTS "${FFMPEG_INC_DIR}/libavcodec/avcodec.h" OR
+    NOT EXISTS "${FFMPEG_INC_DIR}/libavformat/avformat.h" OR
+    NOT EXISTS "${FFMPEG_MANIFEST_FILE}")
     set(FFMPEG_READY FALSE)
+else()
+    file(READ "${FFMPEG_MANIFEST_FILE}" _cached_ffmpeg_signature)
+    if(NOT "${_cached_ffmpeg_signature}" STREQUAL "${FFMPEG_CONFIG_SIGNATURE}")
+        set(FFMPEG_READY FALSE)
+    endif()
 endif()
 
 if(NOT FFMPEG_READY)
@@ -801,20 +832,7 @@ esac
     )
     file(CHMOD "${FFMPEG_PKG_CONFIG_WRAPPER}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
-    set(FFMPEG_DECODERS
-        "h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg2video,mpeg1video,msmpeg4v2,msmpeg4v3,vc1,wmv3,mjpeg,dnxhd,prores,aac,aac_latm,ac3,eac3,dca,truehd,mlp,flac,alac,opus,vorbis,mp3,mp3float,mp2,amrnb,amrwb,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_u8,pcm_mulaw,pcm_alaw"
-    )
-    set(FFMPEG_PARSERS
-        "h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,vc1,mjpeg,mpegaudio,aac,aac_latm,ac3,dca,flac,opus,vorbis"
-    )
-    set(FFMPEG_DEMUXERS
-        "mxf,asf,avi,flv,matroska,mov,mpegps,mpegts,ogg,wav"
-    )
-    set(FFMPEG_BSFS
-        "h264_mp4toannexb,hevc_mp4toannexb"
-    )
-
-    message(STATUS "正在以严格 LGPL-2.1 模式配置 FFmpeg ${FFMPEG_VERSION} (${ANDROID_ABI}, 启用 libdav1d)...")
+    message(STATUS "正在以严格 LGPL-2.1 精简解码器模式配置 FFmpeg ${FFMPEG_VERSION} (${ANDROID_ABI}, ID=${FFMPEG_CONFIG_ID})...")
     execute_process(
         COMMAND "${FFMPEG_SRC_DIR}/configure"
             "--prefix=${FFMPEG_STAGING_DIR}"
@@ -880,13 +898,15 @@ esac
         message(FATAL_ERROR "FFmpeg make install 失败，退出码：${_install_result}")
     endif()
 
-    # 将编好的产物原子化同步至持久缓存目录，支持增量复用与 clean 后免重编
+    file(WRITE "${FFMPEG_STAGING_DIR}/build-config.txt" "${FFMPEG_CONFIG_SIGNATURE}")
+
+    # 将编好的产物原子化同步至按配置隔离的持久缓存目录，支持增量复用与 clean 后免重编
     file(REMOVE_RECURSE "${FFMPEG_INSTALL_DIR}")
-    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/install-lgpl21-v3")
+    file(MAKE_DIRECTORY "${FFMPEG_CACHE_BUCKET}")
     file(RENAME "${FFMPEG_STAGING_DIR}" "${FFMPEG_INSTALL_DIR}")
     file(REMOVE_RECURSE "${FFMPEG_BUILD_WORK}")
 endif()
-file(LOCK "${FFMPEG_CACHE_ROOT}/ffmpeg-build-${ANDROID_ABI}.lock" DIRECTORY RELEASE)
+file(LOCK "${FFMPEG_BUILD_LOCK}" DIRECTORY RELEASE)
 
 # ==============================================================================
 # 原生 libass 字幕渲染技术栈：
