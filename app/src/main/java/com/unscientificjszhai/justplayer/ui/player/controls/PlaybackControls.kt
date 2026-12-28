@@ -513,6 +513,24 @@ sealed interface ControlAction {
         val mode: VideoDecodeMode,
     ) : ControlAction
 
+    /**
+     * 仅为当前打开的媒体会话临时切换音频解码器，不修改全局设置，切换媒体自动清零。
+     *
+     * @property backendKey 目标音频后端键（空值表示跟随全局策略）。
+     */
+    data class SessionAudioDecoder(
+        val backendKey: String?,
+    ) : ControlAction
+
+    /**
+     * 仅为当前打开的媒体会话临时切换视频解码器（含 8 位视频插件），不修改全局设置，切换媒体自动清零。
+     *
+     * @property backendKey 目标视频后端键（空值表示跟随全局策略）。
+     */
+    data class SessionVideoDecoder(
+        val backendKey: String?,
+    ) : ControlAction
+
     /** 从引擎刷新当前媒体的格式和轨道说明。 */
     data object MediaInfo : ControlAction
 
@@ -1114,6 +1132,9 @@ class PlaybackControls internal constructor(
 
             is ControlAction.SessionDecodeMode -> changeSessionDecodeMode(action.mode)
 
+            is ControlAction.SessionAudioDecoder -> changeSessionAudioDecoder(action.backendKey)
+            is ControlAction.SessionVideoDecoder -> changeSessionVideoDecoder(action.backendKey)
+
             ControlAction.MediaInfo -> change { it.copy(info = engine.mediaInfo()) }
 
             is ControlAction.Step -> step(action.direction)
@@ -1162,6 +1183,37 @@ class PlaybackControls internal constructor(
             resetFrame(keepMode = state.value.frameStepEnabled)
         }
         engine.setSessionDecodeMode(mode)
+    }
+
+    private fun changeSessionAudioDecoder(backendKey: String?) {
+        val playback = engine.state.value
+        if (!HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)) {
+            change { it.copy(message = R.string.session_audio_decoder_unavailable_sequential) }
+            return
+        }
+        val applied = engine.setSessionAudioBackend(backendKey)
+        if (!applied) {
+            change { it.copy(message = R.string.session_audio_decoder_unavailable_sequential) }
+        } else {
+            change { it.copy(message = null) }
+        }
+    }
+
+    private fun changeSessionVideoDecoder(backendKey: String?) {
+        val playback = engine.state.value
+        if (!HybridDecodePolicy.canRebuildSessionAtPosition(playback.canResume, playback.positionMs)) {
+            change { it.copy(message = R.string.session_video_decoder_unavailable_sequential) }
+            return
+        }
+        if (state.value.frame != null) {
+            resetFrame(keepMode = state.value.frameStepEnabled)
+        }
+        val applied = engine.setSessionVideoBackend(backendKey)
+        if (!applied) {
+            change { it.copy(message = R.string.session_video_decoder_unavailable_sequential) }
+        } else {
+            change { it.copy(message = null) }
+        }
     }
 
     private fun changeAudioDelay(action: ControlAction.AudioDelay) {

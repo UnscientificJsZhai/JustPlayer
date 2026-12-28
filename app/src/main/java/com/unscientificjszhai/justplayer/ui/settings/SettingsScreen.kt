@@ -188,7 +188,13 @@ private fun SettingsPage(
                             SettingsCategory.PLAYBACK -> PlaybackPreferences(settings.playback, onIntent)
                             SettingsCategory.SUBTITLES -> SubtitlePreferences(settings.subtitle, onIntent)
                             SettingsCategory.CONTROLS -> ControlPreferences(settings.control, onIntent)
-                            SettingsCategory.ADVANCED -> AdvancedPreferences(settings.advanced, onIntent)
+                            SettingsCategory.ADVANCED ->
+                                AdvancedPreferences(
+                                    advanced = settings.advanced,
+                                    enabledPluginCount = state.enabledPluginCount,
+                                    onOpenPlugins = { onOpen(com.unscientificjszhai.justplayer.ui.navigation.DecoderPluginsRoute) },
+                                    dispatch = onIntent,
+                                )
                         }
                     }
                     Spacer(Modifier.height(bottomPadding))

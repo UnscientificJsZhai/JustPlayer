@@ -11,6 +11,7 @@ import com.unscientificjszhai.justplayer.domain.model.SubtitleSettings
 import com.unscientificjszhai.justplayer.domain.model.ThemeMode
 import com.unscientificjszhai.justplayer.domain.repository.SettingsRepository
 import com.unscientificjszhai.justplayer.domain.repository.WatchHistoryRepository
+import com.unscientificjszhai.justplayer.player.plugin.PluginRuntimeCoordinator
 import com.unscientificjszhai.justplayer.ui.common.mvi.MviViewModel
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiEffect
 import com.unscientificjszhai.justplayer.ui.common.mvi.UiIntent
@@ -24,11 +25,13 @@ import javax.inject.Inject
  * 保存设置页当前可展示的偏好及写入反馈。
  *
  * @property settings 当前已加载的设置，首次读取完成前为空。
+ * @property enabledPluginCount 当前处于可用或使用中状态的第三方解码器插件数量。
  * @property writeFailed 最近一次保存设置是否失败。
  */
 @Immutable
 data class SettingsState(
     val settings: AppSettings? = null,
+    val enabledPluginCount: Int = 0,
     val writeFailed: Boolean = false,
 ) : UiState
 
@@ -73,6 +76,9 @@ sealed interface SettingsIntent : UiIntent {
     /** 清除观看进度记录，保留按媒体记住的其他选项。 */
     data object ClearHistory : SettingsIntent
 
+    /** 应用回到前台或用户手动触发时对账已安装的解码器插件列表。 */
+    data object RefreshPlugins : SettingsIntent
+
     /**
      * 切换应用的浅色、深色或跟随系统主题。
      *
@@ -106,6 +112,7 @@ sealed interface SettingsIntent : UiIntent {
  *
  * @param repository 提供当前偏好并保存修改的仓库。
  * @param history 负责清除观看进度并保留其他按媒体设置的仓库。
+ * @param pluginCoordinator 应用级解码器插件运行时协调器。
  * @param appScope 用于持久化设置修改的应用级作用域，防止退出设置页时取消写入。
  */
 @HiltViewModel
@@ -114,11 +121,17 @@ class SettingsViewModel
     constructor(
         private val repository: SettingsRepository,
         private val history: WatchHistoryRepository,
+        private val pluginCoordinator: PluginRuntimeCoordinator,
         @param:ApplicationScope private val appScope: CoroutineScope,
     ) : MviViewModel<SettingsState, SettingsIntent, UiEffect>(SettingsState()) {
         init {
             viewModelScope.launch {
                 repository.settings.collect { loaded -> updateState { it.copy(settings = loaded) } }
+            }
+            viewModelScope.launch {
+                pluginCoordinator.snapshot.collect { runtime ->
+                    updateState { it.copy(enabledPluginCount = runtime.enabledCount) }
+                }
             }
         }
 
@@ -128,6 +141,10 @@ class SettingsViewModel
          * @param intent 用户选择的设置操作。
          */
         override fun dispatch(intent: SettingsIntent) {
+            if (intent == SettingsIntent.RefreshPlugins) {
+                appScope.launch { pluginCoordinator.refreshInstalledPlugins() }
+                return
+            }
             appScope.launch {
                 try {
                     if (intent == SettingsIntent.ClearHistory) {
@@ -167,7 +184,9 @@ class SettingsViewModel
                                     current.copy(subtitle = intent.change(current.subtitle))
                                 }
 
-                                SettingsIntent.ClearHistory -> {
+                                SettingsIntent.ClearHistory,
+                                SettingsIntent.RefreshPlugins,
+                                -> {
                                     current
                                 }
                             }

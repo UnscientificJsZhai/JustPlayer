@@ -16,6 +16,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.unscientificjszhai.justplayer.player.plugin.PluginRuntimeCoordinator
 import com.unscientificjszhai.justplayer.ui.navigation.PlayerRoute
 import com.unscientificjszhai.justplayer.ui.player.PlayerDestination
 import com.unscientificjszhai.justplayer.ui.player.PlayerViewModel
@@ -95,8 +96,18 @@ class PlayerActivity : ComponentActivity() {
     @Inject
     lateinit var registry: ActivePlayerRegistry
 
+    @Inject
+    internal lateinit var pluginCoordinator: PluginRuntimeCoordinator
+
     var playerWindow: PlayerWindowEvents? = null
     private var activeModel: PlayerViewModel? = null
+
+    override fun onResume() {
+        super.onResume()
+        if (::pluginCoordinator.isInitialized) {
+            pluginCoordinator.refreshInstalledPluginsAsync()
+        }
+    }
 
     /** 将用户主动离开窗口的提示交给当前播放器处理，以便按设置切入画中画或后台音频。 */
     override fun onUserLeaveHint() {

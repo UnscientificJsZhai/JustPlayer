@@ -275,6 +275,8 @@ private fun PlaybackOptions(
             videoSoftware = stringResource(R.string.decoder_summary_video_software),
             audioSystem = stringResource(R.string.decoder_summary_audio_system),
             ffmpeg = stringResource(R.string.decoder_summary_ffmpeg),
+            plugin = stringResource(R.string.decoder_summary_plugin),
+            preparing = stringResource(R.string.decoder_summary_preparing),
         )
     val decodeModeSummary = formatSessionDecodeModeSummary(decoderInfo, summaryLabels)
     val decodeModeSupportingText =
@@ -296,9 +298,80 @@ private fun PlaybackOptions(
             send(ControlAction.SessionDecodeMode(mode))
         }
     }
+    SessionDecoderPickers(
+        decoderInfo = decoderInfo,
+        hasAudio = hasAudio,
+        canSwitchDecodeMode = canSwitchDecodeMode,
+        send = send,
+    )
     ToggleSetting(stringResource(R.string.single_loop), control.loop) { send(ControlAction.ToggleLoop) }
     ToggleSetting(stringResource(R.string.sleep_after_current), control.stopAfterCurrent) {
         send(if (it) ControlAction.SleepAfterCurrent else ControlAction.Sleep(0))
+    }
+}
+
+@Composable
+private fun SessionDecoderPickers(
+    decoderInfo: ActiveDecoderInfo,
+    hasAudio: Boolean,
+    canSwitchDecodeMode: Boolean,
+    send: (ControlAction) -> Unit,
+) {
+    if (decoderInfo.availableSessionVideoBackends.size > 1) {
+        val currentVideoKey = decoderInfo.sessionVideoBackendOverrideKey
+        val videoOptions = decoderInfo.availableSessionVideoBackends
+        val selectedVideoOption =
+            videoOptions.firstOrNull { it.backendKey == currentVideoKey } ?: videoOptions.first()
+        val videoSupporting =
+            if (canSwitchDecodeMode) {
+                selectedVideoOption.label
+            } else {
+                "${selectedVideoOption.label} · ${stringResource(R.string.session_video_decoder_unavailable_sequential)}"
+            }
+        ChoiceSetting(
+            title = stringResource(R.string.session_video_decoder_title),
+            selected = selectedVideoOption.backendKey,
+            options = videoOptions.map { it.backendKey },
+            label = { key ->
+                videoOptions.firstOrNull { it.backendKey == key }?.label
+                    ?: stringResource(R.string.session_audio_decoder_follow_global)
+            },
+            supportingText = videoSupporting,
+            dismissIcon = R.drawable.ic_close,
+            enabled = canSwitchDecodeMode,
+        ) { targetKey ->
+            if (targetKey != currentVideoKey) {
+                send(ControlAction.SessionVideoDecoder(targetKey))
+            }
+        }
+    }
+    if (hasAudio && decoderInfo.availableSessionAudioBackends.size > 1) {
+        val currentAudioKey = decoderInfo.sessionAudioBackendOverrideKey
+        val audioOptions = decoderInfo.availableSessionAudioBackends
+        val selectedOption =
+            audioOptions.firstOrNull { it.backendKey == currentAudioKey } ?: audioOptions.first()
+        val audioSupporting =
+            if (canSwitchDecodeMode) {
+                selectedOption.label
+            } else {
+                "${selectedOption.label} · ${stringResource(R.string.session_audio_decoder_unavailable_sequential)}"
+            }
+        ChoiceSetting(
+            title = stringResource(R.string.session_audio_decoder_title),
+            selected = selectedOption.backendKey,
+            options = audioOptions.map { it.backendKey },
+            label = { key ->
+                audioOptions.firstOrNull { it.backendKey == key }?.label
+                    ?: stringResource(R.string.session_audio_decoder_follow_global)
+            },
+            supportingText = audioSupporting,
+            dismissIcon = R.drawable.ic_close,
+            enabled = canSwitchDecodeMode,
+        ) { targetKey ->
+            if (targetKey != currentAudioKey) {
+                send(ControlAction.SessionAudioDecoder(targetKey))
+            }
+        }
     }
 }
 
@@ -744,6 +817,8 @@ internal fun scaleLabel(mode: VideoScaleMode): Int =
  * @property videoSoftware 非 FFmpeg 软件视频解码器分类名。
  * @property audioSystem 系统音频解码器分类名。
  * @property ffmpeg FFmpeg 软解器统一前缀。
+ * @property plugin 第三方插件解码器统一前缀。
+ * @property preparing 等待首块输出时的准备中文案。
  */
 internal data class DecodeModeSummaryLabels(
     val hardwarePrefer: String = "硬件优先",
@@ -754,6 +829,8 @@ internal data class DecodeModeSummaryLabels(
     val videoSoftware: String = "软件",
     val audioSystem: String = "系统",
     val ffmpeg: String = "FFmpeg",
+    val plugin: String = "插件",
+    val preparing: String = "准备中",
 )
 
 /**
@@ -790,11 +867,18 @@ private fun formatVideoDecoderShortLabel(
     labels: DecodeModeSummaryLabels,
 ): String? {
     val rawName = info.videoDecoderName?.trim()?.takeIf(String::isNotEmpty) ?: return null
-    return when {
-        info.videoIsHardware -> "${labels.videoHardware} ($rawName)"
-        HybridDecodePolicy.isFfmpegDecoderName(rawName) -> normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
-        else -> "${labels.videoSoftware} ($rawName)"
-    }
+    val base =
+        when {
+            info.videoIsPlugin || HybridDecodePolicy.isPluginDecoderName(rawName) -> {
+                val inner = rawName.removePrefix("Plugin").trim().removePrefix("(").removeSuffix(")").trim()
+                if (inner.isNotEmpty()) "${labels.plugin} ($inner)" else labels.plugin
+            }
+
+            info.videoIsHardware -> "${labels.videoHardware} ($rawName)"
+            HybridDecodePolicy.isFfmpegDecoderName(rawName) -> normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
+            else -> "${labels.videoSoftware} ($rawName)"
+        }
+    return if (info.videoPreparing) "$base · ${labels.preparing}" else base
 }
 
 private fun formatAudioDecoderShortLabel(
@@ -802,11 +886,19 @@ private fun formatAudioDecoderShortLabel(
     labels: DecodeModeSummaryLabels,
 ): String? {
     val rawName = info.audioDecoderName?.trim()?.takeIf(String::isNotEmpty) ?: return null
-    return if (info.audioIsFfmpeg || HybridDecodePolicy.isFfmpegDecoderName(rawName)) {
-        normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
-    } else {
-        "${labels.audioSystem} ($rawName)"
-    }
+    val base =
+        when {
+            info.audioIsPlugin || HybridDecodePolicy.isPluginDecoderName(rawName) -> {
+                val inner = rawName.removePrefix("Plugin").trim().removePrefix("(").removeSuffix(")").trim()
+                if (inner.isNotEmpty()) "${labels.plugin} ($inner)" else labels.plugin
+            }
+
+            info.audioIsFfmpeg || HybridDecodePolicy.isFfmpegDecoderName(rawName) ->
+                normalizeFfmpegDecoderLabel(rawName, labels.ffmpeg)
+
+            else -> "${labels.audioSystem} ($rawName)"
+        }
+    return if (info.audioPreparing) "$base · ${labels.preparing}" else base
 }
 
 private fun normalizeFfmpegDecoderLabel(

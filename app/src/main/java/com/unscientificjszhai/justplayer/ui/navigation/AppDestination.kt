@@ -77,6 +77,10 @@ data object LocalDirectoriesManageRoute : AppDestination
 @Serializable
 data object LanServersManageRoute : AppDestination
 
+/** 进入第三方解码器插件管理、信任授权与音频排序页面。 */
+@Serializable
+data object DecoderPluginsRoute : AppDestination
+
 /** 进入应用关于与基本信息页面。 */
 @Serializable
 data object AboutRoute : AppDestination

@@ -10,6 +10,8 @@ import androidx.media3.decoder.CryptoConfig
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer
+import com.unscientificjszhai.justplayer.player.plugin.DecoderBackendId
+import com.unscientificjszhai.justplayer.player.plugin.DecoderRouter
 
 private const val DEFAULT_CHANNEL_COUNT = 2
 private const val DEFAULT_SAMPLE_RATE = 48_000
@@ -129,6 +131,8 @@ internal fun isSinkSupportAcceptedForEncoding(
  * @param eventListener 监听解码器启用与输出事件的监听器。
  * @param audioSink 下游音频输出槽，承载均衡器、音量增益与倍速保调处理器。
  * @param forceStereoDownmix 是否强制将超过 2 声道的音轨下混为立体声输出。
+ * @param decoderRouter 可选的统一音频路由器，使 FFmpeg 与系统/插件渲染器共享同一份选路与让位决策。
+ * @param systemSupportsAudioFormat 判定系统 MediaCodec 是否支持该音频格式的本地回调，用于精确让位。
  */
 @OptIn(UnstableApi::class)
 internal class FfmpegAudioRenderer(
@@ -136,9 +140,12 @@ internal class FfmpegAudioRenderer(
     eventListener: AudioRendererEventListener?,
     audioSink: AudioSink,
     private val forceStereoDownmix: Boolean = false,
+    private val decoderRouter: DecoderRouter? = null,
+    private val systemSupportsAudioFormat: (Format) -> Boolean = { false },
 ) : DecoderAudioRenderer<FfmpegAudioDecoder>(eventHandler, eventListener, audioSink) {
     override fun getName(): String = "JustPlayerFfmpegAudioRenderer"
 
+    @Suppress("ReturnCount") // 按可用性、DRM、MIME、路由让位与输出协商依次早返回。
     override fun supportsFormatInternal(format: Format): Int {
         val mimeType = format.sampleMimeType
         if (!FfmpegLibrary.isAvailable() || !MimeTypes.isAudio(mimeType)) {
@@ -150,7 +157,17 @@ internal class FfmpegAudioRenderer(
         if (!FfmpegLibrary.supportsAudioMime(mimeType)) {
             return C.FORMAT_UNSUPPORTED_SUBTYPE
         }
-        return if (negotiateOutputPlan(format) != null) C.FORMAT_HANDLED else C.FORMAT_UNSUPPORTED_SUBTYPE
+        if (negotiateOutputPlan(format) == null) {
+            return C.FORMAT_UNSUPPORTED_SUBTYPE
+        }
+        val shouldYield =
+            decoderRouter?.shouldAudioRendererYield(
+                selfBackend = DecoderBackendId.BuiltinFfmpeg,
+                format = format,
+                systemSupported = systemSupportsAudioFormat(format),
+                ffmpegSupported = true,
+            ) == true
+        return if (shouldYield) C.FORMAT_UNSUPPORTED_SUBTYPE else C.FORMAT_HANDLED
     }
 
     override fun createDecoder(

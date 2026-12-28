@@ -16,6 +16,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-feature android:name="android.software.picture_in_picture" android:required="false" />
 
+    <!-- 仅定向查询声明通用解码器插件自定义 Action 的第三方隔离服务，严禁申请 QUERY_ALL_PACKAGES -->
+    <queries>
+        <intent>
+            <action android:name="com.unscientificjszhai.justplayer.DECODER_PLUGIN" />
+        </intent>
+    </queries>
+
     <application
         android:name=".JustPlayerApp"
         android:networkSecurityConfig="@xml/network_security_config"

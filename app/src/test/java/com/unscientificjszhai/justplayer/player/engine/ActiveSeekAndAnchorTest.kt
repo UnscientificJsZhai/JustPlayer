@@ -145,6 +145,22 @@ class ActiveSeekAndAnchorTest {
         assertEquals(266_666L, selected)
     }
 
+    /** 暂停校准超时且只解出较早的帧时，即使画面与旧帧相同，也应保留时钟锚点以免向前逐帧时倒退。 */
+    @Test fun selectBestAnchorPtsUs_keepsClockAnchorWhenDefaultFrameIsMissing() {
+        val width = FrameAnchorCalibrator.THUMB_WIDTH
+        val height = FrameAnchorCalibrator.THUMB_HEIGHT
+        val earlierFrame = buildLocalMotionFrame(width, height, frameIndex = 7)
+        val candidates =
+            listOf(
+                233_333L to earlierFrame,
+                266_666L to earlierFrame.copyOf(),
+            )
+        assertEquals(
+            300_000L,
+            FrameAnchorCalibrator.selectBestAnchorPtsUs(earlierFrame, width, height, candidates, 300_000L),
+        )
+    }
+
     /** 验证候选画面无法区分或屏幕为纯色时，像素校准安全保留默认时钟锚点。 */
     @Test fun selectBestAnchorPtsUs_keepsDefaultAnchorWhenCandidatesAreIdenticalOrUniform() {
         val width = FrameAnchorCalibrator.THUMB_WIDTH

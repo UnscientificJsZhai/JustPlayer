@@ -17,10 +17,16 @@ detekt {
     buildUponDefaultConfig = true
     config.setFrom(layout.projectDirectory.file("config/detekt/detekt.yml"))
     basePath = layout.projectDirectory.asFile.absolutePath
-    // 从根项目扫描 Kotlin 源码和构建脚本，独立于 Android 的 Kotlin 类型解析。
+    // 同仓库时一并检查参考插件源码，独立构建主应用时不要求存在示例目录。
     source.setFrom(
         fileTree(layout.projectDirectory) {
-            include("*.gradle.kts", "app/*.gradle.kts", "app/src/**/*.kt")
+            include(
+                "*.gradle.kts",
+                "app/*.gradle.kts",
+                "app/src/**/*.kt",
+                "samples/reference-decoder-plugin/*.gradle.kts",
+                "samples/reference-decoder-plugin/src/**/*.kt",
+            )
         },
     )
 }

@@ -23,8 +23,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+extern "C" __attribute__((weak)) void dav1d_set_cpu_flags_mask(unsigned mask);
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -35,6 +41,7 @@ extern "C" {
 #include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
@@ -46,6 +53,26 @@ extern "C" {
 namespace {
 
 constexpr const char* kLogTag = "JustPlayerFFmpeg";
+
+void sanitizeDav1dArm64CpuFlagsOnce() {
+#if defined(__aarch64__)
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (dav1d_set_cpu_flags_mask == nullptr) {
+            return;
+        }
+        // dav1d 1.5.3 的 ARM64 探测独立启用 HWCAP2_SVE2 而未检查 HWCAP_SVE；
+        // 当内核未声明非流式 HWCAP_SVE 时屏蔽 SVE/SVE2 标志，避免 10-bit 16bpc SVE2 路径触发 SIGILL，
+        // 同时完整保留 NEON/DOTPROD/I8MM 与真机原生 SVE2 加速。
+        const unsigned long hwcap = getauxval(AT_HWCAP);
+        constexpr unsigned long kHwcapSve = 1UL << 22;
+        constexpr unsigned kDav1dArmFlagSveMask = (1U << 3) | (1U << 4);
+        if ((hwcap & kHwcapSve) == 0UL) {
+            dav1d_set_cpu_flags_mask(~kDav1dArmFlagSveMask);
+        }
+    });
+#endif
+}
 constexpr int kPcm16BytesPerSample = 2;
 constexpr int kPcmFloatBytesPerSample = 4;
 constexpr int kMaxPassthroughChannels = 8;
@@ -658,6 +685,7 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeInitAud
         delete ctx;
         return 0;
     }
+    sanitizeDav1dArm64CpuFlagsOnce();
     if (avcodec_open2(ctx->codecCtx, codec, nullptr) < 0) {
         delete ctx;
         return 0;
@@ -879,6 +907,7 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeInitVid
         delete ctx;
         return 0;
     }
+    sanitizeDav1dArm64CpuFlagsOnce();
     if (avcodec_open2(ctx->codecCtx, codec, nullptr) < 0) {
         delete ctx;
         return 0;
@@ -1210,6 +1239,28 @@ constexpr int kPcmS32Le = 6;
 constexpr int kPcmS32Be = 7;
 constexpr int kPcmF32Le = 8;
 
+constexpr int kTrackMetaIntCount = 18;
+constexpr int kColorSpaceUnset = 0;
+constexpr int kColorSpaceBt709 = 1;
+constexpr int kColorSpaceBt601 = 2;
+constexpr int kColorSpaceBt2020 = 3;
+
+constexpr int kColorRangeUnset = 0;
+constexpr int kColorRangeLimited = 1;
+constexpr int kColorRangeFull = 2;
+
+constexpr int kColorTransferUnset = 0;
+constexpr int kColorTransferSdr = 1;
+constexpr int kColorTransferSt2084 = 2;
+constexpr int kColorTransferHlg = 3;
+constexpr int kColorTransferLinear = 4;
+constexpr int kColorTransferSrgb = 5;
+constexpr int kColorTransferGamma22 = 6;
+
+constexpr int kHdrStaticInfoBytes = 25;
+constexpr double kCtaChromaticityScale = 50000.0;
+constexpr double kCtaMinLuminanceScale = 10000.0;
+
 /** 解复用器原生会话，管理自定义 AVIOContext、AVFormatContext、可选比特流滤镜与 JNI 回调引用。 */
 struct DemuxerContext {
     JavaVM* vm = nullptr;
@@ -1418,6 +1469,274 @@ const char* mapCodecToMime(AVCodecID codecId, int& outPcmEncoding) {
         default:
             return nullptr;
     }
+}
+
+/** 将无符号 16 位整数按小端序写入字节缓冲区。 */
+inline void writeUint16Le(uint8_t* dst, uint16_t value) {
+    dst[0] = static_cast<uint8_t>(value & 0xFFu);
+    dst[1] = static_cast<uint8_t>((value >> 8u) & 0xFFu);
+}
+
+/** 将有理数按倍率缩放并安全钳制为无符号 16 位整数。 */
+uint16_t scaleRationalToUint16(const AVRational& value, double scale) {
+    if (value.den <= 0 || value.num <= 0) {
+        return 0;
+    }
+    const double scaled = std::round(av_q2d(value) * scale);
+    if (!std::isfinite(scaled) || scaled <= 0.0) {
+        return 0;
+    }
+    return static_cast<uint16_t>(std::clamp(scaled, 0.0, 65535.0));
+}
+
+/** 优先按色彩原色（对齐 Media3 ColorInfo.isoColorPrimariesToColorSpace），未知时回退色彩矩阵系数。 */
+int mapColorSpaceCode(AVColorPrimaries primaries, AVColorSpace space) {
+    switch (primaries) {
+        case AVCOL_PRI_BT709:
+            return kColorSpaceBt709;
+        case AVCOL_PRI_BT470M:
+        case AVCOL_PRI_BT470BG:
+        case AVCOL_PRI_SMPTE170M:
+        case AVCOL_PRI_SMPTE240M:
+            return kColorSpaceBt601;
+        case AVCOL_PRI_BT2020:
+            return kColorSpaceBt2020;
+        default:
+            break;
+    }
+    switch (space) {
+        case AVCOL_SPC_BT709:
+            return kColorSpaceBt709;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+        case AVCOL_SPC_SMPTE240M:
+        case AVCOL_SPC_FCC:
+            return kColorSpaceBt601;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            return kColorSpaceBt2020;
+        default:
+            return kColorSpaceUnset;
+    }
+}
+
+/** 将 FFmpeg 色彩范围枚举映射为 JNI 范围约定编码。 */
+int mapColorRangeCode(AVColorRange range) {
+    switch (range) {
+        case AVCOL_RANGE_MPEG:
+            return kColorRangeLimited;
+        case AVCOL_RANGE_JPEG:
+            return kColorRangeFull;
+        default:
+            return kColorRangeUnset;
+    }
+}
+
+/** 将 FFmpeg 光电传递特性映射为 JNI 传递函数约定编码。 */
+int mapColorTransferCode(AVColorTransferCharacteristic trc) {
+    switch (trc) {
+        case AVCOL_TRC_BT709:
+        case AVCOL_TRC_SMPTE170M:
+        case AVCOL_TRC_SMPTE240M:
+        case AVCOL_TRC_BT2020_10:
+        case AVCOL_TRC_BT2020_12:
+            return kColorTransferSdr;
+        case AVCOL_TRC_SMPTE2084:
+            return kColorTransferSt2084;
+        case AVCOL_TRC_ARIB_STD_B67:
+            return kColorTransferHlg;
+        case AVCOL_TRC_LINEAR:
+            return kColorTransferLinear;
+        case AVCOL_TRC_IEC61966_2_1:
+            return kColorTransferSrgb;
+        case AVCOL_TRC_GAMMA22:
+        case AVCOL_TRC_GAMMA28:
+            return kColorTransferGamma22;
+        default:
+            return kColorTransferUnset;
+    }
+}
+
+/** 结合 AVCodecParameters 与 ISO 封装 extradata（avcC/hvcC/av1C）提取 Profile、Level、约束/层级与位深。 */
+struct DemuxerCodecMetadata {
+    int profile = AV_PROFILE_UNKNOWN;
+    int level = AV_LEVEL_UNKNOWN;
+    int constraintOrTier = -1;
+    int lumaBitdepth = -1;
+    int chromaBitdepth = -1;
+};
+
+/** 提取视频或音频流的编码档次、级别及像素位深，弥补精简库无内置解码器时的参数缺口。 */
+DemuxerCodecMetadata extractDemuxerCodecMetadata(const AVCodecParameters* par) {
+    DemuxerCodecMetadata meta{};
+    meta.profile = par->profile;
+    meta.level = par->level;
+
+    if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+        if (par->format != AV_PIX_FMT_NONE) {
+            const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format));
+            if (desc != nullptr && desc->nb_components > 0) {
+                meta.lumaBitdepth = desc->comp[0].depth;
+                meta.chromaBitdepth = desc->nb_components > 1 ? desc->comp[1].depth : desc->comp[0].depth;
+            }
+        }
+        if (meta.lumaBitdepth <= 0 && par->bits_per_raw_sample > 0) {
+            meta.lumaBitdepth = par->bits_per_raw_sample;
+            meta.chromaBitdepth = par->bits_per_raw_sample;
+        }
+
+        const uint8_t* extra = par->extradata;
+        const int extraSize = par->extradata_size;
+        if (par->codec_id == AV_CODEC_ID_H264 && extra != nullptr && extraSize >= 4 && extra[0] == 1) {
+            if (meta.profile == AV_PROFILE_UNKNOWN) {
+                meta.profile = static_cast<int>(extra[1]);
+            }
+            meta.constraintOrTier = static_cast<int>(extra[2]);
+            if (meta.level == AV_LEVEL_UNKNOWN) {
+                meta.level = static_cast<int>(extra[3]);
+            }
+        } else if (par->codec_id == AV_CODEC_ID_HEVC && extra != nullptr && extraSize >= 23 && extra[0] == 1) {
+            const int profileIdc = static_cast<int>(extra[1] & 0x1Fu);
+            const int tierFlag = static_cast<int>((extra[1] >> 5u) & 0x01u);
+            const int levelIdc = static_cast<int>(extra[12]);
+            const int lumaDepth = static_cast<int>(extra[17] & 0x07u) + 8;
+            const int chromaDepth = static_cast<int>(extra[18] & 0x07u) + 8;
+            if (meta.profile == AV_PROFILE_UNKNOWN && profileIdc > 0) {
+                meta.profile = profileIdc;
+            }
+            meta.constraintOrTier = tierFlag;
+            if (meta.level == AV_LEVEL_UNKNOWN && levelIdc > 0) {
+                meta.level = levelIdc;
+            }
+            if (meta.lumaBitdepth <= 0) {
+                meta.lumaBitdepth = lumaDepth;
+            }
+            if (meta.chromaBitdepth <= 0) {
+                meta.chromaBitdepth = chromaDepth;
+            }
+        } else if (par->codec_id == AV_CODEC_ID_AV1 && extra != nullptr && extraSize >= 4 && (extra[0] & 0x7Fu) == 1) {
+            const int seqProfile = static_cast<int>((extra[1] >> 5u) & 0x07u);
+            const int seqLevel = static_cast<int>(extra[1] & 0x1Fu);
+            const int seqTier = static_cast<int>((extra[2] >> 7u) & 0x01u);
+            const bool highBitdepth = ((extra[2] >> 6u) & 0x01u) != 0;
+            const bool twelveBit = ((extra[2] >> 5u) & 0x01u) != 0;
+            const int bitdepth = !highBitdepth ? 8 : (twelveBit ? 12 : 10);
+            if (meta.profile == AV_PROFILE_UNKNOWN) {
+                meta.profile = seqProfile;
+            }
+            if (meta.level == AV_LEVEL_UNKNOWN) {
+                meta.level = seqLevel;
+            }
+            meta.constraintOrTier = seqTier;
+            if (meta.lumaBitdepth <= 0) {
+                meta.lumaBitdepth = bitdepth;
+            }
+            if (meta.chromaBitdepth <= 0) {
+                meta.chromaBitdepth = bitdepth;
+            }
+        } else if (par->codec_id == AV_CODEC_ID_VP9 && extra != nullptr && extraSize >= 3) {
+            // 精简库缺少 VP9 解码器时，分别兼容解析 Matroska V_VP9 CodecPrivate TLV 与 ISO BMFF vpcC 配置盒
+            int vp9Profile = AV_PROFILE_UNKNOWN;
+            int vp9Level = AV_LEVEL_UNKNOWN;
+            int vp9Bitdepth = 0;
+
+            // 1) ISO BMFF vpcC FullBox（version=1, flags=0, 至少 12 字节）
+            if (extraSize >= 12 && extra[0] == 1 && extra[1] == 0 && extra[2] == 0 && extra[3] == 0 &&
+                extra[4] <= 3) {
+                const int bd = static_cast<int>((extra[6] >> 4u) & 0x0Fu);
+                if (bd == 8 || bd == 10 || bd == 12) {
+                    vp9Profile = static_cast<int>(extra[4]);
+                    vp9Level = static_cast<int>(extra[5]);
+                    vp9Bitdepth = bd;
+                }
+            }
+            // 2) Matroska/WebM V_VP9 CodecPrivate（id=1 Profile, id=2 Level, id=3 BitDepth, id=4 ChromaSubsampling）
+            if (vp9Profile == AV_PROFILE_UNKNOWN) {
+                int pos = 0;
+                bool validTlv = false;
+                while (pos + 2 <= extraSize) {
+                    const uint8_t featId = extra[pos];
+                    const uint8_t featLen = extra[pos + 1];
+                    if (featId < 1 || featId > 4 || featLen == 0 || pos + 2 + featLen > extraSize) {
+                        validTlv = false;
+                        break;
+                    }
+                    validTlv = true;
+                    if (featLen == 1) {
+                        const int val = static_cast<int>(extra[pos + 2]);
+                        if (featId == 1 && val <= 3) {
+                            vp9Profile = val;
+                        } else if (featId == 2 && val > 0) {
+                            vp9Level = val;
+                        } else if (featId == 3 && (val == 8 || val == 10 || val == 12)) {
+                            vp9Bitdepth = val;
+                        }
+                    }
+                    pos += 2 + featLen;
+                }
+                if (!validTlv) {
+                    vp9Profile = AV_PROFILE_UNKNOWN;
+                    vp9Level = AV_LEVEL_UNKNOWN;
+                    vp9Bitdepth = 0;
+                }
+            }
+            // 3) 已剥离 FullBox 4 字节头的裸 vpcC 负载（8 字节起）
+            if (vp9Profile == AV_PROFILE_UNKNOWN && extraSize >= 8 && extra[0] <= 3) {
+                const int bd = static_cast<int>((extra[2] >> 4u) & 0x0Fu);
+                if (bd == 8 || bd == 10 || bd == 12) {
+                    vp9Profile = static_cast<int>(extra[0]);
+                    vp9Level = static_cast<int>(extra[1]);
+                    vp9Bitdepth = bd;
+                }
+            }
+            if (meta.profile == AV_PROFILE_UNKNOWN && vp9Profile != AV_PROFILE_UNKNOWN) {
+                meta.profile = vp9Profile;
+            }
+            if (meta.level == AV_LEVEL_UNKNOWN && vp9Level != AV_LEVEL_UNKNOWN) {
+                meta.level = vp9Level;
+            }
+            if (meta.lumaBitdepth <= 0 && vp9Bitdepth > 0) {
+                meta.lumaBitdepth = vp9Bitdepth;
+            }
+            if (meta.chromaBitdepth <= 0 && vp9Bitdepth > 0) {
+                meta.chromaBitdepth = vp9Bitdepth;
+            }
+        }
+
+        // 若容器未携带像素格式，根据明确的高位深或标准 8-bit Profile 兜底补全像素位深
+        if (meta.lumaBitdepth <= 0) {
+            const int h264BaseProfile = meta.profile & 0xFF;
+            if ((par->codec_id == AV_CODEC_ID_HEVC && meta.profile == AV_PROFILE_HEVC_MAIN_10) ||
+                (par->codec_id == AV_CODEC_ID_VP9 && meta.profile == AV_PROFILE_VP9_2) ||
+                (par->codec_id == AV_CODEC_ID_H264 && h264BaseProfile == 110)) {
+                meta.lumaBitdepth = 10;
+                meta.chromaBitdepth = 10;
+            } else if ((par->codec_id == AV_CODEC_ID_HEVC && meta.profile == AV_PROFILE_HEVC_MAIN) ||
+                       (par->codec_id == AV_CODEC_ID_VP9 && meta.profile == AV_PROFILE_VP9_0) ||
+                       (par->codec_id == AV_CODEC_ID_H264 &&
+                        (h264BaseProfile == 66 || h264BaseProfile == 77 || h264BaseProfile == 88 || h264BaseProfile == 100))) {
+                meta.lumaBitdepth = 8;
+                meta.chromaBitdepth = 8;
+            }
+        }
+    } else if (par->codec_type == AVMEDIA_TYPE_AUDIO &&
+               (par->codec_id == AV_CODEC_ID_AAC || par->codec_id == AV_CODEC_ID_AAC_LATM) &&
+               meta.profile == AV_PROFILE_UNKNOWN &&
+               par->extradata != nullptr &&
+               par->extradata_size >= 2) {
+        // 精简库缺少 AAC 解码器时，从 ISO 14496-3 AudioSpecificConfig 首 5 bit 提取 AudioObjectType（含 31 转义扩展码）
+        const int baseAot = static_cast<int>((par->extradata[0] >> 3u) & 0x1Fu);
+        if (baseAot == 31) {
+            const int extAot =
+                32 + (((static_cast<int>(par->extradata[0]) & 0x07) << 3) |
+                      ((static_cast<int>(par->extradata[1]) >> 5) & 0x07));
+            meta.profile = extAot - 1;
+        } else if (baseAot >= 1 && baseAot <= 30) {
+            meta.profile = baseAot - 1;
+        }
+    }
+
+    return meta;
 }
 
 /** 读取流的显示矩阵旋转角度并归一化到 0/90/180/270。 */
@@ -1690,7 +2009,8 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetDemu
     const AVRational sar = (st->sample_aspect_ratio.num > 0 && st->sample_aspect_ratio.den > 0)
                                ? st->sample_aspect_ratio
                                : par->sample_aspect_ratio;
-    const jint ints[10] = {
+    const DemuxerCodecMetadata codecMeta = extractDemuxerCodecMetadata(par);
+    const jint ints[kTrackMetaIntCount] = {
         trackType,
         par->width,
         par->height,
@@ -1701,8 +2021,19 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetDemu
         sar.num > 0 ? sar.num : 1,
         sar.den > 0 ? sar.den : 1,
         static_cast<jint>(std::clamp<int64_t>(par->bit_rate, 0, INT32_MAX)),
+        codecMeta.profile,
+        codecMeta.level,
+        codecMeta.constraintOrTier,
+        codecMeta.lumaBitdepth,
+        codecMeta.chromaBitdepth,
+        mapColorSpaceCode(par->color_primaries, par->color_space),
+        mapColorRangeCode(par->color_range),
+        mapColorTransferCode(par->color_trc),
     };
-    env->SetIntArrayRegion(outInts, 0, 10, ints);
+    const jsize outLen = std::min<jsize>(kTrackMetaIntCount, env->GetArrayLength(outInts));
+    if (outLen > 0) {
+        env->SetIntArrayRegion(outInts, 0, outLen, ints);
+    }
 
     AVRational fps = st->avg_frame_rate;
     if (fps.num <= 0 || fps.den <= 0) {
@@ -1711,6 +2042,79 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetDemu
     const jfloat frameRate = (fps.num > 0 && fps.den > 0) ? static_cast<jfloat>(av_q2d(fps)) : -1.0f;
     env->SetFloatArrayRegion(outFrameRate, 0, 1, &frameRate);
     return env->NewStringUTF(mime);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeGetDemuxerTrackHdrStaticInfo(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jint streamIndex) {
+    auto* ctx = reinterpret_cast<DemuxerContext*>(handle);
+    if (ctx == nullptr || ctx->fmtCtx == nullptr || streamIndex < 0 ||
+        static_cast<unsigned>(streamIndex) >= ctx->fmtCtx->nb_streams) {
+        return nullptr;
+    }
+    const AVCodecParameters* par = ctx->fmtCtx->streams[streamIndex]->codecpar;
+    if (par == nullptr || par->coded_side_data == nullptr || par->nb_coded_side_data <= 0) {
+        return nullptr;
+    }
+
+    const AVPacketSideData* masteringSd = av_packet_side_data_get(
+        par->coded_side_data,
+        par->nb_coded_side_data,
+        AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    const AVPacketSideData* cllSd = av_packet_side_data_get(
+        par->coded_side_data,
+        par->nb_coded_side_data,
+        AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+
+    uint8_t staticInfo[kHdrStaticInfoBytes] = {0};
+    bool hasAnyMetadata = false;
+
+    if (masteringSd != nullptr && masteringSd->size >= sizeof(AVMasteringDisplayMetadata)) {
+        const auto* md = reinterpret_cast<const AVMasteringDisplayMetadata*>(masteringSd->data);
+        if (md->has_primaries) {
+            writeUint16Le(staticInfo + 1, scaleRationalToUint16(md->display_primaries[0][0], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 3, scaleRationalToUint16(md->display_primaries[0][1], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 5, scaleRationalToUint16(md->display_primaries[1][0], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 7, scaleRationalToUint16(md->display_primaries[1][1], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 9, scaleRationalToUint16(md->display_primaries[2][0], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 11, scaleRationalToUint16(md->display_primaries[2][1], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 13, scaleRationalToUint16(md->white_point[0], kCtaChromaticityScale));
+            writeUint16Le(staticInfo + 15, scaleRationalToUint16(md->white_point[1], kCtaChromaticityScale));
+            hasAnyMetadata = true;
+        }
+        if (md->has_luminance) {
+            const uint16_t maxLum = scaleRationalToUint16(md->max_luminance, 1.0);
+            const uint16_t minLum = scaleRationalToUint16(md->min_luminance, kCtaMinLuminanceScale);
+            if (maxLum > 0) {
+                writeUint16Le(staticInfo + 17, maxLum);
+                writeUint16Le(staticInfo + 19, minLum);
+                hasAnyMetadata = true;
+            }
+        }
+    }
+
+    if (cllSd != nullptr && cllSd->size >= sizeof(AVContentLightMetadata)) {
+        const auto* cll = reinterpret_cast<const AVContentLightMetadata*>(cllSd->data);
+        const uint16_t maxCll = static_cast<uint16_t>(std::min<unsigned>(cll->MaxCLL, 65535u));
+        const uint16_t maxFall = static_cast<uint16_t>(std::min<unsigned>(cll->MaxFALL, 65535u));
+        if (maxCll > 0 || maxFall > 0) {
+            writeUint16Le(staticInfo + 21, maxCll);
+            writeUint16Le(staticInfo + 23, maxFall);
+            hasAnyMetadata = true;
+        }
+    }
+
+    if (!hasAnyMetadata) {
+        return nullptr;
+    }
+    jbyteArray out = env->NewByteArray(kHdrStaticInfoBytes);
+    if (out != nullptr) {
+        env->SetByteArrayRegion(out, 0, kHdrStaticInfoBytes, reinterpret_cast<const jbyte*>(staticInfo));
+    }
+    return out;
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -1833,6 +2237,121 @@ Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeSeekDem
         return -1L;
     }
     return (ctx->fmtCtx->pb != nullptr) ? static_cast<jlong>(avio_tell(ctx->fmtCtx->pb)) : 0L;
+}
+
+JNIEXPORT void JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeSetDemuxerSelectedStream(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jint targetStreamIndex) {
+    auto* ctx = reinterpret_cast<DemuxerContext*>(handle);
+    if (ctx == nullptr || ctx->fmtCtx == nullptr) return;
+    for (unsigned i = 0; i < ctx->fmtCtx->nb_streams; ++i) {
+        AVStream* stream = ctx->fmtCtx->streams[i];
+        if (stream == nullptr) continue;
+        if (targetStreamIndex < 0 || static_cast<int>(i) == targetStreamIndex) {
+            stream->discard = AVDISCARD_DEFAULT;
+        } else {
+            stream->discard = AVDISCARD_ALL;
+        }
+    }
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_unscientificjszhai_justplayer_player_ffmpeg_FfmpegLibrary_nativeScanDemuxerVideoPtsWindow(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jint videoStreamIndex,
+    jlong startUs,
+    jlong endUs,
+    jint reorderMarginPackets,
+    jint maxSamples) {
+    auto* ctx = reinterpret_cast<DemuxerContext*>(handle);
+    if (ctx == nullptr || ctx->fmtCtx == nullptr || ctx->packet == nullptr || endUs <= startUs || maxSamples <= 0) {
+        return nullptr;
+    }
+    int targetIdx = videoStreamIndex;
+    if (targetIdx < 0 || static_cast<unsigned>(targetIdx) >= ctx->fmtCtx->nb_streams) {
+        targetIdx = av_find_best_stream(ctx->fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    }
+    if (targetIdx < 0 || static_cast<unsigned>(targetIdx) >= ctx->fmtCtx->nb_streams) {
+        return nullptr;
+    }
+    AVStream* targetStream = ctx->fmtCtx->streams[targetIdx];
+    if (targetStream == nullptr || targetStream->codecpar == nullptr ||
+        targetStream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+        return nullptr;
+    }
+
+    // 原生层直接丢弃全部非目标流，避免扫描窗口时读取无关音轨/字幕载荷，保障局域网流逐帧探测性能
+    for (unsigned i = 0; i < ctx->fmtCtx->nb_streams; ++i) {
+        AVStream* st = ctx->fmtCtx->streams[i];
+        if (st != nullptr) {
+            st->discard = (static_cast<int>(i) == targetIdx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        }
+    }
+    ctx->pendingBsfStream = -1;
+    for (AVBSFContext* bsf : ctx->bsfs) {
+        if (bsf != nullptr) av_bsf_flush(bsf);
+    }
+
+    const int64_t safeStartUs = std::max<int64_t>(0, startUs);
+    const int64_t startOffsetUs = (ctx->fmtCtx->start_time != AV_NOPTS_VALUE) ? ctx->fmtCtx->start_time : 0;
+    const int64_t seekTargetUs = safeStartUs + startOffsetUs;
+    int seekRet = -1;
+    if (targetStream->time_base.num > 0 && targetStream->time_base.den > 0) {
+        const int64_t streamTs = av_rescale_q(seekTargetUs, AV_TIME_BASE_Q, targetStream->time_base);
+        seekRet = av_seek_frame(ctx->fmtCtx, targetIdx, streamTs, AVSEEK_FLAG_BACKWARD);
+    }
+    if (seekRet < 0) {
+        seekRet = av_seek_frame(ctx->fmtCtx, -1, seekTargetUs, AVSEEK_FLAG_BACKWARD);
+    }
+    if (seekRet < 0 && safeStartUs > 0) {
+        av_seek_frame(ctx->fmtCtx, -1, startOffsetUs, AVSEEK_FLAG_BACKWARD);
+    }
+
+    const int margin = std::clamp<int>(reorderMarginPackets, 8, 128);
+    const int cap = std::clamp<int>(maxSamples, 1, 16384);
+    std::vector<jlong> ptsList;
+    ptsList.reserve(static_cast<size_t>(std::min<int>(cap, 512)));
+
+    int trailing = 0;
+    int scannedPackets = 0;
+    constexpr int kMaxScannedPackets = 65536;
+    while (scannedPackets++ < kMaxScannedPackets) {
+        av_packet_unref(ctx->packet);
+        const int rd = av_read_frame(ctx->fmtCtx, ctx->packet);
+        if (rd < 0) break;
+        if (ctx->packet->stream_index != targetIdx) {
+            av_packet_unref(ctx->packet);
+            continue;
+        }
+        const int64_t rawTs = (ctx->packet->pts != AV_NOPTS_VALUE) ? ctx->packet->pts : ctx->packet->dts;
+        av_packet_unref(ctx->packet);
+        if (rawTs == AV_NOPTS_VALUE) continue;
+        int64_t ptsUs = av_rescale_q(rawTs, targetStream->time_base, AV_TIME_BASE_Q) - startOffsetUs;
+        if (ptsUs < 0) ptsUs = 0;
+        if (ptsUs >= safeStartUs && ptsUs < endUs) {
+            if (static_cast<int>(ptsList.size()) < cap) {
+                ptsList.push_back(static_cast<jlong>(ptsUs));
+            }
+            trailing = 0;
+        } else if (ptsUs >= endUs) {
+            if (++trailing >= margin) break;
+        }
+    }
+    av_packet_unref(ctx->packet);
+
+    // 使用稳定排序并保留重复 PTS 条目，确保极端重复时间戳但画面不同的相邻帧不被误吞
+    std::stable_sort(ptsList.begin(), ptsList.end());
+
+    jlongArray out = env->NewLongArray(static_cast<jsize>(ptsList.size()));
+    if (out != nullptr && !ptsList.empty()) {
+        env->SetLongArrayRegion(out, 0, static_cast<jsize>(ptsList.size()), ptsList.data());
+    }
+    return out;
 }
 
 JNIEXPORT void JNICALL

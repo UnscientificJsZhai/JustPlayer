@@ -9,6 +9,110 @@ import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import java.nio.ByteBuffer
 
 /**
+ * 描述 OpenGL ES 2 单平面 YUV 纹理的上传方式。
+ */
+internal enum class YuvPlaneUploadMode {
+    /** 首次上传或纹理规格发生变化时，通过 `glTexImage2D` 重新分配 GPU 纹理存储。 */
+    ALLOCATE,
+
+    /** 纹理 ID、像素格式与宽高均未变化时，直接通过 `glTexSubImage2D` 复用既有存储更新像素。 */
+    SUB_IMAGE,
+}
+
+/**
+ * 记录单个 OpenGL ES 2 YUV 纹理槽位已分配的存储规格。
+ *
+ * @property textureId 绑定的 `GL_TEXTURE_2D` 纹理对象句柄。
+ * @property glFormat 已分配的 OpenGL 像素格式（`GL_LUMINANCE` 或 `GL_LUMINANCE_ALPHA`）。
+ * @property width 已分配的纹理像素宽度（即行步长换算后的 texel 宽度）。
+ * @property height 已分配的纹理像素高度。
+ */
+internal data class YuvTextureSlotSpec(
+    val textureId: Int,
+    val glFormat: Int,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * 追踪 Y/U/V 三个 OpenGL ES 2 纹理槽位的已分配规格，仅在规格保持不变时复用 `glTexSubImage2D`。
+ *
+ * 与 EGL 纹理生命周期绑定：当纹理被销毁、重建或切换 EGL 上下文时必须调用 [reset]，
+ * 防止新上下文恰好分配出相同纹理 ID 时跳过 `glTexImage2D` 触发 `GL_INVALID_OPERATION`。
+ */
+internal class YuvTextureUploadState {
+    private val slots = arrayOfNulls<YuvTextureSlotSpec>(PLANE_COUNT)
+
+    /**
+     * 根据上次记录的已分配规格判断指定平面应重新分配存储还是原地局部更新。
+     *
+     * @param planeIndex 平面槽位索引（0=Y、1=U、2=V）。
+     * @param textureId 目标纹理句柄。
+     * @param glFormat 目标像素格式常量。
+     * @param width 目标纹理像素宽度。
+     * @param height 目标纹理像素高度。
+     * @return 规格完全一致时返回 [YuvPlaneUploadMode.SUB_IMAGE]，否则返回 [YuvPlaneUploadMode.ALLOCATE]。
+     */
+    fun resolveUploadMode(
+        planeIndex: Int,
+        textureId: Int,
+        glFormat: Int,
+        width: Int,
+        height: Int,
+    ): YuvPlaneUploadMode {
+        if (planeIndex !in slots.indices || textureId <= 0 || width <= 0 || height <= 0) {
+            return YuvPlaneUploadMode.ALLOCATE
+        }
+        val current = slots[planeIndex]
+        val matches =
+            current != null &&
+                current.textureId == textureId &&
+                current.glFormat == glFormat &&
+                current.width == width &&
+                current.height == height
+        return if (matches) YuvPlaneUploadMode.SUB_IMAGE else YuvPlaneUploadMode.ALLOCATE
+    }
+
+    /**
+     * 记录指定平面已通过 `glTexImage2D` 完成存储分配的规格快照。
+     *
+     * @param planeIndex 平面槽位索引（0=Y、1=U、2=V）。
+     * @param textureId 目标纹理句柄。
+     * @param glFormat 已分配的像素格式常量。
+     * @param width 已分配的纹理像素宽度。
+     * @param height 已分配的纹理像素高度。
+     */
+    fun recordAllocated(
+        planeIndex: Int,
+        textureId: Int,
+        glFormat: Int,
+        width: Int,
+        height: Int,
+    ) {
+        if (planeIndex !in slots.indices) return
+        slots[planeIndex] = YuvTextureSlotSpec(textureId, glFormat, width, height)
+    }
+
+    /**
+     * 读取指定平面当前记录的已分配规格，未分配时返回空。
+     *
+     * @param planeIndex 平面槽位索引（0=Y、1=U、2=V）。
+     * @return 对应的规格快照，越界或尚未分配时返回空。
+     */
+    fun snapshot(planeIndex: Int): YuvTextureSlotSpec? = slots.getOrNull(planeIndex)
+
+    /** 清空全部三平面已分配规格记录，强制下一次上传重新执行 `glTexImage2D`。 */
+    fun reset() {
+        slots.fill(null)
+    }
+
+    /** 声明 YUV 三平面固定槽位数量常量。 */
+    private companion object {
+        const val PLANE_COUNT = 3
+    }
+}
+
+/**
  * 加载并封装严格按 LGPL-2.1 动态链接编译的 FFmpeg、FriBidi 原生库与 JNI 桥接接口。
  *
  * 按动态库依赖拓扑顺序依次加载 `avutil`、`swresample`、`swscale`、`avcodec`、`avformat`、
@@ -251,8 +355,38 @@ object FfmpegLibrary {
     ): Int = nativeReceiveVideoFrame(handle, outMeta)
 
     /**
+     * 零拷贝提取 FFmpeg 视频解码器当前就绪帧的 Y/U/V 三平面直接字节缓冲区、步长与色彩渲染参数，
+     * 供暂停逐帧后端在无 EGL 上下文环境下直接经统一色调映射生成位图。
+     *
+     * @param handle 原生视频解码器句柄。
+     * @param outPlaneBuffers 长度不少于 3 的缓冲区输出数组（依次写入 Y、U、V 只读直接缓冲区）。
+     * @param outPlaneInfo 长度不少于 5 的几何输出数组（依次为 `texWidthY, texHeightY, texWidthUV, texHeightUV, is16BitLe`）。
+     * @param outParams 长度不少于 [YUV_PARAM_COUNT] 的色彩渲染参数回填数组。
+     * @return 提取成功时返回真；无待读帧或参数无效返回假。
+     */
+    internal fun prepareVideoFrameYuvPlanes(
+        handle: Long,
+        outPlaneBuffers: Array<ByteBuffer?>,
+        outPlaneInfo: IntArray,
+        outParams: FloatArray,
+    ): Boolean {
+        val ready = loaded && handle != 0L
+        val validArrays =
+            outPlaneBuffers.size >= YUV_PLANE_COUNT &&
+                outPlaneInfo.size >= YUV_PLANE_INFO_COUNT &&
+                outParams.size >= YUV_PARAM_COUNT
+        if (!ready || !validArrays) {
+            return false
+        }
+        return nativePrepareVideoFrameYuvPlanes(handle, outPlaneBuffers, outPlaneInfo, outParams)
+    }
+
+    /**
      * 将 FFmpeg 视频解码器当前就绪帧的 Y/U/V 三平面零拷贝上传至 OpenGL ES 2 纹理，
      * 并回填供片元着色器使用的 10 项渲染参数。
+     *
+     * 当传入与 EGL 纹理池生命周期绑定的 [textureState] 且纹理 ID、像素格式与步长宽高均未变化时，
+     * 自动改用 `glTexSubImage2D` 复用既有 GPU 纹理存储，避免每帧重新分配开销。
      *
      * 调用方需确保当前线程已绑定有效的 EGL 上下文、三个纹理 ID 均为已创建的 `GL_TEXTURE_2D`，
      * 且在上传同步返回后由播放线程统一调用 [dropVideoFrame] 释放该原生帧引用，保持单一所有权。
@@ -262,14 +396,17 @@ object FfmpegLibrary {
      * @param texU 色度（U/Cb）平面目标纹理 ID。
      * @param texV 色度（V/Cr）平面目标纹理 ID。
      * @param outParams 长度不少于 [YUV_PARAM_COUNT] 的参数回填数组。
+     * @param textureState 可选的三平面已分配纹理规格追踪状态；为空时始终执行 `glTexImage2D`。
      * @return 纹理全部上传成功时返回真。
      */
+    @Suppress("LongParameterList") // 聚合三平面纹理句柄、参数输出与可选存储复用状态，避免每帧包装临时对象。
     internal fun uploadVideoFrameToGlTextures(
         handle: Long,
         texY: Int,
         texU: Int,
         texV: Int,
         outParams: FloatArray,
+        textureState: YuvTextureUploadState? = null,
     ): Boolean {
         val hasValidTextures = texY != 0 && texU != 0 && texV != 0
         if (!loaded || handle == 0L || !hasValidTextures || outParams.size < YUV_PARAM_COUNT) {
@@ -292,11 +429,67 @@ object FfmpegLibrary {
         val texHeightUv = planeInfo[PLANE_INFO_TEX_HEIGHT_UV]
         val glFormat = resolveYuvPlaneGlFormat(planeInfo[PLANE_INFO_IS_16BIT_LE] != 0)
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-        uploadPlaneTexture(texY, glFormat, texWidthY, texHeightY, yBuf)
-        uploadPlaneTexture(texU, glFormat, texWidthUv, texHeightUv, uBuf)
-        uploadPlaneTexture(texV, glFormat, texWidthUv, texHeightUv, vBuf)
+        uploadYuvPlaneBufferToGlTexture(0, texY, glFormat, texWidthY, texHeightY, yBuf, textureState)
+        uploadYuvPlaneBufferToGlTexture(1, texU, glFormat, texWidthUv, texHeightUv, uBuf, textureState)
+        uploadYuvPlaneBufferToGlTexture(2, texV, glFormat, texWidthUv, texHeightUv, vBuf, textureState)
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, DEFAULT_GL_UNPACK_ALIGNMENT)
         return true
+    }
+
+    /**
+     * 将单个 YUV 平面的直接字节缓冲区上传到指定的 OpenGL ES 2 `GL_TEXTURE_2D` 纹理。
+     *
+     * @param planeIndex 平面槽位索引（0=Y、1=U、2=V）。
+     * @param textureId 目标纹理 ID。
+     * @param glFormat OpenGL 像素格式常量（`GL_LUMINANCE` 或 `GL_LUMINANCE_ALPHA`）。
+     * @param width 纹理像素宽度。
+     * @param height 纹理像素高度。
+     * @param buffer 平面原始像素字节缓冲区。
+     * @param textureState 可选的纹理存储规格追踪器；为非空且规格一致时走 `glTexSubImage2D`。
+     * @return 本次实际执行的上传模式（重新分配或局部复用）。
+     */
+    @Suppress("LongParameterList") // 与 OpenGL 纹理上传标量参数一一对应，避免热路径构造包装对象。
+    internal fun uploadYuvPlaneBufferToGlTexture(
+        planeIndex: Int,
+        textureId: Int,
+        glFormat: Int,
+        width: Int,
+        height: Int,
+        buffer: ByteBuffer,
+        textureState: YuvTextureUploadState? = null,
+    ): YuvPlaneUploadMode {
+        buffer.position(0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        val mode =
+            textureState?.resolveUploadMode(planeIndex, textureId, glFormat, width, height)
+                ?: YuvPlaneUploadMode.ALLOCATE
+        if (mode == YuvPlaneUploadMode.SUB_IMAGE) {
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                width,
+                height,
+                glFormat,
+                GLES20.GL_UNSIGNED_BYTE,
+                buffer,
+            )
+        } else {
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                glFormat,
+                width,
+                height,
+                0,
+                glFormat,
+                GLES20.GL_UNSIGNED_BYTE,
+                buffer,
+            )
+            textureState?.recordAllocated(planeIndex, textureId, glFormat, width, height)
+        }
+        return mode
     }
 
     /**
@@ -307,28 +500,6 @@ object FfmpegLibrary {
      */
     internal fun resolveYuvPlaneGlFormat(is16BitLe: Boolean): Int =
         if (is16BitLe) GLES20.GL_LUMINANCE_ALPHA else GLES20.GL_LUMINANCE
-
-    private fun uploadPlaneTexture(
-        textureId: Int,
-        glFormat: Int,
-        width: Int,
-        height: Int,
-        buffer: ByteBuffer,
-    ) {
-        buffer.position(0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D,
-            0,
-            glFormat,
-            width,
-            height,
-            0,
-            glFormat,
-            GLES20.GL_UNSIGNED_BYTE,
-            buffer,
-        )
-    }
 
     internal fun renderVideoFrameToSurface(
         handle: Long,
@@ -375,6 +546,11 @@ object FfmpegLibrary {
         streamIndex: Int,
     ): String? = nativeGetDemuxerTrackLanguage(handle, streamIndex)
 
+    internal fun getDemuxerTrackHdrStaticInfo(
+        handle: Long,
+        streamIndex: Int,
+    ): ByteArray? = nativeGetDemuxerTrackHdrStaticInfo(handle, streamIndex)
+
     internal fun readDemuxerPacket(
         handle: Long,
         outMeta: LongArray,
@@ -384,6 +560,50 @@ object FfmpegLibrary {
         handle: Long,
         timeUs: Long,
     ): Long = nativeSeekDemuxer(handle, timeUs)
+
+    /**
+     * 设置解复用器仅保留目标流并令原生层丢弃所有其他流包（`AVDISCARD_ALL`），用于加速逐帧解码与扫描。
+     *
+     * @param handle 原生解复用器句柄。
+     * @param targetStreamIndex 目标流下标；传负值恢复保留全部流。
+     */
+    internal fun setDemuxerSelectedStream(
+        handle: Long,
+        targetStreamIndex: Int,
+    ) {
+        if (loaded && handle != 0L) {
+            nativeSetDemuxerSelectedStream(handle, targetStreamIndex)
+        }
+    }
+
+    /**
+     * 零载荷拷贝轻量扫描目标视频轨在 `[startUs, endUs)` 窗口内的呈现时间戳列表。
+     *
+     * 在原生层直接将非目标流设为 `AVDISCARD_ALL`，仅读取包头 PTS/DTS 而不向 JVM 分配 `jbyteArray`，
+     * 并在越过 [endUs] 后多读 [reorderMarginPackets] 个视频包以覆盖乱序 B 帧重排深度。
+     *
+     * @param handle 原生解复用器句柄。
+     * @param videoStreamIndex 目标视频流索引；传 `-1` 自动选择最佳视频流。
+     * @param startUs 窗口起点微秒（包含）。
+     * @param endUs 窗口终点微秒（排他）。
+     * @param reorderMarginPackets 越过窗口终点后为覆盖 B 帧重排继续读取的余量包数。
+     * @param maxSamples 单次扫描允许返回的最大时间戳条数。
+     * @return 升序去重后的微秒时间戳数组；扫描失败返回空。
+     */
+    @Suppress("LongParameterList") // 与原生零拷贝 PTS 扫描 JNI 参数表一一对应。
+    internal fun scanDemuxerVideoPtsWindow(
+        handle: Long,
+        videoStreamIndex: Int,
+        startUs: Long,
+        endUs: Long,
+        reorderMarginPackets: Int = 24,
+        maxSamples: Int = 4_096,
+    ): LongArray? =
+        if (loaded && handle != 0L) {
+            nativeScanDemuxerVideoPtsWindow(handle, videoStreamIndex, startUs, endUs, reorderMarginPackets, maxSamples)
+        } else {
+            null
+        }
 
     internal fun releaseDemuxer(handle: Long) = nativeReleaseDemuxer(handle)
 
@@ -495,6 +715,11 @@ object FfmpegLibrary {
         streamIndex: Int,
     ): String?
 
+    private external fun nativeGetDemuxerTrackHdrStaticInfo(
+        handle: Long,
+        streamIndex: Int,
+    ): ByteArray?
+
     private external fun nativeReadDemuxerPacket(
         handle: Long,
         outMeta: LongArray,
@@ -504,6 +729,21 @@ object FfmpegLibrary {
         handle: Long,
         timeUs: Long,
     ): Long
+
+    private external fun nativeSetDemuxerSelectedStream(
+        handle: Long,
+        targetStreamIndex: Int,
+    )
+
+    @Suppress("LongParameterList") // 对应零拷贝 PTS 扫描原生 JNI 参数表。
+    private external fun nativeScanDemuxerVideoPtsWindow(
+        handle: Long,
+        videoStreamIndex: Int,
+        startUs: Long,
+        endUs: Long,
+        reorderMarginPackets: Int,
+        maxSamples: Int,
+    ): LongArray?
 
     private external fun nativeReleaseDemuxer(handle: Long)
 }

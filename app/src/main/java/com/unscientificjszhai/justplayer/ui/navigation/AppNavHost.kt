@@ -1,12 +1,16 @@
 package com.unscientificjszhai.justplayer.ui.navigation
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
@@ -23,6 +27,7 @@ import com.unscientificjszhai.justplayer.ui.lan.LanServersHost
 import com.unscientificjszhai.justplayer.ui.lan.LanServersManageScreen
 import com.unscientificjszhai.justplayer.ui.playlist.PlaylistsDestination
 import com.unscientificjszhai.justplayer.ui.settings.AboutScreen
+import com.unscientificjszhai.justplayer.ui.settings.DecoderPluginsDestination
 import com.unscientificjszhai.justplayer.ui.settings.LocalDirectoriesDestination
 import com.unscientificjszhai.justplayer.ui.settings.OpenSourceLicensesScreen
 import com.unscientificjszhai.justplayer.ui.settings.SettingsIntent
@@ -43,6 +48,17 @@ private const val WIDE_SETTINGS_CATEGORY = "wideSettingsCategory"
 internal fun AppNavigation(startDestination: AppDestination = HomeRoute, onExit: () -> Unit) {
     val model: SettingsViewModel = hiltViewModel()
     val state by model.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    model.dispatch(SettingsIntent.RefreshPlugins)
+                }
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val settings = state.settings ?: return
     JustPlayerTheme(settings.appearance) {
         AppNavHost(rememberNavController(), startDestination, state, model::dispatch, onExit)
@@ -127,6 +143,7 @@ private fun AppNavHost(
             LanServersHost(open) { state, dispatch -> LanServersManageScreen(state, dispatch, back) }
         }
         page<PlaylistsRoute> { PlaylistsDestination(open, back) }
+        page<DecoderPluginsRoute> { DecoderPluginsDestination(back) }
         page<AboutRoute> { AboutScreen(back) }
         page<OpenSourceLicensesRoute> { OpenSourceLicensesScreen(back) }
     }

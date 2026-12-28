@@ -18,6 +18,7 @@ class FrameStepControllerTest {
         override val canStep: Boolean = true,
     ) : FrameStepBackend {
         val seeks = mutableListOf<Pair<Long, Boolean>>()
+        val frameSeeks = mutableListOf<FrameTimestampKey>()
         override val durationUs get() = pts.last() + 16_667
 
         override suspend fun samples(
@@ -32,6 +33,15 @@ class FrameStepControllerTest {
         ): Boolean {
             seeks.add(target to fast)
             return true
+        }
+
+        override suspend fun renderFrame(
+            target: FrameTimestampKey,
+            next: FrameTimestampKey?,
+            fast: Boolean,
+        ): Boolean {
+            frameSeeks.add(target)
+            return super.renderFrame(target, next, fast)
         }
     }
 
@@ -95,5 +105,54 @@ class FrameStepControllerTest {
                 assertEquals(FrameStepResult.Unavailable(dir, FrameStepUnavailableReason.STREAM_NOT_SEEKABLE), controller.step(dir))
             }
             assertEquals(emptyList<Pair<Long, Boolean>>(), backend.seeks)
+        }
+
+    /**
+     * 测试场景：媒体包含多个相同呈现时间戳（Duplicate PTS）但画面不同的连续视频帧。
+     * 触发操作：绑定首帧锚点后连续向前步进至尾帧，再连续向后步进回到首帧。
+     * 预期结果：控制器按 `(ptsUs, occurrenceIndex)` 稳定区分同时间戳的每一帧，前后双向完整遍历零跳过、零卡死。
+     */
+    @Test fun duplicateTimestamps_stepsDistinguishedByOccurrenceOrderInBothDirections() =
+        runTest {
+            val pts = listOf(0L, 33_333L, 33_333L, 33_333L, 66_667L)
+            val expectedForward =
+                listOf(
+                    FrameTimestampKey(33_333L, 0),
+                    FrameTimestampKey(33_333L, 1),
+                    FrameTimestampKey(33_333L, 2),
+                    FrameTimestampKey(66_667L, 0),
+                )
+            val expectedBackward =
+                listOf(
+                    FrameTimestampKey(33_333L, 2),
+                    FrameTimestampKey(33_333L, 1),
+                    FrameTimestampKey(33_333L, 0),
+                    FrameTimestampKey(0L, 0),
+                )
+            val backend = Backend(pts)
+            val controller = FrameStepController(backend)
+            val anchor = controller.bindInitialAnchor(0L) as FrameStepResult.Success
+            assertEquals(0L, anchor.presentedPtsUs)
+            assertEquals(0, anchor.occurrenceIndex)
+
+            for (expected in expectedForward) {
+                val res = controller.step(FrameStepDirection.FORWARD) as FrameStepResult.Success
+                assertEquals(expected.ptsUs, res.presentedPtsUs)
+                assertEquals(expected.occurrenceIndex, res.occurrenceIndex)
+            }
+            assertEquals(
+                FrameStepResult.Unavailable(FrameStepDirection.FORWARD, FrameStepUnavailableReason.AT_LAST_FRAME),
+                controller.step(FrameStepDirection.FORWARD),
+            )
+            for (expected in expectedBackward) {
+                val res = controller.step(FrameStepDirection.BACKWARD) as FrameStepResult.Success
+                assertEquals(expected.ptsUs, res.presentedPtsUs)
+                assertEquals(expected.occurrenceIndex, res.occurrenceIndex)
+            }
+            assertEquals(
+                FrameStepResult.Unavailable(FrameStepDirection.BACKWARD, FrameStepUnavailableReason.AT_FIRST_FRAME),
+                controller.step(FrameStepDirection.BACKWARD),
+            )
+            assertEquals(expectedForward + expectedBackward, backend.frameSeeks)
         }
 }

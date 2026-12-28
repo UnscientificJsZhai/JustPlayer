@@ -23,7 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** 在高级播放设置页面上验证局域网缓冲输入校验以及立体声下混、FFmpeg 音频优先开关交互与意图分发。 */
+/** 在高级播放设置页面上验证局域网缓冲输入校验以及立体声下混、软件音频优先开关交互与意图分发。 */
 @RunWith(AndroidJUnit4::class)
 class AdvancedSettingsTest {
     @get:Rule
@@ -98,7 +98,7 @@ class AdvancedSettingsTest {
         }
     }
 
-    /** 切换“优先使用 FFmpeg 解码音频”开关时，应同步更新开关状态并分发对应的 `preferFfmpegAudio` 高级设置意图。 */
+    /** 切换“优先使用软件解码音频”开关时，应同步更新开关状态并分发对应的 `preferFfmpegAudio` 高级设置意图。 */
     @Test
     fun preferFfmpegAudioToggle_clickUpdatesStateAndDispatchesAdvancedIntent() {
         val persisted = mutableListOf<Boolean>()
@@ -119,7 +119,7 @@ class AdvancedSettingsTest {
             )
         }
 
-        val toggle = compose.onNodeWithText("优先使用 FFmpeg 解码音频").performScrollTo()
+        val toggle = compose.onNodeWithText("优先使用软件解码音频").performScrollTo()
         toggle.assertIsOff().performClick()
         toggle.assertIsOn().performClick()
         toggle.assertIsOff()

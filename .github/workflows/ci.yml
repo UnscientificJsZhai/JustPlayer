@@ -29,8 +29,16 @@ jobs:
           install-sdk: 'true'
           install-ndk: 'false'
 
+      - name: Verify both local AIDL copies against the public protocol
+        run: |
+          diff -ru protocol/aidl app/src/main/aidl
+          diff -ru protocol/aidl samples/reference-decoder-plugin/src/main/aidl
+
       - name: Run unit tests
-        run: ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
+        run: |
+          ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
+          cd samples/reference-decoder-plugin
+          ./gradlew --no-daemon --console=plain --stacktrace -PreferencePlugin.enableNative=false testDebugUnitTest
 
       - name: Upload reports
         if: ${{ !cancelled() }}
@@ -166,6 +174,10 @@ jobs:
         run: |
           ./gradlew --no-daemon --console=plain --stacktrace "$GRADLE_TASK"
           test -s "$SARIF_FILE"
+          if [ "$GRADLE_TASK" = ":app:lintDebug" ]; then
+            cd samples/reference-decoder-plugin
+            ./gradlew --no-daemon --console=plain --stacktrace -PreferencePlugin.enableNative=false lintDebug
+          fi
 
       - name: Run Qodana scan
         if: matrix.check == 'qodana'
@@ -204,3 +216,34 @@ jobs:
         with:
           sarif_file: ${{ matrix.sarif }}
           category: ${{ matrix.check }}
+
+  release-r8-and-plugin-build:
+    name: release-r8-and-plugin-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-android
+        with:
+          install-sdk: 'true'
+          install-ndk: 'true'
+
+      - name: Cache native FFmpeg, dav1d, and libass builds
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            .gradle/ffmpeg-cache/dav1d-v1/x86_64
+            .gradle/ffmpeg-cache/install-lgpl21-*/x86_64
+            .gradle/ffmpeg-cache/libass-stack-v1/x86_64
+            samples/reference-decoder-plugin/.gradle/dav1d-cache
+          key: native-deps-${{ runner.os }}-x86_64-ndk28.2.13676358-cmake3.31.6-${{ hashFiles('app/src/main/cpp/CMakeLists.txt', 'samples/reference-decoder-plugin/src/main/cpp/CMakeLists.txt') }}
+
+      - name: Assemble host Release (R8) and standalone reference plugin
+        run: |
+          ./gradlew --no-daemon --console=plain --stacktrace -Pjustplayer.abiFilters=x86_64 :app:assembleRelease
+          cd samples/reference-decoder-plugin
+          ./gradlew --no-daemon --console=plain --stacktrace -PreferencePlugin.abiFilters=x86_64 assembleDebug assembleRelease

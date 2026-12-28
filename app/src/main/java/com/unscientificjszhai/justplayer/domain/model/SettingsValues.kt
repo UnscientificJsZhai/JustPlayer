@@ -16,8 +16,35 @@ object SettingsValues {
     fun normalize(value: AppSettings): AppSettings {
         val encoding = value.subtitle.defaultTextEncoding
         val validEncoding = runCatching { Charset.isSupported(encoding) }.getOrDefault(false)
+        val normalizedPluginPrefs =
+            value.advanced.pluginPreferences.let { prefs ->
+                prefs.copy(
+                    audioPluginOrder = prefs.audioPluginOrder.map(String::trim).filter(String::isNotEmpty).distinct(),
+                    audioFormatPreferred =
+                        prefs.audioFormatPreferred
+                            .entries
+                            .mapNotNull { (k, v) ->
+                                val normKey = k.trim().lowercase()
+                                val normVal = v.trim()
+                                if (normKey.startsWith("audio/") && normVal.isNotEmpty()) normKey to normVal else null
+                            }.toMap(),
+                    videoPluginOrder = prefs.videoPluginOrder.map(String::trim).filter(String::isNotEmpty).distinct(),
+                    videoFormatPreferred =
+                        prefs.videoFormatPreferred
+                            .entries
+                            .mapNotNull { (k, v) ->
+                                val normKey = k.trim().lowercase()
+                                val normVal = v.trim()
+                                if (normKey.startsWith("video/") && normVal.isNotEmpty()) normKey to normVal else null
+                            }.toMap(),
+                )
+            }
         return value.copy(
-            advanced = value.advanced.copy(networkCachingMs = value.advanced.networkCachingMs.coerceIn(networkCachingMs)),
+            advanced =
+                value.advanced.copy(
+                    networkCachingMs = value.advanced.networkCachingMs.coerceIn(networkCachingMs),
+                    pluginPreferences = normalizedPluginPrefs,
+                ),
             subtitle =
                 value.subtitle.copy(
                     fontSizeSp = value.subtitle.fontSizeSp.coerceIn(subtitleSizeSp),

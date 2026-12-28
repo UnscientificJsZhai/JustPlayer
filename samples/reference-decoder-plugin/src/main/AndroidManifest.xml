@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 严格零权限声明：无网络、无存储、无 signature 权限、无 Launcher Activity -->
+    <application
+        android:allowBackup="false"
+        android:label="JustPlayer 免版税参考解码插件">
+
+        <!-- 正向目标隔离解码服务 -->
+        <service
+            android:name=".ReferenceDecoderPluginService"
+            android:exported="true"
+            android:isolatedProcess="true">
+            <intent-filter>
+                <action android:name="com.unscientificjszhai.justplayer.DECODER_PLUGIN" />
+            </intent-filter>
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.MIN_PROTOCOL_MAJOR"
+                android:value="1" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.MAX_PROTOCOL_MAJOR"
+                android:value="1" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.PROTOCOL_MINOR"
+                android:value="0" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.DISPLAY_NAME"
+                android:value="${pluginDisplayName}" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.LICENSE"
+                android:value="Apache-2.0 / BSD-2-Clause (免版税)" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.DECLARED_AUDIO_MIMES"
+                android:value="audio/flac" />
+            <meta-data
+                android:name="com.unscientificjszhai.justplayer.plugin.DECLARED_VIDEO_MIMES"
+                android:value="video/av01" />
+        </service>
+    </application>
+</manifest>

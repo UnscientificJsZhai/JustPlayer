@@ -52,6 +52,18 @@ import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoConfig
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoFrameSink
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegVideoRenderer
+import com.unscientificjszhai.justplayer.player.plugin.DecoderBackendId
+import com.unscientificjszhai.justplayer.player.plugin.DecoderRouter
+import com.unscientificjszhai.justplayer.player.plugin.PluginAudioActiveState
+import com.unscientificjszhai.justplayer.player.plugin.PluginAudioRenderer
+import com.unscientificjszhai.justplayer.player.plugin.PluginAudioSessionOpener
+import com.unscientificjszhai.justplayer.player.plugin.PluginComponentId
+import com.unscientificjszhai.justplayer.player.plugin.PluginFailureCategory
+import com.unscientificjszhai.justplayer.player.plugin.PluginVideoActiveState
+import com.unscientificjszhai.justplayer.player.plugin.PluginVideoRenderer
+import com.unscientificjszhai.justplayer.player.plugin.PluginVideoSessionMetrics
+import com.unscientificjszhai.justplayer.player.plugin.PluginVideoSessionOpener
+import com.unscientificjszhai.justplayer.player.plugin.SoftwareVideoFrameSink
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -493,15 +505,16 @@ internal object HardwareOnlyMediaCodecSelector : MediaCodecSelector {
 }
 
 /**
- * 面向 FFmpeg 未覆盖视频编码（如 H.263 `video/3gpp`）的系统解码器兜底选择器。
+ * 面向未被内置软解与健康插件覆盖的视频编码（或前序候选全部失败时）的系统解码器兜底选择器。
  *
- * 位于 [FfmpegVideoRenderer] 之后作为最后防线：
- * - 凡 FFmpeg 已支持的格式返回空列表，确保不被系统软解抢占；
- * - 凡 FFmpeg 未覆盖的格式保留系统解码器（在纯软解或视频退避状态下仅保留系统软解），
- *   避免 3GP/H.263 等历史格式因无硬件解码且无 FFmpeg 解码器而黑屏。
+ * 位于 [FfmpegVideoRenderer] 与 [PluginVideoRenderer] 之后作为最后防线：
+ * - 当未注入统一 [DecoderRouter] 时沿用 [hasActivePrimaryVideoCandidate]（默认 [FfmpegLibrary.supportsVideoMime]）过滤；
+ * - 当接入统一 [DecoderRouter] 后，将“是否被内置/插件覆盖”的实时判定交由 [AudioDelayMediaCodecVideoRenderer.supportsFormat]
+ *   按当前实际可用且本会话未失败的候选动态决定，彻底避免插件声明过宽或失败后屏蔽系统软解兜底；
+ * - 在纯软解或真实硬解失败退避状态下（`allowHardware = false`）仅放行非真实芯片硬解的系统软解器。
  *
  * @param allowHardware 是否允许放行芯片硬件解码器；为假时仅保留非真实芯片硬解的系统软解器。
- * @param ffmpegSupportsVideoMime 判定 FFmpeg 是否已支持该视频 MIME 的回调，默认使用 [FfmpegLibrary.supportsVideoMime]。
+ * @param ffmpegSupportsVideoMime 判定当前是否已有活跃前序候选（默认 [FfmpegLibrary.supportsVideoMime]）覆盖该 MIME 的回调。
  */
 @OptIn(UnstableApi::class)
 internal class FallbackSystemVideoMediaCodecSelector(
@@ -579,9 +592,14 @@ internal class FallbackSystemVideoMediaCodecSelector(
  * @param eventListener 视频渲染事件监听器。
  * @param audioDelayOffsetUsProvider 提供音频相对画面延迟（微秒）的回调。
  * @param rendererName 可选的自定义渲染器名称，为空时沿用父类名称。
+ * @param selfBackend 当前渲染器对应的统一路由后端标识（芯片硬解或系统兜底），非空时启用统一路由精准让位。
+ * @param decoderRouter 可选的统一音视频解码路由器。
+ * @param hardwareSupportsVideoFormat 判定真实芯片硬解是否支持该格式的回调。
+ * @param ffmpegSupportsVideoFormat 判定内置 FFmpeg 是否支持该格式的回调。
+ * @param fallbackSystemSupportsVideoFormat 判定系统视频兜底是否支持该格式的回调。
  */
 @OptIn(UnstableApi::class)
-@Suppress("LongParameterList") // 透传 MediaCodecVideoRenderer 标准构造依赖并附加音频偏移与自定义名称。
+@Suppress("LongParameterList") // 透传 MediaCodecVideoRenderer 标准构造依赖并附加音频偏移、路由让位与自定义名称。
 internal class AudioDelayMediaCodecVideoRenderer(
     context: Context,
     codecAdapterFactory: MediaCodecAdapter.Factory,
@@ -592,6 +610,11 @@ internal class AudioDelayMediaCodecVideoRenderer(
     eventListener: VideoRendererEventListener?,
     private val audioDelayOffsetUsProvider: () -> Long,
     private val rendererName: String? = null,
+    private val selfBackend: DecoderBackendId? = null,
+    private val decoderRouter: DecoderRouter? = null,
+    private val hardwareSupportsVideoFormat: (Format) -> Boolean = { false },
+    private val ffmpegSupportsVideoFormat: (Format) -> Boolean = { false },
+    private val fallbackSystemSupportsVideoFormat: (Format) -> Boolean = { false },
 ) : MediaCodecVideoRenderer(
         Builder(context)
             .setCodecAdapterFactory(codecAdapterFactory)
@@ -602,11 +625,47 @@ internal class AudioDelayMediaCodecVideoRenderer(
             .setEventListener(eventListener)
             .setMaxDroppedFramesToNotify(MAX_DROPPED_FRAMES_TO_NOTIFY),
     ) {
+    private val mediaCodecSelectorRef: MediaCodecSelector = mediaCodecSelector
+
+    /**
+     * 不含路由让位地查询底层 `MediaCodecVideoRenderer` 是否能直接完整解码给定视频格式。
+     *
+     * @param format 待评估视频轨道格式。
+     * @return 降级高规格 Profile 后仍返回 `FORMAT_HANDLED` 时为真。
+     */
+    fun supportsFormatDirectly(format: Format): Boolean =
+        runCatching {
+            val caps = downgradeUnsupportedHardwareProfile(super.supportsFormat(mediaCodecSelectorRef, format))
+            RendererCapabilities.getFormatSupport(caps) == C.FORMAT_HANDLED
+        }.getOrDefault(false)
+
     override fun getName(): String = rendererName ?: super.getName()
+
     override fun supportsFormat(
         mediaCodecSelector: MediaCodecSelector,
         format: Format,
-    ): Int = downgradeUnsupportedHardwareProfile(super.supportsFormat(mediaCodecSelector, format))
+    ): Int {
+        val baseCaps = downgradeUnsupportedHardwareProfile(super.supportsFormat(mediaCodecSelector, format))
+        val handled = RendererCapabilities.getFormatSupport(baseCaps) == C.FORMAT_HANDLED
+        val backend = selfBackend
+        val router = decoderRouter
+        if (handled && backend != null && router != null) {
+            val hwSupported = if (backend == DecoderBackendId.HardwareVideo) true else hardwareSupportsVideoFormat(format)
+            val fbSupported =
+                if (backend == DecoderBackendId.FallbackSystemVideo) true else fallbackSystemSupportsVideoFormat(format)
+            if (router.shouldVideoRendererYield(
+                    selfBackend = backend,
+                    format = format,
+                    hardwareSupported = hwSupported,
+                    ffmpegSupported = ffmpegSupportsVideoFormat(format),
+                    fallbackSystemSupported = fbSupported,
+                )
+            ) {
+                return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+            }
+        }
+        return baseCaps
+    }
 
     override fun render(
         positionUs: Long,
@@ -647,10 +706,12 @@ internal class AudioDelayMediaCodecVideoRenderer(
  * @param eventHandler 事件回调处理器。
  * @param eventListener 音频渲染事件监听器。
  * @param audioSink 下游音频输出槽。
- * @param yieldMultiChannelToFfmpeg 是否将超过 2 声道的音轨让位给 FFmpeg 软解下混。
+ * @param yieldMultiChannelToFfmpeg 是否将超过 2 声道的音轨让位给 FFmpeg 或音频插件由宿主统一下混。
  * @param ffmpegSupportsAudioMime 判定 FFmpeg 是否支持该音频 MIME 的回调，默认使用 [FfmpegLibrary.supportsAudioMime]。
+ * @param decoderRouter 可选的统一音频路由器，用于感知可用音频插件下混让位与格式级首选让位。
  */
 @OptIn(UnstableApi::class)
+@Suppress("LongParameterList") // 透传 MediaCodecAudioRenderer 构造依赖并注入统一选路与下混让位策略。
 internal class DownmixAwareMediaCodecAudioRenderer(
     context: Context,
     codecAdapterFactory: MediaCodecAdapter.Factory,
@@ -661,6 +722,7 @@ internal class DownmixAwareMediaCodecAudioRenderer(
     audioSink: AudioSink,
     private val yieldMultiChannelToFfmpeg: Boolean = false,
     private val ffmpegSupportsAudioMime: (String?) -> Boolean = FfmpegLibrary::supportsAudioMime,
+    private val decoderRouter: DecoderRouter? = null,
 ) : MediaCodecAudioRenderer(
         context,
         codecAdapterFactory,
@@ -670,36 +732,72 @@ internal class DownmixAwareMediaCodecAudioRenderer(
         eventListener,
         audioSink,
     ) {
+    private val mediaCodecSelectorRef: MediaCodecSelector = mediaCodecSelector
+
+    /**
+     * 不含路由让位地查询系统 `MediaCodec` 与当前 `AudioSink` 是否可直接完整解码该音轨。
+     *
+     * @param format 待评估音频格式。
+     * @return 底层 `MediaCodecAudioRenderer.supportsFormat` 返回 `FORMAT_HANDLED` 时为真。
+     */
+    fun supportsFormatDirectly(format: Format): Boolean =
+        runCatching {
+            RendererCapabilities.getFormatSupport(super.supportsFormat(mediaCodecSelectorRef, format)) ==
+                C.FORMAT_HANDLED
+        }.getOrDefault(false)
+
     override fun supportsFormat(
         mediaCodecSelector: MediaCodecSelector,
         format: Format,
     ): Int {
-        if (shouldYieldToFfmpeg(format.sampleMimeType, format.channelCount, yieldMultiChannelToFfmpeg, ffmpegSupportsAudioMime)) {
+        val pluginSupports = decoderRouter?.hasEligibleAudioPlugin(format) == true
+        if (shouldYieldToFfmpeg(
+                sampleMimeType = format.sampleMimeType,
+                channelCount = format.channelCount,
+                yieldMultiChannelToFfmpeg = yieldMultiChannelToFfmpeg,
+                ffmpegSupportsAudioMime = ffmpegSupportsAudioMime,
+                pluginSupportsAudio = pluginSupports,
+            )
+        ) {
             return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
         }
-        return super.supportsFormat(mediaCodecSelector, format)
+        val baseCaps = super.supportsFormat(mediaCodecSelector, format)
+        val systemHandled = RendererCapabilities.getFormatSupport(baseCaps) == C.FORMAT_HANDLED
+        if (systemHandled &&
+            decoderRouter?.shouldAudioRendererYield(
+                selfBackend = DecoderBackendId.System,
+                format = format,
+                systemSupported = true,
+                ffmpegSupported = FfmpegLibrary.isAvailable() && ffmpegSupportsAudioMime(format.sampleMimeType),
+            ) == true
+        ) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        }
+        return baseCaps
     }
 
-    /** 提供多声道音轨向 FFmpeg 下混管线让位的纯判定逻辑。 */
+    /** 提供多声道音轨向 FFmpeg 或音频插件下混管线让位的纯判定逻辑。 */
     internal companion object {
         /**
-         * 判断当前音频轨是否应由系统音频渲染器让位给 [FfmpegAudioRenderer]。
+         * 判断当前音频轨是否应由系统音频渲染器让位给 [FfmpegAudioRenderer] 或 [PluginAudioRenderer]。
          *
          * @param sampleMimeType 音频轨道的 MIME 类型。
          * @param channelCount 音频轨道声明的声道数。
          * @param yieldMultiChannelToFfmpeg 是否开启了多声道立体声下混让位。
          * @param ffmpegSupportsAudioMime 判定 FFmpeg 是否可软解该 MIME 的回调。
-         * @return 需交由 FFmpeg 执行多声道立体声下混时返回真。
+         * @param pluginSupportsAudio 是否存在健康可用的第三方音频插件可解该格式。
+         * @return 需交由软解/插件并由宿主执行 ITU-R BS.775 立体声下混时返回真。
          */
         internal fun shouldYieldToFfmpeg(
             sampleMimeType: String?,
             channelCount: Int,
             yieldMultiChannelToFfmpeg: Boolean,
             ffmpegSupportsAudioMime: (String?) -> Boolean = FfmpegLibrary::supportsAudioMime,
+            pluginSupportsAudio: Boolean = false,
         ): Boolean =
             yieldMultiChannelToFfmpeg &&
                 channelCount > STEREO_CHANNEL_COUNT &&
-                ffmpegSupportsAudioMime(sampleMimeType)
+                (ffmpegSupportsAudioMime(sampleMimeType) || pluginSupportsAudio)
     }
 }
 
@@ -725,6 +823,19 @@ internal class DownmixAwareMediaCodecAudioRenderer(
  * @param defaultCharsetProvider 实时读取用户默认非 UTF-8 字幕字符集的回调。
  * @param onSubtitleRendererCreated 创建 [JustPlayerSubtitleRenderer] 时的注册回调。
  * @param onSubtitleUpdate 内嵌文本字幕更新回调。
+ * @param hostStereoDownmixProcessor 宿主统一 ITU-R BS.775 多声道立体声下混处理器。
+ * @param floatToPcm16BridgeProcessor 宿主浮点到 16-bit PCM 量化桥接处理器（衔接下游 Sonic 倍速保调）。
+ * @param decoderRouter 可选的统一音视频解码路由器；非空且提供会话打开器时仅装配唯一一个音频插件与唯一一个视频插件渲染器。
+ * @param pluginAudioSessionOpener 可选的隔离音频插件会话打开器。
+ * @param onPluginAudioBackendFailed 插件音频后端故障通知回调。
+ * @param onPluginAudioDecoderActive 插件音频解码器激活或输出参数变化回调。
+ * @param onPluginAudioActiveStateChanged 插件音频完整激活状态（含活跃组件与首帧就绪状态）回调。
+ * @param pluginVideoFrameSink 可选承接已校验 8 位插件视频帧的通用软件帧槽；非空且提供 [pluginVideoSessionOpener] 时装配唯一 [PluginVideoRenderer]。
+ * @param pluginVideoSessionOpener 可选的隔离 8 位视频插件会话打开器。
+ * @param onPluginVideoBackendFailed 插件视频后端故障通知回调。
+ * @param onPluginVideoActiveStateChanged 插件视频完整激活状态（含活跃组件、版本、色彩与首帧就绪状态）回调。
+ * @param onPluginVideoMetricsUpdated 插件视频会话帧指标更新回调。
+ * @param dropLatePluginVideoFrames 是否允许视频插件渲染器按播放时钟丢弃滞后呈现帧（默认真）。
  */
 @OptIn(UnstableApi::class)
 @Suppress("LongParameterList") // 聚合单次会话全部渲染管线协作者，避免隐式全局状态。
@@ -738,23 +849,107 @@ internal class HybridRenderersFactory(
     private val defaultCharsetProvider: () -> Charset,
     private val onSubtitleRendererCreated: (JustPlayerSubtitleRenderer) -> Unit,
     private val onSubtitleUpdate: (SubtitleDocument?, List<SubtitleCueEvent>, Long) -> Unit,
+    private val hostStereoDownmixProcessor: HostStereoDownmixAudioProcessor =
+        HostStereoDownmixAudioProcessor(stereoDownmixEnabled = options.stereoDownmixEnabled),
+    private val floatToPcm16BridgeProcessor: FloatToPcm16BridgeAudioProcessor = FloatToPcm16BridgeAudioProcessor(),
+    private val decoderRouter: DecoderRouter? = null,
+    private val pluginAudioSessionOpener: PluginAudioSessionOpener? = null,
+    private val onPluginAudioBackendFailed: (
+        trackId: String,
+        component: PluginComponentId,
+        versionCode: Long,
+        sessionId: String,
+        category: PluginFailureCategory,
+        reason: String,
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    private val onPluginAudioDecoderActive: (
+        decoderName: String?,
+        outputFloat: Boolean,
+        sourceChannels: Int,
+    ) -> Unit = { _, _, _ -> },
+    private val onPluginAudioActiveStateChanged: (PluginAudioActiveState) -> Unit = {},
+    private val pluginVideoFrameSink: SoftwareVideoFrameSink? = videoFrameSink as? SoftwareVideoFrameSink,
+    private val pluginVideoSessionOpener: PluginVideoSessionOpener? = null,
+    private val onPluginVideoBackendFailed: (
+        trackId: String,
+        component: PluginComponentId,
+        versionCode: Long,
+        sessionId: String,
+        category: PluginFailureCategory,
+        reason: String,
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    private val onPluginVideoActiveStateChanged: (PluginVideoActiveState) -> Unit = {},
+    private val onPluginVideoMetricsUpdated: (PluginVideoSessionMetrics) -> Unit = {},
+    private val dropLatePluginVideoFrames: Boolean = true,
 ) : DefaultRenderersFactory(context) {
+    @Volatile
+    private var systemAudioRenderer: DownmixAwareMediaCodecAudioRenderer? = null
+
+    @Volatile
+    private var hardwareVideoRenderer: AudioDelayMediaCodecVideoRenderer? = null
+
+    @Volatile
+    private var fallbackSystemVideoRenderer: AudioDelayMediaCodecVideoRenderer? = null
+
+    /** 当前构建出的唯一第三方视频插件渲染器实例（供单实例/预算受限逐帧串行交接使用）。 */
+    @Volatile
+    var pluginVideoRenderer: PluginVideoRenderer? = null
+        private set
+
     init {
         setExtensionRendererMode(resolveExtensionRendererMode(options))
         setEnableDecoderFallback(true)
     }
 
+    /**
+     * 查询当前工厂装配的系统音频渲染器（不含路由让位）是否能直接完整解码给定音频格式。
+     *
+     * @param format 待评估音频轨道格式。
+     * @return 系统 `MediaCodecAudioRenderer` 可直接 `FORMAT_HANDLED` 时返回真。
+     */
+    fun supportsSystemAudioFormat(format: Format): Boolean =
+        systemAudioRenderer?.supportsFormatDirectly(format) == true
+
+    /**
+     * 查询当前工厂装配的真实芯片硬解渲染器（不含路由让位）是否能直接完整解码给定视频格式。
+     *
+     * @param format 待评估视频轨道格式。
+     * @return 真实芯片硬解可直接 `FORMAT_HANDLED` 时返回真。
+     */
+    fun supportsHardwareVideoFormat(format: Format): Boolean =
+        hardwareVideoRenderer?.supportsFormatDirectly(format) == true
+
+    /**
+     * 查询当前工厂装配的系统视频兜底渲染器（不含路由让位）是否能直接完整解码给定视频格式。
+     *
+     * @param format 待评估视频轨道格式。
+     * @return 系统兜底视频解码器可直接 `FORMAT_HANDLED` 时返回真。
+     */
+    fun supportsFallbackSystemVideoFormat(format: Format): Boolean =
+        fallbackSystemVideoRenderer?.supportsFormatDirectly(format) == true
+
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
-    ): AudioSink =
-        DefaultAudioSink
-            .Builder(context)
-            .setEnableFloatOutput(false)
-            .setAudioProcessors(arrayOf(audioEffectsProcessor))
-            .setEnableAudioOutputPlaybackParameters(false)
-            .build()
+    ): AudioSink {
+        hostStereoDownmixProcessor.setStereoDownmixEnabled(options.stereoDownmixEnabled)
+        hostStereoDownmixProcessor.setForceDownmixForUnsupportedOutput(false)
+        // 通过 HostProcessingAudioSink 在进入 DefaultAudioSink（Sonic 倍速保调 + AudioTrack）前完成
+        // 浮点 10 段均衡/增益 -> 统一 ITU-R BS.775 下混 -> Float->S16 量化，彻底避免 Media3 抢先转 16 位或跳过处理链
+        val baseSink =
+            DefaultAudioSink
+                .Builder(context)
+                .setEnableFloatOutput(false)
+                .setEnableAudioOutputPlaybackParameters(false)
+                .build()
+        return HostProcessingAudioSink(
+            delegate = baseSink,
+            effectsProcessor = audioEffectsProcessor,
+            downmixProcessor = hostStereoDownmixProcessor,
+            floatBridgeProcessor = floatToPcm16BridgeProcessor,
+        )
+    }
 
     @Suppress("LongParameterList") // 覆写 Media3 DefaultRenderersFactory 标准签名。
     override fun buildAudioRenderers(
@@ -767,7 +962,7 @@ internal class HybridRenderersFactory(
         eventListener: AudioRendererEventListener,
         out: ArrayList<Renderer>,
     ) {
-        out.add(
+        val systemRenderer =
             DownmixAwareMediaCodecAudioRenderer(
                 context = context,
                 codecAdapterFactory = codecAdapterFactory,
@@ -777,18 +972,53 @@ internal class HybridRenderersFactory(
                 eventListener = eventListener,
                 audioSink = audioSink,
                 yieldMultiChannelToFfmpeg = options.stereoDownmixEnabled,
-            ),
-        )
-        val extensionIndex = resolveAudioExtensionInsertIndex(extensionRendererMode, out.size) ?: return
-        out.add(
-            extensionIndex,
-            FfmpegAudioRenderer(
-                eventHandler = eventHandler,
-                eventListener = eventListener,
-                audioSink = audioSink,
-                forceStereoDownmix = options.stereoDownmixEnabled,
-            ),
-        )
+                decoderRouter = decoderRouter,
+            )
+        systemAudioRenderer = systemRenderer
+        out.add(systemRenderer)
+        val systemSupportsFormat: (Format) -> Boolean = { fmt -> systemRenderer.supportsFormatDirectly(fmt) }
+        val ffmpegSupportsFormat: (Format) -> Boolean = { fmt ->
+            FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsAudioMime(fmt.sampleMimeType)
+        }
+        val extensionIndex = resolveAudioExtensionInsertIndex(extensionRendererMode, out.size)
+        if (extensionIndex != null) {
+            out.add(
+                extensionIndex,
+                FfmpegAudioRenderer(
+                    eventHandler = eventHandler,
+                    eventListener = eventListener,
+                    audioSink = audioSink,
+                    forceStereoDownmix = options.stereoDownmixEnabled,
+                    decoderRouter = decoderRouter,
+                    systemSupportsAudioFormat = systemSupportsFormat,
+                ),
+            )
+        }
+        // 严格保证工厂中只添加一个 PluginAudioRenderer（插件数量不改变 Renderer 数量）
+        if (decoderRouter != null && pluginAudioSessionOpener != null) {
+            val pluginInsertIndex =
+                if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER) {
+                    (extensionIndex ?: 0) + if (extensionIndex != null) 1 else 0
+                } else {
+                    out.size
+                }
+            out.add(
+                pluginInsertIndex,
+                PluginAudioRenderer(
+                    eventHandler = eventHandler,
+                    eventListener = eventListener,
+                    audioSink = audioSink,
+                    router = decoderRouter,
+                    sessionOpener = pluginAudioSessionOpener,
+                    hostDownmixProcessor = hostStereoDownmixProcessor,
+                    systemSupportsAudioFormat = systemSupportsFormat,
+                    ffmpegSupportsAudioFormat = ffmpegSupportsFormat,
+                    onBackendFailed = onPluginAudioBackendFailed,
+                    onPluginDecoderActive = onPluginAudioDecoderActive,
+                    onPluginActiveStateChanged = onPluginAudioActiveStateChanged,
+                ),
+            )
+        }
     }
 
     @Suppress("LongParameterList") // 覆写 Media3 DefaultRenderersFactory 标准签名。
@@ -802,6 +1032,64 @@ internal class HybridRenderersFactory(
         allowedVideoJoiningTimeMs: Long,
         out: ArrayList<Renderer>,
     ) {
+        val router = decoderRouter
+        val hwSupports: (Format) -> Boolean = { fmt -> hardwareVideoRenderer?.supportsFormatDirectly(fmt) == true }
+        val ffmpegSupports: (Format) -> Boolean = { fmt ->
+            FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsVideoMime(fmt.sampleMimeType)
+        }
+        val fallbackSupports: (Format) -> Boolean = { fmt -> fallbackSystemVideoRenderer?.supportsFormatDirectly(fmt) == true }
+
+        val hwRenderer =
+            if (options.hardwareEnabled) {
+                AudioDelayMediaCodecVideoRenderer(
+                    context = context,
+                    codecAdapterFactory = codecAdapterFactory,
+                    mediaCodecSelector = HardwareOnlyMediaCodecSelector,
+                    allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                    enableDecoderFallback = enableDecoderFallback,
+                    eventHandler = eventHandler,
+                    eventListener = eventListener,
+                    audioDelayOffsetUsProvider = audioDelayUsProvider,
+                    selfBackend = DecoderBackendId.HardwareVideo,
+                    decoderRouter = router,
+                    hardwareSupportsVideoFormat = hwSupports,
+                    ffmpegSupportsVideoFormat = ffmpegSupports,
+                    fallbackSystemSupportsVideoFormat = fallbackSupports,
+                )
+            } else {
+                null
+            }
+        hardwareVideoRenderer = hwRenderer
+
+        val fallbackSelector =
+            if (router != null) {
+                // 接入统一视频路由器后，兜底选择器不再静态按 FFmpeg 屏蔽，让位全权由路由器按当前未失败健康候选动态判定
+                FallbackSystemVideoMediaCodecSelector(
+                    allowHardware = options.hardwareEnabled,
+                    ffmpegSupportsVideoMime = { false },
+                )
+            } else {
+                FallbackSystemVideoMediaCodecSelector(allowHardware = options.hardwareEnabled)
+            }
+        val fallbackRenderer =
+            AudioDelayMediaCodecVideoRenderer(
+                context = context,
+                codecAdapterFactory = codecAdapterFactory,
+                mediaCodecSelector = fallbackSelector,
+                allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+                enableDecoderFallback = enableDecoderFallback,
+                eventHandler = eventHandler,
+                eventListener = eventListener,
+                audioDelayOffsetUsProvider = audioDelayUsProvider,
+                rendererName = FALLBACK_SYSTEM_VIDEO_RENDERER_NAME,
+                selfBackend = DecoderBackendId.FallbackSystemVideo,
+                decoderRouter = router,
+                hardwareSupportsVideoFormat = hwSupports,
+                ffmpegSupportsVideoFormat = ffmpegSupports,
+                fallbackSystemSupportsVideoFormat = fallbackSupports,
+            )
+        fallbackSystemVideoRenderer = fallbackRenderer
+
         val ffmpegRenderer =
             FfmpegVideoRenderer(
                 eventHandler = eventHandler,
@@ -814,35 +1102,38 @@ internal class HybridRenderersFactory(
                     ),
                 frameSink = videoFrameSink,
                 audioDelayOffsetUsProvider = audioDelayUsProvider,
+                decoderRouter = router,
+                hardwareSupportsVideoFormat = hwSupports,
+                fallbackSystemSupportsVideoFormat = fallbackSupports,
             )
-        if (options.hardwareEnabled) {
-            out.add(
-                AudioDelayMediaCodecVideoRenderer(
-                    context = context,
-                    codecAdapterFactory = codecAdapterFactory,
-                    mediaCodecSelector = HardwareOnlyMediaCodecSelector,
-                    allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
-                    enableDecoderFallback = enableDecoderFallback,
+
+        // 严格顺序：真实芯片硬解 -> 内置 FFmpeg 软解 -> 唯一 PluginVideoRenderer -> 系统兜底
+        hwRenderer?.let(out::add)
+        out.add(ffmpegRenderer)
+        val pluginSink = pluginVideoFrameSink
+        if (router != null && pluginVideoSessionOpener != null && pluginSink != null) {
+            val renderer =
+                PluginVideoRenderer(
                     eventHandler = eventHandler,
                     eventListener = eventListener,
+                    router = router,
+                    sessionOpener = pluginVideoSessionOpener,
+                    frameSink = pluginSink,
                     audioDelayOffsetUsProvider = audioDelayUsProvider,
-                ),
-            )
+                    hardwareSupportsVideoFormat = hwSupports,
+                    ffmpegSupportsVideoFormat = ffmpegSupports,
+                    fallbackSystemSupportsVideoFormat = fallbackSupports,
+                    dropLateFramesEnabled = dropLatePluginVideoFrames,
+                    onBackendFailed = onPluginVideoBackendFailed,
+                    onPluginActiveStateChanged = onPluginVideoActiveStateChanged,
+                    onMetricsUpdated = onPluginVideoMetricsUpdated,
+                )
+            pluginVideoRenderer = renderer
+            out.add(renderer)
+        } else {
+            pluginVideoRenderer = null
         }
-        out.add(ffmpegRenderer)
-        out.add(
-            AudioDelayMediaCodecVideoRenderer(
-                context = context,
-                codecAdapterFactory = codecAdapterFactory,
-                mediaCodecSelector = FallbackSystemVideoMediaCodecSelector(allowHardware = options.hardwareEnabled),
-                allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
-                enableDecoderFallback = enableDecoderFallback,
-                eventHandler = eventHandler,
-                eventListener = eventListener,
-                audioDelayOffsetUsProvider = audioDelayUsProvider,
-                rendererName = FALLBACK_SYSTEM_VIDEO_RENDERER_NAME,
-            ),
-        )
+        out.add(fallbackRenderer)
     }
 
     override fun buildTextRenderers(

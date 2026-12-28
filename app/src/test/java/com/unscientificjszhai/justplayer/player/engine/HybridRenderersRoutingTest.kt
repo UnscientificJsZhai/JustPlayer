@@ -21,6 +21,22 @@ import org.junit.Test
 /** 验证混合渲染器路由优先级矩阵、真硬件筛选、高规格让位、多声道下混让位、静默退避与冷门容器探针。 */
 @OptIn(UnstableApi::class)
 class HybridRenderersRoutingTest {
+    /** 在模拟器和真机上选择暂停后端时，仅模拟器的 10 位 AV1 应绕开系统离屏解码优先路径。 */
+    @Test
+    fun pausedFrame_prefersFfmpegOnlyForTenBitAv1OnEmulator() {
+        val av1 = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_AV1)
+        val tenBit = av1.setCodecs("av01.0.04M.10").build()
+        val eightBit = av1.setCodecs("av01.0.04M.08").build()
+        val vp9 = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_VP9).setCodecs("vp09.02.10.10").build()
+
+        assertTrue(preferFfmpegForPausedFrame(tenBit, "ranchu"))
+        assertTrue(preferFfmpegForPausedFrame(tenBit, "goldfish"))
+        assertFalse(preferFfmpegForPausedFrame(tenBit, "caiman"))
+        assertFalse(preferFfmpegForPausedFrame(eightBit, "ranchu"))
+        assertFalse(preferFfmpegForPausedFrame(vp9, "ranchu"))
+        assertFalse(preferFfmpegForPausedFrame(null, "ranchu"))
+    }
+
     /** 验证硬件优先与软件解码及音频偏好组合下的 Media3 扩展渲染器模式决策矩阵。 */
     @Test
     fun resolveExtensionRendererMode_followsHybridRoutingMatrix() {

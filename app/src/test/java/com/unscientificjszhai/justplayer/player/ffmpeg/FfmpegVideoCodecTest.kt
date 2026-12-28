@@ -71,6 +71,67 @@ class FfmpegVideoCodecTest {
         assertEquals(GLES20.GL_LUMINANCE_ALPHA, FfmpegLibrary.resolveYuvPlaneGlFormat(is16BitLe = true))
     }
 
+    /**
+     * 测试场景：重复上传同尺寸与同格式的 YUV 平面以及发生尺寸、步长、格式、纹理句柄变化或状态重置。
+     * 触发操作：对 [YuvTextureUploadState] 依次调用 `resolveUploadMode`、`recordAllocated` 与 `reset`。
+     * 预期结果：首次与规格变更或重置后均返回 `ALLOCATE`（走 `glTexImage2D`），规格完全一致时返回 `SUB_IMAGE`（复用 `glTexSubImage2D`）。
+     */
+    @Test
+    fun yuvTextureUploadState_reusesSubImageOnlyWhenSpecMatchesExactly() {
+        val state = YuvTextureUploadState()
+
+        // 首次上传必须重新分配
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080),
+        )
+        state.recordAllocated(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080)
+        assertEquals(YuvTextureSlotSpec(11, GLES20.GL_LUMINANCE, 1920, 1080), state.snapshot(0))
+
+        // 同规格连续帧复用 glTexSubImage2D
+        assertEquals(
+            YuvPlaneUploadMode.SUB_IMAGE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080),
+        )
+
+        // 行步长/宽度变化、高度变化、8-bit 切 10-bit 格式变化、纹理 ID 变化均回退 ALLOCATE
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1984, height = 1080),
+        )
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 2160),
+        )
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE_ALPHA, width = 1920, height = 1080),
+        )
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 12, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080),
+        )
+
+        // 其他平面槽位互不干扰，越界槽位安全回退 ALLOCATE
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(1, textureId = 21, glFormat = GLES20.GL_LUMINANCE, width = 960, height = 540),
+        )
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(3, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080),
+        )
+        assertNull(state.snapshot(3))
+
+        // EGL 上下文或纹理重置后，即使 textureId 相同也必须重新 ALLOCATE
+        state.reset()
+        assertNull(state.snapshot(0))
+        assertEquals(
+            YuvPlaneUploadMode.ALLOCATE,
+            state.resolveUploadMode(0, textureId = 11, glFormat = GLES20.GL_LUMINANCE, width = 1920, height = 1080),
+        )
+    }
+
     /** 传入无效句柄、无效纹理 ID 或过短参数数组时，`uploadVideoFrameToGlTextures` 应确定性返回假而不抛出异常。 */
     @Test
     fun uploadVideoFrameToGlTextures_invalidInputs_returnsFalseSafely() {

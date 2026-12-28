@@ -400,8 +400,9 @@ internal object FrameAnchorCalibrator {
         val best = ranked.first()
         if (best.cleanHalfDiff >= MAX_CLEAN_HALF_DIFF) return null
         if (best.ptsUs == defaultAnchorUs) return null
+        // 高位深解码超时时可能只拿到较早的几帧。没有默认帧作对照时，不能据此把锚点移到过去。
         val comparison = scores.firstOrNull { it.ptsUs == defaultAnchorUs }
-        return best.ptsUs.takeIf { comparison == null || improvesAnchor(best, comparison) }
+        return best.ptsUs.takeIf { comparison != null && improvesAnchor(best, comparison) }
     }
 
     private fun improvesAnchor(best: CandidateResidualScore, comparison: CandidateResidualScore): Boolean {

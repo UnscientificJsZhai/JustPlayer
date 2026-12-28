@@ -135,7 +135,13 @@ set(DAV1D_URL "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION
 set(DAV1D_FALLBACK_URL "https://download.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz")
 set(DAV1D_SHA256 "732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011")
 set(DAV1D_TARBALL "${FFMPEG_CACHE_ROOT}/dav1d-${DAV1D_VERSION}.tar.xz")
-set(DAV1D_INSTALL_DIR "${FFMPEG_CACHE_ROOT}/dav1d-v1/${ANDROID_ABI}")
+# arm64 运行时探测有本地修订，静态库及链接它的 FFmpeg 都必须重建。
+set(DAV1D_REVISION "")
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(DAV1D_REVISION "-sve-guard")
+endif()
+set(DAV1D_CACHE_DIR "${FFMPEG_CACHE_ROOT}/dav1d-v1${DAV1D_REVISION}")
+set(DAV1D_INSTALL_DIR "${DAV1D_CACHE_DIR}/${ANDROID_ABI}")
 set(DAV1D_LIB_DIR "${DAV1D_INSTALL_DIR}/lib")
 set(DAV1D_INC_DIR "${DAV1D_INSTALL_DIR}/include")
 set(DAV1D_PC_FILE "${DAV1D_LIB_DIR}/pkgconfig/dav1d.pc")
@@ -172,6 +178,22 @@ if(NOT DAV1D_READY)
     message(STATUS "正在解压 dav1d ${DAV1D_VERSION} 源码...")
     file(ARCHIVE_EXTRACT INPUT "${DAV1D_TARBALL}" DESTINATION "${DAV1D_BUILD_WORK}")
     set(DAV1D_SRC_DIR "${DAV1D_BUILD_WORK}/dav1d-${DAV1D_VERSION}")
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        # 部分 arm64 AVD 只报告 SVE2 位，执行 dav1d 的 10 位插值指令 ptrue 会触发 SIGILL。
+        # 只修改已校验、刚解压的 1.5.3 源码，保留真机的 SVE2 优化和其他 SIMD 路径。
+        set(_cpu_file "${DAV1D_SRC_DIR}/src/arm/cpu.c")
+        file(READ "${_cpu_file}" _cpu_source)
+        string(REPLACE
+            "flags |= (hw_cap2 & HWCAP2_AARCH64_SVE2)"
+            "flags |= ((hw_cap & HWCAP_AARCH64_SVE) && (hw_cap2 & HWCAP2_AARCH64_SVE2))"
+            _guarded_source "${_cpu_source}"
+        )
+        if(_guarded_source STREQUAL _cpu_source)
+            message(FATAL_ERROR "dav1d SVE2 探测逻辑已变更，请复核 arm64 运行时能力检查")
+        endif()
+        file(WRITE "${_cpu_file}" "${_guarded_source}")
+    endif()
+
     set(DAV1D_CMAKE_DIR "${DAV1D_BUILD_WORK}/dav1d-cmake")
     set(DAV1D_OBJ_DIR "${DAV1D_BUILD_WORK}/build-${ANDROID_ABI}")
     set(DAV1D_STAGING_DIR "${DAV1D_BUILD_WORK}/staging-${ANDROID_ABI}")
@@ -653,7 +675,7 @@ Cflags: -I\${includedir}
     )
 
     file(REMOVE_RECURSE "${DAV1D_INSTALL_DIR}")
-    file(MAKE_DIRECTORY "${FFMPEG_CACHE_ROOT}/dav1d-v1")
+    file(MAKE_DIRECTORY "${DAV1D_CACHE_DIR}")
     file(RENAME "${DAV1D_STAGING_DIR}" "${DAV1D_INSTALL_DIR}")
     file(REMOVE_RECURSE "${DAV1D_BUILD_WORK}")
 endif()
@@ -684,7 +706,7 @@ set(FFMPEG_BSFS
 
 # 按源码摘要、外部依赖、工具链目标与显式组件清单生成缓存隔离键，避免调整组件清单后串用旧缓存
 set(FFMPEG_CONFIG_SIGNATURE
-    "ffmpeg=${FFMPEG_VERSION};sha256=${FFMPEG_SHA256};dav1d=${DAV1D_VERSION};dav1d_sha256=${DAV1D_SHA256};api=${NATIVE_API_LEVEL};arch=${FF_ARCH};cpu=${FF_CPU};decoders=${FFMPEG_DECODERS};parsers=${FFMPEG_PARSERS};demuxers=${FFMPEG_DEMUXERS};bsfs=${FFMPEG_BSFS};extra=${FF_EXTRA_CONFIG_ARGS}"
+    "ffmpeg=${FFMPEG_VERSION};sha256=${FFMPEG_SHA256};dav1d=${DAV1D_VERSION}${DAV1D_REVISION};dav1d_sha256=${DAV1D_SHA256};api=${NATIVE_API_LEVEL};arch=${FF_ARCH};cpu=${FF_CPU};decoders=${FFMPEG_DECODERS};parsers=${FFMPEG_PARSERS};demuxers=${FFMPEG_DEMUXERS};bsfs=${FFMPEG_BSFS};extra=${FF_EXTRA_CONFIG_ARGS}"
 )
 string(SHA256 FFMPEG_CONFIG_HASH "${FFMPEG_CONFIG_SIGNATURE}")
 string(SUBSTRING "${FFMPEG_CONFIG_HASH}" 0 12 FFMPEG_CONFIG_ID)

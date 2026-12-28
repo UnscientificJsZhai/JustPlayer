@@ -18,6 +18,12 @@ import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceView
 import com.unscientificjszhai.justplayer.domain.model.VideoScaleMode
+import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
+import com.unscientificjszhai.justplayer.player.ffmpeg.YuvPlaneUploadMode
+import com.unscientificjszhai.justplayer.player.ffmpeg.YuvTextureUploadState
+import com.unscientificjszhai.justplayer.player.plugin.ValidatedPluginVideoFrame
+import com.unscientificjszhai.justplayer.player.plugin.ValidatedYuvPlaneLayout
+import com.unscientificjszhai.justplayer.plugin.protocol.DecoderPluginContract
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -141,6 +147,42 @@ internal data class YuvRangeParams(
 )
 
 /**
+ * 描述单个 YUV 平面在归一化纹理坐标系下的精确矩形裁剪与半像素安全钳制范围。
+ *
+ * @property originU 裁剪区左边界在纹理 U 轴的归一化起点。
+ * @property originV 裁剪区上边界在纹理 V 轴的归一化起点。
+ * @property spanU 裁剪区宽度在纹理 U 轴的归一化跨度。
+ * @property spanV 裁剪区高度在纹理 V 轴的归一化跨度。
+ * @property minU 线性滤波安全最小 U 坐标（防止向左侧被裁剪像素渗色）。
+ * @property minV 线性滤波安全最小 V 坐标（防止向上侧被裁剪像素渗色）。
+ * @property maxU 线性滤波安全最大 U 坐标（防止向右采样到行步长填充字节）。
+ * @property maxV 线性滤波安全最大 V 坐标（防止向下采样到被裁剪像素）。
+ */
+internal data class YuvSinglePlaneCropRect(
+    val originU: Float,
+    val originV: Float,
+    val spanU: Float,
+    val spanV: Float,
+    val minU: Float,
+    val minV: Float,
+    val maxU: Float,
+    val maxV: Float,
+)
+
+/**
+ * 聚合 Y、U、V 三平面独立裁剪坐标与步长安全边界参数（支持非零 `cropLeft/cropTop`、奇数宽高裁剪与不等 `strideU/strideV`）。
+ *
+ * @property y Y 亮度平面裁剪参数。
+ * @property u U 色度平面裁剪参数。
+ * @property v V 色度平面裁剪参数。
+ */
+internal data class YuvTriPlaneCropRect(
+    val y: YuvSinglePlaneCropRect,
+    val u: YuvSinglePlaneCropRect,
+    val v: YuvSinglePlaneCropRect,
+)
+
+/**
  * 解析并钳制后的单帧 YUV OpenGL ES 2 着色器渲染参数。
  *
  * @property crop Y 与 U/V 平面行步长有效采样裁剪参数。
@@ -150,6 +192,7 @@ internal data class YuvRangeParams(
  * @property isFullRange 是否为 Full Range，为假表示 Limited Range。
  * @property transfer 光电传递特性（SDR / PQ / HLG）。
  * @property frameSize 当前帧有效像素宽高（未知时为 0×0）。
+ * @property customTriPlaneCrop 可选的三平面独立裁剪矩形（非空时着色器启用精确左/上/奇数裁剪及独立 U/V 步长采样）。
  */
 internal data class YuvFrameShaderParams(
     val crop: YuvPlaneCropParams,
@@ -159,6 +202,7 @@ internal data class YuvFrameShaderParams(
     val isFullRange: Boolean,
     val transfer: YuvTransferFunction,
     val frameSize: PixelDimensions,
+    val customTriPlaneCrop: YuvTriPlaneCropRect? = null,
 ) {
     /** 按位深与信号范围预计算的 Y/UV 归一化偏移与缩放系数。 */
     val rangeParams: YuvRangeParams = GlVideoSurfaceManager.computeYuvRangeParams(bitDepthMax, isFullRange)
@@ -441,11 +485,49 @@ internal class GlVideoSurfaceManager(
      */
     fun renderYuvFrame(
         uploader: (texY: Int, texU: Int, texV: Int, outParams: FloatArray) -> Boolean,
+    ): YuvFrameRenderResult =
+        renderYuvFrameWithUploadState { texY, texU, texV, outParams, _ ->
+            uploader(texY, texU, texV, outParams)
+        }
+
+    /**
+     * 在 OpenGL ES 2 线程上同步上传一帧软解 YUV 三平面并传入与纹理池绑定的 [YuvTextureUploadState]，
+     * 供调用方在纹理规格未变化时直接复用 `glTexSubImage2D`。
+     *
+     * @param uploader 在 GL 线程执行三平面纹理上传的回调，依次接收 `(texY, texU, texV, outParams, uploadState)`。
+     * @return 本次软解帧上传与渲染的精确结果状态。
+     */
+    fun renderYuvFrameWithUploadState(
+        uploader: (
+            texY: Int,
+            texU: Int,
+            texV: Int,
+            outParams: FloatArray,
+            uploadState: YuvTextureUploadState,
+        ) -> Boolean,
     ): YuvFrameRenderResult {
         if (!useOpenGl || closed) return YuvFrameRenderResult.NOT_READY
         ensureGlThread()
         return runOnGlSyncResult(YuvFrameRenderResult.NOT_READY) {
             renderYuvFrameOnGlThreadLocked(uploader)
+        }
+    }
+
+    /**
+     * 在 OpenGL ES 2 线程上同步上传单帧经 64 位校验通过的插件 8-bit `YUV420P` 共享内存视频帧并渲染上屏。
+     *
+     * 复用与当前纹理池绑定的 [YuvTextureUploadState] 走 `glTexSubImage2D`，对非零裁剪区、奇数宽高、
+     * 非紧密行步长与独立 U/V 步长按精确半像素边界采样；全程依托 [executeSyncTaskWithCancellation]
+     * 确保返回前 GL 线程已完全退出对共享内存只读切片的访问，彻底消除悬空读取。
+     *
+     * @param frame 经 [com.unscientificjszhai.justplayer.player.plugin.PluginVideoFrameValidator] 校验通过的视频帧。
+     * @return 本次渲染执行结果（`NOT_READY` 保留租约，`RENDERED`/`FAILED` 由调用方归还一次租约）。
+     */
+    fun renderPluginYuvFrame(frame: ValidatedPluginVideoFrame): YuvFrameRenderResult {
+        if (!useOpenGl || closed) return YuvFrameRenderResult.NOT_READY
+        ensureGlThread()
+        return runOnGlSyncResult(YuvFrameRenderResult.NOT_READY) {
+            renderPluginYuvFrameOnGlThreadLocked(frame)
         }
     }
 
@@ -578,11 +660,32 @@ internal class GlVideoSurfaceManager(
     }
 
     private fun renderYuvFrameOnGlThreadLocked(
-        uploader: (texY: Int, texU: Int, texV: Int, outParams: FloatArray) -> Boolean,
+        uploader: (
+            texY: Int,
+            texU: Int,
+            texV: Int,
+            outParams: FloatArray,
+            uploadState: YuvTextureUploadState,
+        ) -> Boolean,
     ): YuvFrameRenderResult {
         if (closed || !eglSession.makeWindowCurrent()) return YuvFrameRenderResult.NOT_READY
         ensureVertexBufferLocked()
         if (!yuvPipeline.uploadFrame(uploader)) return YuvFrameRenderResult.FAILED
+
+        activeContentSource = ActiveContentSource.YUV
+        hasReceivedFrame = true
+        val rendered = renderCurrentFrameLocked()
+        if (rendered) {
+            markFrameRendered()
+            return YuvFrameRenderResult.RENDERED
+        }
+        return YuvFrameRenderResult.FAILED
+    }
+
+    private fun renderPluginYuvFrameOnGlThreadLocked(frame: ValidatedPluginVideoFrame): YuvFrameRenderResult {
+        if (closed || !eglSession.makeWindowCurrent()) return YuvFrameRenderResult.NOT_READY
+        ensureVertexBufferLocked()
+        if (!yuvPipeline.uploadPluginFrame(frame)) return YuvFrameRenderResult.FAILED
 
         activeContentSource = ActiveContentSource.YUV
         hasReceivedFrame = true
@@ -860,6 +963,15 @@ internal class GlVideoSurfaceManager(
          * @return 规范化后的单帧 YUV 着色器参数。
          */
         internal fun parseYuvFrameParams(raw: FloatArray): YuvFrameShaderParams = GlYuvShaderMath.parseYuvFrameParams(raw)
+
+        /**
+         * 从已校验通过的插件 8-bit `YUV420P` 视频帧构建带精确三平面裁剪与独立步长信息的着色器参数。
+         *
+         * @param frame 宿主已完成 64 位边界校验的不可变插件视频帧。
+         * @return 包含精确 `customTriPlaneCrop`、色彩矩阵与信号范围的 [YuvFrameShaderParams]。
+         */
+        internal fun buildPluginYuvShaderParams(frame: ValidatedPluginVideoFrame): YuvFrameShaderParams =
+            GlYuvShaderMath.buildPluginYuvShaderParams(frame)
 
         /**
          * 根据位深最大值与信号范围计算 ITU-R 标准 Y/UV 归一化偏移与缩放系数。
@@ -1200,22 +1312,134 @@ private class GlYuvPipeline {
     private var texturesCreated = false
     private var appliedTextureFilter = 0
     private val paramsScratch = FloatArray(GlVideoSurfaceManager.YUV_PARAM_COUNT)
+    private val textureUploadState = YuvTextureUploadState()
 
     var lastParams: YuvFrameShaderParams? = null
         private set
 
-    fun uploadFrame(uploader: (texY: Int, texU: Int, texV: Int, outParams: FloatArray) -> Boolean): Boolean {
+    fun uploadFrame(
+        uploader: (
+            texY: Int,
+            texU: Int,
+            texV: Int,
+            outParams: FloatArray,
+            uploadState: YuvTextureUploadState,
+        ) -> Boolean,
+    ): Boolean {
         if (!ensureInitialized()) return false
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, UNPACK_ALIGNMENT_BYTE)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         paramsScratch.fill(0f)
-        if (!uploader(textures[YUV_TEXTURE_UNIT_Y], textures[YUV_TEXTURE_UNIT_U], textures[YUV_TEXTURE_UNIT_V], paramsScratch)) {
+        val uploaded =
+            uploader(
+                textures[YUV_TEXTURE_UNIT_Y],
+                textures[YUV_TEXTURE_UNIT_U],
+                textures[YUV_TEXTURE_UNIT_V],
+                paramsScratch,
+                textureUploadState,
+            )
+        if (!uploaded) {
             return false
         }
         val parsed = GlYuvShaderMath.parseYuvFrameParams(paramsScratch)
         applyTextureFilterIfNeeded(GlYuvShaderMath.resolveTextureFilter(parsed.is16BitLe))
         lastParams = parsed
         return true
+    }
+
+    /**
+     * 将经宿主 64 位校验通过的 8 位插件视频帧三平面上传至 OpenGL ES 2 纹理并更新渲染参数。
+     *
+     * @param frame 不可变插件视频帧描述符及共享内存只读切片提供器。
+     * @return 三平面纹理均上传成功时返回真；共享映射已销毁或着色器未就绪时返回假。
+     */
+    fun uploadPluginFrame(frame: ValidatedPluginVideoFrame): Boolean {
+        if (!ensureInitialized()) return false
+        val yBuf = frame.slicePlane(frame.planeY) ?: return false
+        val uBuf = frame.slicePlane(frame.planeU) ?: return false
+        val vBuf = frame.slicePlane(frame.planeV) ?: return false
+        val is16BitLe = frame.is10Bit
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, UNPACK_ALIGNMENT_BYTE)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        val glFormat = FfmpegLibrary.resolveYuvPlaneGlFormat(is16BitLe = is16BitLe)
+        uploadValidatedPlane(YUV_TEXTURE_UNIT_Y, textures[YUV_TEXTURE_UNIT_Y], glFormat, frame.planeY, yBuf)
+        uploadValidatedPlane(YUV_TEXTURE_UNIT_U, textures[YUV_TEXTURE_UNIT_U], glFormat, frame.planeU, uBuf)
+        uploadValidatedPlane(YUV_TEXTURE_UNIT_V, textures[YUV_TEXTURE_UNIT_V], glFormat, frame.planeV, vBuf)
+        val parsed = GlYuvShaderMath.buildPluginYuvShaderParams(frame)
+        applyTextureFilterIfNeeded(GlYuvShaderMath.resolveTextureFilter(parsed.is16BitLe))
+        lastParams = parsed
+        return true
+    }
+
+    private fun uploadValidatedPlane(
+        planeIndex: Int,
+        textureId: Int,
+        glFormat: Int,
+        layout: ValidatedYuvPlaneLayout,
+        buffer: ByteBuffer,
+    ) {
+        val texWidthTexels = layout.textureWidthTexels
+        if (layout.fullStrideUploadSafe) {
+            FfmpegLibrary.uploadYuvPlaneBufferToGlTexture(
+                planeIndex = planeIndex,
+                textureId = textureId,
+                glFormat = glFormat,
+                width = texWidthTexels,
+                height = layout.heightRows,
+                buffer = buffer,
+                textureState = textureUploadState,
+            )
+            return
+        }
+        // 最后一行紧密贴合槽尾且无行尾填充时，严禁让 GPU 驱动读取最后一行超出 validRowPixels 的填充字节
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        val mode = textureUploadState.resolveUploadMode(planeIndex, textureId, glFormat, texWidthTexels, layout.heightRows)
+        if (mode == YuvPlaneUploadMode.ALLOCATE) {
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                glFormat,
+                texWidthTexels,
+                layout.heightRows,
+                0,
+                glFormat,
+                GLES20.GL_UNSIGNED_BYTE,
+                null,
+            )
+            textureUploadState.recordAllocated(planeIndex, textureId, glFormat, texWidthTexels, layout.heightRows)
+        }
+        val bodyRows = layout.heightRows - 1
+        if (bodyRows > 0) {
+            val bodySlice = buffer.duplicate()
+            bodySlice.position(0)
+            bodySlice.limit(bodyRows * layout.strideBytes)
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                texWidthTexels,
+                bodyRows,
+                glFormat,
+                GLES20.GL_UNSIGNED_BYTE,
+                bodySlice,
+            )
+        }
+        val lastRowOffset = bodyRows * layout.strideBytes
+        val lastRowSlice = buffer.duplicate()
+        lastRowSlice.position(lastRowOffset)
+        lastRowSlice.limit(lastRowOffset + layout.validRowPixels * layout.bytesPerSample)
+        GLES20.glTexSubImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            0,
+            bodyRows,
+            layout.validRowPixels,
+            1,
+            glFormat,
+            GLES20.GL_UNSIGNED_BYTE,
+            lastRowSlice,
+        )
     }
 
     fun draw(vertices: FloatBuffer): Boolean {
@@ -1229,6 +1453,54 @@ private class GlYuvPipeline {
         GLES20.glUniform1f(programHandles.validRatioUVLoc, params.crop.validRatioUV)
         GLES20.glUniform1f(programHandles.maxCoordYLoc, params.crop.maxCoordY)
         GLES20.glUniform1f(programHandles.maxCoordUVLoc, params.crop.maxCoordUV)
+        val customCrop = params.customTriPlaneCrop
+        if (customCrop != null) {
+            GLES20.glUniform1i(programHandles.useCustomCropLoc, 1)
+            GLES20.glUniform4f(
+                programHandles.cropYLoc,
+                customCrop.y.originU,
+                customCrop.y.originV,
+                customCrop.y.spanU,
+                customCrop.y.spanV,
+            )
+            GLES20.glUniform4f(
+                programHandles.clampYLoc,
+                customCrop.y.minU,
+                customCrop.y.minV,
+                customCrop.y.maxU,
+                customCrop.y.maxV,
+            )
+            GLES20.glUniform4f(
+                programHandles.cropULoc,
+                customCrop.u.originU,
+                customCrop.u.originV,
+                customCrop.u.spanU,
+                customCrop.u.spanV,
+            )
+            GLES20.glUniform4f(
+                programHandles.clampULoc,
+                customCrop.u.minU,
+                customCrop.u.minV,
+                customCrop.u.maxU,
+                customCrop.u.maxV,
+            )
+            GLES20.glUniform4f(
+                programHandles.cropVLoc,
+                customCrop.v.originU,
+                customCrop.v.originV,
+                customCrop.v.spanU,
+                customCrop.v.spanV,
+            )
+            GLES20.glUniform4f(
+                programHandles.clampVLoc,
+                customCrop.v.minU,
+                customCrop.v.minV,
+                customCrop.v.maxU,
+                customCrop.v.maxV,
+            )
+        } else {
+            GLES20.glUniform1i(programHandles.useCustomCropLoc, 0)
+        }
         GLES20.glUniform1i(programHandles.is16BitLeLoc, if (params.is16BitLe) 1 else 0)
         GLES20.glUniform1f(programHandles.bitDepthMaxLoc, params.bitDepthMax)
         val range = params.rangeParams
@@ -1266,6 +1538,7 @@ private class GlYuvPipeline {
             texturesCreated = false
             appliedTextureFilter = 0
         }
+        textureUploadState.reset()
     }
 
     fun resetState() {
@@ -1274,6 +1547,7 @@ private class GlYuvPipeline {
         texturesCreated = false
         appliedTextureFilter = 0
         lastParams = null
+        textureUploadState.reset()
     }
 
     private fun ensureInitialized(): Boolean {
@@ -1440,6 +1714,13 @@ private class YuvProgramHandles(
     val validRatioUVLoc: Int = GLES20.glGetUniformLocation(program, "uValidRatioUV")
     val maxCoordYLoc: Int = GLES20.glGetUniformLocation(program, "uMaxCoordY")
     val maxCoordUVLoc: Int = GLES20.glGetUniformLocation(program, "uMaxCoordUV")
+    val useCustomCropLoc: Int = GLES20.glGetUniformLocation(program, "uUseCustomCrop")
+    val cropYLoc: Int = GLES20.glGetUniformLocation(program, "uCropY")
+    val clampYLoc: Int = GLES20.glGetUniformLocation(program, "uClampY")
+    val cropULoc: Int = GLES20.glGetUniformLocation(program, "uCropU")
+    val clampULoc: Int = GLES20.glGetUniformLocation(program, "uClampU")
+    val cropVLoc: Int = GLES20.glGetUniformLocation(program, "uCropV")
+    val clampVLoc: Int = GLES20.glGetUniformLocation(program, "uClampV")
     val is16BitLeLoc: Int = GLES20.glGetUniformLocation(program, "uIs16BitLe")
     val bitDepthMaxLoc: Int = GLES20.glGetUniformLocation(program, "uBitDepthMax")
     val yuvRangeLoc: Int = GLES20.glGetUniformLocation(program, "uYuvRange")
@@ -1576,6 +1857,13 @@ private const val YUV_FRAGMENT_SHADER_CODE =
     uniform float uValidRatioUV;
     uniform float uMaxCoordY;
     uniform float uMaxCoordUV;
+    uniform int uUseCustomCrop;
+    uniform vec4 uCropY;
+    uniform vec4 uClampY;
+    uniform vec4 uCropU;
+    uniform vec4 uClampU;
+    uniform vec4 uCropV;
+    uniform vec4 uClampV;
     uniform int uIs16BitLe;
     uniform float uBitDepthMax;
     uniform vec4 uYuvRange;
@@ -1633,11 +1921,22 @@ private const val YUV_FRAGMENT_SHADER_CODE =
     }
 
     void main() {
-        vec2 coordY = vec2(min(vTexCoord.x * uValidRatioY, uMaxCoordY), vTexCoord.y);
-        vec2 coordUV = vec2(min(vTexCoord.x * uValidRatioUV, uMaxCoordUV), vTexCoord.y);
+        vec2 coordY;
+        vec2 coordU;
+        vec2 coordV;
+        if (uUseCustomCrop == 1) {
+            coordY = clamp(uCropY.xy + vTexCoord * uCropY.zw, uClampY.xy, uClampY.zw);
+            coordU = clamp(uCropU.xy + vTexCoord * uCropU.zw, uClampU.xy, uClampU.zw);
+            coordV = clamp(uCropV.xy + vTexCoord * uCropV.zw, uClampV.xy, uClampV.zw);
+        } else {
+            coordY = vec2(min(vTexCoord.x * uValidRatioY, uMaxCoordY), vTexCoord.y);
+            vec2 coordUV = vec2(min(vTexCoord.x * uValidRatioUV, uMaxCoordUV), vTexCoord.y);
+            coordU = coordUV;
+            coordV = coordUV;
+        }
         float rawY = unpackSample(texture2D(uTexY, coordY));
-        float rawU = unpackSample(texture2D(uTexU, coordUV));
-        float rawV = unpackSample(texture2D(uTexV, coordUV));
+        float rawU = unpackSample(texture2D(uTexU, coordU));
+        float rawV = unpackSample(texture2D(uTexV, coordV));
 
         float y = (rawY - uYuvRange.x) * uYuvRange.y;
         float u = (rawU - uYuvRange.z) * uYuvRange.w;
@@ -1709,6 +2008,116 @@ private object GlYuvShaderMath {
             isFullRange = isFullRange,
             transfer = transfer,
             frameSize = PixelDimensions(frameWidth, frameHeight),
+        )
+    }
+
+    /**
+     * 根据经校验的插件视频帧几何裁剪区、独立 U/V 行步长与色彩属性构建着色器渲染参数。
+     *
+     * @param frame 经 64 位边界校验通过的插件视频帧。
+     * @return 包含三平面精确裁剪与安全钳制边界的 [YuvFrameShaderParams]。
+     */
+    fun buildPluginYuvShaderParams(frame: ValidatedPluginVideoFrame): YuvFrameShaderParams {
+        val texWidthY = frame.planeY.textureWidthTexels.toFloat()
+        val texWidthU = frame.planeU.textureWidthTexels.toFloat()
+        val texWidthV = frame.planeV.textureWidthTexels.toFloat()
+        val yCrop =
+            computeSinglePlaneCrop(
+                cropLeftPx = frame.cropLeft.toFloat(),
+                cropTopPx = frame.cropTop.toFloat(),
+                cropWidthPx = frame.cropWidth.toFloat(),
+                cropHeightPx = frame.cropHeight.toFloat(),
+                texWidthPx = texWidthY,
+                texHeightPx = frame.planeY.heightRows.toFloat(),
+                validMaxPixelX = (frame.cropLeft + frame.cropWidth).toFloat(),
+                validMaxPixelY = (frame.cropTop + frame.cropHeight).toFloat(),
+            )
+        val chromaLeft = frame.cropLeft * HALF_TEXEL_OFFSET
+        val chromaTop = frame.cropTop * HALF_TEXEL_OFFSET
+        val chromaWidth = frame.cropWidth * HALF_TEXEL_OFFSET
+        val chromaHeight = frame.cropHeight * HALF_TEXEL_OFFSET
+        val chromaMaxX = ((frame.cropLeft + frame.cropWidth + 1) / 2).toFloat().coerceAtMost(frame.planeU.validRowPixels.toFloat())
+        val chromaMaxY = ((frame.cropTop + frame.cropHeight + 1) / 2).toFloat().coerceAtMost(frame.planeU.heightRows.toFloat())
+        val uCrop =
+            computeSinglePlaneCrop(
+                cropLeftPx = chromaLeft,
+                cropTopPx = chromaTop,
+                cropWidthPx = chromaWidth,
+                cropHeightPx = chromaHeight,
+                texWidthPx = texWidthU,
+                texHeightPx = frame.planeU.heightRows.toFloat(),
+                validMaxPixelX = chromaMaxX,
+                validMaxPixelY = chromaMaxY,
+            )
+        val vCrop =
+            computeSinglePlaneCrop(
+                cropLeftPx = chromaLeft,
+                cropTopPx = chromaTop,
+                cropWidthPx = chromaWidth,
+                cropHeightPx = chromaHeight,
+                texWidthPx = texWidthV,
+                texHeightPx = frame.planeV.heightRows.toFloat(),
+                validMaxPixelX = chromaMaxX,
+                validMaxPixelY = chromaMaxY,
+            )
+        val colorMatrix =
+            when (frame.colorSpace) {
+                DecoderPluginContract.COLOR_SPACE_BT601 -> YuvColorMatrix.BT601
+                DecoderPluginContract.COLOR_SPACE_BT2020 -> YuvColorMatrix.BT2020
+                else -> YuvColorMatrix.BT709
+            }
+        val transfer =
+            when (frame.colorTransfer) {
+                DecoderPluginContract.COLOR_TRANSFER_ST2084 -> YuvTransferFunction.PQ
+                DecoderPluginContract.COLOR_TRANSFER_HLG -> YuvTransferFunction.HLG
+                else -> YuvTransferFunction.SDR
+            }
+        val isFullRange = frame.colorRange == DecoderPluginContract.COLOR_RANGE_FULL
+        val is16BitLe = frame.is10Bit
+        val validRatioY = clampValidRatio(frame.cropWidth.toFloat() / texWidthY)
+        val validRatioUV = clampValidRatio(chromaWidth / texWidthU)
+        return YuvFrameShaderParams(
+            crop = YuvPlaneCropParams(validRatioY, validRatioUV, yCrop.maxU, uCrop.maxU),
+            is16BitLe = is16BitLe,
+            bitDepthMax = if (is16BitLe) BIT_DEPTH_MAX_10 else BIT_DEPTH_MAX_8,
+            colorMatrix = colorMatrix,
+            isFullRange = isFullRange,
+            transfer = transfer,
+            frameSize = PixelDimensions(frame.cropWidth, frame.cropHeight),
+            customTriPlaneCrop = YuvTriPlaneCropRect(y = yCrop, u = uCrop, v = vCrop),
+        )
+    }
+
+    @Suppress("LongParameterList") // 集中计算单平面在归一化纹理坐标系下的裁剪起点、跨度与半像素安全边界。
+    private fun computeSinglePlaneCrop(
+        cropLeftPx: Float,
+        cropTopPx: Float,
+        cropWidthPx: Float,
+        cropHeightPx: Float,
+        texWidthPx: Float,
+        texHeightPx: Float,
+        validMaxPixelX: Float,
+        validMaxPixelY: Float,
+    ): YuvSinglePlaneCropRect {
+        val safeTexW = texWidthPx.coerceAtLeast(1f)
+        val safeTexH = texHeightPx.coerceAtLeast(1f)
+        val originU = (cropLeftPx / safeTexW).coerceIn(0f, 1f)
+        val originV = (cropTopPx / safeTexH).coerceIn(0f, 1f)
+        val spanU = (cropWidthPx / safeTexW).coerceIn(MIN_VALID_RATIO, 1f)
+        val spanV = (cropHeightPx / safeTexH).coerceIn(MIN_VALID_RATIO, 1f)
+        val minU = ((kotlin.math.floor(cropLeftPx.toDouble()).toFloat() + HALF_TEXEL_OFFSET) / safeTexW).coerceIn(0f, 1f)
+        val minV = ((kotlin.math.floor(cropTopPx.toDouble()).toFloat() + HALF_TEXEL_OFFSET) / safeTexH).coerceIn(0f, 1f)
+        val maxU = ((validMaxPixelX - HALF_TEXEL_OFFSET) / safeTexW).coerceIn(minU, 1f)
+        val maxV = ((validMaxPixelY - HALF_TEXEL_OFFSET) / safeTexH).coerceIn(minV, 1f)
+        return YuvSinglePlaneCropRect(
+            originU = originU,
+            originV = originV,
+            spanU = spanU,
+            spanV = spanV,
+            minU = minU,
+            minV = minV,
+            maxU = maxU,
+            maxV = maxV,
         )
     }
 
