@@ -100,7 +100,7 @@ fun HomeDestination(
     val activity = context.findActivity()
     val mediaPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = model.canRequestDialog(activity)))
+            model.dispatch(HomeIntent.MediaPermissionReturned(canRequestDialog = model.canRequestDialog(activity)))
         }
     val allFilesLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {

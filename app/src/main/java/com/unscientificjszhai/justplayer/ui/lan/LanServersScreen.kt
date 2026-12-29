@@ -76,7 +76,7 @@ fun LanServersHost(
             model.dispatch(ServersIntent.PermissionResult(granted))
         }
     LifecycleStartEffect(model) {
-        model.dispatch(ServersIntent.Refresh)
+        model.dispatch(ServersIntent.SyncPermission)
         onStopOrDispose {}
     }
     LaunchedEffect(model, context) {

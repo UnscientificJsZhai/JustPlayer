@@ -45,7 +45,7 @@ internal const val VIDEO_THUMBNAIL_PROGRESS_TRACK_TAG = "video_thumbnail_progres
 internal const val VIDEO_THUMBNAIL_PROGRESS_INDICATOR_TAG = "video_thumbnail_progress_indicator"
 
 /**
- * 订阅当前目录内容，在页面可见时刷新本地媒体索引，并加载视频缩略图。
+ * 订阅当前目录内容，在页面可见且权限变化时按需刷新本地媒体索引，并加载视频缩略图。
  *
  * @param onOpen 打开选择的子目录或视频。
  * @param onBack 返回上一级页面。

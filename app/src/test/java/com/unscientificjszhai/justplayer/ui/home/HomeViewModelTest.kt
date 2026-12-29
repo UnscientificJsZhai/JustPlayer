@@ -47,7 +47,10 @@ class HomeViewModelTest {
         permissions: FakePermissions,
         settings: SettingsRepository = SettingsRepository.inMemory(),
         watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
-    ) = HomeViewModel(library, permissions, FakeThumbnails(), settings, watchHistory).also(models::track)
+    ): HomeViewModel {
+        library.bindPermission(permissions::currentState)
+        return HomeViewModel(library, permissions, FakeThumbnails(), settings, watchHistory).also(models::track)
+    }
 
     /** 首页已有索引时，刷新状态完全跟随本地扫描：手动重扫较慢也不会超时清除，期间保留目录，扫描结束即清除。 */
     @Test
@@ -89,7 +92,7 @@ class HomeViewModelTest {
             assertTrue(model.uiState.value.showAllFilesRationaleDialog)
             assertTrue(permissions.hasRequestedAllFilesBefore())
             assertTrue(effects.isEmpty())
-            assertEquals(1, library.refreshCount)
+            assertEquals(0, library.refreshCount)
 
             model.dispatch(HomeIntent.ConfirmAllFilesAccess)
             assertFalse(model.uiState.value.showAllFilesRationaleDialog)
@@ -101,7 +104,7 @@ class HomeViewModelTest {
                 effects,
             )
             assertTrue(permissions.hasRequestedBefore())
-            assertEquals(2, library.refreshCount)
+            assertEquals(0, library.refreshCount)
             collector.cancel()
         }
 
@@ -234,11 +237,11 @@ class HomeViewModelTest {
             assertFalse(model.uiState.value.showAllFilesRationaleDialog)
             assertFalse(model.uiState.value.supportsSpecialAllFilesAccess)
             assertEquals(listOf(HomeEffect.RequestPermission(storagePerms)), effects)
-            assertEquals(1, library.refreshCount)
+            assertEquals(0, library.refreshCount)
 
             model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = true))
             assertEquals(1, effects.size)
-            assertEquals(2, library.refreshCount)
+            assertEquals(0, library.refreshCount)
             collector.cancel()
         }
 
@@ -261,14 +264,60 @@ class HomeViewModelTest {
                 model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = true))
                 assertTrue(effects.isEmpty())
                 assertFalse(model.uiState.value.showAllFilesRationaleDialog)
-                assertEquals(1, library.refreshCount)
+                assertEquals(0, library.refreshCount)
 
                 model.dispatch(HomeIntent.RequestAllFilesAccess(fallbackToMediaOnReturn = false))
                 model.dispatch(HomeIntent.AllFilesSettingsReturned(canRequestDialog = true))
                 assertEquals(listOf(HomeEffect.OpenAllFilesAccessSettings), effects)
                 assertEquals(tier, model.uiState.value.permission)
+                assertEquals(0, library.refreshCount)
                 collector.cancel()
             }
+        }
+
+    /** 权限未发生变化时重复触发 `EnsureLoaded` 不应重扫本地库；当权限变更后再触发时仅精准刷新一次。 */
+    @Test
+    fun ensureLoaded_whenPermissionUnchanged_skipsRedundantRefreshUntilPermissionChanges() =
+        runTest(mainDispatcher) {
+            val permissions = FakePermissions(MediaPermissionState.PARTIAL_MEDIA)
+            val library = FakeLibrary()
+            val model = createViewModel(library, permissions)
+
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = true))
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = true))
+            assertEquals(0, library.refreshCount)
+
+            permissions.state = MediaPermissionState.ALL_FILES
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = false))
+            assertEquals(MediaPermissionState.ALL_FILES, model.uiState.value.permission)
+            assertEquals(1, library.refreshCount)
+
+            model.dispatch(HomeIntent.EnsureLoaded(canRequestDialog = false))
+            assertEquals(1, library.refreshCount)
+        }
+
+    /** 运行时权限回调返回 `PARTIAL_MEDIA` 时即使枚举未变也强制重扫以纳入新选视频；仍为 `DENIED` 时不触发无效重扫。 */
+    @Test
+    fun mediaPermissionReturned_partialMediaReselection_forcesRefresh() =
+        runTest(mainDispatcher) {
+            val deniedPermissions = FakePermissions(MediaPermissionState.DENIED)
+            val deniedLibrary = FakeLibrary()
+            val deniedModel = createViewModel(deniedLibrary, deniedPermissions)
+
+            deniedModel.dispatch(HomeIntent.MediaPermissionReturned(canRequestDialog = true))
+            assertEquals(0, deniedLibrary.refreshCount)
+
+            deniedPermissions.state = MediaPermissionState.ALL_MEDIA
+            deniedModel.dispatch(HomeIntent.MediaPermissionReturned(canRequestDialog = false))
+            assertEquals(1, deniedLibrary.refreshCount)
+
+            val partialPermissions = FakePermissions(MediaPermissionState.PARTIAL_MEDIA)
+            val partialLibrary = FakeLibrary()
+            val partialModel = createViewModel(partialLibrary, partialPermissions)
+
+            partialModel.dispatch(HomeIntent.MediaPermissionReturned(canRequestDialog = true))
+            assertEquals(MediaPermissionState.PARTIAL_MEDIA, partialModel.uiState.value.permission)
+            assertEquals(1, partialLibrary.refreshCount)
         }
 
     /** 在首页切换排序方式后，全局设置同步更新，首页目录按规则重排（按大小时保持名称正序）且直属视频按所选字段与方向重排。 */
@@ -443,13 +492,30 @@ class HomeViewModelTest {
         initial: LocalLibrary = LocalLibrary(),
     ) : LocalMediaRepository {
         var refreshCount = 0
+        private var permissionProvider: () -> MediaPermissionState = { MediaPermissionState.ALL_FILES }
+        private var lastScannedPermission: MediaPermissionState? = null
         override val library = MutableStateFlow(initial)
         override val scanning = MutableStateFlow(false)
+
+        fun bindPermission(provider: () -> MediaPermissionState) {
+            permissionProvider = provider
+            lastScannedPermission = provider()
+        }
 
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? = null
 
         override fun refresh() {
+            lastScannedPermission = permissionProvider()
             refreshCount += 1
+        }
+
+        override fun refreshIfPermissionChanged() {
+            val current = permissionProvider()
+            val previous = lastScannedPermission
+            lastScannedPermission = current
+            if (previous != null && previous != current) {
+                refreshCount += 1
+            }
         }
     }
 

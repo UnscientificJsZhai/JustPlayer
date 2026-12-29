@@ -10,6 +10,9 @@ interface LanServerMonitor {
     /** 请求重新探测当前已添加的全部服务器。 */
     fun refresh()
 
+    /** 仅当局域网访问权限相较最近一次探测发生变化时，请求重新探测当前已添加的全部服务器。 */
+    fun refreshIfPermissionChanged() = Unit
+
     /**
      * 仅重新探测指定服务器，保留其余服务器的已有在线状态快照。
      *

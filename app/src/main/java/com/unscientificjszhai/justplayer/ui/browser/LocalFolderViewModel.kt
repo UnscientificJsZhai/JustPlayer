@@ -44,7 +44,7 @@ sealed interface FolderEffect : UiEffect {
 /**
  * 订阅本地媒体索引，按路由中的来源、相对路径与全局排序设置筛选并排列子目录与视频卡片。
  *
- * @param savedState 保存当前目录的路由参数。
+ * @param route 当前本地目录的路由参数。
  * @param repository 提供索引快照并接受刷新请求。
  * @param thumbnails 负责读取或生成本地视频预览的加载器。
  * @param settings 读写全局文件列表排序偏好的设置仓库。
@@ -52,13 +52,13 @@ sealed interface FolderEffect : UiEffect {
  */
 @HiltViewModel
 class LocalFolderViewModel internal constructor(
-    savedState: SavedStateHandle,
+    private val route: LocalFolderRoute,
     private val repository: LocalMediaRepository,
     private val thumbnails: LocalThumbnailRepository,
     private val settings: SettingsRepository = SettingsRepository.inMemory(),
     private val watchHistory: WatchHistoryRepository = WatchHistoryRepository.inMemory(),
 ) : MviViewModel<FolderState, FolderIntent, FolderEffect>(
-        FolderState(savedState.toRoute<LocalFolderRoute>().title, loading = true),
+        FolderState(route.title, loading = true),
     ) {
     private var persistenceScope: CoroutineScope? = null
 
@@ -80,12 +80,11 @@ class LocalFolderViewModel internal constructor(
         settings: SettingsRepository,
         watchHistory: WatchHistoryRepository,
         @ApplicationScope appScope: CoroutineScope,
-    ) : this(savedState, repository, thumbnails, settings, watchHistory) {
+    ) : this(savedState.toRoute<LocalFolderRoute>(), repository, thumbnails, settings, watchHistory) {
         persistenceScope = appScope
     }
 
     init {
-        val route = savedState.toRoute<LocalFolderRoute>()
         val folderId = LocalFolderId(route.bucketKey, route.currentRelativePath)
         val sortFlow = settings.settings.map { it.appearance.fileSort }.distinctUntilChanged()
         viewModelScope.launch {
@@ -156,7 +155,11 @@ class LocalFolderViewModel internal constructor(
                 sendEffect(FolderEffect.Back)
             }
 
-            FolderIntent.EnsureLoaded, FolderIntent.Refresh -> {
+            FolderIntent.EnsureLoaded -> {
+                repository.refreshIfPermissionChanged()
+            }
+
+            FolderIntent.Refresh -> {
                 repository.refresh()
             }
 
