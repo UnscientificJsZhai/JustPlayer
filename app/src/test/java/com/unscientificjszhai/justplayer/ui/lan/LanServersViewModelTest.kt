@@ -33,8 +33,9 @@ class LanServersViewModelTest {
     val rule = ViewModelTestRule(UnconfinedTestDispatcher())
 
     private val access = TestAccess()
+    private val monitor = TestMonitor(access)
     private val repository = TestRepository()
-    private val model by lazy { LanServersViewModel(TestMonitor, repository, access).also(rule::track) }
+    private val model by lazy { LanServersViewModel(monitor, repository, access).also(rule::track) }
 
     /** 添加解析到公网 IP 的服务器时直接完成保存并导航，确认不触发局域网权限申请且关闭编辑表单。 */
     @Test
@@ -87,11 +88,37 @@ class LanServersViewModelTest {
             model.dispatch(ServersIntent.PermissionResult(false))
             assertTrue(model.uiState.value.showPermissionPrompt)
 
+            val countBeforeRefresh = monitor.refreshCount
             access.state = LanPermissionState.GRANTED
             model.dispatch(ServersIntent.Refresh)
 
             assertEquals(LanPermissionState.GRANTED, model.uiState.value.permission)
             assertFalse(model.uiState.value.showPermissionPrompt)
+            assertEquals(countBeforeRefresh + 1, monitor.refreshCount)
+        }
+
+    /** 页面可见触发 `SyncPermission` 时，权限未变不应重探服务器；权限在系统设置中变更后才收起提示并重探一次。 */
+    @Test
+    fun syncPermission_onlyReprobesWhenPermissionChanges() =
+        runTest {
+            submit("fd00::20")
+            assertEquals(ServersEffect.Permission, model.effect.first())
+            model.dispatch(ServersIntent.PermissionResult(false))
+            val countAfterPermissionResult = monitor.refreshCount
+            assertTrue(model.uiState.value.showPermissionPrompt)
+
+            model.dispatch(ServersIntent.SyncPermission)
+            model.dispatch(ServersIntent.SyncPermission)
+            assertEquals(countAfterPermissionResult, monitor.refreshCount)
+
+            access.state = LanPermissionState.GRANTED
+            model.dispatch(ServersIntent.SyncPermission)
+            assertEquals(LanPermissionState.GRANTED, model.uiState.value.permission)
+            assertFalse(model.uiState.value.showPermissionPrompt)
+            assertEquals(countAfterPermissionResult + 1, monitor.refreshCount)
+
+            model.dispatch(ServersIntent.SyncPermission)
+            assertEquals(countAfterPermissionResult + 1, monitor.refreshCount)
         }
 
     /** 公网连接超时不申请局域网权限，且授权后仍遇权限异常时最多请求一次而不陷入死循环。 */
@@ -132,11 +159,26 @@ class LanServersViewModelTest {
         }
     }
 
-    /** 不产生后台探活事件的空服务器状态监控替身。 */
-    private object TestMonitor : LanServerMonitor {
+    /** 记录强制重探与按权限变化重探次数的服务器状态监控测试替身。 */
+    private class TestMonitor(
+        private val access: TestAccess,
+    ) : LanServerMonitor {
+        var refreshCount = 0
+        private var lastProbedPermission: LanPermissionState = access.currentState()
         override val servers = emptyFlow<List<MonitoredServer>>()
 
-        override fun refresh() = Unit
+        override fun refresh() {
+            lastProbedPermission = access.currentState()
+            refreshCount += 1
+        }
+
+        override fun refreshIfPermissionChanged() {
+            val current = access.currentState()
+            if (lastProbedPermission != current) {
+                lastProbedPermission = current
+                refreshCount += 1
+            }
+        }
 
         override fun refreshServer(serverId: String) = Unit
     }

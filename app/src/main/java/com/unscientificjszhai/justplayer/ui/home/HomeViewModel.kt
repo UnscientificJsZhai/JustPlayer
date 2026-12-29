@@ -63,11 +63,20 @@ data class HomeState(
 /** 表示首页发起的本地媒体刷新、排序、分级授权或导航操作。 */
 sealed interface HomeIntent : UiIntent {
     /**
-     * 启动或回到前台时同步权限状态、按需触发一次启动权限引导并刷新本地索引。
+     * 启动或回到页面时同步权限状态、按需触发一次启动权限引导，并在权限发生变化时刷新本地索引。
      *
      * @property canRequestDialog 宿主 Activity 当前是否允许拉起系统运行时权限弹窗。
      */
     data class EnsureLoaded(
+        val canRequestDialog: Boolean = true,
+    ) : HomeIntent
+
+    /**
+     * 系统运行时存储或媒体权限弹窗返回后同步权限状态，并在授权变更或部分媒体重选后刷新本地索引。
+     *
+     * @property canRequestDialog 宿主 Activity 当前是否允许继续拉起系统运行时权限弹窗。
+     */
+    data class MediaPermissionReturned(
         val canRequestDialog: Boolean = true,
     ) : HomeIntent
 
@@ -260,6 +269,7 @@ class HomeViewModel internal constructor(
     override fun dispatch(intent: HomeIntent) {
         when (intent) {
             is HomeIntent.EnsureLoaded -> handleEnsureLoaded(intent)
+            is HomeIntent.MediaPermissionReturned -> handleMediaPermissionReturned(intent)
             HomeIntent.Refresh -> handleRefresh()
             is HomeIntent.ChangeSort -> handleChangeSort(intent.sort)
             is HomeIntent.RequestAllFilesAccess -> handleRequestAllFilesAccess(intent.fallbackToMediaOnReturn)
@@ -306,9 +316,28 @@ class HomeViewModel internal constructor(
                 showAllFilesRationaleDialog = showRationale,
             )
         }
-        library.refresh()
+        library.refreshIfPermissionChanged()
         if (autoRequestRuntime) {
             sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
+        }
+    }
+
+    private fun handleMediaPermissionReturned(intent: HomeIntent.MediaPermissionReturned) {
+        val currentPermission = permissions.currentState()
+        updateState {
+            it.copy(
+                permission = currentPermission,
+                supportsSpecialAllFilesAccess = permissions.supportsSpecialAllFilesAccess(),
+                canRequestDialog = intent.canRequestDialog,
+                hasRequestedPermission = permissions.hasRequestedBefore(),
+                showAllFilesRationaleDialog = it.showAllFilesRationaleDialog && currentPermission == MediaPermissionState.DENIED,
+            )
+        }
+        if (currentPermission == MediaPermissionState.PARTIAL_MEDIA) {
+            // Android 14+ 重新选择允许访问的视频后权限枚举仍为 PARTIAL_MEDIA，需强制重扫以纳入新选文件。
+            library.refresh()
+        } else {
+            library.refreshIfPermissionChanged()
         }
     }
 
@@ -357,7 +386,7 @@ class HomeViewModel internal constructor(
                 showAllFilesRationaleDialog = false,
             )
         }
-        library.refresh()
+        library.refreshIfPermissionChanged()
         if (shouldFallback) {
             sendEffect(HomeEffect.RequestPermission(permissions.requestedPermissions().toList()))
         }

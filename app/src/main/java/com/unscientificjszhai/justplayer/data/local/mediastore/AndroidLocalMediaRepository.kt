@@ -54,6 +54,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
@@ -84,6 +85,7 @@ class AndroidLocalMediaRepository
         @ApplicationScope scope: CoroutineScope,
     ) : LocalMediaRepository {
         private val refreshGeneration = MutableStateFlow(0L)
+        private val lastScannedPermission = AtomicReference<MediaPermissionState?>(null)
         private val externalUriGrants = ConcurrentHashMap<String, String>()
         private val _scanning = MutableStateFlow(false)
         override val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
@@ -103,6 +105,7 @@ class AndroidLocalMediaRepository
                     _scanning.value = true
                     try {
                         val permissionState = permissions.currentState()
+                        lastScannedPermission.set(permissionState)
                         val fullFileAccess = permissions.hasAllFilesAccess()
                         val system =
                             if (permissionState == MediaPermissionState.DENIED) {
@@ -171,7 +174,18 @@ class AndroidLocalMediaRepository
         }
 
         /** 推进刷新计数，触发重新扫描本地媒体。 */
-        override fun refresh() = refreshGeneration.update { it + 1 }
+        override fun refresh() {
+            lastScannedPermission.set(permissions.currentState())
+            refreshGeneration.update { it + 1 }
+        }
+
+        override fun refreshIfPermissionChanged() {
+            val current = permissions.currentState()
+            val previous = lastScannedPermission.getAndSet(current)
+            if (previous != null && previous != current) {
+                refreshGeneration.update { it + 1 }
+            }
+        }
 
         override suspend fun resolveVideo(mediaKey: String): MediaSource.LocalVideo? {
             externalUriGrants[mediaKey]?.let { grantedUri ->

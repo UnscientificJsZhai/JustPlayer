@@ -32,6 +32,9 @@ interface LocalMediaRepository {
     /** 请求根据当前存储与授权状态重新扫描媒体库。 */
     fun refresh()
 
+    /** 仅当系统当前授予的文件或媒体访问权限相较最近一次扫描发生变化时，请求重新扫描媒体库。 */
+    fun refreshIfPermissionChanged() = Unit
+
     /** 提供本地媒体仓库接口默认属性的共享空闲状态流。 */
     companion object {
         private val IdleScanningState: StateFlow<Boolean> = MutableStateFlow(false)

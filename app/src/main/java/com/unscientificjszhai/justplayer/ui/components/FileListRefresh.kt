@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
@@ -44,10 +43,10 @@ internal fun rememberFileListRefresh(
     manuallyRefreshing: Boolean = false,
     onRefresh: () -> Unit,
 ): FileListRefresh {
-    // 本轮自动加载的开始时刻，页面重建时沿用，使半秒等待不会因重建而重新计时。
-    var loadingSinceMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 本轮自动加载的开始时刻，同一页面重组时沿用，离开组合树后自动丢弃以避免跨导航残留过期计时。
+    var loadingSinceMs by remember { mutableStateOf<Long?>(null) }
     var delayElapsed by remember { mutableStateOf(false) }
-    var manualPending by rememberSaveable { mutableStateOf(false) }
+    var manualPending by remember { mutableStateOf(false) }
     val currentLoading by rememberUpdatedState(loading)
 
     LaunchedEffect(loading) {

@@ -94,6 +94,9 @@ data class ServersState(
 
 /** 表示服务器管理、访问授权和共享浏览操作。 */
 sealed interface ServersIntent : UiIntent {
+    /** 页面可见时同步局域网权限状态，仅当权限相较最近一次探测发生变化时重新探测已保存服务器。 */
+    data object SyncPermission : ServersIntent
+
     /** 检查局域网权限并重新探测已保存服务器。 */
     data object Refresh : ServersIntent
 
@@ -270,6 +273,17 @@ class LanServersViewModel
          */
         override fun dispatch(intent: ServersIntent) {
             when (intent) {
+                ServersIntent.SyncPermission -> {
+                    val current = permissions.currentState()
+                    updateState {
+                        it.copy(
+                            permission = current,
+                            showPermissionPrompt = it.showPermissionPrompt && current != LanPermissionState.GRANTED,
+                        )
+                    }
+                    monitor.refreshIfPermissionChanged()
+                }
+
                 ServersIntent.Refresh -> {
                     val current = permissions.currentState()
                     updateState {

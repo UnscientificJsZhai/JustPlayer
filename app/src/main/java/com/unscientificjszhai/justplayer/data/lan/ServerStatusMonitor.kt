@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import com.unscientificjszhai.justplayer.core.permissions.LanAccessChecker
 import com.unscientificjszhai.justplayer.core.permissions.LanPermissionRequired
+import com.unscientificjszhai.justplayer.core.permissions.LanPermissionState
 import com.unscientificjszhai.justplayer.core.permissions.withServerAccess
 import com.unscientificjszhai.justplayer.di.ApplicationScope
 import com.unscientificjszhai.justplayer.di.IoDispatcher
@@ -40,6 +41,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.milliseconds
@@ -129,16 +131,18 @@ class ServerStatusMonitor
         @ApplicationContext context: Context,
         saved: SavedLanServers,
         clients: LanClientRegistry,
-        permissions: LanAccessChecker,
+        private val permissions: LanAccessChecker,
         @IoDispatcher io: CoroutineDispatcher,
         @ApplicationScope scope: CoroutineScope,
     ) : LanServerMonitor {
         private val revision = MutableStateFlow(0L)
+        private val lastProbedPermission = AtomicReference<LanPermissionState?>(null)
         private val serverRetries = MutableSharedFlow<String>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
         override val servers: Flow<List<MonitoredServer>> =
             combine(saved.servers, defaultNetworkChanges(context).debounce(200.milliseconds), revision) { configs, _, _ -> configs }
                 .flatMapLatest { configs ->
+                    lastProbedPermission.set(permissions.currentState())
                     probeSavedServers(
                         configs,
                         serverRetries,
@@ -152,10 +156,21 @@ class ServerStatusMonitor
                         }
                     }
                 }.flowOn(io)
-                .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+                .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000, replayExpirationMillis = 0), replay = 1)
 
         /** 请求重新探测当前已添加的服务器。 */
-        override fun refresh() = revision.update { it + 1 }
+        override fun refresh() {
+            lastProbedPermission.set(permissions.currentState())
+            revision.update { it + 1 }
+        }
+
+        override fun refreshIfPermissionChanged() {
+            val current = permissions.currentState()
+            val previous = lastProbedPermission.getAndSet(current)
+            if (previous != null && previous != current) {
+                revision.update { it + 1 }
+            }
+        }
 
         /**
          * 仅重新探测指定服务器，保留其余服务器的已有状态。
