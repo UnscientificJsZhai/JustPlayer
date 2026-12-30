@@ -139,6 +139,31 @@ internal sealed interface PluginSessionEvent {
 }
 
 /**
+ * 记录会话首次进入 `CLOSED` 态时原子锁定的不可变终止快照（First-Termination Wins）。
+ *
+ * @property generation 首次终止发生时的活跃代次编号。
+ * @property errorCode 首次终止关联的协议错误码（宿主主动断开或关闭会话时为 `ERROR_UNAUTHORIZED_CALLER`）。
+ * @property reason 首次终止的受控脱敏原因标识。
+ */
+internal data class PluginSessionTermination(
+    val generation: Long,
+    val errorCode: Int,
+    val reason: String,
+) {
+    /**
+     * 将协议错误码映射为宿主插件故障统计分类。
+     *
+     * @return 对应的 [PluginFailureCategory]（格式不支持、宿主主动停止/卸载良性关闭，或崩溃超时）。
+     */
+    fun toFailureCategory(): PluginFailureCategory =
+        when (errorCode) {
+            DecoderPluginContract.ERROR_UNSUPPORTED_FORMAT -> PluginFailureCategory.UNSUPPORTED_FORMAT
+            DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER -> PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
+            else -> PluginFailureCategory.CRASH_OR_TIMEOUT
+        }
+}
+
+/**
  * 纯状态与安全门控核心，封装阶段 1.3 的会话状态迁移、代次隔离、防重复 EOS、
  * 槽位租约跟踪、无进展诊断与幂等单次终止逻辑。
  *
@@ -180,6 +205,7 @@ internal class PluginSessionStateMachine(
     }
     private val terminationFired = AtomicBoolean(false)
     private var state: PluginSessionState = PluginSessionState.NEW
+    private var termination: PluginSessionTermination? = null
     private var currentGeneration: Long = 1L
     private var paused: Boolean = false
     private var pendingInputsInFlight: Int = 0
@@ -193,6 +219,10 @@ internal class PluginSessionStateMachine(
     /** 当前会话生命周期状态。 */
     val currentState: PluginSessionState
         get() = synchronized(lock) { state }
+
+    /** 会话首次进入 `CLOSED` 时原子锁定的终止快照；尚未关闭时为空。 */
+    val terminationInfo: PluginSessionTermination?
+        get() = synchronized(lock) { termination }
 
     /** 当前活跃 Seek/Flush 代次编号。 */
     val activeGeneration: Long
@@ -555,30 +585,67 @@ internal class PluginSessionStateMachine(
         }
 
     /**
-     * 幂等终止会话、废弃输入/输出租约池并确保 [onTerminated] 仅触发一次。
+     * 幂等终止会话、原子锁定首次终止原因、废弃输入/输出租约池并确保 [onTerminated] 仅触发一次。
      *
      * @param reason 终止原因说明。
+     * @param errorCode 关联协议错误码（宿主主动关闭原因默认映射为 `ERROR_UNAUTHORIZED_CALLER`，其余为 `ERROR_DECODER_INTERNAL`）。
      * @return 本次调用完成了首次终止则返回真；已处于 `CLOSED` 则返回假。
      */
-    fun terminateOnce(reason: String): Boolean {
-        synchronized(lock) {
-            state = PluginSessionState.CLOSED
-            pendingInputsInFlight = 0
-            awaitingFlushGeneration = null
-            flushStartedAtMs = 0L
-            inputTracker.discard()
-            outputTracker.discard()
-        }
-        if (terminationFired.compareAndSet(false, true)) {
+    fun terminateOnce(
+        reason: String,
+        errorCode: Int = defaultTerminationErrorCode(reason),
+    ): Boolean {
+        val isFirst =
+            synchronized(lock) {
+                val first = termination == null
+                if (first) {
+                    termination =
+                        PluginSessionTermination(
+                            generation = currentGeneration,
+                            errorCode = errorCode,
+                            reason = reason,
+                        )
+                }
+                state = PluginSessionState.CLOSED
+                pendingInputsInFlight = 0
+                awaitingFlushGeneration = null
+                flushStartedAtMs = 0L
+                inputTracker.discard()
+                outputTracker.discard()
+                first
+            }
+        if (isFirst && terminationFired.compareAndSet(false, true)) {
             onTerminated(reason)
             return true
         }
         return false
     }
 
-    /** 声明阶段 0 冻结的无进展超时阈值常量（2,000 ms）。 */
+    /** 声明阶段 0 冻结的无进展超时阈值常量（2,000 ms）与默认终止错误码映射。 */
     internal companion object {
         internal const val DEFAULT_STALL_TIMEOUT_MS = 2_000L
+
+        private val HOST_INITIATED_CLOSE_REASONS =
+            setOf(
+                "plugin_connection_closed",
+                "plugin_pause_connection_closed",
+                "closed_by_host",
+                "closed",
+                "normal_close",
+            )
+
+        /**
+         * 为未显式传入错误码的终止原因推断默认协议错误码。
+         *
+         * @param reason 终止原因标识。
+         * @return 宿主侧主动关闭原因返回 `ERROR_UNAUTHORIZED_CALLER`，其余返回 `ERROR_DECODER_INTERNAL`。
+         */
+        internal fun defaultTerminationErrorCode(reason: String): Int =
+            if (reason in HOST_INITIATED_CLOSE_REASONS) {
+                DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER
+            } else {
+                DecoderPluginContract.ERROR_DECODER_INTERNAL
+            }
     }
 }
 
@@ -617,6 +684,7 @@ internal class PluginDecoderSessionClient private constructor(
      * @param flags 样本标志位。
      * @return [PluginSubmitOutcome] 提交结果（超限明确返回 `PACKET_TOO_LARGE`，槽满返回 `TRY_AGAIN_LATER`）。
      */
+    @Suppress("ReturnCount") // 按状态、尺寸、输入槽租约、共享内存写入与远端异步提交分阶段早返回。
     fun submitInputPacket(
         packetBytes: ByteArray,
         ptsUs: Long,
@@ -628,11 +696,30 @@ internal class PluginDecoderSessionClient private constructor(
         if (packetBytes.size > maxInputPacketBytes || packetBytes.size > pool.inputTracker.slotSizeBytes) {
             return PluginSubmitOutcome.PACKET_TOO_LARGE
         }
-        val lease = stateMachine.tryAcquireInputLease() ?: return PluginSubmitOutcome.TRY_AGAIN_LATER
+        val lease = stateMachine.tryAcquireInputLease()
+        if (lease == null) {
+            return if (
+                closed.get() ||
+                stateMachine.currentState != PluginSessionState.RUNNING ||
+                pool.inputTracker.isDiscarded
+            ) {
+                PluginSubmitOutcome.INVALID_STATE
+            } else {
+                PluginSubmitOutcome.TRY_AGAIN_LATER
+            }
+        }
         val absOffset = pool.writeInputSlot(lease, packetBytes)
         if (absOffset < 0) {
             pool.inputTracker.release(lease)
-            return PluginSubmitOutcome.PACKET_TOO_LARGE
+            return if (
+                absOffset == PluginSharedBufferPool.WRITE_RESULT_POOL_CLOSED ||
+                closed.get() ||
+                stateMachine.currentState != PluginSessionState.RUNNING
+            ) {
+                PluginSubmitOutcome.INVALID_STATE
+            } else {
+                PluginSubmitOutcome.PACKET_TOO_LARGE
+            }
         }
         if (closed.get() || !stateMachine.markInputSubmitted(lease)) {
             pool.inputTracker.release(lease)
@@ -713,9 +800,9 @@ internal class PluginDecoderSessionClient private constructor(
             }
             retained.forEach(eventQueue::offer)
         }
-        for (lease in releasedOldLeases) {
+        releasedOldLeases.forEach {
             runCatching {
-                remoteSession.releaseOutput(lease.poolId, lease.slotIndex, lease.generation, lease.leaseSeq)
+                remoteSession.releaseOutput(it.poolId, it.slotIndex, it.generation, it.leaseSeq)
             }
         }
         val currentGen = stateMachine.activeGeneration
@@ -817,11 +904,11 @@ internal class PluginDecoderSessionClient private constructor(
     ) {
         val didTerminate =
             synchronized(eventQueueLock) {
-                val gen = stateMachine.activeGeneration
-                val first = stateMachine.terminateOnce(reason)
+                val first = stateMachine.terminateOnce(reason = reason, errorCode = errorCode)
                 if (first) {
+                    val term = checkNotNull(stateMachine.terminationInfo)
                     drainPendingEventsLocked()
-                    eventQueue.offer(PluginSessionEvent.Error(gen, errorCode, reason))
+                    eventQueue.offer(PluginSessionEvent.Error(term.generation, term.errorCode, term.reason))
                 }
                 first
             }
@@ -837,7 +924,10 @@ internal class PluginDecoderSessionClient private constructor(
     private fun closeInternal(clearQueue: Boolean) {
         if (!closed.compareAndSet(false, true)) return
         synchronized(eventQueueLock) {
-            stateMachine.terminateOnce("closed_by_host")
+            stateMachine.terminateOnce(
+                reason = "closed_by_host",
+                errorCode = DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER,
+            )
             if (clearQueue) {
                 drainPendingEventsLocked()
             }

@@ -240,28 +240,35 @@ internal object PluginYuvToBitmapConverter {
                 val u = (rawU - range.uvOffset) * range.uvScale
                 val v = (rawV - range.uvOffset) * range.uvScale
 
-                var r = (m00 * y + m01 * u + m02 * v).coerceIn(0f, 1f)
-                var g = (m10 * y + m11 * u + m12 * v).coerceIn(0f, 1f)
-                var b = (m20 * y + m21 * u + m22 * v).coerceIn(0f, 1f)
+                val r = (m00 * y + m01 * u + m02 * v).coerceIn(0f, 1f)
+                val g = (m10 * y + m11 * u + m12 * v).coerceIn(0f, 1f)
+                val b = (m20 * y + m21 * u + m22 * v).coerceIn(0f, 1f)
 
-                if (transfer == YuvTransferFunction.PQ) {
-                    val linR = pqToLinear(r.toDouble()) / SDR_REF_WHITE_NITS
-                    val linG = pqToLinear(g.toDouble()) / SDR_REF_WHITE_NITS
-                    val linB = pqToLinear(b.toDouble()) / SDR_REF_WHITE_NITS
-                    out[dstRowBase + dx] = toneMapBt2020LinearToArgb(linR, linG, linB)
-                } else if (transfer == YuvTransferFunction.HLG) {
-                    val sr = hlgInverseOetfChannel(r.toDouble())
-                    val sg = hlgInverseOetfChannel(g.toDouble())
-                    val sb = hlgInverseOetfChannel(b.toDouble())
-                    val ys = 0.2627 * sr + 0.6780 * sg + 0.0593 * sb
-                    val ootfGain = max(ys, 1e-5).pow(HLG_OOTF_GAMMA_MINUS_ONE) * HLG_PEAK_NITS / SDR_REF_WHITE_NITS
-                    out[dstRowBase + dx] = toneMapBt2020LinearToArgb(sr * ootfGain, sg * ootfGain, sb * ootfGain)
-                } else {
-                    val ri = (r * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
-                    val gi = (g * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
-                    val bi = (b * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
-                    out[dstRowBase + dx] = ALPHA_OPAQUE or (ri shl SHIFT_RED) or (gi shl SHIFT_GREEN) or bi
-                }
+                out[dstRowBase + dx] =
+                    when (transfer) {
+                        YuvTransferFunction.PQ -> {
+                            val linR = pqToLinear(r.toDouble()) / SDR_REF_WHITE_NITS
+                            val linG = pqToLinear(g.toDouble()) / SDR_REF_WHITE_NITS
+                            val linB = pqToLinear(b.toDouble()) / SDR_REF_WHITE_NITS
+                            toneMapBt2020LinearToArgb(linR, linG, linB)
+                        }
+
+                        YuvTransferFunction.HLG -> {
+                            val sr = hlgInverseOetfChannel(r.toDouble())
+                            val sg = hlgInverseOetfChannel(g.toDouble())
+                            val sb = hlgInverseOetfChannel(b.toDouble())
+                            val ys = 0.2627 * sr + 0.6780 * sg + 0.0593 * sb
+                            val ootfGain = max(ys, 1e-5).pow(HLG_OOTF_GAMMA_MINUS_ONE) * HLG_PEAK_NITS / SDR_REF_WHITE_NITS
+                            toneMapBt2020LinearToArgb(sr * ootfGain, sg * ootfGain, sb * ootfGain)
+                        }
+
+                        YuvTransferFunction.SDR -> {
+                            val ri = (r * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
+                            val gi = (g * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
+                            val bi = (b * MAX_8BIT).roundToInt().coerceIn(0, MASK_BYTE)
+                            ALPHA_OPAQUE or (ri shl SHIFT_RED) or (gi shl SHIFT_GREEN) or bi
+                        }
+                    }
             }
         }
         return out

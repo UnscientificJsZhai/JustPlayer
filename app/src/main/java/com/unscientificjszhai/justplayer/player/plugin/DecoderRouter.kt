@@ -303,7 +303,7 @@ internal class DecoderRouter(
             }
 
         return candidates.sortedWith(
-            compareBy<AudioPluginCandidate>(
+            compareBy(
                 { candidate -> if (explicitSessionPlugin?.component == candidate.record.trustKey.component) 0 else 1 },
                 { candidate -> if (explicitPreferredPlugin?.component == candidate.record.trustKey.component) 0 else 1 },
                 { candidate -> userOrderIndex[candidate.record.trustKey.component] ?: Int.MAX_VALUE },
@@ -433,7 +433,8 @@ internal class DecoderRouter(
      *
      * 8 位与 10 位能力独立协商：8 位要求 `FEATURE_VIDEO_8BIT_DECODE` + `YUV420P`，
      * 10 位要求 `FEATURE_VIDEO_10BIT_DECODE` + `YUV420P10LE`（HDR 轨同时要求 `supportsHdrMetadata`）；
-     * 不支持的位深（如 >10 位）或共享内存预算不足时干净过滤回退，严禁静默截断位深。
+     * 容量判定通过 [hasVideoPluginCapacity] 完成（在同轨重选与切换解码器场景下由宿主计入可释放/复用的活跃视频播放池预算），
+     * 不支持的位深（如 >10 位）或有效可用共享内存预算不足时干净过滤回退，严禁静默截断位深。
      *
      * @param format Media3 视频轨道格式。
      * @param trackId 可选稳定轨道标识。
@@ -454,7 +455,8 @@ internal class DecoderRouter(
     /**
      * 列出当前 8/10 位视频轨道全部已授权、兼容且健康的视频插件候选，供播放器「当前媒体视频解码器」菜单展示。
      *
-     * 仅在全局策略为 `DISABLED`、加密轨或超 10 位轨下返回空；在 `FORMAT_PREFERRED` 下不要求格式已预设。
+     * 仅在全局策略为 `DISABLED`、加密轨、超 10 位轨或经 [hasVideoPluginCapacity] 判定（含当前活跃视频播放池可回收额度后）仍超预算时返回空；
+     * 在 `FORMAT_PREFERRED` 下不要求格式已预设，便于用户临时选择同轨活跃或替换视频插件。
      *
      * @param format Media3 视频轨道格式。
      * @param trackId 可选稳定轨道标识。
@@ -576,7 +578,7 @@ internal class DecoderRouter(
             }
 
         return candidates.sortedWith(
-            compareBy<VideoPluginCandidate>(
+            compareBy(
                 { candidate -> if (explicitSessionPlugin?.component == candidate.record.trustKey.component) 0 else 1 },
                 { candidate -> if (explicitPreferredPlugin?.component == candidate.record.trustKey.component) 0 else 1 },
                 { candidate -> userOrderIndex[candidate.record.trustKey.component] ?: Int.MAX_VALUE },
@@ -724,18 +726,6 @@ internal class DecoderRouter(
         }
     }
 
-    /**
-     * 判断是否存在至少一个健康可用且未失败的 8 位视频插件能够解码 [format]。
-     *
-     * @param format 待评估视频轨道格式。
-     * @param trackId 可选稳定轨道标识。
-     * @return 存在可用视频插件候选时返回真。
-     */
-    fun hasEligibleVideoPlugin(
-        format: Format,
-        trackId: String = format.id.orEmpty(),
-    ): Boolean = resolveVideoPluginCandidates(format, trackId).isNotEmpty()
-
     @Suppress("LongParameterList", "CyclomaticComplexMethod") // 集中校验视频编解码器分辨率、8/10 位深、HDR 元数据、逐帧、封包转换与 Profile/Level。
     private fun matchVideoCodec(
         format: Format,
@@ -770,8 +760,8 @@ internal class DecoderRouter(
                 (!isHdrTrack || codec.supportsHdrMetadata) &&
                     (!requireFrameStep || codec.supportsFrameStep)
             val boundsMatch =
-                (codec.maxVideoWidth <= 0 || targetW <= codec.maxVideoWidth) &&
-                    (codec.maxVideoHeight <= 0 || targetH <= codec.maxVideoHeight) &&
+                codec.maxVideoWidth !in 1..<targetW &&
+                    codec.maxVideoHeight !in 1..<targetH &&
                     requiredPacketSize <= codec.maxInputBytes
             val profileLevelMatch =
                 (codec.maxVideoProfile <= 0 || parsedProfile <= 0 || parsedProfile <= codec.maxVideoProfile) &&

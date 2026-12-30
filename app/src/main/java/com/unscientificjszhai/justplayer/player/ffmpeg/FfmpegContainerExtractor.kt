@@ -630,9 +630,6 @@ internal class FfmpegContainerExtractor(
         /** JNI 色彩空间约定编码：ITU-R BT.709。 */
         internal const val JNI_COLOR_SPACE_BT709 = COLOR_SPACE_BT709
 
-        /** JNI 色彩空间约定编码：ITU-R BT.601。 */
-        internal const val JNI_COLOR_SPACE_BT601 = COLOR_SPACE_BT601
-
         /** JNI 色彩空间约定编码：ITU-R BT.2020。 */
         internal const val JNI_COLOR_SPACE_BT2020 = COLOR_SPACE_BT2020
 
@@ -650,15 +647,6 @@ internal class FfmpegContainerExtractor(
 
         /** JNI 传递特性约定编码：HLG (ARIB STD-B67)。 */
         internal const val JNI_COLOR_TRANSFER_HLG = COLOR_TRANSFER_HLG
-
-        /** JNI 传递特性约定编码：线性光。 */
-        internal const val JNI_COLOR_TRANSFER_LINEAR = COLOR_TRANSFER_LINEAR
-
-        /** JNI 传递特性约定编码：sRGB。 */
-        internal const val JNI_COLOR_TRANSFER_SRGB = COLOR_TRANSFER_SRGB
-
-        /** JNI 传递特性约定编码：Gamma 2.2。 */
-        internal const val JNI_COLOR_TRANSFER_GAMMA_2_2 = COLOR_TRANSFER_GAMMA_2_2
 
         private val FORMAT_NAME_PREFIXES =
             listOf(

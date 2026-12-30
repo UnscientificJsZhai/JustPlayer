@@ -90,6 +90,10 @@ internal interface PluginVideoSessionHandle : Closeable {
     /** 当前会话活跃的 Seek/Flush 代次。 */
     val activeGeneration: Long
 
+    /** 会话首次进入关闭态时原子锁定的终止快照；活跃未关闭时为空。 */
+    val terminationInfo: PluginSessionTermination?
+        get() = null
+
     /**
      * 提交一帧已经过宿主封包规范化的视频压缩包。
      *
@@ -211,10 +215,14 @@ internal sealed interface PluginVideoOpenResult {
      *
      * @property category 故障分类（格式不支持、并发满/预算不足良性降级或崩溃超时）。
      * @property reason 宿主受控脱敏原因。
+     * @property sessionId 本次尝试对应的会话标识（用于与连接管理器绑定故障去重及信任纪元归属校验），未生成时为空。
+     * @property pluginVersionCode 绑定前实时核验到的插件版本号（避免选路与绑定间同签名升级导致回传旧候选版本），未核验时为空。
      */
     data class Failed(
         val category: PluginFailureCategory,
         val reason: String,
+        val sessionId: String? = null,
+        val pluginVersionCode: Long? = null,
     ) : PluginVideoOpenResult
 }
 
@@ -265,6 +273,7 @@ internal class DefaultPluginVideoSessionOpener(
             connectionManager.connectAndVerify(
                 component = component,
                 enforceConcurrencyLimit = true,
+                sessionId = sessionToken,
                 onUnexpectedDisconnect = {
                     activeClient?.terminateWithError(
                         reason = "remote_isolated_process_died",
@@ -275,22 +284,15 @@ internal class DefaultPluginVideoSessionOpener(
         val connection =
             when (connectOutcome) {
                 is PluginConnectOutcome.Success -> connectOutcome.connection
-                is PluginConnectOutcome.Failure -> {
-                    val category =
-                        when (connectOutcome.reason) {
-                            PluginBindFailureReason.RESOURCE_EXHAUSTED ->
-                                PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
-
-                            PluginBindFailureReason.PROTOCOL_INCOMPATIBLE,
-                            PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
-                            PluginBindFailureReason.ABI_OR_PAGE_ALIGNMENT_ERROR,
-                            -> PluginFailureCategory.UNSUPPORTED_FORMAT
-
-                            else -> PluginFailureCategory.CRASH_OR_TIMEOUT
-                        }
-                    return PluginVideoOpenResult.Failed(category, connectOutcome.detail)
-                }
+                is PluginConnectOutcome.Failure ->
+                    return PluginVideoOpenResult.Failed(
+                        category = mapBindFailureCategory(connectOutcome.reason),
+                        reason = connectOutcome.detail,
+                        sessionId = sessionToken,
+                        pluginVersionCode = connectOutcome.verifiedVersionCode,
+                    )
             }
+        val actualVersionCode = connection.capabilitiesSnapshot.versionCode
 
         val negotiatedMaxInput =
             minOf(
@@ -318,8 +320,10 @@ internal class DefaultPluginVideoSessionOpener(
         if (pool == null) {
             connection.close()
             return PluginVideoOpenResult.Failed(
-                PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL,
-                "共享视频缓冲池超出宿主全局内存预算",
+                category = PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL,
+                reason = "共享视频缓冲池超出宿主全局内存预算",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
             )
         }
 
@@ -345,7 +349,12 @@ internal class DefaultPluginVideoSessionOpener(
             )
         if (client == null) {
             connection.close()
-            return PluginVideoOpenResult.Failed(PluginFailureCategory.UNSUPPORTED_FORMAT, "插件拒绝创建视频解码会话")
+            return PluginVideoOpenResult.Failed(
+                category = PluginFailureCategory.UNSUPPORTED_FORMAT,
+                reason = "插件拒绝创建视频解码会话",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
+            )
         }
         activeClient = client
         connection.addCloseListener {
@@ -356,12 +365,17 @@ internal class DefaultPluginVideoSessionOpener(
         }
         if (connection.isClosed) {
             client.close()
-            return PluginVideoOpenResult.Failed(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL, "插件连接在打开期间已失效")
+            return PluginVideoOpenResult.Failed(
+                category = PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL,
+                reason = "插件连接在打开期间已失效",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
+            )
         }
         return PluginVideoOpenResult.Opened(
             ClientBackedVideoSessionHandle(
                 component = component,
-                pluginVersionCode = candidate.snapshot.versionCode,
+                pluginVersionCode = actualVersionCode,
                 sessionId = sessionToken,
                 decoderDisplayName =
                     formatPluginVideoDecoderName(
@@ -373,6 +387,19 @@ internal class DefaultPluginVideoSessionOpener(
             ),
         )
     }
+
+    private fun mapBindFailureCategory(reason: PluginBindFailureReason): PluginFailureCategory =
+        when (reason) {
+            PluginBindFailureReason.RESOURCE_EXHAUSTED ->
+                PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
+
+            PluginBindFailureReason.PROTOCOL_INCOMPATIBLE,
+            PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
+            PluginBindFailureReason.ABI_OR_PAGE_ALIGNMENT_ERROR,
+            -> PluginFailureCategory.UNSUPPORTED_FORMAT
+
+            else -> PluginFailureCategory.CRASH_OR_TIMEOUT
+        }
 
     /** 提供净化后的插件视频解码器展示名称与 Media3 色彩枚举映射辅助方法。 */
     internal companion object {
@@ -452,6 +479,9 @@ private class ClientBackedVideoSessionHandle(
     override val activeGeneration: Long
         get() = client.stateMachine.activeGeneration
 
+    override val terminationInfo: PluginSessionTermination?
+        get() = client.stateMachine.terminationInfo
+
     override fun submitPacket(
         packetBytes: ByteArray,
         ptsUs: Long,
@@ -497,7 +527,7 @@ private class ClientBackedVideoSessionHandle(
  * @property ptsUs 原始微秒呈现时间戳。
  * @property flags 样本标志位（关键帧、仅解码等）。
  */
-private data class BufferedVideoReplayPacket(
+private class BufferedVideoReplayPacket(
     val bytes: ByteArray,
     val ptsUs: Long,
     val flags: Int,
@@ -904,8 +934,8 @@ internal class PluginVideoRenderer(
                 onBackendFailed(
                     DecoderRouter.canonicalTrackId(format),
                     candidate.record.trustKey.component,
-                    candidate.snapshot.versionCode,
-                    "open_${candidate.record.trustKey.component.flattenedKey}_${System.nanoTime()}",
+                    openResult.pluginVersionCode ?: candidate.snapshot.versionCode,
+                    openResult.sessionId ?: "open_${candidate.record.trustKey.component.flattenedKey}_${System.nanoTime()}",
                     openResult.category,
                     openResult.reason,
                 )
@@ -969,9 +999,10 @@ internal class PluginVideoRenderer(
                 PluginSubmitOutcome.INVALID_STATE -> {
                     pendingReplayPackets.clear()
                     pendingReplayDrainOnComplete = false
+                    val (category, reason) = resolveClosedVideoSessionFailure(session, "video_replay_submit_failed")
                     handleActiveSessionFailure(
-                        category = PluginFailureCategory.CRASH_OR_TIMEOUT,
-                        reason = "video_replay_submit_failed",
+                        category = category,
+                        reason = reason,
                         errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
                     )
                     return false
@@ -1097,6 +1128,14 @@ internal class PluginVideoRenderer(
             onMetricsUpdated(metrics)
             return
         }
+        if (session.invalidDescriptorCount() > 0L) {
+            handleActiveSessionFailure(
+                category = PluginFailureCategory.INVALID_SHARED_DESCRIPTOR,
+                reason = "video_invalid_descriptor_rejected",
+                errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+            )
+            return
+        }
         // 兜底兼容：旧版不支持同会话输出池热替换的插件按重建会话方式扩容
         val oldSession = activeSession.also { activeSession = null }
         runCatching { oldSession?.close() }
@@ -1220,10 +1259,21 @@ internal class PluginVideoRenderer(
         }
 
         // 在 GL 上传读取共享内存平面全程钉住映射引用计数，杜绝断连竞态下的 Use-After-Unmap
-        val renderResult =
-            session.withOutputPoolPinned { frameSink.renderPluginVideoFrame(frame) }
-                ?: SoftwareFrameRenderResult.FAILED
-        return when (renderResult) {
+        val pinnedResult = session.withOutputPoolPinned { frameSink.renderPluginVideoFrame(frame) }
+        if (pinnedResult == null) {
+            releasePendingFrameOnce()
+            if (session.terminationInfo != null) {
+                val (category, reason) = resolveClosedVideoSessionFailure(session, "video_pool_closed")
+                handleActiveSessionFailure(
+                    category = category,
+                    reason = reason,
+                    errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+                )
+                return false
+            }
+            return true
+        }
+        return when (pinnedResult) {
             SoftwareFrameRenderResult.RENDERED -> {
                 releasePendingFrameOnce()
                 counters.renderedOutputBufferCount++
@@ -1337,9 +1387,10 @@ internal class PluginVideoRenderer(
 
             PluginSubmitOutcome.INVALID_STATE -> {
                 pendingInputPacket = null
+                val (category, reason) = resolveClosedVideoSessionFailure(session, "video_submit_invalid_state")
                 handleActiveSessionFailure(
-                    category = PluginFailureCategory.CRASH_OR_TIMEOUT,
-                    reason = "video_submit_invalid_state",
+                    category = category,
+                    reason = reason,
                     errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
                 )
                 false
@@ -1390,8 +1441,6 @@ internal class PluginVideoRenderer(
 
     private fun checkSessionHealthAndStall() {
         val session = activeSession ?: return
-        // Surface 暂不可用或处于待呈现等待态（等待播放时钟或渲染表面重建）不计为插件无进展超时
-        if (pendingFrame != null) return
         if (session.invalidDescriptorCount() > 0L) {
             handleActiveSessionFailure(
                 category = PluginFailureCategory.INVALID_SHARED_DESCRIPTOR,
@@ -1400,6 +1449,8 @@ internal class PluginVideoRenderer(
             )
             return
         }
+        // Surface 暂不可用或处于待呈现等待态（等待播放时钟或渲染表面重建）不计为插件无进展超时
+        if (pendingFrame != null) return
         if (session.diagnoseProgress() == PluginProgressDiagnosis.STALLED_TIMEOUT) {
             handleActiveSessionFailure(
                 category = PluginFailureCategory.CRASH_OR_TIMEOUT,
@@ -1409,6 +1460,27 @@ internal class PluginVideoRenderer(
         }
     }
 
+    private fun resolveClosedVideoSessionFailure(
+        session: PluginVideoSessionHandle,
+        fallbackReason: String,
+    ): Pair<PluginFailureCategory, String> {
+        val term = session.terminationInfo
+        if (term != null) {
+            return term.toFailureCategory() to "plugin_video_error_${term.errorCode}"
+        }
+        val polled = session.pollEvent(0L)
+        if (polled is PluginSessionEvent.Error) {
+            val category =
+                when (polled.errorCode) {
+                    DecoderPluginContract.ERROR_UNSUPPORTED_FORMAT -> PluginFailureCategory.UNSUPPORTED_FORMAT
+                    DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER -> PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
+                    else -> PluginFailureCategory.CRASH_OR_TIMEOUT
+                }
+            return category to "plugin_video_error_${polled.errorCode}"
+        }
+        return PluginFailureCategory.CRASH_OR_TIMEOUT to fallbackReason
+    }
+
     private fun handleActiveSessionFailure(
         category: PluginFailureCategory,
         reason: String,
@@ -1416,6 +1488,16 @@ internal class PluginVideoRenderer(
     ) {
         val failed = activeSession
         val format = inputFormat
+        // 活跃期一旦拒绝过非法描述符，即使后续紧接着发生并发禁用或输出池关闭，也必须优先上报非法描述符触发立即隔离
+        val hadInvalidDescriptor = failed != null && failed.invalidDescriptorCount() > 0L
+        val effectiveCategory =
+            if (hadInvalidDescriptor) PluginFailureCategory.INVALID_SHARED_DESCRIPTOR else category
+        val effectiveReason =
+            if (hadInvalidDescriptor && category != PluginFailureCategory.INVALID_SHARED_DESCRIPTOR) {
+                "video_invalid_descriptor_rejected"
+            } else {
+                reason
+            }
         releaseActiveSession()
         if (failed != null) {
             onBackendFailed(
@@ -1423,8 +1505,8 @@ internal class PluginVideoRenderer(
                 failed.component,
                 failed.pluginVersionCode,
                 failed.sessionId,
-                category,
-                reason,
+                effectiveCategory,
+                effectiveReason,
             )
         }
         // 第一级恢复：首帧产出前同轨还有下一候选 8 位视频插件，渲染器内部无缝热切并重放关键帧首包
@@ -1434,7 +1516,7 @@ internal class PluginVideoRenderer(
         }
         // 第二级恢复：运行期崩溃或同轨插件耗尽，抛回引擎尝试内置软解/系统兜底/其他视频轨
         throw createRendererException(
-            IllegalStateException("视频插件解码失败（$reason）"),
+            IllegalStateException("视频插件解码失败（$effectiveReason）"),
             format,
             errorCode,
         )

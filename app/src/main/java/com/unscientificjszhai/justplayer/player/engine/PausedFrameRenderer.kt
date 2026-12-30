@@ -1,7 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Bitmap
-import android.media.MediaExtractor
 import androidx.core.graphics.scale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -23,7 +22,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * 缓存命中时直接通过 [PausedVideoLayer.drawFrame] 快速上屏，后台异步推进前向连续解码和后向跨关键帧批量预载；
  * 后端发生故障或暂停隔离进程死亡时自动切换至下一可用回退后端。
  *
- * @param layer 负责承载暂停画面、画幅比例与字幕覆盖层的图层控制器。
+ * @param drawFrame 负责将解码完成的暂停帧位图绘制到暂停图层的回调。
  * @param backendFactories 按优先级排列的暂停解码后端创建工厂列表（至少提供一个）。
  */
 @Suppress("TooManyFunctions") // 集中管理暂停帧滑动窗口缓存、请求抢占取消、双向预载与多后端故障回退。
@@ -43,22 +42,6 @@ internal class PausedFrameRenderer(
     ) : this(
         drawFrame = layer::drawFrame,
         backendFactories = backendFactories,
-    )
-
-    /**
-     * 兼容既有调用与独立回归的便捷构造器：默认仅使用原生离屏 `MediaCodec` 暂停解码后端。
-     *
-     * @param layer 负责承载暂停画面、画幅比例与字幕覆盖层的图层控制器。
-     * @param targetMaxEdgePx 缓存帧长边像素上限。
-     * @param configureSource 为新建提取器绑定数据源并返回目标视频轨下标的回调。
-     */
-    constructor(
-        layer: PausedVideoLayer,
-        targetMaxEdgePx: Int,
-        configureSource: (MediaExtractor) -> Int?,
-    ) : this(
-        layer = layer,
-        backendFactories = listOf { MediaCodecPausedFrameBackend(targetMaxEdgePx, configureSource) },
     )
 
     @Volatile
@@ -160,7 +143,7 @@ internal class PausedFrameRenderer(
     }
 
     /**
-     * 预载锚点及其前后双向帧缓存而不向 [layer] 提交画面，用于刚启用逐帧查看时保持原生暂停画面零抖动。
+     * 预载锚点及其前后双向帧缓存而不向暂停图层提交画面，用于刚启用逐帧查看时保持原生暂停画面零抖动。
      *
      * @param anchorUs 当前锚点帧的呈现时间戳，单位为微秒。
      * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。
@@ -172,7 +155,7 @@ internal class PausedFrameRenderer(
     ): Boolean = prepareInitialPreload(FrameTimestampKey(anchorUs, 0), windowPtsUs)
 
     /**
-     * 预载指定稳定锚点标识及其前后双向帧缓存而不向 [layer] 提交画面。
+     * 预载指定稳定锚点标识及其前后双向帧缓存而不向暂停图层提交画面。
      *
      * @param anchor 当前锚点帧的稳定标识。
      * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。

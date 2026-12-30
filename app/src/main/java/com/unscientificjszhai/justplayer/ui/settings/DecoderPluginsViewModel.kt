@@ -408,7 +408,7 @@ class DecoderPluginsViewModel
                     plugin.isAuthorized &&
                         plugin.verifiedSnapshot?.codecs?.any { it.mediaType == DecoderPluginContract.MEDIA_TYPE_AUDIO } == true
                 }.sortedWith(
-                    compareBy<ManagedPluginSnapshot>(
+                    compareBy(
                         { orderIdx[it.component.flattenedKey] ?: Int.MAX_VALUE },
                         { it.component.flattenedKey },
                     ),
@@ -448,7 +448,7 @@ class DecoderPluginsViewModel
                         hasVideoFeature &&
                         snap.codecs.any(::supportsSupportedVideoBitDepth)
                 }.sortedWith(
-                    compareBy<ManagedPluginSnapshot>(
+                    compareBy(
                         { orderIdx[it.component.flattenedKey] ?: Int.MAX_VALUE },
                         { it.component.flattenedKey },
                     ),

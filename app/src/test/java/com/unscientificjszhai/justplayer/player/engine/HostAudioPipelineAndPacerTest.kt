@@ -1,18 +1,37 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.media.AudioDeviceInfo
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.AuxEffectInfo
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Timeline
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.util.Clock
+import androidx.media3.common.util.HandlerWrapper
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioOutputProvider
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.source.MediaSource
 import com.unscientificjszhai.justplayer.domain.model.EqualizerCurve
 import com.unscientificjszhai.justplayer.player.plugin.PluginAudioOutputPacer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -39,8 +58,8 @@ class HostAudioPipelineAndPacerTest {
         assertEquals(AudioFormat.NOT_SET, downmix.configure(fmt))
         assertEquals(AudioFormat.NOT_SET, bridge.configure(fmt))
         effects.flush(AudioProcessor.StreamMetadata.DEFAULT)
-        assertFalse(downmix.isActive())
-        assertFalse(bridge.isActive())
+        assertFalse(downmix.isActive)
+        assertFalse(bridge.isActive)
 
         val sourceSamples = ShortArray(256) { idx -> ((idx * 257) - 32_000).toShort() }
         val inBuf = ByteBuffer.allocate(sourceSamples.size * Short.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
@@ -287,5 +306,282 @@ class HostAudioPipelineAndPacerTest {
             caughtChecked = true
         }
         assertTrue("HostProcessingAudioSink.configure 必须将格式错误包装为受检 ConfigurationException", caughtChecked)
+    }
+
+    /**
+     * 测试场景：通过 [HostProcessingAudioSink] 调用 `AudioSink` 的全部 Java `default` 方法与 `configure(AudioSink.AudioSinkConfig)`。
+     * 触发操作：依次触发 `setPlayerId`、`setClock`、`getFormatOffloadSupport`、`getAudioCapabilities`、`setPreferredDevice`、
+     * `setVirtualDeviceId`、`setOutputStreamOffsetUs`、`audioTrackBufferSizeUs`、`setOffloadMode`、`setOffloadDelayPadding`、
+     * `setAudioOutputProvider` 以及针对 RAW Float PCM 与压缩直通格式的 `configure(AudioSinkConfig)`。
+     * 预期结果：所有方法均准确透传到底层 `delegate`（不落入接口空默认实现且不引发 `configure` 相互递归），
+     * 其中 RAW Float PCM 经宿主链转换为 16-bit PCM 并保留 `AudioSinkConfig` 扩展字段，压缩格式原样直通。
+     */
+    @Test
+    @Suppress("DEPRECATION")
+    fun hostProcessingAudioSink_forwardsAudioSinkJavaDefaultMethodsToDelegate() {
+        val delegate = RecordingDelegateAudioSink()
+        val sink =
+            HostProcessingAudioSink(
+                delegate = delegate,
+                effectsProcessor = AudioEffectsProcessor(),
+                downmixProcessor = HostStereoDownmixAudioProcessor(),
+                floatBridgeProcessor = FloatToPcm16BridgeAudioProcessor(),
+            )
+        val playerId = PlayerId.UNSET
+        val fakeClock = TestJvmClock()
+        val sampleRate = 48_000
+        val channels = 2
+        val virtualDeviceId = 42
+        val streamOffsetUs = 123_456L
+        val offloadDelayFrames = 512
+        val offloadPaddingFrames = 128
+        val preferredBufferOverride = 4096
+        val ac3Format =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.AUDIO_AC3)
+                .setSampleRate(sampleRate)
+                .setChannelCount(channels)
+                .build()
+        val rawFloatFormat =
+            Format
+                .Builder()
+                .setSampleMimeType(MimeTypes.AUDIO_RAW)
+                .setSampleRate(sampleRate)
+                .setChannelCount(channels)
+                .setPcmEncoding(C.ENCODING_PCM_FLOAT)
+                .build()
+        val fakeProvider =
+            Proxy.newProxyInstance(
+                AudioOutputProvider::class.java.classLoader,
+                arrayOf(AudioOutputProvider::class.java),
+            ) { _, method, _ ->
+                when (method.returnType) {
+                    Boolean::class.javaPrimitiveType -> false
+                    else -> null
+                }
+            } as AudioOutputProvider
+
+        sink.setPlayerId(playerId)
+        sink.setClock(fakeClock)
+        val offloadSupport = sink.getFormatOffloadSupport(ac3Format)
+        assertEquals(null, sink.audioCapabilities)
+        sink.setPreferredDevice(null)
+        sink.setVirtualDeviceId(virtualDeviceId)
+        sink.setOutputStreamOffsetUs(streamOffsetUs)
+        val bufferSizeUs = sink.audioTrackBufferSizeUs
+        sink.setOffloadMode(AudioSink.OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED)
+        sink.setOffloadDelayPadding(offloadDelayFrames, offloadPaddingFrames)
+        sink.setAudioOutputProvider(fakeProvider)
+
+        assertEquals(1, delegate.setPlayerIdCallCount)
+        assertSame(playerId, delegate.lastPlayerId)
+        assertEquals(1, delegate.setClockCallCount)
+        assertSame(fakeClock, delegate.lastClock)
+        assertEquals(1, delegate.getFormatOffloadSupportCallCount)
+        assertEquals(delegate.offloadSupport, offloadSupport)
+        assertEquals(1, delegate.getAudioCapabilitiesCallCount)
+        assertEquals(1, delegate.setPreferredDeviceCallCount)
+        assertEquals(virtualDeviceId, delegate.lastVirtualDeviceId)
+        assertEquals(streamOffsetUs, delegate.lastOutputStreamOffsetUs)
+        assertEquals(delegate.bufferSizeUs, bufferSizeUs)
+        assertEquals(AudioSink.OFFLOAD_MODE_ENABLED_GAPLESS_NOT_REQUIRED, delegate.lastOffloadMode)
+        assertEquals(offloadDelayFrames, delegate.lastOffloadDelayFrames)
+        assertEquals(offloadPaddingFrames, delegate.lastOffloadPaddingFrames)
+        assertSame(fakeProvider, delegate.lastAudioOutputProvider)
+
+        // 验证 configure(AudioSinkConfig) 正确走宿主链转 S16 并保留扩展元数据，且不递归调用三参数重载
+        val periodId = MediaSource.MediaPeriodId("period_config")
+        val rawConfig =
+            AudioSink.AudioSinkConfig
+                .Builder(rawFloatFormat)
+                .setPreferredBufferSizeOverride(preferredBufferOverride)
+                .setTimeline(Timeline.EMPTY)
+                .setMediaPeriodId(periodId)
+                .build()
+        sink.configure(rawConfig)
+        assertEquals(1, delegate.configureConfigCallCount)
+        assertEquals(0, delegate.configureLegacyCallCount)
+        val forwardedRawConfig = checkNotNull(delegate.lastAudioSinkConfig)
+        assertEquals(C.ENCODING_PCM_16BIT, forwardedRawConfig.format.pcmEncoding)
+        assertEquals(preferredBufferOverride, forwardedRawConfig.preferredBufferSizeOverride)
+        assertSame(Timeline.EMPTY, forwardedRawConfig.timeline)
+        assertEquals(periodId, forwardedRawConfig.mediaPeriodId)
+
+        // 验证非 RAW 压缩直通格式直接原样透传 AudioSinkConfig
+        val passthroughConfig = AudioSink.AudioSinkConfig.Builder(ac3Format).build()
+        sink.configure(passthroughConfig)
+        assertEquals(2, delegate.configureConfigCallCount)
+        assertEquals(0, delegate.configureLegacyCallCount)
+        assertEquals(MimeTypes.AUDIO_AC3, delegate.lastAudioSinkConfig?.format?.sampleMimeType)
+    }
+
+    /** 记录全部 `AudioSink`（含 Java `default` 方法）调用轨迹的纯 JVM 测试替身。 */
+    @Suppress("TooManyFunctions") // 实现 Media3 AudioSink 接口以校验代理透传行为。
+    private class RecordingDelegateAudioSink : AudioSink {
+        val offloadSupport: AudioOffloadSupport =
+            AudioOffloadSupport
+                .Builder()
+                .setIsFormatSupported(true)
+                .setIsGaplessSupported(true)
+                .build()
+        val bufferSizeUs: Long = 98_765L
+
+        var setPlayerIdCallCount = 0
+        var lastPlayerId: PlayerId? = null
+        var setClockCallCount = 0
+        var lastClock: Clock? = null
+        var getFormatOffloadSupportCallCount = 0
+        var getAudioCapabilitiesCallCount = 0
+        var setPreferredDeviceCallCount = 0
+        var lastVirtualDeviceId = C.INDEX_UNSET
+        var lastOutputStreamOffsetUs = C.TIME_UNSET
+        var lastOffloadMode = AudioSink.OFFLOAD_MODE_DISABLED
+        var lastOffloadDelayFrames = -1
+        var lastOffloadPaddingFrames = -1
+        var lastAudioOutputProvider: AudioOutputProvider? = null
+        var configureLegacyCallCount = 0
+        var configureConfigCallCount = 0
+        var lastAudioSinkConfig: AudioSink.AudioSinkConfig? = null
+
+        private var playbackParameters = PlaybackParameters.DEFAULT
+
+        override fun setListener(listener: AudioSink.Listener) = Unit
+
+        override fun setPlayerId(playerId: PlayerId?) {
+            setPlayerIdCallCount++
+            lastPlayerId = playerId
+        }
+
+        override fun setClock(clock: Clock) {
+            setClockCallCount++
+            lastClock = clock
+        }
+
+        override fun supportsFormat(format: Format): Boolean = true
+
+        override fun getFormatSupport(format: Format): Int = AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY
+
+        override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport {
+            getFormatOffloadSupportCallCount++
+            return offloadSupport
+        }
+
+        override fun getCurrentPositionUs(sourceEnded: Boolean): Long = AudioSink.CURRENT_POSITION_NOT_SET
+
+        @Deprecated("Deprecated in Media3 AudioSink.")
+        override fun configure(
+            inputFormat: Format,
+            specifiedBufferSize: Int,
+            outputChannels: IntArray?,
+        ) {
+            configureLegacyCallCount++
+        }
+
+        override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
+            configureConfigCallCount++
+            lastAudioSinkConfig = audioSinkConfig
+        }
+
+        override fun play() = Unit
+
+        override fun handleDiscontinuity() = Unit
+
+        override fun handleBuffer(
+            buffer: ByteBuffer,
+            presentationTimeUs: Long,
+            encodedAccessUnitCount: Int,
+        ): Boolean = true
+
+        override fun playToEndOfStream() = Unit
+
+        override fun isEnded(): Boolean = false
+
+        override fun hasPendingData(): Boolean = false
+
+        override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
+            this.playbackParameters = playbackParameters
+        }
+
+        override fun getPlaybackParameters(): PlaybackParameters = playbackParameters
+
+        override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) = Unit
+
+        override fun getSkipSilenceEnabled(): Boolean = false
+
+        override fun setAudioAttributes(audioAttributes: AudioAttributes) = Unit
+
+        override fun getAudioAttributes(): AudioAttributes? = null
+
+        override fun getAudioCapabilities(): AudioCapabilities? {
+            getAudioCapabilitiesCallCount++
+            return null
+        }
+
+        override fun setAudioSessionId(audioSessionId: Int) = Unit
+
+        override fun setAuxEffectInfo(auxEffectInfo: AuxEffectInfo) = Unit
+
+        override fun setPreferredDevice(audioDeviceInfo: AudioDeviceInfo?) {
+            setPreferredDeviceCallCount++
+        }
+
+        override fun setVirtualDeviceId(virtualDeviceId: Int) {
+            lastVirtualDeviceId = virtualDeviceId
+        }
+
+        override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+            lastOutputStreamOffsetUs = outputStreamOffsetUs
+        }
+
+        override fun getAudioTrackBufferSizeUs(): Long = bufferSizeUs
+
+        override fun enableTunnelingV21() = Unit
+
+        override fun disableTunneling() = Unit
+
+        override fun setOffloadMode(offloadMode: Int) {
+            lastOffloadMode = offloadMode
+        }
+
+        override fun setOffloadDelayPadding(
+            delayInFrames: Int,
+            paddingInFrames: Int,
+        ) {
+            lastOffloadDelayFrames = delayInFrames
+            lastOffloadPaddingFrames = paddingInFrames
+        }
+
+        override fun setAudioOutputProvider(audioOutputProvider: AudioOutputProvider) {
+            lastAudioOutputProvider = audioOutputProvider
+        }
+
+        override fun setVolume(volume: Float) = Unit
+
+        override fun pause() = Unit
+
+        override fun flush() = Unit
+
+        override fun reset() = Unit
+
+        override fun release() = Unit
+    }
+
+    /** 纯 JVM 单测专用的轻量可控时钟替身。 */
+    private class TestJvmClock : Clock {
+        override fun currentTimeMillis(): Long = 1_000L
+
+        override fun elapsedRealtime(): Long = 1_000L
+
+        override fun uptimeMillis(): Long = 1_000L
+
+        override fun nanoTime(): Long = 1_000_000L
+
+        override fun createHandler(
+            looper: Looper,
+            callback: Handler.Callback?,
+        ): HandlerWrapper = error("JVM 单测不创建 Handler")
+
+        override fun onThreadBlocked() = Unit
     }
 }

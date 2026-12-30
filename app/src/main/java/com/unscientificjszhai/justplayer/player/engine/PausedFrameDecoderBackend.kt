@@ -1155,6 +1155,7 @@ internal class PluginPausedFrameBackend(
             connectionManager.connectAndVerify(
                 component = component,
                 enforceConcurrencyLimit = true,
+                sessionId = sessionToken,
                 onUnexpectedDisconnect = {
                     openedClient?.terminateWithError(
                         reason = "plugin_pause_process_died",
@@ -1238,6 +1239,7 @@ internal class PluginPausedFrameBackend(
             inputSlotBytes = inputSlotBytes,
             outputSlotCount = PAUSE_PREFERRED_OUTPUT_SLOTS,
             inputSlotCount = PAUSE_PREFERRED_INPUT_SLOTS,
+            isPlaybackPool = false,
         ) ?: PluginSharedBufferPool.allocateVideoDefault(
             sessionToken = sessionToken,
             width = width,
@@ -1247,6 +1249,7 @@ internal class PluginPausedFrameBackend(
             inputSlotBytes = inputSlotBytes,
             outputSlotCount = 1,
             inputSlotCount = PAUSE_PREFERRED_INPUT_SLOTS,
+            isPlaybackPool = false,
         )
 
     private fun openPacketReader(): PausedPacketReader {
@@ -1335,7 +1338,7 @@ internal class PluginPausedFrameBackend(
  * @property ptsUs 原始呈现时间戳（微秒）。
  * @property isKeyFrame 是否为关键帧同步样本。
  */
-private data class ReadSamplePacket(
+private class ReadSamplePacket(
     val bytes: ByteArray,
     val ptsUs: Long,
     val isKeyFrame: Boolean,
@@ -1472,8 +1475,7 @@ internal fun computeScaledCacheSize(
  * @return 规范化后的旋转角度（`0`、`90`、`180` 或 `270`）。
  */
 internal fun normalizeRotationDegrees(degrees: Int): Int {
-    val mod = ((degrees % FULL_CIRCLE_DEGREES) + FULL_CIRCLE_DEGREES) % FULL_CIRCLE_DEGREES
-    return when (mod) {
+    return when (val mod = ((degrees % FULL_CIRCLE_DEGREES) + FULL_CIRCLE_DEGREES) % FULL_CIRCLE_DEGREES) {
         ROTATION_DEGREES_90, ROTATION_DEGREES_180, ROTATION_DEGREES_270 -> mod
         else -> 0
     }

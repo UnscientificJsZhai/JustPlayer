@@ -66,7 +66,6 @@ import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegContainerExtractor
 import com.unscientificjszhai.justplayer.player.ffmpeg.FfmpegLibrary
 import com.unscientificjszhai.justplayer.player.ffmpeg.LibassBridge
 import com.unscientificjszhai.justplayer.player.ffmpeg.SoftwareFrameRenderResult
-import com.unscientificjszhai.justplayer.player.plugin.AudioRoutingPolicy
 import com.unscientificjszhai.justplayer.player.plugin.DecoderBackendId
 import com.unscientificjszhai.justplayer.player.plugin.DecoderRouter
 import com.unscientificjszhai.justplayer.player.plugin.PluginAudioActiveState
@@ -86,7 +85,6 @@ import com.unscientificjszhai.justplayer.player.plugin.PluginVideoSessionMetrics
 import com.unscientificjszhai.justplayer.player.plugin.PluginVideoSessionOpener
 import com.unscientificjszhai.justplayer.player.plugin.SoftwareVideoFrameSink
 import com.unscientificjszhai.justplayer.player.plugin.ValidatedPluginVideoFrame
-import com.unscientificjszhai.justplayer.player.plugin.VideoRoutingPolicy
 import com.unscientificjszhai.justplayer.plugin.protocol.DecoderPluginContract
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -547,13 +545,8 @@ class ExoFfmpegPlayerEngine
 
         private val pluginMemoryBudgetGuard: PluginMemoryBudgetGuard
             get() = pluginCoordinator.budgetGuard
-        private var pluginRegistryManager: PluginRegistryManager? = null
-        private var pluginAudioSessionOpener: PluginAudioSessionOpener? = null
-        private var pluginVideoSessionOpener: PluginVideoSessionOpener? = null
         private var currentDecoderRouter: DecoderRouter? = null
         private var currentRenderersFactory: HybridRenderersFactory? = null
-        private var audioRoutingPolicyOverride: AudioRoutingPolicy? = null
-        private var videoRoutingPolicyOverride: VideoRoutingPolicy? = null
         private var sessionAudioBackendOverrideKey: String? = null
         private var sessionVideoBackendOverrideKey: String? = null
         private var lastFailedPluginBackend: Pair<PluginComponentId, Long>? = null
@@ -4936,32 +4929,6 @@ class ExoFfmpegPlayerEngine
             current.value = PlaybackSessionState()
         }
 
-        /**
-         * 配置当前引擎实例使用的插件注册表、会话打开器与音频选路偏好（供阶段 3 设置页及集成测试注入）。
-         *
-         * @param registryManager 已初始化的插件注册表管理器。
-         * @param sessionOpener 可选自定义音频插件会话打开器，为空时自动基于 [PluginConnectionManager] 构造默认实现。
-         * @param routingPolicy 可选音频选路偏好覆盖，为空时按全局播放选项动态推导。
-         */
-        internal fun configurePluginAudioRuntime(
-            registryManager: PluginRegistryManager,
-            sessionOpener: PluginAudioSessionOpener? = null,
-            routingPolicy: AudioRoutingPolicy? = null,
-        ) {
-            pluginRegistryManager = registryManager
-            pluginAudioSessionOpener = sessionOpener
-            audioRoutingPolicyOverride = routingPolicy
-        }
-
-        /**
-         * 更新当前引擎的音频选路偏好覆盖（如按格式首选、当前媒体临时覆盖或插件排序）。
-         *
-         * @param policy 新的音频选路偏好；为空时恢复默认自动补充/软件音频优先策略。
-         */
-        internal fun setAudioRoutingPolicy(policy: AudioRoutingPolicy?) {
-            audioRoutingPolicyOverride = policy
-        }
-
         private fun buildHybridRenderersFactory(options: ExoFfmpegOptions): HybridRenderersFactory {
             val router = buildAudioDecoderRouter(options)
             currentDecoderRouter = router
@@ -5147,21 +5114,13 @@ class ExoFfmpegPlayerEngine
             return DecoderRouter(
                 eligiblePluginsProvider = { registry.getEligiblePlugins() },
                 policyProvider = {
-                    val override = audioRoutingPolicyOverride
-                    if (override != null) {
-                        override.copy(
-                            preferSoftwareAudio = override.preferSoftwareAudio || options.preferFfmpegAudio,
-                            stereoDownmixEnabled = override.stereoDownmixEnabled || options.stereoDownmixEnabled,
-                        )
-                    } else {
-                        PluginPreferenceCodec.toAudioRoutingPolicy(
-                            preferences = settings.advanced.pluginPreferences,
-                            preferSoftwareAudio = options.preferFfmpegAudio,
-                            stereoDownmixEnabled = options.stereoDownmixEnabled,
-                            authorizedComponents = registry.getAllTrustedRecords().keys,
-                            sessionOverrideKey = sessionAudioBackendOverrideKey,
-                        )
-                    }
+                    PluginPreferenceCodec.toAudioRoutingPolicy(
+                        preferences = settings.advanced.pluginPreferences,
+                        preferSoftwareAudio = options.preferFfmpegAudio,
+                        stereoDownmixEnabled = options.stereoDownmixEnabled,
+                        authorizedComponents = registry.getAllTrustedRecords().keys,
+                        sessionOverrideKey = sessionAudioBackendOverrideKey,
+                    )
                 },
                 failedBackendsProvider = { faultIsolator.failedAudioBackendKeys },
                 hasPluginCapacity = {
@@ -5170,41 +5129,39 @@ class ExoFfmpegPlayerEngine
                             DecoderPluginContract.DEFAULT_AUDIO_INPUT_SLOT_BYTES.toLong() +
                             DecoderPluginContract.DEFAULT_AUDIO_OUTPUT_SLOT_COUNT.toLong() *
                             DecoderPluginContract.DEFAULT_AUDIO_OUTPUT_SLOT_BYTES.toLong()
-                    pluginMemoryBudgetGuard.canReserve(minAudioBytes)
+                    pluginMemoryBudgetGuard.canReserve(
+                        bytes = minAudioBytes,
+                        reclaimableBytes = pluginMemoryBudgetGuard.reservedAudioPlaybackBytes,
+                    )
                 },
                 videoPolicyProvider = {
-                    val override = videoRoutingPolicyOverride
-                    if (override != null) {
-                        override.copy(
-                            hardwareEnabled = override.hardwareEnabled && options.hardwareEnabled,
-                            hdrDisplayAvailable = override.hdrDisplayAvailable || hdrDisplay(),
-                        )
-                    } else {
-                        PluginPreferenceCodec.toVideoRoutingPolicy(
-                            preferences = settings.advanced.pluginPreferences,
-                            hardwareEnabled = options.hardwareEnabled,
-                            authorizedComponents = registry.getAllTrustedRecords().keys,
-                            sessionOverrideKey = sessionVideoBackendOverrideKey,
-                            hdrDisplayAvailable = hdrDisplay(),
-                        )
-                    }
+                    PluginPreferenceCodec.toVideoRoutingPolicy(
+                        preferences = settings.advanced.pluginPreferences,
+                        hardwareEnabled = options.hardwareEnabled,
+                        authorizedComponents = registry.getAllTrustedRecords().keys,
+                        sessionOverrideKey = sessionVideoBackendOverrideKey,
+                        hdrDisplayAvailable = hdrDisplay(),
+                    )
                 },
                 failedVideoBackendsProvider = { faultIsolator.failedVideoBackendKeys },
                 hasVideoPluginCapacity = { width, height, bitDepth ->
                     val neededBytes = PluginSharedBufferPool.computeDefaultVideoPoolBytes(width, height, bitDepth)
-                    neededBytes != null && pluginMemoryBudgetGuard.canReserve(neededBytes)
+                    neededBytes != null &&
+                        pluginMemoryBudgetGuard.canReserve(
+                            bytes = neededBytes,
+                            reclaimableBytes = pluginMemoryBudgetGuard.reservedVideoPlaybackBytes,
+                        )
                 },
             )
         }
 
-        private fun ensurePluginRegistryInitialized(): PluginRegistryManager =
-            pluginRegistryManager ?: pluginCoordinator.registryManager
+        private fun ensurePluginRegistryInitialized(): PluginRegistryManager = pluginCoordinator.registryManager
 
         private fun resolvePluginAudioSessionOpener(): PluginAudioSessionOpener =
-            pluginAudioSessionOpener ?: pluginCoordinator.createAudioSessionOpener()
+            pluginCoordinator.createAudioSessionOpener()
 
         private fun resolvePluginVideoSessionOpener(): PluginVideoSessionOpener =
-            pluginVideoSessionOpener ?: pluginCoordinator.createVideoSessionOpener()
+            pluginCoordinator.createVideoSessionOpener()
 
         override fun close() {
             stop()

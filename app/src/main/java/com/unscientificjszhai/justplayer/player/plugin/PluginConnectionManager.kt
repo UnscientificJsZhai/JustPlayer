@@ -166,6 +166,7 @@ internal class AndroidIsolatedPluginBinderConnector(
  * @property plugin 顶层 [IDecoderPlugin] Binder 代理。
  * @property handshakeResult 握手返回的协商结果与隔离 PID/UID。
  * @property capabilitiesSnapshot 本次连接验证过的不可变能力快照。
+ * @property trustEpoch 本次连接通过绑定前重验时锁定的单调信任纪元。
  */
 internal class ActivePluginConnection(
     val component: PluginComponentId,
@@ -174,6 +175,7 @@ internal class ActivePluginConnection(
     val plugin: IDecoderPlugin,
     val handshakeResult: PluginHandshakeResult,
     val capabilitiesSnapshot: PluginCapabilitiesSnapshot,
+    val trustEpoch: Long = 0L,
     private val onRelease: () -> Unit,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
@@ -236,10 +238,14 @@ internal sealed interface PluginConnectOutcome {
      *
      * @property reason 分类失败原因。
      * @property detail 有界脱敏诊断说明。
+     * @property verifiedVersionCode 绑定前实时核验到的插件版本号；在核验通过前即被拒绝时为空。
+     * @property trustEpoch 绑定前锁定的单调信任纪元；在核验通过前即被拒绝时为空。
      */
     data class Failure(
         val reason: PluginBindFailureReason,
         val detail: String,
+        val verifiedVersionCode: Long? = null,
+        val trustEpoch: Long? = null,
     ) : PluginConnectOutcome
 }
 
@@ -267,6 +273,7 @@ internal class PluginConnectionManager(
 ) : Closeable {
     private val workerExecutor: ExecutorService = Executors.newCachedThreadPool()
     private val instanceCounter = AtomicLong(0L)
+    private val bindFailureCounter = AtomicLong(0L)
     private val random = SecureRandom()
     private val activeConnectionsLock = Any()
     private val activeConnections = linkedMapOf<String, ActivePluginConnection>()
@@ -302,6 +309,7 @@ internal class PluginConnectionManager(
      * @param allowQuarantined 是否允许对已隔离插件执行用户显式触发的手动自检。
      * @param resetFailureHistoryOnSuccess 自检成功后是否清零滚动崩溃计数并解除故障隔离。
      * @param enforceConcurrencyLimit 为真时在绑定前按插件协商并发上限执行原子预占，满额优雅返回 [PluginBindFailureReason.RESOURCE_EXHAUSTED] 而不计入崩溃。
+     * @param sessionId 可选的本次解码会话标识；传入时用于绑定信任纪元并在打开失败链路上按会话去重。
      * @param onUnexpectedDisconnect 远端进程死亡或 Binder 断连时的回调（每次连接最多触发一次）。
      * @return 成功或明确分类失败的 [PluginConnectOutcome]。
      */
@@ -311,6 +319,7 @@ internal class PluginConnectionManager(
         allowQuarantined: Boolean = false,
         resetFailureHistoryOnSuccess: Boolean = false,
         enforceConcurrencyLimit: Boolean = false,
+        sessionId: String? = null,
         onUnexpectedDisconnect: () -> Unit = {},
     ): PluginConnectOutcome {
         if (closed.get()) {
@@ -321,14 +330,23 @@ internal class PluginConnectionManager(
             return PluginConnectOutcome.Failure(verification.reason, "绑定前安全重验未通过")
         }
         val verified = verification as PluginRegistryManager.PreBindVerificationResult.Verified
+        val verifiedVersion = verified.liveDescriptor.versionCode
+        val verifiedEpoch = verified.trustEpoch
+        val trackingSessionId =
+            sessionId?.takeIf(String::isNotBlank) ?: "bind_${bindFailureCounter.incrementAndGet()}"
+        registryManager.bindSessionTrustEpoch(component, trackingSessionId, verifiedEpoch)
+        var connectionPublished = false
         val reservedConcurrency =
             if (enforceConcurrencyLimit) {
                 val maxAllowed =
                     verified.record.capabilitySnapshot?.effectiveMaxConcurrentSessions?.coerceAtLeast(1) ?: 1
                 if (!tryReserveConcurrencySlot(component, maxAllowed)) {
+                    registryManager.retireSessionTrustEpoch(component, trackingSessionId)
                     return PluginConnectOutcome.Failure(
-                        PluginBindFailureReason.RESOURCE_EXHAUSTED,
-                        "插件并发会话数已达上限（max=$maxAllowed）",
+                        reason = PluginBindFailureReason.RESOURCE_EXHAUSTED,
+                        detail = "插件并发会话数已达上限（max=$maxAllowed）",
+                        verifiedVersionCode = verifiedVersion,
+                        trustEpoch = verifiedEpoch,
                     )
                 }
                 true
@@ -337,11 +355,14 @@ internal class PluginConnectionManager(
             }
         val instanceName = nextUniqueInstanceName()
         synchronized(activeConnectionsLock) {
-            if (closed.get() || !registryManager.isTrustEpochStillEnabled(component, verified.trustEpoch)) {
+            if (closed.get() || !registryManager.isTrustEpochStillEnabled(component, verifiedEpoch)) {
                 if (reservedConcurrency) releaseConcurrencySlotLocked(component)
+                registryManager.retireSessionTrustEpoch(component, trackingSessionId)
                 return PluginConnectOutcome.Failure(
-                    PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
-                    "绑定发起前插件信任状态已变更",
+                    reason = PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
+                    detail = "绑定发起前插件信任状态已变更",
+                    verifiedVersionCode = verifiedVersion,
+                    trustEpoch = verifiedEpoch,
                 )
             }
             inFlightBinds[instanceName] = InFlightBindEntry(component)
@@ -361,19 +382,27 @@ internal class PluginConnectionManager(
                     onDisconnected = notifyDeath,
                 )
             if (bindResult is IsolatedBindTransportResult.Failed) {
-                if (registryManager.isTrustEpochStillEnabled(component, verified.trustEpoch)) {
-                    registryManager.recordFailure(component, bindResult.reason.name)
-                }
-                PluginConnectOutcome.Failure(bindResult.reason, "隔离绑定失败：${bindResult.reason}")
+                recordBindFailureIfActiveEpoch(verified, trackingSessionId, bindResult.reason)
+                PluginConnectOutcome.Failure(
+                    reason = bindResult.reason,
+                    detail = "隔离绑定失败：${bindResult.reason}",
+                    verifiedVersionCode = verifiedVersion,
+                    trustEpoch = verifiedEpoch,
+                )
             } else {
                 val connected = bindResult as IsolatedBindTransportResult.Connected
                 completeHandshakeAndCapabilities(
                     verified = verified,
                     instanceName = instanceName,
+                    trackingSessionId = trackingSessionId,
                     connected = connected,
                     resetFailureHistoryOnSuccess = resetFailureHistoryOnSuccess,
                     notifyDeath = notifyDeath,
-                )
+                ).also { outcome ->
+                    if (outcome is PluginConnectOutcome.Success) {
+                        connectionPublished = true
+                    }
+                }
             }
         } finally {
             synchronized(activeConnectionsLock) {
@@ -381,6 +410,9 @@ internal class PluginConnectionManager(
                 if (reservedConcurrency) {
                     releaseConcurrencySlotLocked(component)
                 }
+            }
+            if (!connectionPublished) {
+                registryManager.retireSessionTrustEpoch(component, trackingSessionId)
             }
         }
     }
@@ -456,23 +488,44 @@ internal class PluginConnectionManager(
         workerExecutor.shutdownNow()
     }
 
+    private fun recordBindFailureIfActiveEpoch(
+        verified: PluginRegistryManager.PreBindVerificationResult.Verified,
+        trackingSessionId: String,
+        reason: PluginBindFailureReason,
+    ) {
+        registryManager.recordSessionFailure(
+            component = verified.liveDescriptor.component,
+            pluginVersionCode = verified.liveDescriptor.versionCode,
+            sessionId = trackingSessionId,
+            category = PluginFailureCategory.CRASH_OR_TIMEOUT,
+            reason = reason.name,
+            expectedTrustEpoch = verified.trustEpoch,
+        )
+    }
+
     private fun completeHandshakeAndCapabilities(
         verified: PluginRegistryManager.PreBindVerificationResult.Verified,
         instanceName: String,
+        trackingSessionId: String,
         connected: IsolatedBindTransportResult.Connected,
         resetFailureHistoryOnSuccess: Boolean,
         notifyDeath: () -> Unit,
     ): PluginConnectOutcome {
-        val component = verified.liveDescriptor.component
         val deathRecipient = IBinder.DeathRecipient { notifyDeath() }
         val linked =
             runCatching { connected.binder.linkToDeath(deathRecipient, 0) }.isSuccess
         if (!linked) {
             connected.unbind()
-            registryManager.recordFailure(component, PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED.name)
+            recordBindFailureIfActiveEpoch(
+                verified = verified,
+                trackingSessionId = trackingSessionId,
+                reason = PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED,
+            )
             return PluginConnectOutcome.Failure(
-                PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED,
-                "隔离进程在注册死亡通知前已退出",
+                reason = PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED,
+                detail = "隔离进程在注册死亡通知前已退出",
+                verifiedVersionCode = verified.liveDescriptor.versionCode,
+                trustEpoch = verified.trustEpoch,
             )
         }
         val plugin = IDecoderPlugin.Stub.asInterface(connected.binder)
@@ -499,14 +552,24 @@ internal class PluginConnectionManager(
             }
         if (handshakeAndCaps == null) {
             cleanupFailedBind(connected.binder, deathRecipient, connected.unbind)
-            registryManager.recordFailure(component, PluginBindFailureReason.HANDSHAKE_TIMEOUT.name)
-            return PluginConnectOutcome.Failure(PluginBindFailureReason.HANDSHAKE_TIMEOUT, "协议握手或能力查询超时")
+            recordBindFailureIfActiveEpoch(
+                verified = verified,
+                trackingSessionId = trackingSessionId,
+                reason = PluginBindFailureReason.HANDSHAKE_TIMEOUT,
+            )
+            return PluginConnectOutcome.Failure(
+                reason = PluginBindFailureReason.HANDSHAKE_TIMEOUT,
+                detail = "协议握手或能力查询超时",
+                verifiedVersionCode = verified.liveDescriptor.versionCode,
+                trustEpoch = verified.trustEpoch,
+            )
         }
         val (hs, caps) = handshakeAndCaps
         val outcome =
             validateHandshakeOutput(
                 verified = verified,
                 instanceName = instanceName,
+                trackingSessionId = trackingSessionId,
                 connected = connected,
                 deathRecipient = deathRecipient,
                 plugin = plugin,
@@ -517,32 +580,33 @@ internal class PluginConnectionManager(
         if (outcome is PluginConnectOutcome.Failure) {
             cleanupFailedBind(connected.binder, deathRecipient, connected.unbind)
             if (outcome.reason != PluginBindFailureReason.UNTRUSTED_OR_DISABLED) {
-                registryManager.recordFailure(component, outcome.reason.name)
+                recordBindFailureIfActiveEpoch(
+                    verified = verified,
+                    trackingSessionId = trackingSessionId,
+                    reason = outcome.reason,
+                )
             }
         }
         return outcome
     }
 
-    @Suppress("LongParameterList") // 集中完成握手结果、能力快照与连接注册校验。
-    private fun validateHandshakeOutput(
+    private fun verifiedFailure(
         verified: PluginRegistryManager.PreBindVerificationResult.Verified,
-        instanceName: String,
-        connected: IsolatedBindTransportResult.Connected,
-        deathRecipient: IBinder.DeathRecipient,
-        plugin: IDecoderPlugin,
+        reason: PluginBindFailureReason,
+        detail: String,
+    ): PluginConnectOutcome.Failure =
+        PluginConnectOutcome.Failure(
+            reason = reason,
+            detail = detail,
+            verifiedVersionCode = verified.liveDescriptor.versionCode,
+            trustEpoch = verified.trustEpoch,
+        )
+
+    private fun buildCapabilitiesSnapshot(
+        verifiedVersion: Long,
         hs: PluginHandshakeResult,
-        caps: PluginCapabilities?,
-        resetFailureHistoryOnSuccess: Boolean,
-    ): PluginConnectOutcome {
-        if (hs.errorCode == DecoderPluginContract.ERROR_PROTOCOL_INCOMPATIBLE) {
-            return PluginConnectOutcome.Failure(PluginBindFailureReason.PROTOCOL_INCOMPATIBLE, "主协议版本不兼容")
-        }
-        if (!hs.isCompatible || caps == null) {
-            return PluginConnectOutcome.Failure(
-                PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED,
-                "握手或原生自检失败（errorCode=${hs.errorCode}）",
-            )
-        }
+        caps: PluginCapabilities,
+    ): PluginCapabilitiesSnapshot? {
         val validCodecs =
             caps.codecs
                 .filter { it.isValid() }
@@ -566,22 +630,46 @@ internal class PluginConnectionManager(
                         maxVideoLevel = codec.maxVideoLevel,
                     )
                 }
-        if (validCodecs.isEmpty()) {
-            return PluginConnectOutcome.Failure(PluginBindFailureReason.PROTOCOL_INCOMPATIBLE, "插件未声明任何合法解码能力")
+        if (validCodecs.isEmpty()) return null
+        return PluginCapabilitiesSnapshot(
+            versionCode = verifiedVersion,
+            negotiatedMajor = hs.negotiatedMajor,
+            negotiatedMinor = hs.negotiatedMinor,
+            negotiatedFeatures = hs.negotiatedFeatures,
+            effectiveMaxInputBytes = hs.effectiveMaxInputBytes,
+            effectiveMaxConcurrentSessions = hs.effectiveMaxConcurrentSessions,
+            nativeLibraryAbi = caps.nativeLibraryAbi,
+            engineSummary = caps.engineSummary,
+            codecs = validCodecs,
+            verifiedAtEpochMs = clockMs(),
+        )
+    }
+
+    @Suppress("LongParameterList", "ReturnCount") // 集中完成握手结果、能力快照与连接注册校验。
+    private fun validateHandshakeOutput(
+        verified: PluginRegistryManager.PreBindVerificationResult.Verified,
+        instanceName: String,
+        trackingSessionId: String,
+        connected: IsolatedBindTransportResult.Connected,
+        deathRecipient: IBinder.DeathRecipient,
+        plugin: IDecoderPlugin,
+        hs: PluginHandshakeResult,
+        caps: PluginCapabilities?,
+        resetFailureHistoryOnSuccess: Boolean,
+    ): PluginConnectOutcome {
+        if (hs.errorCode == DecoderPluginContract.ERROR_PROTOCOL_INCOMPATIBLE) {
+            return verifiedFailure(verified, PluginBindFailureReason.PROTOCOL_INCOMPATIBLE, "主协议版本不兼容")
+        }
+        if (!hs.isCompatible || caps == null) {
+            return verifiedFailure(
+                verified,
+                PluginBindFailureReason.NATIVE_SELF_CHECK_OR_PROCESS_DIED,
+                "握手或原生自检失败（errorCode=${hs.errorCode}）",
+            )
         }
         val snapshot =
-            PluginCapabilitiesSnapshot(
-                versionCode = verified.liveDescriptor.versionCode,
-                negotiatedMajor = hs.negotiatedMajor,
-                negotiatedMinor = hs.negotiatedMinor,
-                negotiatedFeatures = hs.negotiatedFeatures,
-                effectiveMaxInputBytes = hs.effectiveMaxInputBytes,
-                effectiveMaxConcurrentSessions = hs.effectiveMaxConcurrentSessions,
-                nativeLibraryAbi = caps.nativeLibraryAbi,
-                engineSummary = caps.engineSummary,
-                codecs = validCodecs,
-                verifiedAtEpochMs = clockMs(),
-            )
+            buildCapabilitiesSnapshot(verified.liveDescriptor.versionCode, hs, caps)
+                ?: return verifiedFailure(verified, PluginBindFailureReason.PROTOCOL_INCOMPATIBLE, "插件未声明任何合法解码能力")
         val saved =
             registryManager.recordVerifiedCapabilities(
                 trustKey = verified.record.trustKey,
@@ -591,10 +679,9 @@ internal class PluginConnectionManager(
                 requireEnabled = true,
             )
         if (!saved) {
-            return PluginConnectOutcome.Failure(PluginBindFailureReason.UNTRUSTED_OR_DISABLED, "握手期间插件已被禁用或撤销信任")
+            return verifiedFailure(verified, PluginBindFailureReason.UNTRUSTED_OR_DISABLED, "握手期间插件已被禁用或撤销信任")
         }
-        lateinit var activeConnection: ActivePluginConnection
-        activeConnection =
+        val activeConnection =
             ActivePluginConnection(
                 component = verified.liveDescriptor.component,
                 trustKey = verified.record.trustKey,
@@ -602,8 +689,10 @@ internal class PluginConnectionManager(
                 plugin = plugin,
                 handshakeResult = hs,
                 capabilitiesSnapshot = snapshot,
+                trustEpoch = verified.trustEpoch,
                 onRelease = {
                     synchronized(activeConnectionsLock) { activeConnections.remove(instanceName) }
+                    registryManager.retireSessionTrustEpoch(verified.liveDescriptor.component, trackingSessionId)
                     cleanupFailedBind(connected.binder, deathRecipient, connected.unbind)
                 },
             )
@@ -624,7 +713,7 @@ internal class PluginConnectionManager(
                 }
             }
         if (!published) {
-            return PluginConnectOutcome.Failure(PluginBindFailureReason.UNTRUSTED_OR_DISABLED, "连接发布前插件已被禁用或失效")
+            return verifiedFailure(verified, PluginBindFailureReason.UNTRUSTED_OR_DISABLED, "连接发布前插件已被禁用或失效")
         }
         return PluginConnectOutcome.Success(activeConnection)
     }

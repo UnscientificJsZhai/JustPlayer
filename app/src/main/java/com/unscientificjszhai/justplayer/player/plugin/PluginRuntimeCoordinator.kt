@@ -302,13 +302,12 @@ class PluginRuntimeCoordinator internal constructor(
      */
     suspend fun recheckAndRecover(component: PluginComponentId): PluginSelfCheckResult =
         runSingleFlightCheck(component) {
-            val record = registryManager.getTrustedRecord(component)
-            if (record == null) {
-                return@runSingleFlightCheck PluginSelfCheckResult(
-                    succeeded = false,
-                    diagnosticCode = PluginDiagnosticCode.SIGNATURE_CHANGED,
-                )
-            }
+            val record =
+                registryManager.getTrustedRecord(component)
+                    ?: return@runSingleFlightCheck PluginSelfCheckResult(
+                        succeeded = false,
+                        diagnosticCode = PluginDiagnosticCode.SIGNATURE_CHANGED,
+                    )
             val wasDisabled = !record.enabled
             if (wasDisabled) {
                 registryManager.setPluginEnabled(component, enabled = true)
@@ -440,7 +439,7 @@ class PluginRuntimeCoordinator internal constructor(
         component: PluginComponentId,
         block: suspend () -> PluginSelfCheckResult,
     ): PluginSelfCheckResult {
-        var createdDeferred: Deferred<PluginSelfCheckResult>? = null
+        var createdNew = false
         val deferred =
             inFlightChecks.computeIfAbsent(component) {
                 appScope
@@ -451,9 +450,9 @@ class PluginRuntimeCoordinator internal constructor(
                             inFlightChecks.remove(component)
                             refreshSnapshot()
                         }
-                    }.also { createdDeferred = it }
+                    }.also { createdNew = true }
             }
-        if (createdDeferred != null) {
+        if (createdNew) {
             refreshSnapshot()
         }
         return deferred.await()

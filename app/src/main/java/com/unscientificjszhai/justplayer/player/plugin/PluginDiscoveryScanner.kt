@@ -18,18 +18,6 @@ import java.util.zip.ZipFile
  */
 internal fun interface PluginApkNativeInspector {
     /**
-     * 检查目标插件 APK 针对 [primaryAbi] 是否存在缺失 ABI 或 16 KB 页未对齐问题。
-     *
-     * @param apkPath 插件基础 APK 路径。
-     * @param primaryAbi 当前设备主 ABI（如 `arm64-v8a`、`x86_64`）。
-     * @return 发现的原生库合规问题集合；无原生库或全部合规时返回空集合。
-     */
-    fun inspect(
-        apkPath: String,
-        primaryAbi: String,
-    ): Set<PluginComplianceIssue> = inspectDetailed(apkPath, primaryAbi).first
-
-    /**
      * 检查目标插件 APK 的原生库合规性并同时提取打包的全部 ABI 集合。
      *
      * @param apkPath 插件基础 APK 路径。
@@ -352,8 +340,7 @@ internal class AndroidPluginDiscoveryScanner(
                 if (!requiredPermission.isNullOrBlank()) add(PluginComplianceIssue.BLOCKING_PERMISSION)
                 if (signingCertSha256s.isEmpty()) add(PluginComplianceIssue.SIGNATURE_UNAVAILABLE)
                 val protocolCompatible =
-                    minProtocolMajor > 0 &&
-                        maxProtocolMajor >= minProtocolMajor &&
+                    minProtocolMajor in 1..maxProtocolMajor &&
                         hostProtocolMajor in minProtocolMajor..maxProtocolMajor
                 if (!protocolCompatible) add(PluginComplianceIssue.PROTOCOL_MAJOR_INCOMPATIBLE)
                 addAll(nativeIssues)

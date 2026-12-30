@@ -508,7 +508,7 @@ internal object HardwareOnlyMediaCodecSelector : MediaCodecSelector {
  * 面向未被内置软解与健康插件覆盖的视频编码（或前序候选全部失败时）的系统解码器兜底选择器。
  *
  * 位于 [FfmpegVideoRenderer] 与 [PluginVideoRenderer] 之后作为最后防线：
- * - 当未注入统一 [DecoderRouter] 时沿用 [hasActivePrimaryVideoCandidate]（默认 [FfmpegLibrary.supportsVideoMime]）过滤；
+ * - 当未注入统一 [DecoderRouter] 时沿用 `hasActivePrimaryVideoCandidate`（默认 [FfmpegLibrary.supportsVideoMime]）过滤；
  * - 当接入统一 [DecoderRouter] 后，将“是否被内置/插件覆盖”的实时判定交由 [AudioDelayMediaCodecVideoRenderer.supportsFormat]
  *   按当前实际可用且本会话未失败的候选动态决定，彻底避免插件声明过宽或失败后屏蔽系统软解兜底；
  * - 在纯软解或真实硬解失败退避状态下（`allowHardware = false`）仅放行非真实芯片硬解的系统软解器。

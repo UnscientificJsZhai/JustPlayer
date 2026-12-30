@@ -35,6 +35,66 @@ class PluginBufferPoolAndStateMachineTest {
     }
 
     /**
+     * 测试场景：验证 [PluginMemoryBudgetGuard] 对音频连续播放、视频连续播放及其他（如暂停逐帧）分类预留字节的精确记账、
+     * 可回收额度夹紧与 64 位防溢出边界，以及 [PluginSharedBufferPool.allocateVideoDefault] 创建失败时的分类回滚。
+     * 触发操作：在预算守卫上分别预留三类预算，校验 `canReserve(bytes, reclaimableBytes)` 在负数、超大值与正常可回收值下的行为，
+     * 并归还所有分类预留后检查归零。
+     * 预期结果：三类账目互不串账；`reclaimableBytes` 严格夹紧在 `0L..currentReservedBytes` 且绝不发生 64 位溢出；
+     * 归还与失败回滚后总预留及音频/视频播放分类字节数均精确归零。
+     */
+    @Test
+    fun memoryBudgetGuard_tracksPlaybackCategoriesAndClampsReclaimableSafely() {
+        val guard = PluginMemoryBudgetGuard(maxTotalBytes = PluginMemoryBudgetGuard.LOW_RAM_HOST_BUDGET_BYTES)
+        val audioBytes = 3L * 1024L * 1024L
+        val videoBytes = 20L * 1024L * 1024L
+        val otherBytes = 7L * 1024L * 1024L
+
+        assertTrue(guard.tryReserve(audioBytes, PluginMemoryPoolCategory.AUDIO_PLAYBACK))
+        assertTrue(guard.tryReserve(videoBytes, PluginMemoryPoolCategory.VIDEO_PLAYBACK))
+        assertTrue(guard.tryReserve(otherBytes, PluginMemoryPoolCategory.OTHER))
+        assertEquals(audioBytes + videoBytes + otherBytes, guard.currentReservedBytes)
+        assertEquals(audioBytes, guard.reservedAudioPlaybackBytes)
+        assertEquals(videoBytes, guard.reservedVideoPlaybackBytes)
+
+        // 剩余仅 2 MiB：单参 canReserve 拒绝 3 MiB 音频与 20 MiB 视频，计入各自可回收播放池后放行
+        assertFalse(guard.canReserve(audioBytes))
+        assertTrue(guard.canReserve(audioBytes, reclaimableBytes = guard.reservedAudioPlaybackBytes))
+        assertFalse(guard.canReserve(videoBytes))
+        assertTrue(guard.canReserve(videoBytes, reclaimableBytes = guard.reservedVideoPlaybackBytes))
+        // 即使 reclaimableBytes 为负数或 Long.MAX_VALUE，也不得破坏上限或发生 64 位溢出
+        assertFalse(guard.canReserve(audioBytes, reclaimableBytes = -10L * 1024L * 1024L))
+        assertTrue(guard.canReserve(PluginMemoryBudgetGuard.LOW_RAM_HOST_BUDGET_BYTES, reclaimableBytes = Long.MAX_VALUE))
+        assertFalse(guard.canReserve(PluginMemoryBudgetGuard.LOW_RAM_HOST_BUDGET_BYTES + 1L, reclaimableBytes = Long.MAX_VALUE))
+
+        // 64 位极限上限不溢出
+        val hugeGuard = PluginMemoryBudgetGuard(maxTotalBytes = Long.MAX_VALUE)
+        assertTrue(hugeGuard.tryReserve(1_000L, PluginMemoryPoolCategory.VIDEO_PLAYBACK))
+        assertTrue(hugeGuard.canReserve(Long.MAX_VALUE, reclaimableBytes = Long.MAX_VALUE))
+
+        // 全部归还后分类与总账精确归零
+        guard.release(audioBytes, PluginMemoryPoolCategory.AUDIO_PLAYBACK)
+        guard.release(videoBytes, PluginMemoryPoolCategory.VIDEO_PLAYBACK)
+        guard.release(otherBytes, PluginMemoryPoolCategory.OTHER)
+        assertEquals(0L, guard.currentReservedBytes)
+        assertEquals(0L, guard.reservedAudioPlaybackBytes)
+        assertEquals(0L, guard.reservedVideoPlaybackBytes)
+
+        // JVM 环境下 SharedMemory.create 抛异常时 allocateVideoDefault 必须干净回滚视频播放分类预留
+        assertNull(
+            PluginSharedBufferPool.allocateVideoDefault(
+                sessionToken = "tok_jvm_rollback",
+                width = 640,
+                height = 360,
+                bitDepth = 8,
+                budgetGuard = guard,
+                isPlaybackPool = true,
+            ),
+        )
+        assertEquals(0L, guard.currentReservedBytes)
+        assertEquals(0L, guard.reservedVideoPlaybackBytes)
+    }
+
+    /**
      * 测试场景：验证槽位租约五元组校验、拒绝重复释放与错代释放，以及 Flush 后需等待本地消费者归还旧租约再复用槽位。
      * 触发操作：驱动 [SlotLeasePoolTracker] 完成获取、就绪、Flush 推进、远端确认与旧租约归还。
      * 预期结果：伪造序号与重复释放返回假；`completeFlush` 后仍在 `READING` 的旧槽保持锁定，直至本地归还后才可重新分配。

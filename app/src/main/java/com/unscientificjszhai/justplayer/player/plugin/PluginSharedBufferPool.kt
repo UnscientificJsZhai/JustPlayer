@@ -44,9 +44,24 @@ internal data class BufferSlotLease(
 )
 
 /**
+ * 区分宿主全局插件共享内存预算的用途分类，以便选路与替换解码器时仅计入可被同轨替换或释放的活跃播放池额度。
+ */
+internal enum class PluginMemoryPoolCategory {
+    /** 连续音频播放会话使用的双向共享内存池。 */
+    AUDIO_PLAYBACK,
+
+    /** 连续视频播放会话使用的双向共享内存池。 */
+    VIDEO_PLAYBACK,
+
+    /** 暂停逐帧会话或其他可与连续播放池并存的非播放池用途。 */
+    OTHER,
+}
+
+/**
  * 宿主全局插件共享内存预算守卫，强制所有并发插件会话的共享内存总占用不超过硬上限。
  *
- * 严格遵循阶段 0 冻结预算：常规设备上限 128 MiB，低内存设备上限 32 MiB。
+ * 严格遵循阶段 0 冻结预算：常规设备上限 128 MiB，低内存设备上限 32 MiB；
+ * 同时按用途分类记账活跃音频/视频连续播放池占用，供切换解码器与同轨重选时计算可回收预算。
  *
  * @param maxTotalBytes 宿主全局允许的插件共享内存总字节上限。
  */
@@ -55,51 +70,90 @@ internal class PluginMemoryBudgetGuard(
 ) {
     private val lock = Any()
     private var reservedBytes: Long = 0L
+    private var reservedAudioPlayback: Long = 0L
+    private var reservedVideoPlayback: Long = 0L
 
     /** 当前已预留的总字节数。 */
     val currentReservedBytes: Long
         get() = synchronized(lock) { reservedBytes }
 
+    /** 当前活跃音频连续播放共享池已预留的总字节数。 */
+    val reservedAudioPlaybackBytes: Long
+        get() = synchronized(lock) { reservedAudioPlayback }
+
+    /** 当前活跃视频连续播放共享池已预留的总字节数。 */
+    val reservedVideoPlaybackBytes: Long
+        get() = synchronized(lock) { reservedVideoPlayback }
+
     /**
-     * 检查当前剩余全局预算是否足够容纳 [bytes] 字节（不实际扣减，仅供零 IPC 选路判定）。
+     * 检查当前剩余全局预算（加上可随同轨替换或复用而回收的 [reclaimableBytes]）是否足够容纳 [bytes] 字节
+     * （不实际扣减，仅供零 IPC 选路与选项列表判定）。
      *
      * @param bytes 待预估的字节数，必须为正数。
-     * @return 预算充足时返回真；超限或非正数返回假。
+     * @param reclaimableBytes 切换解码器或同轨重选时可安全释放或复用的已预留字节数（夹紧在 `0L..currentReservedBytes` 之间），默认为 `0L`。
+     * @return 有效可用预算充足时返回真；超限或 [bytes] 非正数返回假。
      */
-    fun canReserve(bytes: Long): Boolean {
+    fun canReserve(
+        bytes: Long,
+        reclaimableBytes: Long = 0L,
+    ): Boolean {
         if (bytes <= 0L) return false
         return synchronized(lock) {
-            bytes <= maxTotalBytes - reservedBytes
+            val effectiveReclaimable = reclaimableBytes.coerceIn(0L, reservedBytes)
+            val effectiveReserved = reservedBytes - effectiveReclaimable
+            bytes <= maxTotalBytes - effectiveReserved
         }
     }
 
     /**
-     * 尝试按 64 位无溢出检查预留 [bytes] 字节预算。
+     * 尝试按 64 位无溢出检查预留 [bytes] 字节预算，并按 [category] 记入对应用途的活跃预留账目。
      *
      * @param bytes 申请字节数，必须为正数。
-     * @return 预算充足并成功扣减时返回真；超限时返回假。
+     * @param category 该次预留所属的共享内存池用途分类，默认 [PluginMemoryPoolCategory.OTHER]。
+     * @return 预算充足并成功扣减时返回真；超限或非正数返回假。
      */
-    fun tryReserve(bytes: Long): Boolean {
+    fun tryReserve(
+        bytes: Long,
+        category: PluginMemoryPoolCategory = PluginMemoryPoolCategory.OTHER,
+    ): Boolean {
         if (bytes <= 0L) return false
         return synchronized(lock) {
             if (bytes > maxTotalBytes - reservedBytes) {
                 false
             } else {
                 reservedBytes += bytes
+                when (category) {
+                    PluginMemoryPoolCategory.AUDIO_PLAYBACK -> reservedAudioPlayback += bytes
+                    PluginMemoryPoolCategory.VIDEO_PLAYBACK -> reservedVideoPlayback += bytes
+                    PluginMemoryPoolCategory.OTHER -> Unit
+                }
                 true
             }
         }
     }
 
     /**
-     * 归还已释放缓冲池占用的 [bytes] 字节预算。
+     * 归还已释放缓冲池占用的 [bytes] 字节预算，并同步扣减 [category] 对应的活跃预留账目。
      *
      * @param bytes 归还字节数。
+     * @param category 该次归还所属的共享内存池用途分类，默认 [PluginMemoryPoolCategory.OTHER]。
      */
-    fun release(bytes: Long) {
+    fun release(
+        bytes: Long,
+        category: PluginMemoryPoolCategory = PluginMemoryPoolCategory.OTHER,
+    ) {
         if (bytes <= 0L) return
         synchronized(lock) {
             reservedBytes = (reservedBytes - bytes).coerceAtLeast(0L)
+            when (category) {
+                PluginMemoryPoolCategory.AUDIO_PLAYBACK ->
+                    reservedAudioPlayback = (reservedAudioPlayback - bytes).coerceAtLeast(0L)
+
+                PluginMemoryPoolCategory.VIDEO_PLAYBACK ->
+                    reservedVideoPlayback = (reservedVideoPlayback - bytes).coerceAtLeast(0L)
+
+                PluginMemoryPoolCategory.OTHER -> Unit
+            }
         }
     }
 
@@ -146,17 +200,9 @@ internal class SlotLeasePoolTracker(
     /** 总容量字节数（64 位安全计算）。 */
     val totalCapacityBytes: Long = slotCount.toLong() * slotSizeBytes.toLong()
 
-    /** 当前跟踪器锁定的活跃代次编号。 */
-    val currentGeneration: Long
-        get() = synchronized(lock) { activeGeneration }
-
     /** 当前是否已被整池废弃。 */
     val isDiscarded: Boolean
         get() = synchronized(lock) { discarded }
-
-    /** 当前是否正等待远端 `Flush` 确认。 */
-    val isFlushPending: Boolean
-        get() = synchronized(lock) { flushPending }
 
     /**
      * 统计当前被占用（含等待旧租约归还）的槽位数。
@@ -338,12 +384,14 @@ internal class SlotLeasePoolTracker(
  * @property mapping 宿主侧已建立的 `ByteBuffer` 映射。
  * @property reservedBytes 该映射占用的宿主全局预算字节数。
  * @property budgetGuard 宿主全局共享内存预算守卫。
+ * @property poolCategory 该映射归属的共享内存池用途分类，销毁归还预算时保持分类一致。
  */
 internal class PinnedSharedMemoryMapping(
     val sharedMemory: SharedMemory,
     val mapping: ByteBuffer,
     private val reservedBytes: Long,
     private val budgetGuard: PluginMemoryBudgetGuard,
+    private val poolCategory: PluginMemoryPoolCategory = PluginMemoryPoolCategory.OTHER,
 ) {
     private val lock = Any()
     private var activeBorrows: Int = 0
@@ -402,7 +450,7 @@ internal class PinnedSharedMemoryMapping(
     private fun destroyNow() {
         runCatching { SharedMemory.unmap(mapping) }
         runCatching { sharedMemory.close() }
-        budgetGuard.release(reservedBytes)
+        budgetGuard.release(reservedBytes, poolCategory)
     }
 }
 
@@ -422,7 +470,7 @@ internal class PinnedSharedMemoryMapping(
  * @property inputSharedMemory 已降权为 `PROT_READ` 的输入共享内存句柄（供传递给插件）。
  * @property outputSharedMemory 供插件写入、宿主只读的输出共享内存句柄。
  */
-@Suppress("LongParameterList") // 私有构造器集中持有双向共享内存句柄、租约状态机、受引用计数保护的映射与全局预算守卫。
+@Suppress("LongParameterList") // 私有构造器集中持有双向共享内存句柄、租约状态机、受引用计数保护的映射、预算守卫与用途分类。
 internal class PluginSharedBufferPool private constructor(
     val sessionToken: String,
     val inputTracker: SlotLeasePoolTracker,
@@ -432,6 +480,7 @@ internal class PluginSharedBufferPool private constructor(
     private val inputMappingRef: PinnedSharedMemoryMapping,
     @Volatile private var outputMappingRef: PinnedSharedMemoryMapping,
     private val budgetGuard: PluginMemoryBudgetGuard,
+    private val poolCategory: PluginMemoryPoolCategory,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val outputSwapLock = Any()
@@ -439,16 +488,17 @@ internal class PluginSharedBufferPool private constructor(
     /**
      * 将输入字节写入指定输入槽位（受借用引用计数与 64 位无溢出边界保护，绝不截断）。
      *
-     * @param lease 通过 [inputTracker.acquireForWrite] 获得的输入槽位租约。
+     * @param lease 通过 [SlotLeasePoolTracker.acquireForWrite] 获得的输入槽位租约。
      * @param sourceBytes 待写入压缩包或共享初始化数据字节。
-     * @return 成功写入返回该槽位在共享池中的绝对字节偏移；超限或已关闭返回 `-1`。
+     * @return 成功写入返回该槽位在共享池中的绝对字节偏移；池已关闭或槽位废弃返回 [WRITE_RESULT_POOL_CLOSED]，
+     * 单包越界超限返回 [WRITE_RESULT_OUT_OF_BOUNDS]。
      */
     fun writeInputSlot(
         lease: BufferSlotLease,
         sourceBytes: ByteArray,
     ): Int {
-        if (closed.get() || inputTracker.isDiscarded) return -1
-        val mapping = inputMappingRef.tryAcquireBorrow() ?: return -1
+        if (closed.get() || inputTracker.isDiscarded) return WRITE_RESULT_POOL_CLOSED
+        val mapping = inputMappingRef.tryAcquireBorrow() ?: return WRITE_RESULT_POOL_CLOSED
         return try {
             val slotOffsetLong = lease.slotIndex.toLong() * inputTracker.slotSizeBytes.toLong()
             val valid =
@@ -462,7 +512,7 @@ internal class PluginSharedBufferPool private constructor(
                         lengthBytes = sourceBytes.size,
                     )
             if (!valid) {
-                -1
+                WRITE_RESULT_OUT_OF_BOUNDS
             } else {
                 val offset = slotOffsetLong.toInt()
                 val slice = mapping.duplicate()
@@ -625,7 +675,7 @@ internal class PluginSharedBufferPool private constructor(
     ): SlotLeasePoolTracker? {
         if (closed.get() || newSlotCount <= 0 || newSlotSizeBytes <= 0) return null
         val newOutBytesLong = newSlotCount.toLong() * newSlotSizeBytes.toLong()
-        if (newOutBytesLong > Int.MAX_VALUE.toLong() || !budgetGuard.tryReserve(newOutBytesLong)) {
+        if (newOutBytesLong > Int.MAX_VALUE.toLong() || !budgetGuard.tryReserve(newOutBytesLong, poolCategory)) {
             return null
         }
         val newPoolId = poolIdGenerator.incrementAndGet().toInt()
@@ -639,7 +689,7 @@ internal class PluginSharedBufferPool private constructor(
                 "新输出 SharedMemory 去掉执行权限失败"
             }
             newReadMap = newMem.mapReadOnly()
-            newMappingRef = PinnedSharedMemoryMapping(newMem, newReadMap, newOutBytesLong, budgetGuard)
+            newMappingRef = PinnedSharedMemoryMapping(newMem, newReadMap, newOutBytesLong, budgetGuard, poolCategory)
             val newTracker =
                 SlotLeasePoolTracker(
                     sessionToken = sessionToken,
@@ -676,7 +726,7 @@ internal class PluginSharedBufferPool private constructor(
                 } else {
                     newReadMap?.let { runCatching { SharedMemory.unmap(it) } }
                     newMem?.let { runCatching { it.close() } }
-                    budgetGuard.release(newOutBytesLong)
+                    budgetGuard.release(newOutBytesLong, poolCategory)
                 }
             }
         }
@@ -697,8 +747,14 @@ internal class PluginSharedBufferPool private constructor(
         outRefToRetire.retire()
     }
 
-    /** 提供按阶段 1.3 冻结初值与全局预算安全分配双向共享内存池的工厂方法。 */
+    /** 提供按阶段 1.3 冻结初值与全局预算安全分配双向共享内存池的工厂方法及写入状态码常量。 */
     internal companion object {
+        /** 输入槽位写入因缓冲池已关闭或槽位跟踪器已废弃而中止的返回码。 */
+        internal const val WRITE_RESULT_POOL_CLOSED = -2
+
+        /** 输入槽位写入因长度或槽区间越界超限而被拒绝的返回码。 */
+        internal const val WRITE_RESULT_OUT_OF_BOUNDS = -1
+
         private const val VIDEO_STRIDE_MARGIN_PIXELS = 128
         private val poolIdGenerator = AtomicLong(0L)
 
@@ -711,6 +767,7 @@ internal class PluginSharedBufferPool private constructor(
          * @param outputSlotCount 输出池槽位数。
          * @param outputSlotSizeBytes 输出池单槽字节数。
          * @param budgetGuard 宿主全局内存预算守卫。
+         * @param poolCategory 该共享内存池归属的预算用途分类，默认 [PluginMemoryPoolCategory.OTHER]。
          * @return 分配成功返回 [PluginSharedBufferPool]；超预算或参数非法返回空。
          */
         @Suppress("LongParameterList") // 集中完成双池预算预留、创建、映射与输入只读降权原子化分配。
@@ -721,6 +778,7 @@ internal class PluginSharedBufferPool private constructor(
             outputSlotCount: Int,
             outputSlotSizeBytes: Int,
             budgetGuard: PluginMemoryBudgetGuard,
+            poolCategory: PluginMemoryPoolCategory = PluginMemoryPoolCategory.OTHER,
         ): PluginSharedBufferPool? {
             if (inputSlotCount <= 0 || inputSlotSizeBytes <= 0 || outputSlotCount <= 0 || outputSlotSizeBytes <= 0) {
                 return null
@@ -729,7 +787,7 @@ internal class PluginSharedBufferPool private constructor(
             val outBytesLong = outputSlotCount.toLong() * outputSlotSizeBytes.toLong()
             val totalLong = inBytesLong + outBytesLong
             val exceedsInt = inBytesLong > Int.MAX_VALUE.toLong() || outBytesLong > Int.MAX_VALUE.toLong()
-            if (exceedsInt || !budgetGuard.tryReserve(totalLong)) {
+            if (exceedsInt || !budgetGuard.tryReserve(totalLong, poolCategory)) {
                 return null
             }
             val inPoolId = poolIdGenerator.incrementAndGet().toInt()
@@ -756,22 +814,23 @@ internal class PluginSharedBufferPool private constructor(
                     outputTracker = SlotLeasePoolTracker(sessionToken, outPoolId, outputSlotCount, outputSlotSizeBytes),
                     inputSharedMemory = inMem,
                     outputSharedMemory = outMem,
-                    inputMappingRef = PinnedSharedMemoryMapping(inMem, inWriteMap, inBytesLong, budgetGuard),
-                    outputMappingRef = PinnedSharedMemoryMapping(outMem, outReadMap, outBytesLong, budgetGuard),
+                    inputMappingRef = PinnedSharedMemoryMapping(inMem, inWriteMap, inBytesLong, budgetGuard, poolCategory),
+                    outputMappingRef = PinnedSharedMemoryMapping(outMem, outReadMap, outBytesLong, budgetGuard, poolCategory),
                     budgetGuard = budgetGuard,
+                    poolCategory = poolCategory,
                 )
             } catch (_: Throwable) {
                 inWriteMap?.let { runCatching { SharedMemory.unmap(it) } }
                 outReadMap?.let { runCatching { SharedMemory.unmap(it) } }
                 inMem?.let { runCatching { it.close() } }
                 outMem?.let { runCatching { it.close() } }
-                budgetGuard.release(totalLong)
+                budgetGuard.release(totalLong, poolCategory)
                 null
             }
         }
 
         /**
-         * 按阶段 1.3 初值分配音频解码会话双向共享池（`8 × 64 KiB` 输入、`8 × 256 KiB` 输出）。
+         * 按阶段 1.3 初值分配音频解码会话双向共享池（`8 × 64 KiB` 输入、`8 × 256 KiB` 输出，归入音频连续播放分类）。
          *
          * @param sessionToken 会话随机归属令牌。
          * @param budgetGuard 宿主全局内存预算守卫。
@@ -791,6 +850,7 @@ internal class PluginSharedBufferPool private constructor(
                 outputSlotCount = DecoderPluginContract.DEFAULT_AUDIO_OUTPUT_SLOT_COUNT,
                 outputSlotSizeBytes = DecoderPluginContract.DEFAULT_AUDIO_OUTPUT_SLOT_BYTES,
                 budgetGuard = budgetGuard,
+                poolCategory = PluginMemoryPoolCategory.AUDIO_PLAYBACK,
             )
         }
 
@@ -845,9 +905,10 @@ internal class PluginSharedBufferPool private constructor(
          * @param inputSlotBytes 可选自定义输入单槽字节数（默认 1 MiB，最大 4 MiB）。
          * @param outputSlotCount 输出槽位数量（默认 3；预算紧张或暂停逐帧会话可降至 2）。
          * @param inputSlotCount 输入槽位数量（默认 4；暂停逐帧会话可降至 2）。
+         * @param isPlaybackPool 是否属于连续视频播放池；为真时归入 [PluginMemoryPoolCategory.VIDEO_PLAYBACK]，暂停逐帧等并存会话传假归入 [PluginMemoryPoolCategory.OTHER]。
          * @return 分配成功返回 [PluginSharedBufferPool]；超限返回空。
          */
-        @Suppress("LongParameterList") // 聚合视频分辨率、位深与缓冲预算配置。
+        @Suppress("LongParameterList") // 聚合视频分辨率、位深、缓冲槽预算配置与用途分类。
         fun allocateVideoDefault(
             sessionToken: String,
             width: Int,
@@ -857,10 +918,17 @@ internal class PluginSharedBufferPool private constructor(
             inputSlotBytes: Int = DecoderPluginContract.DEFAULT_VIDEO_INPUT_SLOT_BYTES,
             outputSlotCount: Int = DecoderPluginContract.DEFAULT_VIDEO_OUTPUT_SLOT_COUNT,
             inputSlotCount: Int = DecoderPluginContract.DEFAULT_VIDEO_INPUT_SLOT_COUNT,
+            isPlaybackPool: Boolean = true,
         ): PluginSharedBufferPool? {
             if (inputSlotBytes !in 1..DecoderPluginContract.MAX_VIDEO_INPUT_PACKET_BYTES) return null
             if (outputSlotCount <= 0 || inputSlotCount <= 0) return null
             val outSlotBytes = computeDefaultVideoOutputSlotBytes(width, height, bitDepth) ?: return null
+            val poolCategory =
+                if (isPlaybackPool) {
+                    PluginMemoryPoolCategory.VIDEO_PLAYBACK
+                } else {
+                    PluginMemoryPoolCategory.OTHER
+                }
             return allocate(
                 sessionToken = sessionToken,
                 inputSlotCount = inputSlotCount,
@@ -868,6 +936,7 @@ internal class PluginSharedBufferPool private constructor(
                 outputSlotCount = outputSlotCount,
                 outputSlotSizeBytes = outSlotBytes,
                 budgetGuard = budgetGuard,
+                poolCategory = poolCategory,
             )
         }
     }

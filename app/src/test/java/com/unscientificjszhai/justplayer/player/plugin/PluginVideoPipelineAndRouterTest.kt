@@ -676,6 +676,200 @@ class PluginVideoPipelineAndRouterTest {
     }
 
     /**
+     * 测试场景：128 MiB 常规设备已激活 4K 10-bit 连续视频播放池（约 77.56 MiB），以及 32 MiB 低内存设备已激活
+     * 1080p 10-bit 连续视频播放池（约 22.99 MiB）时，用户打开解码器选项列表或切换音轨/字幕触发重选轨。
+     * 触发操作：在 [PluginMemoryBudgetGuard] 上按 [PluginMemoryPoolCategory.VIDEO_PLAYBACK] 预留当前活跃视频播放池，
+     * 模拟同会话输出池扩容（先预留新输出池再退役旧输出池）与关闭归还，并通过计入 `reservedVideoPlaybackBytes` 的
+     * [DecoderRouter.resolveAvailableVideoPluginsForSession] 与 [DecoderRouter.resolveVideoPluginCandidates] 查询候选。
+     * 预期结果：单参 `canReserve` 仍准确返回假以保护暂停双池串行交接，而计入可回收视频播放池后两个路由入口均完整保留活跃插件与替换插件；
+     * 输出池扩容及关闭释放后总预留与视频播放分类预留字节数均精确归零。
+     */
+    @Test
+    fun videoRouter_reclaimsActiveVideoPlaybackPoolBudgetForReplacementAndTrackReselection() {
+        val activeComp = PluginComponentId("com.example.vid.active", "com.example.vid.active.Svc")
+        val replaceComp = PluginComponentId("com.example.vid.replace", "com.example.vid.replace.Svc")
+        val records =
+            listOf(
+                makeVideoRecord(activeComp, priority = 10, maxWidth = 3840, maxHeight = 2160, maxLevel = 13, supports10Bit = true),
+                makeVideoRecord(replaceComp, priority = 20, maxWidth = 3840, maxHeight = 2160, maxLevel = 13, supports10Bit = true),
+            )
+        val av14k10 =
+            Format
+                .Builder()
+                .setId("v_4k10")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.12M.10")
+                .setWidth(3840)
+                .setHeight(2160)
+                .setColorInfo(ColorInfo.Builder().setLumaBitdepth(10).build())
+                .build()
+
+        val stdBudget = PluginMemoryBudgetGuard(PluginMemoryBudgetGuard.STANDARD_HOST_BUDGET_BYTES)
+        val inputBytes =
+            DecoderPluginContract.DEFAULT_VIDEO_INPUT_SLOT_COUNT.toLong() *
+                DecoderPluginContract.DEFAULT_VIDEO_INPUT_SLOT_BYTES.toLong()
+        val bytes1080p10 = checkNotNull(PluginSharedBufferPool.computeDefaultVideoPoolBytes(1920, 1080, 10))
+        val bytes4k10 = checkNotNull(PluginSharedBufferPool.computeDefaultVideoPoolBytes(3840, 2160, 10))
+        val outBytes1080p10 = bytes1080p10 - inputBytes
+        val outBytes4k10 = bytes4k10 - inputBytes
+
+        // 模拟先以 1080p 10-bit 连续播放池起步，再经历 reconfigureOutputPool 扩容至 4K 10-bit 并退役旧输出池
+        assertTrue(stdBudget.tryReserve(bytes1080p10, PluginMemoryPoolCategory.VIDEO_PLAYBACK))
+        assertTrue(stdBudget.tryReserve(outBytes4k10, PluginMemoryPoolCategory.VIDEO_PLAYBACK))
+        stdBudget.release(outBytes1080p10, PluginMemoryPoolCategory.VIDEO_PLAYBACK)
+        assertEquals(bytes4k10, stdBudget.currentReservedBytes)
+        assertEquals(bytes4k10, stdBudget.reservedVideoPlaybackBytes)
+
+        // 剩余预算不足以并存第二个 4K 10-bit 池（保护暂停逐帧双池检测）
+        assertFalse(stdBudget.canReserve(bytes4k10))
+        assertTrue(stdBudget.canReserve(bytes4k10, reclaimableBytes = stdBudget.reservedVideoPlaybackBytes))
+
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { records },
+                policyProvider = { AudioRoutingPolicy() },
+                videoPolicyProvider = {
+                    VideoRoutingPolicy(
+                        pluginPolicy = DecoderPluginPolicy.PREFER_PLUGIN_SOFTWARE,
+                        hardwareEnabled = false,
+                    )
+                },
+                hasVideoPluginCapacity = { w, h, d ->
+                    val needed = PluginSharedBufferPool.computeDefaultVideoPoolBytes(w, h, d)
+                    needed != null &&
+                        stdBudget.canReserve(
+                            bytes = needed,
+                            reclaimableBytes = stdBudget.reservedVideoPlaybackBytes,
+                        )
+                },
+            )
+        assertEquals(
+            listOf(activeComp, replaceComp),
+            router.resolveAvailableVideoPluginsForSession(av14k10).map { it.record.trustKey.component },
+        )
+        assertEquals(
+            listOf(activeComp, replaceComp),
+            router.resolveVideoPluginCandidates(av14k10).map { it.record.trustKey.component },
+        )
+
+        // 模拟关闭视频播放池（退役输入映射与扩容后的输出映射），验证分类预留精确归零
+        stdBudget.release(inputBytes, PluginMemoryPoolCategory.VIDEO_PLAYBACK)
+        stdBudget.release(outBytes4k10, PluginMemoryPoolCategory.VIDEO_PLAYBACK)
+        assertEquals(0L, stdBudget.currentReservedBytes)
+        assertEquals(0L, stdBudget.reservedVideoPlaybackBytes)
+
+        // 32 MiB 低内存设备：已激活 1080p 10-bit 播放池（约 22.99 MiB）时同样必须保留活跃与替换插件
+        val lowRamBudget = PluginMemoryBudgetGuard(PluginMemoryBudgetGuard.LOW_RAM_HOST_BUDGET_BYTES)
+        assertTrue(lowRamBudget.tryReserve(bytes1080p10, PluginMemoryPoolCategory.VIDEO_PLAYBACK))
+        assertFalse(lowRamBudget.canReserve(bytes1080p10))
+        val av11080p10 =
+            Format
+                .Builder()
+                .setId("v_1080p10")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.08M.10")
+                .setWidth(1920)
+                .setHeight(1080)
+                .setColorInfo(ColorInfo.Builder().setLumaBitdepth(10).build())
+                .build()
+        val lowRamRouter =
+            DecoderRouter(
+                eligiblePluginsProvider = { records },
+                policyProvider = { AudioRoutingPolicy() },
+                videoPolicyProvider = {
+                    VideoRoutingPolicy(
+                        pluginPolicy = DecoderPluginPolicy.PREFER_PLUGIN_SOFTWARE,
+                        hardwareEnabled = false,
+                    )
+                },
+                hasVideoPluginCapacity = { w, h, d ->
+                    val needed = PluginSharedBufferPool.computeDefaultVideoPoolBytes(w, h, d)
+                    needed != null &&
+                        lowRamBudget.canReserve(
+                            bytes = needed,
+                            reclaimableBytes = lowRamBudget.reservedVideoPlaybackBytes,
+                        )
+                },
+            )
+        assertEquals(
+            listOf(activeComp, replaceComp),
+            lowRamRouter.resolveAvailableVideoPluginsForSession(av11080p10).map { it.record.trustKey.component },
+        )
+        assertEquals(
+            listOf(activeComp, replaceComp),
+            lowRamRouter.resolveVideoPluginCandidates(av11080p10).map { it.record.trustKey.component },
+        )
+    }
+
+    /**
+     * 测试场景：宿主共享内存预算被暂停逐帧等非视频播放池（`OTHER`）及音频播放池占满，且当前无活跃视频播放池可回收。
+     * 触发操作：在 128 MiB 预算守卫上分别以 [PluginMemoryPoolCategory.OTHER] 预留 80 MiB、以
+     * [PluginMemoryPoolCategory.AUDIO_PLAYBACK] 预留 10 MiB，再调用 [DecoderRouter.resolveAvailableVideoPluginsForSession]
+     * 与 [DecoderRouter.resolveVideoPluginCandidates] 评估 4K 10-bit 与 1080p 8-bit 视频格式。
+     * 预期结果：非视频播放池占用不计入 `reservedVideoPlaybackBytes`，超预算的 4K 10-bit 被两个入口一致拒绝，
+     * 而仍落入剩余 38 MiB 预算内的 1080p 8-bit 正常放行。
+     */
+    @Test
+    fun videoRouter_rejectsOverBudgetVideoWhenOccupiedByNonVideoPlaybackPools() {
+        val comp = PluginComponentId("com.example.vid.nonplay", "com.example.vid.nonplay.Svc")
+        val rec = makeVideoRecord(comp, priority = 10, maxWidth = 3840, maxHeight = 2160, maxLevel = 13, supports10Bit = true)
+        val budget = PluginMemoryBudgetGuard(PluginMemoryBudgetGuard.STANDARD_HOST_BUDGET_BYTES)
+        val pausePoolBytes = 80L * 1024L * 1024L
+        val audioPoolBytes = 10L * 1024L * 1024L
+        assertTrue(budget.tryReserve(pausePoolBytes, PluginMemoryPoolCategory.OTHER))
+        assertTrue(budget.tryReserve(audioPoolBytes, PluginMemoryPoolCategory.AUDIO_PLAYBACK))
+        assertEquals(0L, budget.reservedVideoPlaybackBytes)
+        assertEquals(audioPoolBytes, budget.reservedAudioPlaybackBytes)
+
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy() },
+                videoPolicyProvider = {
+                    VideoRoutingPolicy(
+                        pluginPolicy = DecoderPluginPolicy.PREFER_PLUGIN_SOFTWARE,
+                        hardwareEnabled = false,
+                    )
+                },
+                hasVideoPluginCapacity = { w, h, d ->
+                    val needed = PluginSharedBufferPool.computeDefaultVideoPoolBytes(w, h, d)
+                    needed != null &&
+                        budget.canReserve(
+                            bytes = needed,
+                            reclaimableBytes = budget.reservedVideoPlaybackBytes,
+                        )
+                },
+            )
+
+        val av14k10 =
+            Format
+                .Builder()
+                .setId("v_4k10_oob")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.12M.10")
+                .setWidth(3840)
+                .setHeight(2160)
+                .setColorInfo(ColorInfo.Builder().setLumaBitdepth(10).build())
+                .build()
+        val av11080p8 =
+            Format
+                .Builder()
+                .setId("v_1080p8_ok")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.08M.08")
+                .setWidth(1920)
+                .setHeight(1080)
+                .build()
+
+        assertTrue("无活跃视频播放池可回收时，超预算 4K 10-bit 必须被会话菜单拒绝", router.resolveAvailableVideoPluginsForSession(av14k10).isEmpty())
+        assertTrue("无活跃视频播放池可回收时，超预算 4K 10-bit 必须被选路候选拒绝", router.resolveVideoPluginCandidates(av14k10).isEmpty())
+        assertEquals(
+            listOf(comp),
+            router.resolveVideoPluginCandidates(av11080p8).map { it.record.trustKey.component },
+        )
+    }
+
+    /**
      * 测试场景：`P4-05` 单并发上限（`maxConcurrentSessions = 1`）跨轨竞争降级与视频媒体信息格式化。
      * 触发操作：先为组件占满唯一连接槽，再由另一轨道调用 `connectAndVerify(enforceConcurrencyLimit = true)`，并校验视频媒体信息格式化。
      * 预期结果：后打开轨道收到 `RESOURCE_EXHAUSTED`（不增加崩溃计数、不打断已有连接），可优雅降级下一候选；媒体信息完整呈现视频插件版本、像素格式、色彩信息与回退原因。
@@ -774,8 +968,16 @@ class PluginVideoPipelineAndRouterTest {
         maxWidth: Int,
         maxHeight: Int,
         maxLevel: Int = 0,
-    ): TrustedPluginRecord =
-        TrustedPluginRecord(
+        supports10Bit: Boolean = false,
+    ): TrustedPluginRecord {
+        val features =
+            DecoderPluginContract.FEATURE_VIDEO_8BIT_DECODE or
+                (if (supports10Bit) DecoderPluginContract.FEATURE_VIDEO_10BIT_DECODE else 0L)
+        val bitDepths = (1 shl 8) or (if (supports10Bit) 1 shl 10 else 0)
+        val pixelFormats =
+            (1 shl DecoderPluginContract.PIXEL_FORMAT_YUV420P) or
+                (if (supports10Bit) 1 shl DecoderPluginContract.PIXEL_FORMAT_YUV420P10LE else 0)
+        return TrustedPluginRecord(
             trustKey = PluginTrustKey(comp, setOf("cert")),
             enabled = true,
             priority = priority,
@@ -785,7 +987,7 @@ class PluginVideoPipelineAndRouterTest {
                     versionCode = 1L,
                     negotiatedMajor = 1,
                     negotiatedMinor = 0,
-                    negotiatedFeatures = DecoderPluginContract.FEATURE_VIDEO_8BIT_DECODE,
+                    negotiatedFeatures = features,
                     effectiveMaxInputBytes = DecoderPluginContract.MAX_VIDEO_INPUT_PACKET_BYTES,
                     effectiveMaxConcurrentSessions = 2,
                     nativeLibraryAbi = "arm64-v8a",
@@ -803,9 +1005,9 @@ class PluginVideoPipelineAndRouterTest {
                                 supportedPcmEncodings = 0,
                                 maxVideoWidth = maxWidth,
                                 maxVideoHeight = maxHeight,
-                                supportedBitDepths = 1 shl 8,
-                                supportedPixelFormats = 1 shl DecoderPluginContract.PIXEL_FORMAT_YUV420P,
-                                supportsHdrMetadata = false,
+                                supportedBitDepths = bitDepths,
+                                supportedPixelFormats = pixelFormats,
+                                supportsHdrMetadata = supports10Bit,
                                 supportsFrameStep = false,
                                 maxVideoProfile = 0,
                                 maxVideoLevel = maxLevel,
@@ -814,6 +1016,7 @@ class PluginVideoPipelineAndRouterTest {
                     verifiedAtEpochMs = 1_000L,
                 ),
         )
+    }
 
     private fun createSingleSessionFakeBinder(): android.os.IBinder {
         lateinit var proxy: android.os.IBinder
@@ -997,6 +1200,262 @@ class PluginVideoPipelineAndRouterTest {
         )
     }
 
+    /**
+     * 测试场景：视频插件渲染器持有等待呈现时钟的 `pendingFrame`（`ptsUs = 200_000us`），且样本流仍有待提交压缩包。
+     * 触发操作：在时钟仍早于呈现时间（`10_000us`，`drainAndPresentOnce` 会跳过 `pollEvent`）时，分别模拟宿主并发禁用
+     * （`plugin_connection_closed`）与远端隔离进程意外死亡（`remote_isolated_process_died`）并驱动 `render(10_000L, 0L)`。
+     * 预期结果：宿主并发禁用导致 `submitPacket` 返回 `INVALID_STATE` 时归类为 [PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL]
+     * 且非法描述符计数为 0；远端真实死亡对照继续归类为 [PluginFailureCategory.CRASH_OR_TIMEOUT]。
+     */
+    @Test
+    fun pluginVideoRenderer_disablingWhilePendingFrameAwaitsClockClassifiesSubmitInvalidStateAsBenign() {
+        val comp = PluginComponentId("com.example.vid.rapid", "com.example.vid.rapid.Svc")
+        val rec = makeVideoRecord(comp, priority = 1, maxWidth = 1920, maxHeight = 1080, maxLevel = 13)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy() },
+                videoPolicyProvider = {
+                    VideoRoutingPolicy(
+                        pluginPolicy = DecoderPluginPolicy.PREFER_PLUGIN_SOFTWARE,
+                        hardwareEnabled = false,
+                        userPluginOrder = listOf(comp),
+                    )
+                },
+            )
+        val slotBytes = DecoderPluginContract.computeYuv420SlotBytes(320, 240, 8)
+        val fmt =
+            Format
+                .Builder()
+                .setId("v_rapid")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.04M.08")
+                .setWidth(320)
+                .setHeight(240)
+                .build()
+
+        fun runPendingFrameSubmitCase(
+            token: String,
+            terminationReason: String,
+            enqueueErrorCode: Int?,
+        ): Pair<Long, List<PluginFailureCategory>> {
+            val sm =
+                PluginSessionStateMachine(
+                    sessionToken = token,
+                    inputTracker = SlotLeasePoolTracker(token, 1, 2, 1024),
+                    outputTracker = SlotLeasePoolTracker(token, 2, 3, slotBytes),
+                ).apply {
+                    check(markConfigured() && markRunning())
+                }
+            val queue = LinkedBlockingQueue<PluginSessionEvent>()
+            val handle = StateMachineBackedVideoHandle(comp, sm, queue, width = 320, height = 240, outputSlotSizeBytes = slotBytes)
+            val failed = mutableListOf<PluginFailureCategory>()
+            val sink =
+                object : SoftwareVideoFrameSink {
+                    override fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult =
+                        SoftwareFrameRenderResult.RENDERED
+
+                    override fun renderPluginVideoFrame(frame: ValidatedPluginVideoFrame): SoftwareFrameRenderResult =
+                        SoftwareFrameRenderResult.RENDERED
+                }
+            val renderer =
+                PluginVideoRenderer(
+                    eventHandler = null,
+                    eventListener = null,
+                    router = router,
+                    sessionOpener = PluginVideoSessionOpener { _, _, _, _ -> PluginVideoOpenResult.Opened(handle) },
+                    frameSink = sink,
+                    onBackendFailed = { _, _, _, _, cat, _ -> failed += cat },
+                )
+            renderer.init(0, PlayerId.UNSET, FakeVideoJvmClock())
+            val stream =
+                FakeVideoSampleStream(
+                    fmt,
+                    listOf(
+                        Triple(byteArrayOf(1, 2, 3), 0L, true),
+                        Triple(byteArrayOf(4, 5, 6), 40_000L, false),
+                        Triple(byteArrayOf(7, 8, 9), 80_000L, false),
+                        Triple(byteArrayOf(10, 11, 12), 120_000L, false),
+                        Triple(byteArrayOf(13, 14, 15), 160_000L, false),
+                        Triple(byteArrayOf(16, 17, 18), 200_000L, false),
+                    ),
+                )
+            renderer.enable(
+                RendererConfiguration.DEFAULT,
+                arrayOf(fmt),
+                stream,
+                0L,
+                false,
+                true,
+                0L,
+                0L,
+                MediaSource.MediaPeriodId("vp_rapid"),
+            )
+            renderer.start()
+            handle.emitValidVideoFrame(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+            handle.emitValidVideoFrame(slotIndex = 1, leaseSeq = 2L, ptsUs = 200_000L)
+            // 先执行一次 render(0L, 0L)：首帧呈现，第 2 帧滞留 pendingFrame 等待呈现时钟，且样本流仍有剩余输入包
+            renderer.render(0L, 0L)
+
+            sm.terminateOnce(terminationReason)
+            if (enqueueErrorCode != null) {
+                queue.offer(PluginSessionEvent.Error(1L, enqueueErrorCode, terminationReason))
+            }
+            // 在时钟 10ms（仍早于 pendingFrame 200ms）推进：drainAndPresentOnce 跳过 pollEvent，feedInputOnce 命中 INVALID_STATE
+            runCatching { renderer.render(10_000L, 0L) }
+            renderer.stop()
+            renderer.disable()
+            renderer.release()
+            return sm.invalidDescriptorsRejected to failed
+        }
+
+        val (benignRejected, benignFailed) =
+            runPendingFrameSubmitCase(
+                token = "tok_v_rapid_benign",
+                terminationReason = "plugin_connection_closed",
+                enqueueErrorCode = DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER,
+            )
+        assertEquals("持帧期间主动禁用不得误增非法描述符计数", 0L, benignRejected)
+        assertEquals(
+            "持帧跳过 pollEvent 触发 submitPacket=INVALID_STATE 时宿主禁用必须归类为 BENIGN_STOP_OR_UNINSTALL",
+            listOf(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL),
+            benignFailed,
+        )
+
+        val (_, crashFailed) =
+            runPendingFrameSubmitCase(
+                token = "tok_v_rapid_crash",
+                terminationReason = "remote_isolated_process_died",
+                enqueueErrorCode = DecoderPluginContract.ERROR_DECODER_INTERNAL,
+            )
+        assertEquals(
+            "持帧期间远端真实死亡导致 submitPacket=INVALID_STATE 必须保持归类为 CRASH_OR_TIMEOUT",
+            listOf(PluginFailureCategory.CRASH_OR_TIMEOUT),
+            crashFailed,
+        )
+    }
+
+    /**
+     * 测试场景：视频渲染器持有等待呈现时钟的 `pendingFrame` 时，状态机先因远端回传越界描述符拒绝了一次输出
+     * （`invalidDescriptorsRejected == 1`），紧接着宿主禁用插件并关闭共享池。
+     * 触发操作：分别在到点呈现（`200_000us`，命中 `withOutputPoolPinned == null`）与早于呈现时钟
+     * （`10_000us`，命中 `submitPacket == INVALID_STATE`）两种调度时机下推进 `render`。
+     * 预期结果：两种调度路径均不得被后续关闭快照降级为 `BENIGN_STOP_OR_UNINSTALL`，必须优先上报
+     * [PluginFailureCategory.INVALID_SHARED_DESCRIPTOR] 触发立即隔离。
+     */
+    @Test
+    fun pluginVideoRenderer_rejectedInvalidDescriptorWhileHoldingPendingFrameIsNotMaskedByDisable() {
+        val comp = PluginComponentId("com.example.vid.badthenclose", "com.example.vid.badthenclose.Svc")
+        val rec = makeVideoRecord(comp, priority = 1, maxWidth = 1920, maxHeight = 1080, maxLevel = 13)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy() },
+                videoPolicyProvider = {
+                    VideoRoutingPolicy(
+                        pluginPolicy = DecoderPluginPolicy.PREFER_PLUGIN_SOFTWARE,
+                        hardwareEnabled = false,
+                        userPluginOrder = listOf(comp),
+                    )
+                },
+            )
+        val slotBytes = DecoderPluginContract.computeYuv420SlotBytes(320, 240, 8)
+        val fmt =
+            Format
+                .Builder()
+                .setId("v_bad_close")
+                .setSampleMimeType(MimeTypes.VIDEO_AV1)
+                .setCodecs("av01.0.04M.08")
+                .setWidth(320)
+                .setHeight(240)
+                .build()
+
+        fun runCase(
+            token: String,
+            renderPosAfterDisableUs: Long,
+        ) {
+            val sm =
+                PluginSessionStateMachine(
+                    sessionToken = token,
+                    inputTracker = SlotLeasePoolTracker(token, 1, 2, 1024),
+                    outputTracker = SlotLeasePoolTracker(token, 2, 3, slotBytes),
+                ).apply {
+                    check(markConfigured() && markRunning())
+                }
+            val queue = LinkedBlockingQueue<PluginSessionEvent>()
+            val handle = StateMachineBackedVideoHandle(comp, sm, queue, width = 320, height = 240, outputSlotSizeBytes = slotBytes)
+            val failed = mutableListOf<PluginFailureCategory>()
+            val sink =
+                object : SoftwareVideoFrameSink {
+                    override fun renderSoftwareFrame(nativeDecoderHandle: Long): SoftwareFrameRenderResult =
+                        SoftwareFrameRenderResult.RENDERED
+
+                    override fun renderPluginVideoFrame(frame: ValidatedPluginVideoFrame): SoftwareFrameRenderResult =
+                        SoftwareFrameRenderResult.RENDERED
+                }
+            val renderer =
+                PluginVideoRenderer(
+                    eventHandler = null,
+                    eventListener = null,
+                    router = router,
+                    sessionOpener = PluginVideoSessionOpener { _, _, _, _ -> PluginVideoOpenResult.Opened(handle) },
+                    frameSink = sink,
+                    onBackendFailed = { _, _, _, _, cat, _ -> failed += cat },
+                )
+            renderer.init(0, PlayerId.UNSET, FakeVideoJvmClock())
+            val stream =
+                FakeVideoSampleStream(
+                    fmt,
+                    listOf(
+                        Triple(byteArrayOf(1, 2, 3), 0L, true),
+                        Triple(byteArrayOf(4, 5, 6), 40_000L, false),
+                        Triple(byteArrayOf(7, 8, 9), 80_000L, false),
+                        Triple(byteArrayOf(10, 11, 12), 120_000L, false),
+                        Triple(byteArrayOf(13, 14, 15), 160_000L, false),
+                        Triple(byteArrayOf(16, 17, 18), 200_000L, false),
+                    ),
+                )
+            renderer.enable(
+                RendererConfiguration.DEFAULT,
+                arrayOf(fmt),
+                stream,
+                0L,
+                false,
+                true,
+                0L,
+                0L,
+                MediaSource.MediaPeriodId("vp_bad_close"),
+            )
+            renderer.start()
+            handle.emitValidVideoFrame(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+            handle.emitValidVideoFrame(slotIndex = 1, leaseSeq = 2L, ptsUs = 200_000L)
+            renderer.render(0L, 0L)
+
+            // 持帧期间远端注入越界槽位描述符（slotIndex=3 越界），状态机先拒绝并记为 1
+            runCatching { handle.emitValidVideoFrame(slotIndex = 3, leaseSeq = 3L, ptsUs = 300_000L) }
+            assertEquals(1L, sm.invalidDescriptorsRejected)
+
+            // 紧接着并发禁用关闭会话
+            sm.terminateOnce("plugin_connection_closed")
+            queue.offer(PluginSessionEvent.Error(1L, DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER, "plugin_connection_closed"))
+
+            runCatching { renderer.render(renderPosAfterDisableUs, 0L) }
+            renderer.stop()
+            renderer.disable()
+            renderer.release()
+
+            assertEquals(1L, sm.invalidDescriptorsRejected)
+            assertEquals(
+                "持帧期间已拒绝非法描述符不得被后续关闭掩盖（pos=$renderPosAfterDisableUs）",
+                listOf(PluginFailureCategory.INVALID_SHARED_DESCRIPTOR),
+                failed,
+            )
+        }
+
+        runCase(token = "tok_v_bad_at_present", renderPosAfterDisableUs = 200_000L)
+        runCase(token = "tok_v_bad_before_present", renderPosAfterDisableUs = 10_000L)
+    }
+
     /** 基于真实 [PluginSessionStateMachine] 的假视频会话句柄，用于验证持帧期间并发禁用不误增非法描述符计数。 */
     private class StateMachineBackedVideoHandle(
         override val component: PluginComponentId,
@@ -1014,6 +1473,8 @@ class PluginVideoPipelineAndRouterTest {
         override val outputPoolCapacityBytes: Int = outputSlotSizeBytes * outputSlotCount
         override val activeGeneration: Long
             get() = sm.activeGeneration
+        override val terminationInfo: PluginSessionTermination?
+            get() = sm.terminationInfo
 
         fun emitValidVideoFrame(
             slotIndex: Int,

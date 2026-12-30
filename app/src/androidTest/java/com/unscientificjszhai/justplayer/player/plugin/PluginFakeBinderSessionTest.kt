@@ -2,6 +2,10 @@ package com.unscientificjszhai.justplayer.player.plugin
 
 import android.os.SharedMemory
 import android.system.ErrnoException
+import androidx.annotation.OptIn
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.unscientificjszhai.justplayer.plugin.protocol.CodecCapability
 import com.unscientificjszhai.justplayer.plugin.protocol.DecoderPluginContract
@@ -17,12 +21,16 @@ import com.unscientificjszhai.justplayer.plugin.protocol.PluginHandshakeRequest
 import com.unscientificjszhai.justplayer.plugin.protocol.PluginHandshakeResult
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -626,6 +634,176 @@ class PluginFakeBinderSessionTest {
             }
         assertEquals(1024, bytesRead)
         assertEquals("全部活跃借用归零后必须自动完成 unmap 并归还全部共享内存预算", 0L, budget.currentReservedBytes)
+    }
+
+    /**
+     * 测试场景：基于真实 Android `SharedMemory` 与进程内 Fake `IBinder`，复现两类并发关闭边界：
+     * 1) 音频会话取得合法输出后，在 `onTerminated` 同步点截住管理线程（`CLOSED` 与池废弃已可见、但 `Error(1002)` 尚未入队）；
+     * 2) 快速连续执行禁用与启用后，旧会话遇 `INVALID_STATE` 且模拟迟到上报 `CRASH_OR_TIMEOUT`。
+     * 触发操作：通过 [DefaultPluginAudioSessionOpener] 打开真实共享内存会话并先后执行并发禁用截停与快速启停。
+     * 预期结果：事件未入队前原子终止快照已可判定为 [PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL]；
+     * 快速启停后旧会话迟到崩溃上报被注册表按信任纪元拦截，故障数恒为 0、未触发隔离且共享内存预算归零。
+     */
+    @OptIn(UnstableApi::class)
+    @Test
+    fun concurrentDisableBeforeErrorQueuedAndRapidToggle_preservesBenignClassificationAndZeroBudget() {
+        withReviewRegistry { registry, comp ->
+            val connector =
+                IsolatedPluginBinderConnector { _, _, _, _ ->
+                    IsolatedBindTransportResult.Connected(FakeInProcessDecoderPlugin().asBinder(), {})
+                }
+            val budget = PluginMemoryBudgetGuard()
+            PluginConnectionManager(registry, connector).use { manager ->
+                val verifiedOutcome = manager.connectAndVerify(comp)
+                assertTrue(verifiedOutcome is PluginConnectOutcome.Success)
+                (verifiedOutcome as PluginConnectOutcome.Success).connection.close()
+
+                val record = checkNotNull(registry.getTrustedRecord(comp))
+                val snapshot = checkNotNull(record.capabilitySnapshot)
+                val candidate =
+                    AudioPluginCandidate(
+                        record = record,
+                        snapshot = snapshot,
+                        codec = snapshot.codecs.first(),
+                        packetFormat = DecoderPluginContract.PACKET_FORMAT_RAW,
+                        preferredPcmEncoding = DecoderPluginContract.PCM_ENCODING_S16LE,
+                    )
+                val fmt =
+                    Format
+                        .Builder()
+                        .setId("a_inst")
+                        .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                        .setSampleRate(48_000)
+                        .setChannelCount(2)
+                        .build()
+                val opener = DefaultPluginAudioSessionOpener(manager, budget)
+
+                // 子场景 1：在 onTerminated 处阻塞，使 state==CLOSED & pool 已废弃，但 Error(1002) 尚未入队
+                val opened1 = opener.open(candidate, fmt, emptyList(), DecoderPluginContract.PCM_ENCODING_S16LE)
+                assertTrue(opened1 is PluginAudioOpenResult.Opened)
+                val handle1 = (opened1 as PluginAudioOpenResult.Opened).handle
+                val clientField = handle1.javaClass.getDeclaredField("client").apply { isAccessible = true }
+                val client1 = clientField.get(handle1) as PluginDecoderSessionClient
+                val enteredOnTerminated = CountDownLatch(1)
+                val releaseOnTerminated = CountDownLatch(1)
+                val disableDone = CountDownLatch(1)
+                val hook: (String) -> Unit = {
+                    enteredOnTerminated.countDown()
+                    releaseOnTerminated.await(4L, TimeUnit.SECONDS)
+                }
+                client1.stateMachine.javaClass
+                    .getDeclaredField("onTerminated")
+                    .apply { isAccessible = true }
+                    .set(client1.stateMachine, hook)
+
+                try {
+                    assertEquals(PluginSubmitOutcome.SUBMITTED, handle1.submitPacket(ByteArray(16), 0L, 0))
+                    val output = handle1.pollEvent(1_000L) as PluginSessionEvent.OutputAvailable
+                    val disableThread =
+                        Thread {
+                            try {
+                                registry.setPluginEnabled(comp, enabled = false)
+                            } finally {
+                                disableDone.countDown()
+                            }
+                        }
+                    disableThread.start()
+                    assertTrue("管理线程应进入 onTerminated 同步点", enteredOnTerminated.await(3L, TimeUnit.SECONDS))
+                    assertTrue("此时状态机必须已可见 CLOSED", handle1.isSessionClosed)
+                    assertNull("此时共享池已废弃，copyOutputBytes 应返回空", handle1.copyOutputBytes(output))
+                    assertNull("此时 Error 事件尚未入队，pollEvent(0) 应为空", handle1.pollEvent(0L))
+                    val term1 = checkNotNull(handle1.terminationInfo)
+                    assertEquals(DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER, term1.errorCode)
+                    assertEquals(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL, term1.toFailureCategory())
+                    assertFalse(handle1.releaseOutputLease(output.lease))
+                    assertEquals(0L, handle1.invalidDescriptorCount())
+                } finally {
+                    releaseOnTerminated.countDown()
+                    assertTrue(disableDone.await(5L, TimeUnit.SECONDS))
+                    handle1.close()
+                }
+                assertEquals("关闭后共享内存预算必须归零", 0L, budget.currentReservedBytes)
+
+                // 子场景 2：重新启用后执行快速连续禁用再启用，验证旧会话 INVALID_STATE 分类与纪元拒绝
+                assertNotNull(registry.setPluginEnabled(comp, enabled = true))
+                val opened2 = opener.open(candidate, fmt, emptyList(), DecoderPluginContract.PCM_ENCODING_S16LE)
+                assertTrue(opened2 is PluginAudioOpenResult.Opened)
+                val handle2 = (opened2 as PluginAudioOpenResult.Opened).handle
+                try {
+                    assertNotNull(registry.setPluginEnabled(comp, enabled = false))
+                    assertNotNull(registry.setPluginEnabled(comp, enabled = true))
+                    assertEquals(PluginSubmitOutcome.INVALID_STATE, handle2.submitPacket(ByteArray(16), 0L, 0))
+                    assertEquals(
+                        PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL,
+                        handle2.terminationInfo?.toFailureCategory(),
+                    )
+                    // 即使旧会话因极端竞态仍以 CRASH_OR_TIMEOUT 迟到上报，也必须被信任纪元拒绝
+                    registry.recordSessionFailure(
+                        component = comp,
+                        pluginVersionCode = snapshot.versionCode,
+                        sessionId = handle2.sessionId,
+                        category = PluginFailureCategory.CRASH_OR_TIMEOUT,
+                        reason = "late_after_rapid_reenable",
+                    )
+                    val recordAfter = checkNotNull(registry.getTrustedRecord(comp))
+                    assertEquals(0, recordAfter.consecutiveFailureCount)
+                    assertNull(recordAfter.lastFailureReason)
+                    assertFalse(recordAfter.isQuarantined(System.currentTimeMillis()))
+                } finally {
+                    handle2.close()
+                }
+                assertEquals("全部会话关闭后共享内存预算必须归零", 0L, budget.currentReservedBytes)
+            }
+        }
+    }
+
+    /**
+     * 测试场景：验证真实 `SharedMemory` 输入池在单包越界与并发关闭（如进程死亡或禁用导致池在获租与写入之间关闭）时的返回值区分。
+     * 触发操作：先提交超出槽位上限的超大包并校验 `writeInputSlot` 越界返回码；再获取合法输入租约后关闭共享池，
+     * 分别验证 `pool.writeInputSlot` 返回 [PluginSharedBufferPool.WRITE_RESULT_POOL_CLOSED] 且 `client.submitInputPacket`
+     * 返回 [PluginSubmitOutcome.INVALID_STATE]。
+     * 预期结果：池关闭绝不被误判为 `PACKET_TOO_LARGE`（`UNSUPPORTED_FORMAT`），超大包仍精确拒绝，退出后预算归零。
+     */
+    @Test
+    fun writeInputSlotAndSubmit_distinguishesClosedPoolFromOversizedPacket() {
+        val budget = PluginMemoryBudgetGuard()
+        val token = PluginDecoderSessionClient.nextSessionToken()
+        val slotBytes = 1024
+        val pool = checkNotNull(PluginSharedBufferPool.allocateAudioDefault(token, budget, inputSlotBytes = slotBytes))
+        val client =
+            checkNotNull(
+                PluginDecoderSessionClient.open(
+                    plugin = FakeInProcessDecoderPlugin(),
+                    mediaType = DecoderPluginContract.MEDIA_TYPE_AUDIO,
+                    mimeType = "audio/flac",
+                    packetFormat = DecoderPluginContract.PACKET_FORMAT_RAW,
+                    pool = pool,
+                    maxInputPacketBytes = slotBytes,
+                    sampleRateHz = 48_000,
+                    channelCount = 2,
+                ),
+            )
+        client.use {
+            // 1) 真正超限的大包：submitInputPacket 返回 PACKET_TOO_LARGE，writeInputSlot 返回 WRITE_RESULT_OUT_OF_BOUNDS
+            assertEquals(PluginSubmitOutcome.PACKET_TOO_LARGE, client.submitInputPacket(ByteArray(slotBytes + 1), 0L))
+            val leaseForOob = checkNotNull(client.stateMachine.tryAcquireInputLease())
+            assertEquals(
+                PluginSharedBufferPool.WRITE_RESULT_OUT_OF_BOUNDS,
+                pool.writeInputSlot(leaseForOob, ByteArray(slotBytes + 1)),
+            )
+            assertTrue(pool.inputTracker.release(leaseForOob))
+
+            // 2) 获租与写入之间共享池关闭：writeInputSlot 返回 WRITE_RESULT_POOL_CLOSED，submitInputPacket 返回 INVALID_STATE
+            val leaseBeforeClose = checkNotNull(client.stateMachine.tryAcquireInputLease())
+            pool.close()
+            assertEquals(
+                PluginSharedBufferPool.WRITE_RESULT_POOL_CLOSED,
+                pool.writeInputSlot(leaseBeforeClose, ByteArray(16)),
+            )
+            // 即使状态机尚未切到 CLOSED 但共享池已关闭，submitInputPacket 也必须返回 INVALID_STATE 而非 PACKET_TOO_LARGE
+            assertEquals(PluginSubmitOutcome.INVALID_STATE, client.submitInputPacket(ByteArray(16), 0L))
+        }
+        assertEquals("关闭会话后共享内存预算必须精确归零", 0L, budget.currentReservedBytes)
     }
 
     private fun withReviewRegistry(block: (PluginRegistryManager, PluginComponentId) -> Unit) {

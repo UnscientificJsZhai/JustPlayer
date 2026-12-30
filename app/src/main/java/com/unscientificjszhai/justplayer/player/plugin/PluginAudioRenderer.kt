@@ -52,6 +52,10 @@ internal interface PluginAudioSessionHandle : Closeable {
     val isSessionClosed: Boolean
         get() = false
 
+    /** 会话首次进入关闭态时原子锁定的终止快照；活跃未关闭时为空。 */
+    val terminationInfo: PluginSessionTermination?
+        get() = null
+
     /**
      * 向插件异步提交单个压缩音频包。
      *
@@ -144,10 +148,14 @@ internal sealed interface PluginAudioOpenResult {
      *
      * @property category 故障语义分类（决定是否计入滚动 10 分钟崩溃隔离）。
      * @property reason 脱敏失败说明。
+     * @property sessionId 本次尝试对应的会话标识（用于与连接管理器绑定故障去重及信任纪元归属校验），未生成时为空。
+     * @property pluginVersionCode 绑定前实时核验到的插件版本号（避免选路与绑定间同签名升级导致回传旧候选版本），未核验时为空。
      */
     data class Failed(
         val category: PluginFailureCategory,
         val reason: String,
+        val sessionId: String? = null,
+        val pluginVersionCode: Long? = null,
     ) : PluginAudioOpenResult
 }
 
@@ -198,6 +206,7 @@ internal class DefaultPluginAudioSessionOpener(
             connectionManager.connectAndVerify(
                 component = component,
                 enforceConcurrencyLimit = true,
+                sessionId = sessionToken,
                 onUnexpectedDisconnect = {
                     activeClient?.terminateWithError(
                         reason = "remote_isolated_process_died",
@@ -208,33 +217,16 @@ internal class DefaultPluginAudioSessionOpener(
         val connection =
             when (connectOutcome) {
                 is PluginConnectOutcome.Success -> connectOutcome.connection
-                is PluginConnectOutcome.Failure -> {
-                    val category =
-                        when (connectOutcome.reason) {
-                            PluginBindFailureReason.RESOURCE_EXHAUSTED ->
-                                PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
-
-                            PluginBindFailureReason.PROTOCOL_INCOMPATIBLE,
-                            PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
-                            PluginBindFailureReason.ABI_OR_PAGE_ALIGNMENT_ERROR,
-                            -> PluginFailureCategory.UNSUPPORTED_FORMAT
-
-                            else -> PluginFailureCategory.CRASH_OR_TIMEOUT
-                        }
-                    return PluginAudioOpenResult.Failed(category, connectOutcome.detail)
-                }
+                is PluginConnectOutcome.Failure ->
+                    return PluginAudioOpenResult.Failed(
+                        category = mapBindFailureCategory(connectOutcome.reason),
+                        reason = connectOutcome.detail,
+                        sessionId = sessionToken,
+                        pluginVersionCode = connectOutcome.verifiedVersionCode,
+                    )
             }
-        val negotiatedMaxInput =
-            minOf(
-                candidate.snapshot.effectiveMaxInputBytes,
-                candidate.codec.maxInputBytes,
-                DecoderPluginContract.MAX_AUDIO_INPUT_PACKET_BYTES,
-            ).coerceAtLeast(DecoderPluginContract.DEFAULT_AUDIO_INPUT_SLOT_BYTES)
-        val requestedSlotBytes =
-            maxOf(
-                DecoderPluginContract.DEFAULT_AUDIO_INPUT_SLOT_BYTES,
-                format.maxInputSize.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0,
-            ).coerceAtMost(negotiatedMaxInput)
+        val actualVersionCode = connection.capabilitiesSnapshot.versionCode
+        val requestedSlotBytes = resolveRequestedInputSlotBytes(candidate, format)
         val pool =
             PluginSharedBufferPool.allocateAudioDefault(
                 sessionToken = sessionToken,
@@ -243,27 +235,31 @@ internal class DefaultPluginAudioSessionOpener(
             )
         if (pool == null) {
             connection.close()
-            return PluginAudioOpenResult.Failed(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL, "共享音频缓冲池超出宿主内存预算")
+            return PluginAudioOpenResult.Failed(
+                category = PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL,
+                reason = "共享音频缓冲池超出宿主内存预算",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
+            )
         }
-        val sampleRate = format.sampleRate.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
-        val channels = format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
         val client =
-            PluginDecoderSessionClient.open(
-                plugin = connection.plugin,
-                mediaType = DecoderPluginContract.MEDIA_TYPE_AUDIO,
-                mimeType = candidate.codec.mimeType,
-                packetFormat = candidate.packetFormat,
+            openAudioSessionClient(
+                connection = connection,
+                candidate = candidate,
+                format = format,
                 pool = pool,
-                maxInputPacketBytes = requestedSlotBytes,
-                initDataSegments = normalizedInitData,
-                sampleRateHz = sampleRate,
-                channelCount = channels,
+                requestedSlotBytes = requestedSlotBytes,
+                normalizedInitData = normalizedInitData,
                 preferredPcmEncoding = preferredPcmEncoding,
-                onCloseHook = { connection.close() },
             )
         if (client == null) {
             connection.close()
-            return PluginAudioOpenResult.Failed(PluginFailureCategory.UNSUPPORTED_FORMAT, "插件拒绝创建音频解码会话")
+            return PluginAudioOpenResult.Failed(
+                category = PluginFailureCategory.UNSUPPORTED_FORMAT,
+                reason = "插件拒绝创建音频解码会话",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
+            )
         }
         activeClient = client
         connection.addCloseListener {
@@ -274,12 +270,17 @@ internal class DefaultPluginAudioSessionOpener(
         }
         if (connection.isClosed) {
             client.close()
-            return PluginAudioOpenResult.Failed(PluginFailureCategory.UNSUPPORTED_FORMAT, "插件连接在打开期间已失效")
+            return PluginAudioOpenResult.Failed(
+                category = PluginFailureCategory.UNSUPPORTED_FORMAT,
+                reason = "插件连接在打开期间已失效",
+                sessionId = sessionToken,
+                pluginVersionCode = actualVersionCode,
+            )
         }
         return PluginAudioOpenResult.Opened(
             ClientBackedAudioSessionHandle(
                 component = component,
-                pluginVersionCode = candidate.snapshot.versionCode,
+                pluginVersionCode = actualVersionCode,
                 sessionId = sessionToken,
                 decoderDisplayName =
                     formatPluginAudioDecoderName(
@@ -291,6 +292,62 @@ internal class DefaultPluginAudioSessionOpener(
             ),
         )
     }
+
+    @Suppress("LongParameterList") // 集中传递打开音频解码会话所需的连接、格式、共享池与初始化数据。
+    private fun openAudioSessionClient(
+        connection: ActivePluginConnection,
+        candidate: AudioPluginCandidate,
+        format: Format,
+        pool: PluginSharedBufferPool,
+        requestedSlotBytes: Int,
+        normalizedInitData: List<ByteArray>,
+        preferredPcmEncoding: Int,
+    ): PluginDecoderSessionClient? {
+        val sampleRate = format.sampleRate.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
+        val channels = format.channelCount.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0
+        return PluginDecoderSessionClient.open(
+            plugin = connection.plugin,
+            mediaType = DecoderPluginContract.MEDIA_TYPE_AUDIO,
+            mimeType = candidate.codec.mimeType,
+            packetFormat = candidate.packetFormat,
+            pool = pool,
+            maxInputPacketBytes = requestedSlotBytes,
+            initDataSegments = normalizedInitData,
+            sampleRateHz = sampleRate,
+            channelCount = channels,
+            preferredPcmEncoding = preferredPcmEncoding,
+            onCloseHook = { connection.close() },
+        )
+    }
+
+    private fun resolveRequestedInputSlotBytes(
+        candidate: AudioPluginCandidate,
+        format: Format,
+    ): Int {
+        val negotiatedMaxInput =
+            minOf(
+                candidate.snapshot.effectiveMaxInputBytes,
+                candidate.codec.maxInputBytes,
+                DecoderPluginContract.MAX_AUDIO_INPUT_PACKET_BYTES,
+            ).coerceAtLeast(DecoderPluginContract.DEFAULT_AUDIO_INPUT_SLOT_BYTES)
+        return maxOf(
+            DecoderPluginContract.DEFAULT_AUDIO_INPUT_SLOT_BYTES,
+            format.maxInputSize.takeIf { it != Format.NO_VALUE && it > 0 } ?: 0,
+        ).coerceAtMost(negotiatedMaxInput)
+    }
+
+    private fun mapBindFailureCategory(reason: PluginBindFailureReason): PluginFailureCategory =
+        when (reason) {
+            PluginBindFailureReason.RESOURCE_EXHAUSTED ->
+                PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
+
+            PluginBindFailureReason.PROTOCOL_INCOMPATIBLE,
+            PluginBindFailureReason.UNTRUSTED_OR_DISABLED,
+            PluginBindFailureReason.ABI_OR_PAGE_ALIGNMENT_ERROR,
+            -> PluginFailureCategory.UNSUPPORTED_FORMAT
+
+            else -> PluginFailureCategory.CRASH_OR_TIMEOUT
+        }
 
     /** 构造经安全净化后的插件音频解码器标准展示名称前缀。 */
     internal companion object {
@@ -331,6 +388,9 @@ private class ClientBackedAudioSessionHandle(
 ) : PluginAudioSessionHandle {
     override val isSessionClosed: Boolean
         get() = client.isClosed || client.stateMachine.currentState == PluginSessionState.CLOSED
+
+    override val terminationInfo: PluginSessionTermination?
+        get() = client.stateMachine.terminationInfo
 
     override fun submitPacket(
         packetBytes: ByteArray,
@@ -397,8 +457,8 @@ private class PendingSinkOutput(
  * 严格按以下规则消除逐块时间戳截断漂移与头尾编码冗余：
  * - 首块有效 PCM 到达时锁定 [anchorPtsUs]，后续全部输出块 PTS 均由累计样本帧数
  *   `anchorPtsUs + emittedFramesSinceAnchor * 1_000_000L / sampleRateHz` 精确推算；
- * - 开播或 Seek 后自动裁掉前 [encoderDelayFrames] 个编码器延迟帧；
- * - 当 [encoderPaddingFrames] > 0 时保留等长滚动尾部缓冲，并在流尾 EOS 时精确裁除末尾填充帧。
+ * - 流起点起播或定位回流起点后自动裁掉前 `encoderDelayFrames` 个编码器延迟帧；
+ * - 当 `encoderPaddingFrames` 大于 0 时保留等长滚动尾部缓冲，并在流尾 EOS 时精确裁除末尾填充帧。
  */
 internal class PluginAudioOutputPacer {
     private var sampleRateHz: Int = DEFAULT_SAMPLE_RATE
@@ -410,9 +470,9 @@ internal class PluginAudioOutputPacer {
     private var emittedFramesSinceAnchor: Long = 0L
     private var paddingHoldBuffer: ByteArray = ByteArray(0)
 
-    /** 返回当前已累计发射的样本帧总数。 */
-    val totalEmittedFrames: Long
-        get() = emittedFramesSinceAnchor
+    /** 返回当前尚未裁剪完毕的开头编码器延迟剩余帧数。 */
+    internal val remainingDelayFramesCount: Int
+        get() = remainingDelayFrames
 
     /**
      * 配置新音频流或格式变化后的采样参数与头尾裁剪帧数。
@@ -435,7 +495,7 @@ internal class PluginAudioOutputPacer {
         this.bytesPerSample = if (isFloat) Float.SIZE_BYTES else Short.SIZE_BYTES
         this.remainingDelayFrames = encoderDelayFrames.coerceAtLeast(0)
         this.paddingFrames = encoderPaddingFrames.coerceAtLeast(0)
-        resetClockAndBuffers(resetDelay = false)
+        resetClockAndBuffers()
     }
 
     /**
@@ -445,11 +505,10 @@ internal class PluginAudioOutputPacer {
      */
     fun resetForSeek(encoderDelayFrames: Int = 0) {
         remainingDelayFrames = encoderDelayFrames.coerceAtLeast(0)
-        resetClockAndBuffers(resetDelay = false)
+        resetClockAndBuffers()
     }
 
-    private fun resetClockAndBuffers(resetDelay: Boolean) {
-        if (resetDelay) remainingDelayFrames = 0
+    private fun resetClockAndBuffers() {
         anchorPtsUs = C.TIME_UNSET
         emittedFramesSinceAnchor = 0L
         paddingHoldBuffer = ByteArray(0)
@@ -644,6 +703,9 @@ internal class PluginAudioRenderer(
     private var expectedFlushGeneration: Long = -1L
     private var preOutputReplayBytes: Int = 0
     private var currentPositionUs: Long = 0L
+    private var currentStreamOffsetUs: Long = 0L
+    private var pendingStreamStartEncoderDelay: Boolean = false
+    private var pendingNextPeriodAtStreamStart: Boolean = false
     private var allowPositionDiscontinuity: Boolean = true
     private var activeSourceChannels: Int = 0
     private var activeOutputFloat: Boolean = false
@@ -700,7 +762,7 @@ internal class PluginAudioRenderer(
     }
 
     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
-        audioSink.setPlaybackParameters(playbackParameters)
+        audioSink.playbackParameters = playbackParameters
     }
 
     override fun getPlaybackParameters(): PlaybackParameters = audioSink.playbackParameters
@@ -720,7 +782,9 @@ internal class PluginAudioRenderer(
         mediaPeriodId: MediaSource.MediaPeriodId,
     ) {
         super.onStreamChanged(formats, startPositionUs, offsetUs, mediaPeriodId)
+        currentStreamOffsetUs = offsetUs
         val session = activeSession ?: return
+        pendingNextPeriodAtStreamStart = startPositionUs <= offsetUs
         when {
             outputStreamEnded && pendingOutput == null -> {
                 // 上一周期已完全排空且无待写输出，直接 Flush 复用同一插件会话进入下一周期
@@ -754,8 +818,23 @@ internal class PluginAudioRenderer(
         outputStreamEnded = false
         pendingStreamChangeReset = false
         pendingEosTransition = false
+        pendingNextPeriodAtStreamStart = false
         clearReplayBuffer()
-        pacer.resetForSeek(inputFormat?.encoderDelay?.coerceAtLeast(0) ?: 0)
+        val atStreamStart = positionUs <= currentStreamOffsetUs
+        if (atStreamStart) {
+            val currentFormat = inputFormat
+            if (currentFormat != null) {
+                pacer.resetForSeek(currentFormat.encoderDelay.coerceAtLeast(0))
+                pendingStreamStartEncoderDelay = false
+            } else {
+                pacer.resetForSeek(0)
+                pendingStreamStartEncoderDelay = true
+            }
+        } else {
+            // 中途 Seek 或非零起播时，preroll 包已由 DECODE_ONLY 丢弃，绝不能重复裁剪流头 encoderDelay
+            pacer.resetForSeek(0)
+            pendingStreamStartEncoderDelay = false
+        }
         val session = activeSession
         if (session != null) {
             val gen = session.flush()
@@ -779,8 +858,12 @@ internal class PluginAudioRenderer(
 
     override fun onDisabled() {
         inputFormat = null
+        currentStreamOffsetUs = 0L
+        pendingStreamStartEncoderDelay = false
+        pendingNextPeriodAtStreamStart = false
         pendingStreamChangeReset = false
         pendingEosTransition = false
+        pacer.resetForSeek(0)
         releaseActiveSession()
         hostDownmixProcessor?.setForceDownmixForUnsupportedOutput(false)
         audioSink.reset()
@@ -791,8 +874,12 @@ internal class PluginAudioRenderer(
     }
 
     override fun onReset() {
+        currentStreamOffsetUs = 0L
+        pendingStreamStartEncoderDelay = false
+        pendingNextPeriodAtStreamStart = false
         pendingStreamChangeReset = false
         pendingEosTransition = false
+        pacer.resetForSeek(0)
         releaseActiveSession()
         hostDownmixProcessor?.setForceDownmixForUnsupportedOutput(false)
         audioSink.reset()
@@ -853,7 +940,7 @@ internal class PluginAudioRenderer(
         holder.clear()
         val result = readSource(holder, inputBuffer, SampleStream.FLAG_REQUIRE_FORMAT)
         if (result == C.RESULT_FORMAT_READ) {
-            onInputFormatChanged(checkNotNull(holder.format))
+            onInputFormatChanged(checkNotNull(holder.format), applyStreamStartDelay = pendingStreamStartEncoderDelay)
             return true
         }
         if (result == C.RESULT_BUFFER_READ && inputBuffer.isEndOfStream) {
@@ -864,7 +951,10 @@ internal class PluginAudioRenderer(
         return false
     }
 
-    private fun onInputFormatChanged(newFormat: Format) {
+    private fun onInputFormatChanged(
+        newFormat: Format,
+        applyStreamStartDelay: Boolean,
+    ) {
         releaseActiveSession()
         inputFormat = newFormat
         normalizedInitData = normalizeAudioInitData(newFormat)
@@ -877,6 +967,8 @@ internal class PluginAudioRenderer(
         convertPluginFloatToS16InHost = false
         inputStreamEnded = false
         outputStreamEnded = false
+        pendingStreamStartEncoderDelay = applyStreamStartDelay
+        pacer.resetForSeek(0)
         clearReplayBuffer()
         eventHandler?.post { eventListener?.onAudioInputFormatChanged(newFormat, null) }
     }
@@ -934,8 +1026,8 @@ internal class PluginAudioRenderer(
                     onBackendFailed(
                         DecoderRouter.canonicalTrackId(format),
                         candidate.record.trustKey.component,
-                        candidate.snapshot.versionCode,
-                        "open_${candidate.record.trustKey.component.flattenedKey}_${System.nanoTime()}",
+                        openResult.pluginVersionCode ?: candidate.snapshot.versionCode,
+                        openResult.sessionId ?: "open_${candidate.record.trustKey.component.flattenedKey}_${System.nanoTime()}",
                         openResult.category,
                         openResult.reason,
                     )
@@ -988,9 +1080,10 @@ internal class PluginAudioRenderer(
                 PluginSubmitOutcome.INVALID_STATE -> {
                     pendingReplayPackets.clear()
                     pendingReplayDrainOnComplete = false
+                    val (category, reason) = resolveClosedAudioSessionFailure(session, "replay_submit_failed")
                     handleActiveSessionFailure(
-                        category = PluginFailureCategory.CRASH_OR_TIMEOUT,
-                        reason = "replay_submit_failed",
+                        category = category,
+                        reason = reason,
                         errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
                     )
                     return false
@@ -1117,15 +1210,12 @@ internal class PluginAudioRenderer(
         val rawBytes = session.copyOutputBytes(event)
         if (rawBytes == null) {
             session.releaseOutputLease(event.lease)
-            if (session.isSessionClosed) {
-                // 并发禁用、卸载或断连已提前废弃共享池，优先消费终止事件按真实分类上报，严禁误报非法描述符
-                val terminalEvent = session.pollEvent(0L)
-                if (terminalEvent is PluginSessionEvent.Error) {
-                    return handleSessionEvent(session, terminalEvent)
-                }
+            if (session.isSessionClosed || session.terminationInfo != null) {
+                // 并发禁用、卸载或断连已提前废弃共享池，直接按原子锁定的首次终止原因分类上报，严禁误报非法描述符
+                val (category, reason) = resolveClosedAudioSessionFailure(session, "audio_session_closed_during_copy")
                 handleActiveSessionFailure(
-                    category = PluginFailureCategory.CRASH_OR_TIMEOUT,
-                    reason = "audio_session_closed_during_copy",
+                    category = category,
+                    reason = reason,
                     errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
                 )
                 return false
@@ -1235,9 +1325,10 @@ internal class PluginAudioRenderer(
 
                 PluginSubmitOutcome.INVALID_STATE -> {
                     pendingInputPacket = null
+                    val (category, reason) = resolveClosedAudioSessionFailure(session, "submit_invalid_state")
                     handleActiveSessionFailure(
-                        category = PluginFailureCategory.CRASH_OR_TIMEOUT,
-                        reason = "submit_invalid_state",
+                        category = category,
+                        reason = reason,
                         errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
                     )
                     false
@@ -1252,11 +1343,16 @@ internal class PluginAudioRenderer(
         return when (result) {
             C.RESULT_FORMAT_READ -> {
                 val nextFormat = checkNotNull(holder.format)
+                val nextPeriodAtStart = pendingNextPeriodAtStreamStart
+                pendingNextPeriodAtStreamStart = false
                 if (activeSession != null && isSameAudioDecoderFormat(inputFormat, nextFormat)) {
                     inputFormat = nextFormat
-                    pacer.resetForSeek(nextFormat.encoderDelay.coerceAtLeast(0))
+                    if (nextPeriodAtStart) {
+                        pacer.resetForSeek(nextFormat.encoderDelay.coerceAtLeast(0))
+                        pendingStreamStartEncoderDelay = false
+                    }
                 } else {
-                    onInputFormatChanged(nextFormat)
+                    onInputFormatChanged(nextFormat, applyStreamStartDelay = nextPeriodAtStart)
                 }
                 false
             }
@@ -1267,6 +1363,7 @@ internal class PluginAudioRenderer(
                     session.drain()
                     false
                 } else {
+                    pendingNextPeriodAtStreamStart = false
                     inputBuffer.flip()
                     val data = inputBuffer.data
                     val size = data?.remaining() ?: 0
@@ -1304,7 +1401,14 @@ internal class PluginAudioRenderer(
         outputStreamEnded = false
         pendingInputPacket = null
         clearReplayBuffer()
-        pacer.resetForSeek(inputFormat?.encoderDelay?.coerceAtLeast(0) ?: 0)
+        val delayFrames =
+            if (pendingNextPeriodAtStreamStart) {
+                inputFormat?.encoderDelay?.coerceAtLeast(0) ?: 0
+            } else {
+                0
+            }
+        pacer.resetForSeek(delayFrames)
+        pendingStreamStartEncoderDelay = false
         val gen = session.flush()
         if (gen > 0L) {
             waitingForFlushConfirmation = true
@@ -1348,6 +1452,27 @@ internal class PluginAudioRenderer(
         }
     }
 
+    private fun resolveClosedAudioSessionFailure(
+        session: PluginAudioSessionHandle,
+        fallbackReason: String,
+    ): Pair<PluginFailureCategory, String> {
+        val term = session.terminationInfo
+        if (term != null) {
+            return term.toFailureCategory() to "plugin_error_${term.errorCode}"
+        }
+        val polled = session.pollEvent(0L)
+        if (polled is PluginSessionEvent.Error) {
+            val category =
+                when (polled.errorCode) {
+                    DecoderPluginContract.ERROR_UNSUPPORTED_FORMAT -> PluginFailureCategory.UNSUPPORTED_FORMAT
+                    DecoderPluginContract.ERROR_UNAUTHORIZED_CALLER -> PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
+                    else -> PluginFailureCategory.CRASH_OR_TIMEOUT
+                }
+            return category to "plugin_error_${polled.errorCode}"
+        }
+        return PluginFailureCategory.CRASH_OR_TIMEOUT to fallbackReason
+    }
+
     private fun handleActiveSessionFailure(
         category: PluginFailureCategory,
         reason: String,
@@ -1355,6 +1480,16 @@ internal class PluginAudioRenderer(
     ) {
         val failed = activeSession
         val format = inputFormat
+        // 活跃期一旦拒绝过非法描述符，即使后续紧接着发生并发禁用或断连关闭，也必须优先上报非法描述符触发立即隔离
+        val hadInvalidDescriptor = failed != null && failed.invalidDescriptorCount() > 0L
+        val effectiveCategory =
+            if (hadInvalidDescriptor) PluginFailureCategory.INVALID_SHARED_DESCRIPTOR else category
+        val effectiveReason =
+            if (hadInvalidDescriptor && category != PluginFailureCategory.INVALID_SHARED_DESCRIPTOR) {
+                "invalid_descriptor_rejected"
+            } else {
+                reason
+            }
         releaseActiveSession()
         if (failed != null) {
             onBackendFailed(
@@ -1362,8 +1497,8 @@ internal class PluginAudioRenderer(
                 failed.component,
                 failed.pluginVersionCode,
                 failed.sessionId,
-                category,
-                reason,
+                effectiveCategory,
+                effectiveReason,
             )
         }
         // 第一级恢复：首块有效 PCM 产出前，若同轨还有下一个候选插件，直接在渲染器内热切并重放首包
@@ -1373,7 +1508,7 @@ internal class PluginAudioRenderer(
         }
         // 第二级恢复：运行期崩溃或同轨插件耗尽，抛回引擎尝试其他 Renderer / 切轨 / 故障静音
         throw createRendererException(
-            IllegalStateException("音频插件解码失败（$reason）"),
+            IllegalStateException("音频插件解码失败（$effectiveReason）"),
             format,
             errorCode,
         )
@@ -1422,7 +1557,7 @@ internal class PluginAudioRenderer(
                 return false
             }
             renegotiatedToS16 = true
-            pluginReportedFloatPcm = reportedFloat
+            pluginReportedFloatPcm = true
             activeOutputFloat = false
             // 插件输出 F32LE 而下游仅接受 S16LE 时，必须在宿主显式限幅量化为 S16LE，绝不把 F32LE 字节当作 S16LE 写入
             convertPluginFloatToS16InHost = true
@@ -1437,11 +1572,18 @@ internal class PluginAudioRenderer(
         }
         audioSinkConfigured = true
         activeSourceChannels = ch
+        val encoderDelayFrames =
+            if (pendingStreamStartEncoderDelay) {
+                pendingStreamStartEncoderDelay = false
+                inputFormat?.encoderDelay?.coerceAtLeast(0) ?: 0
+            } else {
+                pacer.remainingDelayFramesCount
+            }
         pacer.configure(
             sampleRateHz = sr,
             channelCount = ch,
             isFloat = activeOutputFloat,
-            encoderDelayFrames = inputFormat?.encoderDelay?.coerceAtLeast(0) ?: 0,
+            encoderDelayFrames = encoderDelayFrames,
             encoderPaddingFrames = inputFormat?.encoderPadding?.coerceAtLeast(0) ?: 0,
         )
         onPluginDecoderActive(activeSession?.decoderDisplayName, activeOutputFloat, activeSourceChannels)

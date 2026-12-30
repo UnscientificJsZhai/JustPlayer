@@ -1,5 +1,6 @@
 package com.unscientificjszhai.justplayer.player.engine
 
+import android.media.AudioDeviceInfo
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -8,7 +9,12 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioOutputProvider
 import androidx.media3.exoplayer.audio.AudioSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -520,6 +526,7 @@ internal class FloatToPcm16BridgeAudioProcessor : BaseAudioProcessor() {
  * @param effectsProcessor 宿主 10 段均衡、前置增益与软件音量放大处理器。
  * @param downmixProcessor 宿主统一 ITU-R BS.775 多声道立体声下混处理器。
  * @param floatBridgeProcessor 宿主浮点到 16-bit PCM 量化桥接处理器。
+ * @param pcmNormalizer 宿主全位深线性 PCM 规范化处理器。
  */
 @OptIn(UnstableApi::class)
 @Suppress("TooManyFunctions") // 完整代理 Media3 AudioSink 接口以透明衔接所有音频渲染器。
@@ -532,6 +539,14 @@ internal class HostProcessingAudioSink(
 ) : AudioSink by delegate {
     private var pendingDelegateBuffer: ByteBuffer? = null
     private var bypassHostChain: Boolean = false
+
+    override fun setPlayerId(playerId: PlayerId?) {
+        delegate.setPlayerId(playerId)
+    }
+
+    override fun setClock(clock: Clock) {
+        delegate.setClock(clock)
+    }
 
     override fun supportsFormat(format: Format): Boolean =
         getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
@@ -555,6 +570,9 @@ internal class HostProcessingAudioSink(
         }
     }
 
+    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
+        delegate.getFormatOffloadSupport(format)
+
     @Deprecated("Deprecated in Media3 AudioSink; retained for renderer compatibility.")
     @Suppress("DEPRECATION")
     override fun configure(
@@ -562,52 +580,61 @@ internal class HostProcessingAudioSink(
         specifiedBufferSize: Int,
         outputChannels: IntArray?,
     ) {
-        if (pendingDelegateBuffer != null) {
-            // 若下游 DefaultAudioSink 仍持有未消费完的旧 inputBuffer 引用，须先 flush 再重配，防止引用不一致异常
-            pendingDelegateBuffer = null
-            delegate.flush()
-        }
-        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW) {
-            // 非线性 RAW PCM（例如直通压缩比特流）严格与探测契约一致直通下游，绝不强行送入 PCM 处理器
-            bypassHostChain = true
-            resetHostProcessors()
+        val downstreamFormat = prepareHostChainForConfigure(inputFormat)
+        if (downstreamFormat == null) {
             delegate.configure(inputFormat, specifiedBufferSize, outputChannels)
+        } else {
+            delegate.configure(downstreamFormat, specifiedBufferSize, outputChannels)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
+        val downstreamFormat = prepareHostChainForConfigure(audioSinkConfig.format)
+        if (downstreamFormat == null) {
+            delegate.configure(audioSinkConfig)
             return
         }
-        bypassHostChain = false
-        val finalFormat =
-            try {
-                val inAudioFormat =
-                    AudioFormat(
-                        inputFormat.sampleRate,
-                        inputFormat.channelCount,
-                        inputFormat.pcmEncoding,
-                    )
-                val afterNormalizeRaw = pcmNormalizer.configure(inAudioFormat)
-                val afterNormalize = if (afterNormalizeRaw == AudioFormat.NOT_SET) inAudioFormat else afterNormalizeRaw
-                val afterEffects = effectsProcessor.configure(afterNormalize)
-                val afterDownmixRaw = downmixProcessor.configure(afterEffects)
-                val afterDownmix = if (afterDownmixRaw == AudioFormat.NOT_SET) afterEffects else afterDownmixRaw
-                val afterBridgeRaw = floatBridgeProcessor.configure(afterDownmix)
-                if (afterBridgeRaw == AudioFormat.NOT_SET) afterDownmix else afterBridgeRaw
-            } catch (e: UnhandledAudioFormatException) {
-                resetHostProcessors()
-                throw AudioSink.ConfigurationException(e, inputFormat)
-            } catch (e: IllegalArgumentException) {
-                resetHostProcessors()
-                throw AudioSink.ConfigurationException(e, inputFormat)
-            }
-
-        flushHostProcessors()
-
-        val downstreamFormat =
-            inputFormat
-                .buildUpon()
-                .setSampleRate(finalFormat.sampleRate)
-                .setChannelCount(finalFormat.channelCount)
-                .setPcmEncoding(finalFormat.encoding)
+        val downstreamConfig =
+            AudioSink.AudioSinkConfig
+                .Builder(downstreamFormat)
+                .setPreferredBufferSizeOverride(audioSinkConfig.preferredBufferSizeOverride)
+                .setOutputChannelMapping(audioSinkConfig.outputChannelMapping)
+                .setTimeline(audioSinkConfig.timeline)
+                .setMediaPeriodId(audioSinkConfig.mediaPeriodId)
                 .build()
-        delegate.configure(downstreamFormat, specifiedBufferSize, outputChannels)
+        delegate.configure(downstreamConfig)
+    }
+
+    override fun getAudioCapabilities(): AudioCapabilities? = delegate.audioCapabilities
+
+    override fun setPreferredDevice(audioDeviceInfo: AudioDeviceInfo?) {
+        delegate.setPreferredDevice(audioDeviceInfo)
+    }
+
+    override fun setVirtualDeviceId(virtualDeviceId: Int) {
+        delegate.setVirtualDeviceId(virtualDeviceId)
+    }
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        delegate.setOutputStreamOffsetUs(outputStreamOffsetUs)
+    }
+
+    override fun getAudioTrackBufferSizeUs(): Long = delegate.audioTrackBufferSizeUs
+
+    override fun setOffloadMode(offloadMode: Int) {
+        delegate.setOffloadMode(offloadMode)
+    }
+
+    override fun setOffloadDelayPadding(
+        delayInFrames: Int,
+        paddingInFrames: Int,
+    ) {
+        delegate.setOffloadDelayPadding(delayInFrames, paddingInFrames)
+    }
+
+    override fun setAudioOutputProvider(audioOutputProvider: AudioOutputProvider) {
+        delegate.setAudioOutputProvider(audioOutputProvider)
     }
 
     override fun handleBuffer(
@@ -667,11 +694,57 @@ internal class HostProcessingAudioSink(
         runCatching { delegate.release() }
     }
 
+    private fun prepareHostChainForConfigure(inputFormat: Format): Format? {
+        if (pendingDelegateBuffer != null) {
+            // 若下游 DefaultAudioSink 仍持有未消费完的旧 inputBuffer 引用，须先 flush 再重配，防止引用不一致异常
+            pendingDelegateBuffer = null
+            delegate.flush()
+        }
+        if (inputFormat.sampleMimeType != MimeTypes.AUDIO_RAW) {
+            // 非线性 RAW PCM（例如直通压缩比特流）严格与探测契约一致直通下游，绝不强行送入 PCM 处理器
+            bypassHostChain = true
+            resetHostProcessors()
+            return null
+        }
+        bypassHostChain = false
+        val finalFormat =
+            try {
+                val inAudioFormat =
+                    AudioFormat(
+                        inputFormat.sampleRate,
+                        inputFormat.channelCount,
+                        inputFormat.pcmEncoding,
+                    )
+                val afterNormalizeRaw = pcmNormalizer.configure(inAudioFormat)
+                val afterNormalize = if (afterNormalizeRaw == AudioFormat.NOT_SET) inAudioFormat else afterNormalizeRaw
+                val afterEffects = effectsProcessor.configure(afterNormalize)
+                val afterDownmixRaw = downmixProcessor.configure(afterEffects)
+                val afterDownmix = if (afterDownmixRaw == AudioFormat.NOT_SET) afterEffects else afterDownmixRaw
+                val afterBridgeRaw = floatBridgeProcessor.configure(afterDownmix)
+                if (afterBridgeRaw == AudioFormat.NOT_SET) afterDownmix else afterBridgeRaw
+            } catch (e: UnhandledAudioFormatException) {
+                resetHostProcessors()
+                throw AudioSink.ConfigurationException(e, inputFormat)
+            } catch (e: IllegalArgumentException) {
+                resetHostProcessors()
+                throw AudioSink.ConfigurationException(e, inputFormat)
+            }
+
+        flushHostProcessors()
+
+        return inputFormat
+            .buildUpon()
+            .setSampleRate(finalFormat.sampleRate)
+            .setChannelCount(finalFormat.channelCount)
+            .setPcmEncoding(finalFormat.encoding)
+            .build()
+    }
+
     private fun flushHostProcessors() {
-        if (pcmNormalizer.isActive()) pcmNormalizer.flush(AudioProcessor.StreamMetadata.DEFAULT)
-        if (effectsProcessor.isActive()) effectsProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
-        if (downmixProcessor.isActive()) downmixProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
-        if (floatBridgeProcessor.isActive()) floatBridgeProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        if (pcmNormalizer.isActive) pcmNormalizer.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        if (effectsProcessor.isActive) effectsProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        if (downmixProcessor.isActive) downmixProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
+        if (floatBridgeProcessor.isActive) floatBridgeProcessor.flush(AudioProcessor.StreamMetadata.DEFAULT)
     }
 
     private fun resetHostProcessors() {
@@ -706,19 +779,19 @@ internal class HostProcessingAudioSink(
 
     private fun processThroughHostChain(input: ByteBuffer): ByteBuffer {
         var current = input
-        if (pcmNormalizer.isActive()) {
+        if (pcmNormalizer.isActive) {
             pcmNormalizer.queueInput(current)
             current = copyRemaining(pcmNormalizer.output)
         }
-        if (effectsProcessor.isActive() && current.hasRemaining()) {
+        if (effectsProcessor.isActive && current.hasRemaining()) {
             effectsProcessor.queueInput(current)
             current = copyRemaining(effectsProcessor.output)
         }
-        if (downmixProcessor.isActive() && current.hasRemaining()) {
+        if (downmixProcessor.isActive && current.hasRemaining()) {
             downmixProcessor.queueInput(current)
             current = copyRemaining(downmixProcessor.output)
         }
-        if (floatBridgeProcessor.isActive() && current.hasRemaining()) {
+        if (floatBridgeProcessor.isActive && current.hasRemaining()) {
             floatBridgeProcessor.queueInput(current)
             current = copyRemaining(floatBridgeProcessor.output)
         }

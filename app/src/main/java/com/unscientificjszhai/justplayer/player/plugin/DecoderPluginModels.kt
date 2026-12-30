@@ -34,9 +34,6 @@ data class PluginTrustKey(
  * 静态发现或绑定前重验过程中发现的合规性与兼容性问题分类。
  */
 enum class PluginComplianceIssue {
-    /** 组件全部检查项均通过。 */
-    NONE,
-
     /** 插件包或目标服务组件处于禁用状态。 */
     DISABLED,
 

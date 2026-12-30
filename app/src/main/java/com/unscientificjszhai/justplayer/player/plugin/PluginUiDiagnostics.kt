@@ -110,8 +110,8 @@ internal object PluginLabelSanitizer {
     private val SPOOF_TOKENS_REGEX =
         Regex(
             pattern =
-                "(\\[|\\(|【)?\\s*(官方认证|官方验证|系统认证|系统已验证|已验证|已认证|受信任|安全认证|" +
-                    "official\\s*verified|system\\s*verified|verified|trusted|certified)\\s*(\\]|\\)|】)?",
+                "[\\[(【]?\\s*(官方认证|官方验证|系统认证|系统已验证|已验证|已认证|受信任|安全认证|" +
+                    "official\\s*verified|system\\s*verified|verified|trusted|certified)\\s*[)】\\]]?",
             option = RegexOption.IGNORE_CASE,
         )
 
@@ -298,21 +298,6 @@ internal object PluginPreferenceCodec {
      * @return `plugin:<packageName>/<className>` 形式键。
      */
     fun encodePluginBackendKey(component: PluginComponentId): String = "$BACKEND_KEY_PLUGIN_PREFIX${component.flattenedKey}"
-
-    /**
-     * 将 [DecoderBackendId] 编码为可备份或会话级字符串键。
-     *
-     * @param backend 后端标识。
-     * @return 字符串编码键。
-     */
-    fun encodeBackendKey(backend: DecoderBackendId): String =
-        when (backend) {
-            DecoderBackendId.System -> BACKEND_KEY_SYSTEM
-            DecoderBackendId.HardwareVideo -> BACKEND_KEY_HARDWARE_VIDEO
-            DecoderBackendId.BuiltinFfmpeg -> BACKEND_KEY_FFMPEG
-            DecoderBackendId.FallbackSystemVideo -> BACKEND_KEY_FALLBACK_SYSTEM_VIDEO
-            is DecoderBackendId.Plugin -> encodePluginBackendKey(backend.component)
-        }
 
     /**
      * 解析规范组件键（`packageName/className`）为 [PluginComponentId]。

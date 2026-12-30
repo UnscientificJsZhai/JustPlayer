@@ -176,6 +176,103 @@ internal data class ValidatedPluginVideoFrame(
         return listOfNotNull(matrix, transfer, range).joinToString(" · ")
     }
 
+    /**
+     * 按结构值比较两帧元数据与共享平面布局，并对 [hdrStaticInfo] 执行字节内容比较。
+     *
+     * @param other 待比较的另一对象。
+     * @return 所有属性及静态 HDR 元数据字节内容均一致时返回真。
+     */
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ValidatedPluginVideoFrame) return false
+        return equalsHeader(other) &&
+            equalsGeometry(other) &&
+            equalsMediaPayload(other)
+    }
+
+    /**
+     * 计算与 [equals] 一致的哈希值，并对 [hdrStaticInfo] 使用内容哈希。
+     *
+     * @return 当前帧对象的结构哈希值。
+     */
+    override fun hashCode(): Int {
+        var result = sessionToken.hashCode()
+        result = 31 * result + generation.hashCode()
+        result = 31 * result + frameSeq.hashCode()
+        result = 31 * result + formatVersion
+        result = 31 * result + lease.hashCode()
+        result = 31 * result + ptsUs.hashCode()
+        result = 31 * result + durationUs.hashCode()
+        result = 31 * result + codedWidth
+        result = 31 * result + codedHeight
+        result = 31 * result + cropLeft
+        result = 31 * result + cropTop
+        result = 31 * result + cropWidth
+        result = 31 * result + cropHeight
+        result = 31 * result + pixelAspectRatioNum
+        result = 31 * result + pixelAspectRatioDen
+        result = 31 * result + bitDepth
+        result = 31 * result + pixelFormat
+        result = 31 * result + colorSpace
+        result = 31 * result + colorRange
+        result = 31 * result + colorTransfer
+        result = 31 * result + planeY.hashCode()
+        result = 31 * result + planeU.hashCode()
+        result = 31 * result + planeV.hashCode()
+        result = 31 * result + sliceProvider.hashCode()
+        result = 31 * result + hdrStaticInfo.contentHashCode()
+        return result
+    }
+
+    private fun equalsHeader(other: ValidatedPluginVideoFrame): Boolean = equalsIdentity(other) && equalsTiming(other)
+
+    private fun equalsIdentity(other: ValidatedPluginVideoFrame): Boolean =
+        sessionToken == other.sessionToken &&
+            generation == other.generation &&
+            frameSeq == other.frameSeq &&
+            formatVersion == other.formatVersion
+
+    private fun equalsTiming(other: ValidatedPluginVideoFrame): Boolean =
+        lease == other.lease &&
+            ptsUs == other.ptsUs &&
+            durationUs == other.durationUs
+
+    private fun equalsGeometry(other: ValidatedPluginVideoFrame): Boolean =
+        equalsDimensions(other) && equalsCropAndAspect(other)
+
+    private fun equalsDimensions(other: ValidatedPluginVideoFrame): Boolean =
+        codedWidth == other.codedWidth &&
+            codedHeight == other.codedHeight &&
+            cropLeft == other.cropLeft &&
+            cropTop == other.cropTop
+
+    private fun equalsCropAndAspect(other: ValidatedPluginVideoFrame): Boolean =
+        cropWidth == other.cropWidth &&
+            cropHeight == other.cropHeight &&
+            pixelAspectRatioNum == other.pixelAspectRatioNum &&
+            pixelAspectRatioDen == other.pixelAspectRatioDen
+
+    private fun equalsMediaPayload(other: ValidatedPluginVideoFrame): Boolean =
+        equalsColorMetadata(other) &&
+            equalsPlanes(other) &&
+            equalsBuffers(other)
+
+    private fun equalsColorMetadata(other: ValidatedPluginVideoFrame): Boolean =
+        bitDepth == other.bitDepth &&
+            pixelFormat == other.pixelFormat &&
+            colorSpace == other.colorSpace &&
+            colorRange == other.colorRange
+
+    private fun equalsPlanes(other: ValidatedPluginVideoFrame): Boolean =
+        colorTransfer == other.colorTransfer &&
+            planeY == other.planeY &&
+            planeU == other.planeU &&
+            planeV == other.planeV
+
+    private fun equalsBuffers(other: ValidatedPluginVideoFrame): Boolean =
+        sliceProvider == other.sliceProvider &&
+            hdrStaticInfo.contentEquals(other.hdrStaticInfo)
+
     /** 声明 10 位像素判定阈值常量。 */
     private companion object {
         const val BIT_DEPTH_10 = 10

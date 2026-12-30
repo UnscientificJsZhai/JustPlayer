@@ -31,6 +31,7 @@ import java.util.concurrent.LinkedBlockingQueue
  * 延迟/多块输出、格式变化重配与 EOS 排空。
  */
 @OptIn(UnstableApi::class)
+@Suppress("LargeClass") // 集中覆盖 PluginAudioRenderer 热切恢复、租约保持、多声道下混、周期循环与编码器延迟边界场景。
 class PluginAudioRendererBehaviorTest {
     /**
      * 测试场景：同轨存在插件 A（首帧产出前崩溃）与插件 B（延迟多块输出），且下游 `AudioSink` 首次写入返回假模拟部分消费。
@@ -587,6 +588,577 @@ class PluginAudioRendererBehaviorTest {
         renderer3.release()
     }
 
+    /**
+     * 测试场景：音频会话在合法输出拷贝或下一包输入提交瞬间遭遇宿主并发禁用，且此时状态机已进入关闭态并废弃池，
+     * 但 `PluginSessionEvent.Error` 尚未进入事件队列（对照远端隔离进程意外死亡）。
+     * 触发操作：分别在 `copyOutputBytes` 与 `submitPacket` 交错点调用 `sm.terminateOnce("plugin_connection_closed")`
+     * 且不提前向队列入队 `Error`，再推进 `render`；并对照注入 `sm.terminateOnce("remote_isolated_process_died")`。
+     * 预期结果：宿主并发禁用在拷贝和输入提交两条路径下均归类为 [PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL]
+     * 且非法描述符计数保持为 0；远端真实死亡对照仍归类为 [PluginFailureCategory.CRASH_OR_TIMEOUT]。
+     */
+    @Test
+    fun pluginAudioRenderer_concurrentHostDisableBeforeErrorEnqueuedClassifiesCopyAndSubmitAsBenign() {
+        val comp = PluginComponentId("com.example.audio.race", "com.example.audio.race.Svc")
+        val rec = makeAudioRecord(comp, priority = 1)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy(userPluginOrder = listOf(comp)) },
+            )
+        val flacFmt =
+            Format
+                .Builder()
+                .setId("a_race")
+                .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                .setSampleRate(48_000)
+                .setChannelCount(2)
+                .build()
+        val period = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("p_race")
+
+        // 子场景 A：取出合法 OutputAvailable 后，在 copyOutputBytes 期间并发关闭，但 Error 尚未入队
+        val smCopy = createRunningAudioStateMachine("tok_a_copy_race")
+        val queueCopy = LinkedBlockingQueue<PluginSessionEvent>()
+        val handleCopy =
+            StateMachineBackedAudioHandle(
+                component = comp,
+                sm = smCopy,
+                queue = queueCopy,
+                copyReturnsNull = false,
+                onBeforeCopy = { smCopy.terminateOnce("plugin_connection_closed") },
+            )
+        val failedCopy = mutableListOf<PluginFailureCategory>()
+        val rendererCopy =
+            createAudioRendererForDisableTest(router, handleCopy, rejectFirstHandleBuffer = false, failed = failedCopy)
+        rendererCopy.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(flacFmt),
+            FakeAudioSampleStream(flacFmt, listOf(byteArrayOf(1, 2, 3, 4) to 0L)),
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            period,
+        )
+        rendererCopy.start()
+        handleCopy.emitValidOutput(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+        runCatching { rendererCopy.render(0L, 0L) }
+        assertEquals("并发禁用关闭期间不得误增非法描述符计数", 0L, smCopy.invalidDescriptorsRejected)
+        assertEquals(
+            "终止事件尚未入队前 copyOutputBytes 遇宿主禁用必须归类为 BENIGN_STOP_OR_UNINSTALL",
+            listOf(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL),
+            failedCopy,
+        )
+        rendererCopy.stop()
+        rendererCopy.disable()
+        rendererCopy.release()
+
+        // 子场景 B1：音频输入提交撞上并发宿主禁用（submitPacket 返回 INVALID_STATE 且队列无 Error）
+        val smSubmitBenign = createRunningAudioStateMachine("tok_a_submit_benign")
+        val queueSubmitBenign = LinkedBlockingQueue<PluginSessionEvent>()
+        var benignSubmitCount = 0
+        val handleSubmitBenign =
+            StateMachineBackedAudioHandle(
+                component = comp,
+                sm = smSubmitBenign,
+                queue = queueSubmitBenign,
+                copyReturnsNull = false,
+                onBeforeSubmit = {
+                    if (++benignSubmitCount == 2) {
+                        smSubmitBenign.terminateOnce("plugin_connection_closed")
+                    }
+                },
+            )
+        val failedSubmitBenign = mutableListOf<PluginFailureCategory>()
+        val rendererSubmitBenign =
+            createAudioRendererForDisableTest(
+                router,
+                handleSubmitBenign,
+                rejectFirstHandleBuffer = false,
+                failed = failedSubmitBenign,
+            )
+        rendererSubmitBenign.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(flacFmt),
+            FakeAudioSampleStream(flacFmt, listOf(byteArrayOf(1, 2) to 0L, byteArrayOf(3, 4) to 20_000L)),
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            period,
+        )
+        rendererSubmitBenign.start()
+        handleSubmitBenign.emitValidOutput(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+        runCatching { rendererSubmitBenign.render(0L, 0L) }
+        assertEquals(
+            "音频输入提交撞上宿主主动禁用必须归类为 BENIGN_STOP_OR_UNINSTALL",
+            listOf(PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL),
+            failedSubmitBenign,
+        )
+        rendererSubmitBenign.stop()
+        rendererSubmitBenign.disable()
+        rendererSubmitBenign.release()
+
+        // 子场景 B2（远端真实死亡对照）：输入提交撞上远端进程死亡必须继续归类为 CRASH_OR_TIMEOUT
+        val smSubmitCrash = createRunningAudioStateMachine("tok_a_submit_crash")
+        val queueSubmitCrash = LinkedBlockingQueue<PluginSessionEvent>()
+        var crashSubmitCount = 0
+        val handleSubmitCrash =
+            StateMachineBackedAudioHandle(
+                component = comp,
+                sm = smSubmitCrash,
+                queue = queueSubmitCrash,
+                copyReturnsNull = false,
+                onBeforeSubmit = {
+                    if (++crashSubmitCount == 2) {
+                        smSubmitCrash.terminateOnce("remote_isolated_process_died")
+                    }
+                },
+            )
+        val failedSubmitCrash = mutableListOf<PluginFailureCategory>()
+        val rendererSubmitCrash =
+            createAudioRendererForDisableTest(
+                router,
+                handleSubmitCrash,
+                rejectFirstHandleBuffer = false,
+                failed = failedSubmitCrash,
+            )
+        rendererSubmitCrash.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(flacFmt),
+            FakeAudioSampleStream(flacFmt, listOf(byteArrayOf(1, 2) to 0L, byteArrayOf(3, 4) to 20_000L)),
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            period,
+        )
+        rendererSubmitCrash.start()
+        handleSubmitCrash.emitValidOutput(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+        runCatching { rendererSubmitCrash.render(0L, 0L) }
+        assertEquals(
+            "音频输入提交撞上远端真实死亡必须保持归类为 CRASH_OR_TIMEOUT",
+            listOf(PluginFailureCategory.CRASH_OR_TIMEOUT),
+            failedSubmitCrash,
+        )
+        rendererSubmitCrash.stop()
+        rendererSubmitCrash.disable()
+        rendererSubmitCrash.release()
+    }
+
+    /**
+     * 测试场景：音频会话已拒绝过远端越界输出描述符（`invalidDescriptorsRejected == 1`），随后在消费前一条合法输出时遭遇宿主并发禁用。
+     * 触发操作：先向队列放入合法 `OutputAvailable`，再向状态机注入越界 `OutputBufferDescriptor` 触发拒绝计数，
+     * 并在 `copyOutputBytes` 钩子内执行 `sm.terminateOnce("plugin_connection_closed")`，随后推进 `render`。
+     * 预期结果：已记录的非法描述符不得被后续关闭分类降级为 `BENIGN_STOP_OR_UNINSTALL`，必须上报
+     * [PluginFailureCategory.INVALID_SHARED_DESCRIPTOR] 立即隔离。
+     */
+    @Test
+    fun pluginAudioRenderer_rejectedInvalidDescriptorIsNotMaskedByConcurrentHostDisable() {
+        val comp = PluginComponentId("com.example.audio.badclose", "com.example.audio.badclose.Svc")
+        val rec = makeAudioRecord(comp, priority = 1)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy(userPluginOrder = listOf(comp)) },
+            )
+        val flacFmt =
+            Format
+                .Builder()
+                .setId("a_bad_close")
+                .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                .setSampleRate(48_000)
+                .setChannelCount(2)
+                .build()
+        val sm = createRunningAudioStateMachine("tok_a_bad_close")
+        val queue = LinkedBlockingQueue<PluginSessionEvent>()
+        val handle =
+            StateMachineBackedAudioHandle(
+                component = comp,
+                sm = sm,
+                queue = queue,
+                copyReturnsNull = false,
+                onBeforeCopy = { sm.terminateOnce("plugin_connection_closed") },
+            )
+        val failed = mutableListOf<PluginFailureCategory>()
+        val renderer = createAudioRendererForDisableTest(router, handle, rejectFirstHandleBuffer = false, failed = failed)
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(flacFmt),
+            FakeAudioSampleStream(flacFmt, listOf(byteArrayOf(1, 2, 3, 4) to 0L)),
+            0L,
+            false,
+            true,
+            0L,
+            0L,
+            androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("p_bad_close"),
+        )
+        renderer.start()
+        handle.emitValidOutput(slotIndex = 0, leaseSeq = 1L, ptsUs = 0L)
+        // 远端回传越界长度输出描述符，状态机拒绝并累加 invalidDescriptorsRejected
+        val oobDesc =
+            OutputBufferDescriptor(
+                poolId = 2,
+                slotIndex = 1,
+                offsetBytes = 1024,
+                lengthBytes = 4096,
+                ptsUs = 20_000L,
+                flags = 0,
+                generation = sm.activeGeneration,
+                leaseSeq = 2L,
+                sampleRateHz = 48_000,
+                channelCount = 2,
+                pcmEncoding = DecoderPluginContract.PCM_ENCODING_S16LE,
+            )
+        assertEquals(null, sm.handleOutputReady(sm.outputTracker.sessionToken, oobDesc))
+        assertEquals(1L, sm.invalidDescriptorsRejected)
+
+        runCatching { renderer.render(0L, 0L) }
+        renderer.stop()
+        renderer.disable()
+        renderer.release()
+
+        assertEquals(1L, sm.invalidDescriptorsRejected)
+        assertEquals(
+            "音频会话已拒绝非法描述符不得被后续并发禁用掩盖",
+            listOf(PluginFailureCategory.INVALID_SHARED_DESCRIPTOR),
+            failed,
+        )
+    }
+
+    /**
+     * 测试场景：带非零 `Format.encoderDelay`（512 帧）的音频轨依次经历 0 点起播、播放中途 `FormatChanged` 重配、
+     * 中途 `resetPosition(5_000_000L)`（含 preroll 包与目标位置包）、`resetPosition(0L)` 回到流起点，
+     * 以及单曲循环 `replaceStream` 无缝切入第二周期流起点。
+     * 触发操作：驱动 [PluginAudioRenderer] 在各阶段执行 `render`、`resetPosition` 与 `replaceStream`。
+     * 预期结果：仅在 0 点起播、`resetPosition(0L)` 与第二周期流起点精确裁剪 512 帧；播放中途 `FormatChanged` 与中途 Seek 后
+     * 均不误裁目标位置的有效 PCM 样本，且中途 Seek 后输出 PTS 精确对齐目标块 PTS（`5_000_000L`）。
+     */
+    @Test
+    fun pluginAudioRenderer_appliesEncoderDelayOnlyAtStreamStartAndPreservesSamplesAfterMidStreamSeek() {
+        val comp = PluginComponentId("com.example.delay", "com.example.delay.Svc")
+        val rec = makeAudioRecord(comp, priority = 1)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy(userPluginOrder = listOf(comp)) },
+            )
+        val sampleRate = 48_000
+        val channels = 2
+        val encoderDelayFrames = 512
+        val framesPerPacket = 1024
+        val trimmedFrames = framesPerPacket - encoderDelayFrames
+        val midChunkPtsUs = 21_333L
+        val prerollPtsUs = 4_980_000L
+        val seekTargetPtsUs = 5_000_000L
+        val secondPeriodOffsetUs = 16_000_000L
+        val midBaseFrame = 2000
+        val prerollBaseFrame = 4000
+        val seekTargetBaseFrame = 5000
+        val secondPeriodBaseFrame = 100
+        val renderSteps = 8
+
+        val fakeSink = FakePartialWriteAudioSink(rejectFirstHandleBuffer = false)
+        val handle = SequentialFrameAudioSessionHandle(comp, sampleRate, channels, framesPerPacket)
+        val renderer =
+            PluginAudioRenderer(
+                eventHandler = null,
+                eventListener = null,
+                audioSink = fakeSink,
+                router = router,
+                sessionOpener = PluginAudioSessionOpener { _, _, _, _ -> PluginAudioOpenResult.Opened(handle) },
+            )
+        renderer.init(0, PlayerId.UNSET, FakeJvmClock())
+
+        val flacFmt =
+            Format
+                .Builder()
+                .setId("a_delay")
+                .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                .setSampleRate(sampleRate)
+                .setChannelCount(channels)
+                .setEncoderDelay(encoderDelayFrames)
+                .build()
+        val stream1 =
+            SeekableFakeAudioSampleStream(
+                format = flacFmt,
+                initialPackets = listOf(encodeBaseFramePacket(0) to 0L),
+                emitEndOfStreamWhenEmpty = false,
+            )
+        val period0 = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("period_delay_0")
+        val period1 = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("period_delay_1")
+
+        // 1) 从 0 点起播：必须裁掉前 512 帧，仅输出 512..1023
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(flacFmt), stream1, 0L, false, true, 0L, 0L, period0)
+        renderer.start()
+        repeat(renderSteps) { renderer.render(0L, 0L) }
+        assertEquals("0 点起播应产出 1 块裁剪后的 PCM", 1, fakeSink.acceptedChunks.size)
+        val startFrames = decodeLeftChannelFrames(fakeSink.acceptedChunks[0])
+        assertEquals(trimmedFrames, startFrames.size)
+        assertEquals(encoderDelayFrames.toShort(), startFrames.first())
+        assertEquals((framesPerPacket - 1).toShort(), startFrames.last())
+        assertEquals(0L, fakeSink.acceptedPresentationTimesUs[0])
+
+        // 2) 播放中途收到 FormatChanged 重配：不得重新裁剪 512 帧
+        handle.enqueueFormatChanged(sampleRate, channels)
+        stream1.replacePackets(listOf(encodeBaseFramePacket(midBaseFrame) to midChunkPtsUs), emitEndOfStream = false)
+        repeat(renderSteps) { renderer.render(midChunkPtsUs, 0L) }
+        assertEquals(2, fakeSink.acceptedChunks.size)
+        val midFrames = decodeLeftChannelFrames(fakeSink.acceptedChunks[1])
+        assertEquals("中途 FormatChanged 后必须保留整包 1024 帧", framesPerPacket, midFrames.size)
+        assertEquals(midBaseFrame.toShort(), midFrames.first())
+        assertEquals((midBaseFrame + framesPerPacket - 1).toShort(), midFrames.last())
+
+        // 3) 中途 Seek 到 5s：preroll 包由 DECODE_ONLY 丢弃，目标块不得被 encoderDelay 误裁且 PTS 精确对齐 5_000_000L
+        stream1.replacePackets(
+            listOf(
+                encodeBaseFramePacket(prerollBaseFrame) to prerollPtsUs,
+                encodeBaseFramePacket(seekTargetBaseFrame) to seekTargetPtsUs,
+            ),
+            emitEndOfStream = false,
+        )
+        renderer.resetPosition(seekTargetPtsUs, true)
+        repeat(renderSteps) { renderer.render(seekTargetPtsUs, 0L) }
+        val seekChunkIndex = 2
+        assertEquals("中途 Seek 后仅目标位置包送入 AudioSink（preroll 已丢弃）", 3, fakeSink.acceptedChunks.size)
+        val seekFrames = decodeLeftChannelFrames(fakeSink.acceptedChunks[seekChunkIndex])
+        assertEquals("中途 Seek 目标块不得重复裁剪 encoderDelay", framesPerPacket, seekFrames.size)
+        assertEquals(seekTargetBaseFrame.toShort(), seekFrames.first())
+        assertEquals((seekTargetBaseFrame + framesPerPacket - 1).toShort(), seekFrames.last())
+        assertEquals("中途 Seek 后输出 PTS 必须精确对齐目标块 PTS", seekTargetPtsUs, fakeSink.acceptedPresentationTimesUs[seekChunkIndex])
+
+        // 4) resetPosition(0L) 回到流起点：必须正常恢复裁剪前 512 帧，并排空第一周期
+        stream1.replacePackets(listOf(encodeBaseFramePacket(0) to 0L), emitEndOfStream = true)
+        renderer.resetPosition(0L, true)
+        repeat(renderSteps) { renderer.render(0L, 0L) }
+        val seekZeroChunkIndex = 3
+        assertEquals(4, fakeSink.acceptedChunks.size)
+        val resetZeroFrames = decodeLeftChannelFrames(fakeSink.acceptedChunks[seekZeroChunkIndex])
+        assertEquals("回到 0L 后必须重新裁剪前 512 帧", trimmedFrames, resetZeroFrames.size)
+        assertEquals(encoderDelayFrames.toShort(), resetZeroFrames.first())
+        assertEquals((framesPerPacket - 1).toShort(), resetZeroFrames.last())
+        assertEquals(0L, fakeSink.acceptedPresentationTimesUs[seekZeroChunkIndex])
+        assertTrue("第一周期样本流应已读至末尾", renderer.hasReadStreamToEnd())
+
+        // 5) 单曲循环无缝切入第二周期流起点：SampleStream 输出周期内相对起点 0L，BaseRenderer 自动叠加 secondPeriodOffsetUs
+        val stream2 =
+            SeekableFakeAudioSampleStream(
+                format = flacFmt,
+                initialPackets = listOf(encodeBaseFramePacket(secondPeriodBaseFrame) to 0L),
+                emitEndOfStreamWhenEmpty = true,
+            )
+        renderer.replaceStream(arrayOf(flacFmt), stream2, secondPeriodOffsetUs, secondPeriodOffsetUs, period1)
+        renderer.setCurrentStreamFinal()
+        repeat(renderSteps) {
+            if (!renderer.isEnded) renderer.render(secondPeriodOffsetUs, 0L)
+        }
+        val secondPeriodChunkIndex = 4
+        assertEquals(5, fakeSink.acceptedChunks.size)
+        val period2Frames = decodeLeftChannelFrames(fakeSink.acceptedChunks[secondPeriodChunkIndex])
+        assertEquals("第二周期流起点必须恢复裁剪 512 帧", trimmedFrames, period2Frames.size)
+        assertEquals((secondPeriodBaseFrame + encoderDelayFrames).toShort(), period2Frames.first())
+        assertEquals((secondPeriodBaseFrame + framesPerPacket - 1).toShort(), period2Frames.last())
+        assertEquals(secondPeriodOffsetUs, fakeSink.acceptedPresentationTimesUs[secondPeriodChunkIndex])
+        assertTrue("第二周期排空后应标记结束", renderer.isEnded)
+
+        renderer.stop()
+        renderer.disable()
+        renderer.release()
+    }
+
+    /**
+     * 测试场景：带非零 `Format.encoderDelay`（512 帧）的音频轨直接从非零历史进度（`3_000_000L`）启用起播，
+     * 并在样本流中包含 1 个 preroll 包与 1 个目标位置包。
+     * 触发操作：以 `startPositionUs = 3_000_000L` 调用 [PluginAudioRenderer.enable] 并驱动 `render` 至 EOS。
+     * 预期结果：首次 `configureAudioSinkForFormat` 不误用流头 `encoderDelay`，preroll 包被丢弃，目标包全部 1024 帧完整输出且 PTS 精确为 `3_000_000L`。
+     */
+    @Test
+    fun pluginAudioRenderer_doesNotTrimEncoderDelayWhenEnabledAtNonZeroStartPosition() {
+        val comp = PluginComponentId("com.example.resume", "com.example.resume.Svc")
+        val rec = makeAudioRecord(comp, priority = 1)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy(userPluginOrder = listOf(comp)) },
+            )
+        val sampleRate = 48_000
+        val channels = 2
+        val encoderDelayFrames = 512
+        val framesPerPacket = 1024
+        val prerollPtsUs = 2_980_000L
+        val resumeStartPtsUs = 3_000_000L
+        val prerollBaseFrame = 2000
+        val targetBaseFrame = 3000
+        val renderSteps = 12
+
+        val fakeSink = FakePartialWriteAudioSink(rejectFirstHandleBuffer = false)
+        val handle = SequentialFrameAudioSessionHandle(comp, sampleRate, channels, framesPerPacket)
+        val renderer =
+            PluginAudioRenderer(
+                eventHandler = null,
+                eventListener = null,
+                audioSink = fakeSink,
+                router = router,
+                sessionOpener = PluginAudioSessionOpener { _, _, _, _ -> PluginAudioOpenResult.Opened(handle) },
+            )
+        renderer.init(0, PlayerId.UNSET, FakeJvmClock())
+
+        val flacFmt =
+            Format
+                .Builder()
+                .setId("a_resume")
+                .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                .setSampleRate(sampleRate)
+                .setChannelCount(channels)
+                .setEncoderDelay(encoderDelayFrames)
+                .build()
+        val stream =
+            SeekableFakeAudioSampleStream(
+                format = flacFmt,
+                initialPackets =
+                    listOf(
+                        encodeBaseFramePacket(prerollBaseFrame) to prerollPtsUs,
+                        encodeBaseFramePacket(targetBaseFrame) to resumeStartPtsUs,
+                    ),
+                emitEndOfStreamWhenEmpty = true,
+            )
+        val period0 = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("period_resume_0")
+        renderer.enable(
+            RendererConfiguration.DEFAULT,
+            arrayOf(flacFmt),
+            stream,
+            resumeStartPtsUs,
+            false,
+            true,
+            resumeStartPtsUs,
+            0L,
+            period0,
+        )
+        renderer.setCurrentStreamFinal()
+        renderer.start()
+
+        repeat(renderSteps) {
+            if (!renderer.isEnded) renderer.render(resumeStartPtsUs, 0L)
+        }
+
+        assertEquals("仅目标位置有效包应送入 AudioSink", 1, fakeSink.acceptedChunks.size)
+        val frames = decodeLeftChannelFrames(fakeSink.acceptedChunks[0])
+        assertEquals("非零进度直接起播不得裁剪流头 encoderDelay", framesPerPacket, frames.size)
+        assertEquals(targetBaseFrame.toShort(), frames.first())
+        assertEquals((targetBaseFrame + framesPerPacket - 1).toShort(), frames.last())
+        assertEquals(resumeStartPtsUs, fakeSink.acceptedPresentationTimesUs[0])
+        assertTrue(renderer.isEnded)
+
+        renderer.stop()
+        renderer.disable()
+        renderer.release()
+    }
+
+    /**
+     * 测试场景：流起点（`0L`）配置 `encoderDelay = 512` 后，首块输出仅 256 帧（尚未裁完延迟），
+     * 紧接着在第二块到来前插件再次发送 `FormatChanged`。
+     * 触发操作：驱动 [PluginAudioRenderer] 依次消费 256 帧首块、`FormatChanged` 与 1024 帧第二块。
+     * 预期结果：二次 `FormatChanged` 保留剩余 256 帧待裁计数而非重置为满额 512 帧，第二块精确裁掉 256 帧并输出剩余 768 帧。
+     */
+    @Test
+    fun pluginAudioRenderer_preservesRemainingEncoderDelayWhenFormatChangesDuringInitialTrim() {
+        val comp = PluginComponentId("com.example.partialtrim", "com.example.partialtrim.Svc")
+        val rec = makeAudioRecord(comp, priority = 1)
+        val router =
+            DecoderRouter(
+                eligiblePluginsProvider = { listOf(rec) },
+                policyProvider = { AudioRoutingPolicy(userPluginOrder = listOf(comp)) },
+            )
+        val sampleRate = 48_000
+        val channels = 2
+        val encoderDelayFrames = 512
+        val firstChunkFrames = 256
+        val secondChunkFrames = 1024
+        val expectedRemainingTrim = encoderDelayFrames - firstChunkFrames
+        val expectedOutputFrames = secondChunkFrames - expectedRemainingTrim
+        val renderSteps = 8
+
+        val fakeSink = FakePartialWriteAudioSink(rejectFirstHandleBuffer = false)
+        val handle =
+            SequentialFrameAudioSessionHandle(
+                component = comp,
+                sampleRateHz = sampleRate,
+                channelCount = channels,
+                framesPerPacket = firstChunkFrames,
+            )
+        val renderer =
+            PluginAudioRenderer(
+                eventHandler = null,
+                eventListener = null,
+                audioSink = fakeSink,
+                router = router,
+                sessionOpener = PluginAudioSessionOpener { _, _, _, _ -> PluginAudioOpenResult.Opened(handle) },
+            )
+        renderer.init(0, PlayerId.UNSET, FakeJvmClock())
+
+        val flacFmt =
+            Format
+                .Builder()
+                .setId("a_partial_trim")
+                .setSampleMimeType(MimeTypes.AUDIO_FLAC)
+                .setSampleRate(sampleRate)
+                .setChannelCount(channels)
+                .setEncoderDelay(encoderDelayFrames)
+                .build()
+        val stream =
+            SeekableFakeAudioSampleStream(
+                format = flacFmt,
+                initialPackets = listOf(encodeBaseFramePacket(0) to 0L),
+                emitEndOfStreamWhenEmpty = false,
+            )
+        val period0 = androidx.media3.exoplayer.source.MediaSource.MediaPeriodId("period_partial_0")
+        renderer.enable(RendererConfiguration.DEFAULT, arrayOf(flacFmt), stream, 0L, false, true, 0L, 0L, period0)
+        renderer.start()
+
+        // 首块 256 帧全部被 encoderDelay 吸收，AudioSink 尚无输出
+        repeat(renderSteps) { renderer.render(0L, 0L) }
+        assertEquals(0, fakeSink.acceptedChunks.size)
+
+        // 此时再发一次 FormatChanged，随后送入 1024 帧第二块（起始序号 256）
+        handle.enqueueFormatChanged(sampleRate, channels)
+        handle.framesPerPacket = secondChunkFrames
+        stream.replacePackets(listOf(encodeBaseFramePacket(firstChunkFrames) to 5_333L), emitEndOfStream = true)
+        renderer.setCurrentStreamFinal()
+        repeat(renderSteps) {
+            if (!renderer.isEnded) renderer.render(5_333L, 0L)
+        }
+
+        assertEquals(1, fakeSink.acceptedChunks.size)
+        val frames = decodeLeftChannelFrames(fakeSink.acceptedChunks[0])
+        assertEquals("不得重复重置满额 512 帧延迟，应仅再裁剩余 256 帧", expectedOutputFrames, frames.size)
+        assertEquals(encoderDelayFrames.toShort(), frames.first())
+        assertEquals((firstChunkFrames + secondChunkFrames - 1).toShort(), frames.last())
+
+        renderer.stop()
+        renderer.disable()
+        renderer.release()
+    }
+
+    private fun encodeBaseFramePacket(baseFrame: Int): ByteArray =
+        ByteBuffer
+            .allocate(Int.SIZE_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(baseFrame)
+            .array()
+
+    private fun decodeLeftChannelFrames(pcmBytes: ByteArray): ShortArray {
+        val frameBytes = 2 * Short.SIZE_BYTES
+        val frameCount = pcmBytes.size / frameBytes
+        val buf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+        return ShortArray(frameCount) {
+            val left = buf.short
+            buf.short
+            left
+        }
+    }
+
     private fun createRunningAudioStateMachine(token: String): PluginSessionStateMachine =
         PluginSessionStateMachine(
             sessionToken = token,
@@ -619,6 +1191,8 @@ class PluginAudioRendererBehaviorTest {
         private val sm: PluginSessionStateMachine,
         private val queue: LinkedBlockingQueue<PluginSessionEvent>,
         private val copyReturnsNull: Boolean,
+        private val onBeforeCopy: () -> Unit = {},
+        private val onBeforeSubmit: () -> Unit = {},
     ) : PluginAudioSessionHandle {
         override val pluginVersionCode: Long = 1L
         override val sessionId: String = "sm_${component.packageName}"
@@ -626,6 +1200,8 @@ class PluginAudioRendererBehaviorTest {
         override val preferredPcmEncoding: Int = DecoderPluginContract.PCM_ENCODING_S16LE
         override val isSessionClosed: Boolean
             get() = sm.currentState == PluginSessionState.CLOSED
+        override val terminationInfo: PluginSessionTermination?
+            get() = sm.terminationInfo
 
         fun emitValidOutput(
             slotIndex: Int,
@@ -653,13 +1229,17 @@ class PluginAudioRendererBehaviorTest {
             packetBytes: ByteArray,
             ptsUs: Long,
             flags: Int,
-        ): PluginSubmitOutcome =
-            if (isSessionClosed) PluginSubmitOutcome.INVALID_STATE else PluginSubmitOutcome.SUBMITTED
+        ): PluginSubmitOutcome {
+            onBeforeSubmit()
+            return if (isSessionClosed) PluginSubmitOutcome.INVALID_STATE else PluginSubmitOutcome.SUBMITTED
+        }
 
         override fun pollEvent(timeoutMs: Long): PluginSessionEvent? = queue.poll()
 
-        override fun copyOutputBytes(event: PluginSessionEvent.OutputAvailable): ByteArray? =
-            if (copyReturnsNull || isSessionClosed) null else ByteArray(16)
+        override fun copyOutputBytes(event: PluginSessionEvent.OutputAvailable): ByteArray? {
+            onBeforeCopy()
+            return if (copyReturnsNull || isSessionClosed) null else ByteArray(16)
+        }
 
         override fun releaseOutputLease(lease: BufferSlotLease): Boolean = sm.releaseOutputLease(lease)
 
@@ -891,6 +1471,165 @@ class PluginAudioRendererBehaviorTest {
         }
     }
 
+    /** 可按阶段替换压缩包序列的假样本流，用于模拟中途 Seek、回零重播与周期排空。 */
+    private class SeekableFakeAudioSampleStream(
+        private val format: Format,
+        initialPackets: List<Pair<ByteArray, Long>>,
+        private var emitEndOfStreamWhenEmpty: Boolean,
+    ) : SampleStream {
+        private var formatRead = false
+        private var packets = initialPackets
+        private var index = 0
+
+        fun replacePackets(
+            newPackets: List<Pair<ByteArray, Long>>,
+            emitEndOfStream: Boolean,
+        ) {
+            packets = newPackets
+            index = 0
+            emitEndOfStreamWhenEmpty = emitEndOfStream
+        }
+
+        override fun isReady(): Boolean = true
+
+        override fun maybeThrowError() = Unit
+
+        override fun readData(
+            formatHolder: FormatHolder,
+            buffer: DecoderInputBuffer,
+            readFlags: Int,
+        ): Int {
+            if (!formatRead || (readFlags and SampleStream.FLAG_REQUIRE_FORMAT) != 0) {
+                formatRead = true
+                formatHolder.format = format
+                return C.RESULT_FORMAT_READ
+            }
+            if (index >= packets.size) {
+                return if (emitEndOfStreamWhenEmpty) {
+                    buffer.addFlag(C.BUFFER_FLAG_END_OF_STREAM)
+                    C.RESULT_BUFFER_READ
+                } else {
+                    C.RESULT_NOTHING_READ
+                }
+            }
+            val (bytes, ptsUs) = packets[index++]
+            buffer.ensureSpaceForWrite(bytes.size)
+            buffer.data?.put(bytes)
+            buffer.timeUs = ptsUs
+            return C.RESULT_BUFFER_READ
+        }
+
+        override fun skipData(positionUs: Long): Int = 0
+    }
+
+    /** 按包内起始帧号生成可精确验证样本序号的假音频插件会话，同时透传 `BUFFER_FLAG_DECODE_ONLY` 与精确 PTS。 */
+    private class SequentialFrameAudioSessionHandle(
+        override val component: PluginComponentId,
+        private val sampleRateHz: Int,
+        private val channelCount: Int,
+        var framesPerPacket: Int,
+    ) : PluginAudioSessionHandle {
+        override val pluginVersionCode: Long = 1L
+        override val sessionId: String = "seq_${component.packageName}"
+        override val decoderDisplayName: String = "Plugin (Seq)"
+        override val preferredPcmEncoding: Int = DecoderPluginContract.PCM_ENCODING_S16LE
+
+        private val queue = LinkedBlockingQueue<PluginSessionEvent>()
+        private val payloadByLease = LinkedHashMap<BufferSlotLease, ByteArray>()
+        private var leaseSeq = 0L
+        private var activeGen = 1L
+        private var emittedInitialFormat = false
+        private var emittedCount = 0
+
+        fun enqueueFormatChanged(
+            sampleRate: Int,
+            channels: Int,
+        ) {
+            queue.offer(
+                PluginSessionEvent.FormatChanged(
+                    activeGen,
+                    DecodedFormatInfo(
+                        mediaType = DecoderPluginContract.MEDIA_TYPE_AUDIO,
+                        sampleRateHz = sampleRate,
+                        channelCount = channels,
+                        pcmEncoding = DecoderPluginContract.PCM_ENCODING_S16LE,
+                    ),
+                ),
+            )
+        }
+
+        override fun submitPacket(
+            packetBytes: ByteArray,
+            ptsUs: Long,
+            flags: Int,
+        ): PluginSubmitOutcome {
+            if (!emittedInitialFormat) {
+                emittedInitialFormat = true
+                enqueueFormatChanged(sampleRateHz, channelCount)
+            }
+            val baseFrame = ByteBuffer.wrap(packetBytes).order(ByteOrder.LITTLE_ENDIAN).int
+            val pcm =
+                ByteBuffer
+                    .allocate(framesPerPacket * channelCount * Short.SIZE_BYTES)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+            for (frameOffset in 0 until framesPerPacket) {
+                val sampleValue = (baseFrame + frameOffset).toShort()
+                repeat(channelCount) { pcm.putShort(sampleValue) }
+            }
+            val seq = ++leaseSeq
+            val slotModulo = 4
+            val lease = BufferSlotLease(sessionId, 2, (seq % slotModulo).toInt(), activeGen, seq)
+            val bytes = pcm.array()
+            payloadByLease[lease] = bytes
+            emittedCount++
+            queue.offer(
+                PluginSessionEvent.OutputAvailable(
+                    OutputBufferDescriptor(
+                        poolId = 2,
+                        slotIndex = lease.slotIndex,
+                        offsetBytes = 0,
+                        lengthBytes = bytes.size,
+                        ptsUs = ptsUs,
+                        flags = flags,
+                        generation = activeGen,
+                        leaseSeq = seq,
+                        sampleRateHz = sampleRateHz,
+                        channelCount = channelCount,
+                        pcmEncoding = DecoderPluginContract.PCM_ENCODING_S16LE,
+                    ),
+                    lease,
+                ),
+            )
+            return PluginSubmitOutcome.SUBMITTED
+        }
+
+        override fun pollEvent(timeoutMs: Long): PluginSessionEvent? = queue.poll()
+
+        override fun copyOutputBytes(event: PluginSessionEvent.OutputAvailable): ByteArray? = payloadByLease[event.lease]
+
+        override fun releaseOutputLease(lease: BufferSlotLease): Boolean = true
+
+        override fun flush(): Long {
+            queue.clear()
+            activeGen++
+            queue.offer(PluginSessionEvent.FlushCompleted(activeGen))
+            return activeGen
+        }
+
+        override fun drain(): Long {
+            queue.offer(PluginSessionEvent.EndOfStream(activeGen, emittedCount.toLong()))
+            return activeGen
+        }
+
+        override fun setPaused(paused: Boolean) = Unit
+
+        override fun diagnoseProgress(): PluginProgressDiagnosis = PluginProgressDiagnosis.ACTIVE
+
+        override fun invalidDescriptorCount(): Long = 0L
+
+        override fun close() = Unit
+    }
+
     /** 假 `AudioSink`：支持首次 `handleBuffer` 返回假以验证部分写入期间保留槽位租约不提前释放。 */
     @Suppress("TooManyFunctions") // 实现 Media3 AudioSink 全部接口方法。
     private open class FakePartialWriteAudioSink(
@@ -900,6 +1639,7 @@ class PluginAudioRendererBehaviorTest {
         private var ended = false
         private var params = PlaybackParameters.DEFAULT
         val acceptedChunks = mutableListOf<ByteArray>()
+        val acceptedPresentationTimesUs = mutableListOf<Long>()
 
         override fun setListener(listener: AudioSink.Listener) = Unit
 
@@ -911,6 +1651,7 @@ class PluginAudioRendererBehaviorTest {
 
         override fun getCurrentPositionUs(sourceEnded: Boolean): Long = AudioSink.CURRENT_POSITION_NOT_SET
 
+        @Suppress("OVERRIDE_DEPRECATION")
         override fun configure(
             inputFormat: Format,
             specifiedBufferSize: Int,
@@ -933,6 +1674,7 @@ class PluginAudioRendererBehaviorTest {
             val copy = ByteArray(buffer.remaining())
             buffer.get(copy)
             acceptedChunks += copy
+            acceptedPresentationTimesUs += presentationTimeUs
             return true
         }
 

@@ -9,7 +9,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -419,7 +418,7 @@ private fun AudioFormatPreferenceSection(
                     } == true
                 }
             val options =
-                buildList<String?> {
+                buildList {
                     add(null)
                     add(PluginPreferenceCodec.BACKEND_KEY_SYSTEM)
                     add(PluginPreferenceCodec.BACKEND_KEY_FFMPEG)
@@ -459,7 +458,7 @@ private fun VideoFormatPreferenceSection(
                     } == true
                 }
             val options =
-                buildList<String?> {
+                buildList {
                     add(null)
                     add(PluginPreferenceCodec.BACKEND_KEY_HARDWARE_VIDEO)
                     add(PluginPreferenceCodec.BACKEND_KEY_FFMPEG)
@@ -571,7 +570,6 @@ private fun PluginStatusBadge(statusText: String) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PluginDetailContent(
     plugin: ManagedPluginSnapshot,

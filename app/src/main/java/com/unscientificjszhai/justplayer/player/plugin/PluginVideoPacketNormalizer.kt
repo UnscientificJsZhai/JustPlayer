@@ -219,18 +219,24 @@ internal object PluginVideoPacketNormalizer {
         if (!plan.requiresSampleConversion) {
             return if (sampleBytes.size <= MAX_CONVERTED_SAMPLE_BYTES) sampleBytes else null
         }
-        return when {
-            plan.extractorPacketFormat == DecoderPluginContract.PACKET_FORMAT_LENGTH_PREFIXED &&
-                plan.targetPacketFormat == DecoderPluginContract.PACKET_FORMAT_ANNEX_B ->
-                convertLengthPrefixedToAnnexB(
-                    sampleBytes = sampleBytes,
-                    nalLengthSize = plan.nalLengthSize,
-                    prependParamSets = if (isKeyFrame) plan.parameterSetsAnnexB else ByteArray(0),
-                )
+        return when (plan.extractorPacketFormat) {
+            DecoderPluginContract.PACKET_FORMAT_LENGTH_PREFIXED ->
+                if (plan.targetPacketFormat == DecoderPluginContract.PACKET_FORMAT_ANNEX_B) {
+                    convertLengthPrefixedToAnnexB(
+                        sampleBytes = sampleBytes,
+                        nalLengthSize = plan.nalLengthSize,
+                        prependParamSets = if (isKeyFrame) plan.parameterSetsAnnexB else ByteArray(0),
+                    )
+                } else {
+                    null
+                }
 
-            plan.extractorPacketFormat == DecoderPluginContract.PACKET_FORMAT_ANNEX_B &&
-                plan.targetPacketFormat == DecoderPluginContract.PACKET_FORMAT_LENGTH_PREFIXED ->
-                convertAnnexBToLengthPrefixed(sampleBytes)
+            DecoderPluginContract.PACKET_FORMAT_ANNEX_B ->
+                if (plan.targetPacketFormat == DecoderPluginContract.PACKET_FORMAT_LENGTH_PREFIXED) {
+                    convertAnnexBToLengthPrefixed(sampleBytes)
+                } else {
+                    null
+                }
 
             else -> null
         }
@@ -301,7 +307,7 @@ internal object PluginVideoPacketNormalizer {
         while (i < len) {
             val scLen = startCodeLengthAt(sampleBytes, i)
             if (scLen > 0) {
-                if (currentNalStart >= 0 && i > currentNalStart) {
+                if (currentNalStart in 0 until i) {
                     ranges += currentNalStart until i
                     if (ranges.size > MAX_NAL_UNITS_PER_SAMPLE) return null
                 }
@@ -311,7 +317,7 @@ internal object PluginVideoPacketNormalizer {
                 i++
             }
         }
-        if (currentNalStart >= 0 && len > currentNalStart) {
+        if (currentNalStart in 0 until len) {
             ranges += currentNalStart until len
         }
         if (ranges.isEmpty()) return null

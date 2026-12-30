@@ -48,6 +48,8 @@ internal class PluginRegistryManager(
     private val invalidationListeners = linkedSetOf<PluginInvalidationListener>()
     private val stateChangeListeners = linkedSetOf<() -> Unit>()
     private val recordedCrashSessionIds = linkedSetOf<String>()
+    private val activeSessionTrustEpochs = linkedMapOf<String, Long>()
+    private val retiredSessionTrustEpochs = linkedMapOf<String, Long>()
     private val trustEpochByComponent = linkedMapOf<PluginComponentId, Long>()
     private var nextTrustEpoch = 0L
     private var syntheticFailureSeq = 0L
@@ -87,15 +89,6 @@ internal class PluginRegistryManager(
      */
     fun addStateChangeListener(listener: () -> Unit) {
         synchronized(lock) { stateChangeListeners += listener }
-    }
-
-    /**
-     * 注销状态变更观察回调。
-     *
-     * @param listener 目标回调。
-     */
-    fun removeStateChangeListener(listener: () -> Unit) {
-        synchronized(lock) { stateChangeListeners -= listener }
     }
 
     /**
@@ -291,7 +284,9 @@ internal class PluginRegistryManager(
                 val existing = trustedByComponent[component] ?: return null
                 val next = existing.copy(enabled = enabled)
                 trustedByComponent[component] = next
-                bumpTrustEpochLocked(component)
+                if (!enabled || existing.enabled != enabled) {
+                    bumpTrustEpochLocked(component)
+                }
                 trustStore.upsert(next)
                 next
             }
@@ -372,15 +367,68 @@ internal class PluginRegistryManager(
         }
 
     /**
+     * 将具体解码会话标识登记为活跃会话并绑定其通过绑定前安全重验时的信任/启用纪元。
+     *
+     * 活跃会话在连接释放调用 [retireSessionTrustEpoch] 前常驻不参与退役队列淘汰，
+     * 避免被期间大量其他短命连接挤出而漏检迟到崩溃。
+     *
+     * @param component 目标插件服务组件标识。
+     * @param sessionId 本次解码会话唯一标识。
+     * @param trustEpoch 绑定建立时锁定的信任纪元编号。
+     */
+    fun bindSessionTrustEpoch(
+        component: PluginComponentId,
+        sessionId: String,
+        trustEpoch: Long,
+    ) {
+        if (sessionId.isBlank()) return
+        val key = sessionEpochKey(component, sessionId)
+        synchronized(lock) {
+            retiredSessionTrustEpochs.remove(key)
+            activeSessionTrustEpochs[key] = trustEpoch
+            while (activeSessionTrustEpochs.size > MAX_ACTIVE_SESSION_EPOCHS_GUARD) {
+                val eldest = activeSessionTrustEpochs.keys.iterator().next()
+                activeSessionTrustEpochs.remove(eldest)
+            }
+        }
+    }
+
+    /**
+     * 在绑定失败退出或活跃连接释放关闭时，将对应会话的信任纪元记录从活跃表迁入有界退役缓存，
+     * 以继续拦截该已关闭会话的迟到崩溃上报同时保证全局内存有界。
+     *
+     * @param component 目标插件服务组件标识。
+     * @param sessionId 已关闭或结束绑定的解码会话唯一标识。
+     */
+    fun retireSessionTrustEpoch(
+        component: PluginComponentId,
+        sessionId: String,
+    ) {
+        if (sessionId.isBlank()) return
+        val key = sessionEpochKey(component, sessionId)
+        synchronized(lock) {
+            val epoch = activeSessionTrustEpochs.remove(key) ?: return
+            retiredSessionTrustEpochs.remove(key)
+            retiredSessionTrustEpochs[key] = epoch
+            while (retiredSessionTrustEpochs.size > MAX_RETIRED_SESSION_EPOCHS) {
+                val eldest = retiredSessionTrustEpochs.keys.iterator().next()
+                retiredSessionTrustEpochs.remove(eldest)
+            }
+        }
+    }
+
+    /**
      * 记录一次绑定或运行时故障（便捷重载，自动生成独立会话键并按 [PluginFailureCategory.CRASH_OR_TIMEOUT] 计入滚动窗口）。
      *
      * @param component 目标插件服务组件标识。
      * @param reason 故障原因标识。
+     * @param expectedTrustEpoch 可选的绑定前信任纪元；非空且与当前纪元不一致时拒绝计入新纪元崩溃统计。
      * @return 更新后的信任记录；未信任时返回空。
      */
     fun recordFailure(
         component: PluginComponentId,
         reason: String,
+        expectedTrustEpoch: Long? = null,
     ): TrustedPluginRecord? {
         val (versionCode, sid) =
             synchronized(lock) {
@@ -393,31 +441,34 @@ internal class PluginRegistryManager(
             sessionId = sid,
             category = PluginFailureCategory.CRASH_OR_TIMEOUT,
             reason = reason,
+            expectedTrustEpoch = expectedTrustEpoch,
         )
     }
 
     /**
-     * 按故障分类与会话键去重记录一次插件故障：
+     * 按故障分类、会话键与信任纪元记录一次插件故障：
      * - [PluginFailureCategory.UNSUPPORTED_FORMAT] 与 [PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL] 不计入崩溃统计；
-     * - [PluginFailureCategory.INVALID_SHARED_DESCRIPTOR] 立即隔离并通知终止活跃会话；
-     * - [PluginFailureCategory.CRASH_OR_TIMEOUT] 按 `sessionId` 去重（重复死亡通知只算 1 次），
-     *   仅统计同一插件版本在滚动 10 分钟（[QUARANTINE_WINDOW_MS]）内的独立崩溃，第 2 次仍允许新媒体使用，
-     *   第 3 次达到阈值后阻止自动选路（版本变化自动清零旧统计）。
+     * - [PluginFailureCategory.INVALID_SHARED_DESCRIPTOR] 即使跨越禁用或信任纪元仍立即隔离并通知终止活跃会话；
+     * - [PluginFailureCategory.CRASH_OR_TIMEOUT] 仅在插件当前启用且归属当前活跃信任纪元时按 `sessionId` 去重计数
+     *   （拒绝快速禁用再启用后旧纪元会话的迟到崩溃污染），仅统计同一插件版本在滚动 10 分钟（[QUARANTINE_WINDOW_MS]）
+     *   内的独立崩溃，第 2 次仍允许新媒体使用，第 3 次达到阈值后阻止自动选路（版本变化自动清零旧统计）。
      *
      * @param component 目标插件服务组件标识。
      * @param pluginVersionCode 发生故障时的插件版本号。
-     * @param sessionId 本次独立解码会话标识，用于重复死亡/超时通知去重。
+     * @param sessionId 本次独立解码会话标识，用于重复死亡/超时通知去重及归属纪元查询。
      * @param category 故障语义分类。
      * @param reason 脱敏故障原因说明。
+     * @param expectedTrustEpoch 可选的显式会话所属信任纪元；为空时自动回查 [bindSessionTrustEpoch] 记录的纪元。
      * @return 更新后的信任记录；插件未授权或该分类不记录崩溃时返回当前记录或空。
      */
-    @Suppress("ReturnCount") // 按故障语义分类、去重与窗口修剪分段早返回。
+    @Suppress("ReturnCount") // 按故障语义分类、纪元有效性、去重与窗口修剪分段早返回。
     fun recordSessionFailure(
         component: PluginComponentId,
         pluginVersionCode: Long,
         sessionId: String,
         category: PluginFailureCategory,
         reason: String,
+        expectedTrustEpoch: Long? = null,
     ): TrustedPluginRecord? {
         if (category == PluginFailureCategory.UNSUPPORTED_FORMAT ||
             category == PluginFailureCategory.BENIGN_STOP_OR_UNINSTALL
@@ -430,9 +481,16 @@ internal class PluginRegistryManager(
         val updated =
             synchronized(lock) {
                 val existing = trustedByComponent[component] ?: return null
-                // 禁用会主动断开音视频会话，旧会话随后上报的断连不能触发崩溃隔离。非法描述符仍须处理。
+                val sessionKey = sessionEpochKey(component, sessionId)
+                val effectiveEpoch =
+                    expectedTrustEpoch ?: activeSessionTrustEpochs[sessionKey] ?: retiredSessionTrustEpochs[sessionKey]
+                val isStaleEpoch = effectiveEpoch != null && trustEpochByComponent[component] != effectiveEpoch
+                val isSupersededVersion =
+                    existing.installedVersionCode > 0L && pluginVersionCode in 1L until existing.installedVersionCode
+                val staleOrDisabledSession = !existing.enabled || isStaleEpoch || isSupersededVersion
+                // 禁用、快速启停或同签名升级会淘汰旧纪元/旧版本会话，其迟到普通崩溃不得污染新纪元或重置新版窗口；非法描述符仍须无条件隔离。
                 if (category == PluginFailureCategory.CRASH_OR_TIMEOUT &&
-                    (!existing.enabled || !recordedCrashSessionIds.add(dedupKey))
+                    (staleOrDisabledSession || !recordedCrashSessionIds.add(dedupKey))
                 ) {
                     return existing
                 }
@@ -444,7 +502,7 @@ internal class PluginRegistryManager(
                 val windowStart = now - QUARANTINE_WINDOW_MS
                 val recentCrashes =
                     if (sameVersion) {
-                        existing.crashTimestampsMs.filter { ts -> ts >= windowStart && ts <= now }
+                        existing.crashTimestampsMs.filter { ts -> ts in windowStart..now }
                     } else {
                         emptyList()
                     }
@@ -651,6 +709,11 @@ internal class PluginRegistryManager(
         return receiver
     }
 
+    private fun sessionEpochKey(
+        component: PluginComponentId,
+        sessionId: String,
+    ): String = "${component.flattenedKey}#$sessionId"
+
     private fun bumpTrustEpochLocked(component: PluginComponentId) {
         trustEpochByComponent[component] = ++nextTrustEpoch
     }
@@ -713,6 +776,8 @@ internal class PluginRegistryManager(
         internal const val QUARANTINE_DURATION_MS = 10L * 60L * 1_000L
         internal const val REASON_REINSTALLED_NEW_INSTANCE = "reinstalled_new_instance"
         private const val MAX_DEDUP_SESSION_KEYS = 256
+        private const val MAX_RETIRED_SESSION_EPOCHS = 1024
+        private const val MAX_ACTIVE_SESSION_EPOCHS_GUARD = 16_384
 
         /**
          * 判断已保存信任记录与当前系统发现的插件是否属于不同安装实例（例如宿主停运期间被卸载并重装）。
