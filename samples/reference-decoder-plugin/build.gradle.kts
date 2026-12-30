@@ -76,6 +76,17 @@ tasks.configureEach {
     }
 }
 
+val configuredAbis =
+    providers
+        .gradleProperty("referencePlugin.abiFilters")
+        .orNull
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.toSet()
+        ?.takeIf { it.isNotEmpty() }
+        ?: setOf("arm64-v8a", "x86_64")
+
 android {
     namespace = "com.unscientificjszhai.justplayer.plugin.reference"
     compileSdk = 37
@@ -90,16 +101,6 @@ android {
         manifestPlaceholders["pluginDisplayName"] = displayNameProp
         buildConfigField("int", "MAX_CONCURRENT_SESSIONS", "$maxConcurrentSessionsProp")
 
-        val configuredAbis =
-            providers
-                .gradleProperty("referencePlugin.abiFilters")
-                .orNull
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toSet()
-                ?.takeIf { it.isNotEmpty() }
-                ?: setOf("arm64-v8a", "x86_64")
         ndk {
             abiFilters += configuredAbis
         }
@@ -139,6 +140,7 @@ android {
         release {
             signingConfig = signingConfigs.getByName("referencePlugin")
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

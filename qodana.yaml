@@ -9,6 +9,12 @@ profile:
     - inspection: FunctionName
       enabled: false
 
+exclude:
+  - name: All
+    paths:
+      # 参考插件是独立构建的示例工程，在 CI 中单独执行测试、Lint 与 R8 构建。
+      - samples/reference-decoder-plugin
+
 bootstrap: |
   set -eu
   # Qodana restores cached IDE settings before running bootstrap.
@@ -27,3 +33,6 @@ bootstrap: |
     echo 'Could not install Android SDK Platform 37.0 and Build Tools 36.0.0' >&2
     exit 1
   fi
+
+  # 预先生成宿主 AIDL 接口代码，避免 Qodana 仅同步 Gradle 模型时出现未解析符号。
+  ./gradlew --no-daemon --console=plain :app:compileDebugAidl
