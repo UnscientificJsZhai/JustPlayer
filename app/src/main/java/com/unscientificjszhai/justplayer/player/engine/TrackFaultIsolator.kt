@@ -2,11 +2,23 @@ package com.unscientificjszhai.justplayer.player.engine
 
 import androidx.media3.common.PlaybackException
 import com.unscientificjszhai.justplayer.domain.model.VideoDecodeMode
+import com.unscientificjszhai.justplayer.player.plugin.DecoderBackendId
+import com.unscientificjszhai.justplayer.player.plugin.FailedBackendKey
 
 /**
  * 描述多流故障隔离状态机在检测到单轨或容器异常后建议执行的恢复动作。
  */
 internal sealed interface TrackFaultRecovery {
+    /**
+     * 同轨按后端重试：当前音轨仍有其他未失败的解码后端（系统、内置 FFmpeg 或其余健康插件），
+     * 拉黑当前失败后端后原位切至下一后端，不提前放弃当前音轨。
+     *
+     * @property failedBackend 刚刚被拉黑的失败后端标识。
+     */
+    data class RetryAudioWithNextBackend(
+        val failedBackend: DecoderBackendId,
+    ) : TrackFaultRecovery
+
     /** 一级音频降级：系统音频解码失败后，当前会话静默切换至优先 FFmpeg 音频软解。 */
     data object FallbackAudioToFfmpeg : TrackFaultRecovery
 
@@ -24,6 +36,16 @@ internal sealed interface TrackFaultRecovery {
 
     /** 字幕零传播隔离：拉黑故障字幕轨并禁用内嵌字幕输出，防止损坏字幕中断音视频播放。 */
     data object DisableSubtitleTrack : TrackFaultRecovery
+
+    /**
+     * 同轨视频后端降级重试：当前视频轨仍有其他未失败的健康解码后端（内置 FFmpeg、其余健康插件或系统兜底），
+     * 拉黑当前失败视频后端后原位重建切至下一后端，不提前放弃当前视频轨。
+     *
+     * @property failedBackend 刚刚被拉黑的失败视频后端标识。
+     */
+    data class RetryVideoWithNextBackend(
+        val failedBackend: DecoderBackendId,
+    ) : TrackFaultRecovery
 
     /**
      * 多视频轨故障转移：当前视频轨在硬解与软解均失败后，拉黑故障轨并切换至下一条健康视频轨。
@@ -48,7 +70,9 @@ internal sealed interface TrackFaultRecovery {
  */
 internal class TrackFaultIsolator {
     private val failedAudioIds = linkedSetOf<String>()
+    private val failedAudioBackends = linkedSetOf<FailedBackendKey>()
     private val failedVideoIds = linkedSetOf<String>()
+    private val failedVideoBackends = linkedSetOf<FailedBackendKey>()
     private val failedSubtitleIds = linkedSetOf<String>()
 
     /** 当前会话是否已触发系统音频向 FFmpeg 音频软解的静默回退。 */
@@ -71,9 +95,59 @@ internal class TrackFaultIsolator {
     val failedAudioTrackIds: Set<String>
         get() = failedAudioIds.toSet()
 
+    /** 当前媒体会话内已拉黑的音频后端键集合（重建 ExoPlayer 不清空，切换媒体或停止后重置）。 */
+    val failedAudioBackendKeys: Set<FailedBackendKey>
+        get() = failedAudioBackends.toSet()
+
+    /**
+     * 记录当前媒体会话内指定音轨上的单个失败音频后端（供插件一级热切或二级异常上报调用）。
+     *
+     * @param trackId 稳定轨道标识，未知时使用 [FailedBackendKey.ANY_TRACK_ID]。
+     * @param backendId 失败的音频后端标识。
+     * @param pluginVersionCode 插件版本号；非插件后端固定为 `0L`。
+     */
+    fun recordFailedAudioBackend(
+        trackId: String?,
+        backendId: DecoderBackendId,
+        pluginVersionCode: Long = 0L,
+    ) {
+        val normalizedTrack = trackId?.takeIf(String::isNotBlank) ?: FailedBackendKey.ANY_TRACK_ID
+        failedAudioBackends +=
+            FailedBackendKey(
+                trackId = normalizedTrack,
+                backendId = backendId,
+                pluginVersionCode = pluginVersionCode,
+            )
+    }
+
     /** 当前会话已拉黑的故障视频轨标识集合（只读快照）。 */
     val failedVideoTrackIds: Set<String>
         get() = failedVideoIds.toSet()
+
+    /** 当前媒体会话内已拉黑的视频后端键集合（重建 ExoPlayer 不清空，切换媒体或停止后重置）。 */
+    val failedVideoBackendKeys: Set<FailedBackendKey>
+        get() = failedVideoBackends.toSet()
+
+    /**
+     * 记录当前媒体会话内指定视频轨上的单个失败视频后端（供芯片硬解、内置 FFmpeg、视频插件与系统兜底隔离使用）。
+     *
+     * @param trackId 稳定轨道标识，未知时使用 [FailedBackendKey.ANY_TRACK_ID]。
+     * @param backendId 失败的视频后端标识。
+     * @param pluginVersionCode 插件版本号；非插件后端固定为 `0L`。
+     */
+    fun recordFailedVideoBackend(
+        trackId: String?,
+        backendId: DecoderBackendId,
+        pluginVersionCode: Long = 0L,
+    ) {
+        val normalizedTrack = trackId?.takeIf(String::isNotBlank) ?: FailedBackendKey.ANY_TRACK_ID
+        failedVideoBackends +=
+            FailedBackendKey(
+                trackId = normalizedTrack,
+                backendId = backendId,
+                pluginVersionCode = pluginVersionCode,
+            )
+    }
 
     /** 当前会话已拉黑的故障字幕轨标识集合（只读快照）。 */
     val failedSubtitleTrackIds: Set<String>
@@ -89,8 +163,12 @@ internal class TrackFaultIsolator {
      * @param currentTrackId 当前正在解码的音轨标识，未知时可为空。
      * @param candidateTrackIds 容器与外挂来源提供的全部候选音轨标识（按优先级排序）。
      * @param canMuteAudio 无可用健康音轨时是否允许静音保视频；纯音频模式下应传假。
+     * @param failedBackend 可选的精确失败音频后端标识（用于区分系统、内置 FFmpeg 与具体插件后端）。
+     * @param pluginVersionCode 若失败后端为插件，则携带对应插件版本号。
+     * @param hasRemainingBackendForCurrentTrack 当前音轨在拉黑 [failedBackend] 后是否仍有健康可用后端。
      * @return 建议执行的恢复动作；已无进一步安全降级路径时返回空。
      */
+    @Suppress("LongParameterList", "ReturnCount") // 统一决策同轨换后端、FFmpeg 回退、切健康音轨与故障静音。
     fun onAudioRendererError(
         errorCode: Int,
         isFfmpegRenderer: Boolean,
@@ -99,9 +177,19 @@ internal class TrackFaultIsolator {
         currentTrackId: String?,
         candidateTrackIds: List<String>,
         canMuteAudio: Boolean = true,
+        failedBackend: DecoderBackendId? = null,
+        pluginVersionCode: Long = 0L,
+        hasRemainingBackendForCurrentTrack: Boolean = false,
     ): TrackFaultRecovery? {
+        if (failedBackend != null) {
+            recordFailedAudioBackend(currentTrackId, failedBackend, pluginVersionCode)
+            if (hasRemainingBackendForCurrentTrack) {
+                return TrackFaultRecovery.RetryAudioWithNextBackend(failedBackend)
+            }
+        }
         val shouldTryFfmpeg =
             !isFfmpegRenderer &&
+                failedBackend !is DecoderBackendId.Plugin &&
                 !audioFallbackToFfmpeg &&
                 !alreadyPreferFfmpegAudio &&
                 ffmpegAvailable &&
@@ -143,18 +231,32 @@ internal class TrackFaultIsolator {
     }
 
     /**
-     * 处理视频渲染器在硬解静默回退已耗尽（或软解自身失败）后的多视频轨故障转移。
+     * 处理视频渲染器异常：先尝试同轨下一健康视频后端（插件耗尽后自动回落内置/系统兜底），
+     * 仅当同轨全部视频后端耗尽后才切换至容器内下一条健康视频轨。
      *
      * @param currentTrackId 当前解码失败的视频轨标识，未知时可为空。
      * @param candidateTrackIds 容器内全部候选视频轨标识（按优先级排序）。
      * @param effectiveMode 当前会话生效的主解码模式。
-     * @return 存在未拉黑的备用视频轨时返回切换动作；无备用轨时返回空。
+     * @param failedBackend 可选的精确失败视频后端标识。
+     * @param pluginVersionCode 若失败后端为插件，携带对应插件版本号。
+     * @param hasRemainingBackendForCurrentTrack 当前视频轨在拉黑 [failedBackend] 后是否仍有健康可用后端。
+     * @return 同轨切换后端或跨轨切换动作；无可用降级路径时返回空。
      */
+    @Suppress("LongParameterList") // 统一决策同轨视频换后端与多视频轨故障转移。
     fun onVideoRendererError(
         currentTrackId: String?,
         candidateTrackIds: List<String>,
         effectiveMode: VideoDecodeMode,
+        failedBackend: DecoderBackendId? = null,
+        pluginVersionCode: Long = 0L,
+        hasRemainingBackendForCurrentTrack: Boolean = false,
     ): TrackFaultRecovery? {
+        if (failedBackend != null) {
+            recordFailedVideoBackend(currentTrackId, failedBackend, pluginVersionCode)
+            if (hasRemainingBackendForCurrentTrack) {
+                return TrackFaultRecovery.RetryVideoWithNextBackend(failedBackend)
+            }
+        }
         currentTrackId?.let(failedVideoIds::add)
         val nextHealthy = candidateTrackIds.firstOrNull { id -> id != currentTrackId && id !in failedVideoIds } ?: return null
         return TrackFaultRecovery.SwitchVideoTrack(
@@ -206,7 +308,9 @@ internal class TrackFaultIsolator {
     /** 清空全部会话级故障黑名单与回退状态（切换媒体、停止播放或错误后手动重试时调用）。 */
     fun reset() {
         failedAudioIds.clear()
+        failedAudioBackends.clear()
         failedVideoIds.clear()
+        failedVideoBackends.clear()
         failedSubtitleIds.clear()
         audioFallbackToFfmpeg = false
         audioDisabledByFault = false

@@ -3,6 +3,7 @@ package com.unscientificjszhai.justplayer.player.ffmpeg
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
@@ -25,7 +26,7 @@ private const val MAX_INLINE_SKIP_BYTES = 32 * 1024L
 private const val DEMUXER_INFO_SIZE = 2
 private const val IDX_INFO_DURATION_US = 0
 private const val IDX_INFO_STREAM_COUNT = 1
-private const val TRACK_INT_INFO_SIZE = 10
+private const val TRACK_INT_INFO_SIZE = 18
 private const val TRACK_FLOAT_INFO_SIZE = 1
 private const val PACKET_META_SIZE = 5
 private const val TRACK_TYPE_VIDEO = 1
@@ -41,7 +42,51 @@ private const val IDX_PCM_CODE = 6
 private const val IDX_SAR_NUM = 7
 private const val IDX_SAR_DEN = 8
 private const val IDX_BIT_RATE = 9
+private const val IDX_PROFILE = 10
+private const val IDX_LEVEL = 11
+private const val IDX_CONSTRAINT_OR_TIER = 12
+private const val IDX_LUMA_BITDEPTH = 13
+private const val IDX_CHROMA_BITDEPTH = 14
+private const val IDX_COLOR_SPACE = 15
+private const val IDX_COLOR_RANGE = 16
+private const val IDX_COLOR_TRANSFER = 17
 private const val IDX_FPS = 0
+private const val AV_PROFILE_UNKNOWN = -99
+private const val AV_LEVEL_UNKNOWN = -99
+private const val COLOR_SPACE_BT709 = 1
+private const val COLOR_SPACE_BT601 = 2
+private const val COLOR_SPACE_BT2020 = 3
+private const val COLOR_RANGE_LIMITED = 1
+private const val COLOR_RANGE_FULL = 2
+private const val COLOR_TRANSFER_SDR = 1
+private const val COLOR_TRANSFER_ST2084 = 2
+private const val COLOR_TRANSFER_HLG = 3
+private const val COLOR_TRANSFER_LINEAR = 4
+private const val COLOR_TRANSFER_SRGB = 5
+private const val COLOR_TRANSFER_GAMMA_2_2 = 6
+private const val H264_CONSTRAINED_FLAG = 1 shl 9
+private const val H264_CONSTRAINED_COMPATIBILITY = 0x40
+private const val DEFAULT_H264_LEVEL = 40
+private const val DEFAULT_HEVC_LEVEL = 93
+private const val HEVC_PROFILE_COMPAT_MAX_BIT = 31
+private const val DEFAULT_VP9_LEVEL = 10
+private const val DEFAULT_VIDEO_BITDEPTH = 8
+private const val MAX_VALID_BITDEPTH = 16
+private const val AAC_PROFILE_MAIN = 0
+private const val AAC_PROFILE_LOW = 1
+private const val AAC_PROFILE_SSR = 2
+private const val AAC_PROFILE_LTP = 3
+private const val AAC_PROFILE_HE = 4
+private const val AAC_PROFILE_LD = 22
+private const val AAC_PROFILE_HE_V2 = 28
+private const val AAC_PROFILE_ELD = 38
+private const val AAC_PROFILE_USAC = 41
+private const val AAC_PROFILE_MPEG2_LOW = 128
+private const val AAC_PROFILE_MPEG2_HE = 131
+private const val HEX_BYTE_MASK = 0xFF
+private const val AV1_LEVEL_MASK = 0x1F
+private const val BYTE_VALUE_MAX = 99
+private const val HDR_STATIC_INFO_BYTES = 25
 private const val IDX_META_STREAM = 0
 private const val IDX_META_PTS_US = 1
 private const val IDX_META_KEYFRAME = 2
@@ -275,14 +320,30 @@ internal class FfmpegContainerExtractor(
             }
         val language = FfmpegLibrary.getDemuxerTrackLanguage(handle, index)?.takeIf(String::isNotBlank)
         val extraData = FfmpegLibrary.getDemuxerTrackExtraData(handle, index)
-        val format = buildTrackFormat(index, containerMime, sampleMime, language, intInfo, frameRate[IDX_FPS], extraData)
+        val hdrStaticInfo =
+            if (trackType == C.TRACK_TYPE_VIDEO) {
+                FfmpegLibrary.getDemuxerTrackHdrStaticInfo(handle, index)
+            } else {
+                null
+            }
+        val format =
+            buildTrackFormat(
+                streamIndex = index,
+                containerMime = containerMime,
+                sampleMime = sampleMime,
+                language = language,
+                intInfo = intInfo,
+                fps = frameRate[IDX_FPS],
+                extraData = extraData,
+                hdrStaticInfo = hdrStaticInfo,
+            )
         val trackOutput = output.track(index, trackType)
         trackOutput.format(format)
         trackOutputs[index] = trackOutput
         trackMimes[index] = sampleMime
     }
 
-    @Suppress("LongParameterList") // 聚合单条轨道从 JNI 解出的标量元数据与初始化载荷。
+    @Suppress("LongParameterList") // 聚合单条轨道从 JNI 解出的标量元数据、静态 HDR 描述与初始化载荷。
     private fun buildTrackFormat(
         streamIndex: Int,
         containerMime: String,
@@ -291,6 +352,7 @@ internal class FfmpegContainerExtractor(
         intInfo: IntArray,
         fps: Float,
         extraData: ByteArray?,
+        hdrStaticInfo: ByteArray?,
     ): Format {
         val builder =
             Format
@@ -308,26 +370,60 @@ internal class FfmpegContainerExtractor(
             }
         }
         when (intInfo[IDX_TRACK_TYPE]) {
-            TRACK_TYPE_VIDEO -> {
-                if (intInfo[IDX_WIDTH] > 0) builder.setWidth(intInfo[IDX_WIDTH])
-                if (intInfo[IDX_HEIGHT] > 0) builder.setHeight(intInfo[IDX_HEIGHT])
-                if (intInfo[IDX_ROTATION] != 0) builder.setRotationDegrees(intInfo[IDX_ROTATION])
-                if (fps > 0f) builder.setFrameRate(fps)
-                val sarNum = intInfo[IDX_SAR_NUM]
-                val sarDen = intInfo[IDX_SAR_DEN]
-                if (sarNum > 0 && sarDen > 0) {
-                    builder.setPixelWidthHeightRatio(sarNum.toFloat() / sarDen.toFloat())
-                }
-            }
-
-            TRACK_TYPE_AUDIO -> {
-                if (intInfo[IDX_SAMPLE_RATE] > 0) builder.setSampleRate(intInfo[IDX_SAMPLE_RATE])
-                if (intInfo[IDX_CHANNELS] > 0) builder.setChannelCount(intInfo[IDX_CHANNELS])
-                val pcmEncoding = mapPcmCodeToEncoding(intInfo[IDX_PCM_CODE])
-                if (pcmEncoding != C.ENCODING_INVALID) builder.setPcmEncoding(pcmEncoding)
-            }
+            TRACK_TYPE_VIDEO -> applyVideoTrackMetadata(builder, sampleMime, intInfo, fps, hdrStaticInfo)
+            TRACK_TYPE_AUDIO -> applyAudioTrackMetadata(builder, sampleMime, intInfo)
         }
         return builder.build()
+    }
+
+    private fun applyVideoTrackMetadata(
+        builder: Format.Builder,
+        sampleMime: String,
+        intInfo: IntArray,
+        fps: Float,
+        hdrStaticInfo: ByteArray?,
+    ) {
+        if (intInfo[IDX_WIDTH] > 0) builder.setWidth(intInfo[IDX_WIDTH])
+        if (intInfo[IDX_HEIGHT] > 0) builder.setHeight(intInfo[IDX_HEIGHT])
+        if (intInfo[IDX_ROTATION] != 0) builder.setRotationDegrees(intInfo[IDX_ROTATION])
+        if (fps > 0f) builder.setFrameRate(fps)
+        val sarNum = intInfo[IDX_SAR_NUM]
+        val sarDen = intInfo[IDX_SAR_DEN]
+        if (sarNum > 0 && sarDen > 0) {
+            builder.setPixelWidthHeightRatio(sarNum.toFloat() / sarDen.toFloat())
+        }
+        val codecs =
+            buildVideoCodecsString(
+                sampleMime = sampleMime,
+                profile = intInfo[IDX_PROFILE],
+                level = intInfo[IDX_LEVEL],
+                constraintOrTier = intInfo[IDX_CONSTRAINT_OR_TIER],
+                lumaBitdepth = intInfo[IDX_LUMA_BITDEPTH],
+            )
+        if (codecs != null) builder.setCodecs(codecs)
+        val colorInfo =
+            buildVideoColorInfo(
+                colorSpaceCode = intInfo[IDX_COLOR_SPACE],
+                colorRangeCode = intInfo[IDX_COLOR_RANGE],
+                colorTransferCode = intInfo[IDX_COLOR_TRANSFER],
+                lumaBitdepth = intInfo[IDX_LUMA_BITDEPTH],
+                chromaBitdepth = intInfo[IDX_CHROMA_BITDEPTH],
+                hdrStaticInfo = hdrStaticInfo,
+            )
+        if (colorInfo != null) builder.setColorInfo(colorInfo)
+    }
+
+    private fun applyAudioTrackMetadata(
+        builder: Format.Builder,
+        sampleMime: String,
+        intInfo: IntArray,
+    ) {
+        if (intInfo[IDX_SAMPLE_RATE] > 0) builder.setSampleRate(intInfo[IDX_SAMPLE_RATE])
+        if (intInfo[IDX_CHANNELS] > 0) builder.setChannelCount(intInfo[IDX_CHANNELS])
+        val pcmEncoding = mapPcmCodeToEncoding(intInfo[IDX_PCM_CODE])
+        if (pcmEncoding != C.ENCODING_INVALID) builder.setPcmEncoding(pcmEncoding)
+        val codecs = buildAudioCodecsString(sampleMime, intInfo[IDX_PROFILE])
+        if (codecs != null) builder.setCodecs(codecs)
     }
 
     private fun wrapAssStreamPacket(
@@ -368,7 +464,11 @@ internal class FfmpegContainerExtractor(
         }
 
     private fun mapFormatNameToContainerMime(formatName: String?): String {
-        val lower = formatName.orEmpty().lowercase()
+        val lower = formatName.orEmpty().lowercase(Locale.ROOT)
+        if (lower.contains("matroska")) {
+            val isWebmHint = fileNameHint.orEmpty().lowercase(Locale.ROOT).endsWith(".webm")
+            return if (isWebmHint) "video/webm" else "video/x-matroska"
+        }
         return FORMAT_NAME_PREFIXES.firstOrNull { (token, _) -> lower.contains(token) }?.second
             ?: "application/octet-stream"
     }
@@ -525,9 +625,30 @@ internal class FfmpegContainerExtractor(
         }
     }
 
-    /** 提供 FFmpeg 容器短名到标准 MIME 类型的静态映射表。 */
-    private companion object {
-        val FORMAT_NAME_PREFIXES =
+    /** 提供 FFmpeg 容器短名到标准 MIME 类型的静态映射表与轨道元数据格式化工具。 */
+    internal companion object {
+        /** JNI 色彩空间约定编码：ITU-R BT.709。 */
+        internal const val JNI_COLOR_SPACE_BT709 = COLOR_SPACE_BT709
+
+        /** JNI 色彩空间约定编码：ITU-R BT.2020。 */
+        internal const val JNI_COLOR_SPACE_BT2020 = COLOR_SPACE_BT2020
+
+        /** JNI 色彩范围约定编码：Limited Range。 */
+        internal const val JNI_COLOR_RANGE_LIMITED = COLOR_RANGE_LIMITED
+
+        /** JNI 色彩范围约定编码：Full Range。 */
+        internal const val JNI_COLOR_RANGE_FULL = COLOR_RANGE_FULL
+
+        /** JNI 传递特性约定编码：SDR。 */
+        internal const val JNI_COLOR_TRANSFER_SDR = COLOR_TRANSFER_SDR
+
+        /** JNI 传递特性约定编码：PQ (SMPTE ST.2084)。 */
+        internal const val JNI_COLOR_TRANSFER_ST2084 = COLOR_TRANSFER_ST2084
+
+        /** JNI 传递特性约定编码：HLG (ARIB STD-B67)。 */
+        internal const val JNI_COLOR_TRANSFER_HLG = COLOR_TRANSFER_HLG
+
+        private val FORMAT_NAME_PREFIXES =
             listOf(
                 "mxf" to "application/mxf",
                 "asf" to "video/x-ms-asf",
@@ -542,5 +663,191 @@ internal class FfmpegContainerExtractor(
                 "mov" to "video/mp4",
                 "mp4" to "video/mp4",
             )
+
+        /**
+         * 将 FFmpeg 提供的视频档次、级别与像素位深格式化为 RFC 6381 `Format.codecs` 字符串。
+         *
+         * @param sampleMime 视频轨道的 MIME 类型。
+         * @param profile FFmpeg `AV_PROFILE_*` 或从配置盒解析出的档次编号，未知为 `-99`。
+         * @param level FFmpeg 级别编号，未知为 `-99`。
+         * @param constraintOrTier H.264 约束字节，或 HEVC/AV1 的层级标志（0=Main，1=High），未知为 `-1`。
+         * @param lumaBitdepth 亮度通道位深（如 8/10/12），未知为 `<= 0`。
+         * @return 标准化 RFC 6381 `codecs` 字符串；无法确定有效档次时返回空。
+         */
+        internal fun buildVideoCodecsString(
+            sampleMime: String,
+            profile: Int,
+            level: Int,
+            constraintOrTier: Int = -1,
+            lumaBitdepth: Int = -1,
+        ): String? {
+            if (profile == AV_PROFILE_UNKNOWN || profile < 0) return null
+            val bitdepth = lumaBitdepth.takeIf { it in DEFAULT_VIDEO_BITDEPTH..MAX_VALID_BITDEPTH } ?: DEFAULT_VIDEO_BITDEPTH
+            return when (sampleMime) {
+                MimeTypes.VIDEO_H264 -> formatH264Codecs(profile, level, constraintOrTier)
+                MimeTypes.VIDEO_H265 -> formatHevcCodecs(profile, level, constraintOrTier)
+                MimeTypes.VIDEO_AV1 -> formatAv1Codecs(profile, level, constraintOrTier, bitdepth)
+                MimeTypes.VIDEO_VP9 -> formatVp9Codecs(profile, level, bitdepth)
+                else -> null
+            }
+        }
+
+        /**
+         * 将 FFmpeg 提供的音频档次格式化为标准 `Format.codecs` 字符串（如 AAC `mp4a.40.2`）。
+         *
+         * @param sampleMime 音频轨道的 MIME 类型。
+         * @param profile FFmpeg `AV_PROFILE_*` 编号，未知为 `-99`。
+         * @return 标准化 `codecs` 字符串；不适用或未知时返回空。
+         */
+        internal fun buildAudioCodecsString(
+            sampleMime: String,
+            profile: Int,
+        ): String? {
+            if (sampleMime != MimeTypes.AUDIO_AAC || profile == AV_PROFILE_UNKNOWN || profile < 0) {
+                return null
+            }
+            val aot =
+                when (profile) {
+                    AAC_PROFILE_MAIN -> 1
+                    AAC_PROFILE_LOW, AAC_PROFILE_MPEG2_LOW -> 2
+                    AAC_PROFILE_SSR -> 3
+                    AAC_PROFILE_LTP -> 4
+                    AAC_PROFILE_HE, AAC_PROFILE_MPEG2_HE -> 5
+                    AAC_PROFILE_LD -> 23
+                    AAC_PROFILE_HE_V2 -> 29
+                    AAC_PROFILE_ELD -> 39
+                    AAC_PROFILE_USAC -> 42
+                    else -> return null
+                }
+            return "mp4a.40.$aot"
+        }
+
+        /**
+         * 将 JNI 解出的色彩空间、色彩范围、传递函数、位深与 CTA-861.3 静态 HDR 元数据组装为 Media3 [ColorInfo]。
+         *
+         * @param colorSpaceCode JNI 色彩空间约定编码。
+         * @param colorRangeCode JNI 色彩范围约定编码。
+         * @param colorTransferCode JNI 光电传递特性约定编码。
+         * @param lumaBitdepth 亮度通道位深，未知为 `<= 0`。
+         * @param chromaBitdepth 色度通道位深，未知为 `<= 0`。
+         * @param hdrStaticInfo CTA-861.3 Type 1 的 25 字节静态 HDR 元数据，可为空。
+         * @return 至少包含一项有效色彩或位深信息时返回 [ColorInfo]，全部未知时返回空。
+         */
+        @Suppress("LongParameterList") // 聚合单个 ColorInfo 的全部六个标准属性，保持无对象装箱。
+        internal fun buildVideoColorInfo(
+            colorSpaceCode: Int,
+            colorRangeCode: Int,
+            colorTransferCode: Int,
+            lumaBitdepth: Int,
+            chromaBitdepth: Int,
+            hdrStaticInfo: ByteArray? = null,
+        ): ColorInfo? {
+            val colorSpace =
+                when (colorSpaceCode) {
+                    COLOR_SPACE_BT709 -> C.COLOR_SPACE_BT709
+                    COLOR_SPACE_BT601 -> C.COLOR_SPACE_BT601
+                    COLOR_SPACE_BT2020 -> C.COLOR_SPACE_BT2020
+                    else -> Format.NO_VALUE
+                }
+            val colorRange =
+                when (colorRangeCode) {
+                    COLOR_RANGE_LIMITED -> C.COLOR_RANGE_LIMITED
+                    COLOR_RANGE_FULL -> C.COLOR_RANGE_FULL
+                    else -> Format.NO_VALUE
+                }
+            val colorTransfer =
+                when (colorTransferCode) {
+                    COLOR_TRANSFER_SDR -> C.COLOR_TRANSFER_SDR
+                    COLOR_TRANSFER_ST2084 -> C.COLOR_TRANSFER_ST2084
+                    COLOR_TRANSFER_HLG -> C.COLOR_TRANSFER_HLG
+                    COLOR_TRANSFER_LINEAR -> C.COLOR_TRANSFER_LINEAR
+                    COLOR_TRANSFER_SRGB -> C.COLOR_TRANSFER_SRGB
+                    COLOR_TRANSFER_GAMMA_2_2 -> C.COLOR_TRANSFER_GAMMA_2_2
+                    else -> Format.NO_VALUE
+                }
+            val resolvedLuma = lumaBitdepth.takeIf { it in DEFAULT_VIDEO_BITDEPTH..MAX_VALID_BITDEPTH } ?: Format.NO_VALUE
+            val resolvedChroma =
+                chromaBitdepth.takeIf { it in DEFAULT_VIDEO_BITDEPTH..MAX_VALID_BITDEPTH }
+                    ?: resolvedLuma
+            val validHdrStatic = hdrStaticInfo?.takeIf { it.size == HDR_STATIC_INFO_BYTES }
+            val hasAnyField =
+                colorSpace != Format.NO_VALUE ||
+                    colorRange != Format.NO_VALUE ||
+                    colorTransfer != Format.NO_VALUE ||
+                    resolvedLuma != Format.NO_VALUE ||
+                    validHdrStatic != null
+            if (!hasAnyField) return null
+            return ColorInfo
+                .Builder()
+                .setColorSpace(colorSpace)
+                .setColorRange(colorRange)
+                .setColorTransfer(colorTransfer)
+                .setLumaBitdepth(resolvedLuma)
+                .setChromaBitdepth(resolvedChroma)
+                .setHdrStaticInfo(validHdrStatic)
+                .build()
+        }
+
+        private fun formatH264Codecs(
+            profile: Int,
+            level: Int,
+            constraintOrTier: Int,
+        ): String {
+            val profileIdc = profile and HEX_BYTE_MASK
+            val constraints =
+                when {
+                    constraintOrTier >= 0 -> constraintOrTier and HEX_BYTE_MASK
+                    (profile and H264_CONSTRAINED_FLAG) != 0 -> H264_CONSTRAINED_COMPATIBILITY
+                    else -> 0
+                }
+            val resolvedLevel =
+                if (level != AV_LEVEL_UNKNOWN && level > 0) {
+                    level and HEX_BYTE_MASK
+                } else {
+                    DEFAULT_H264_LEVEL
+                }
+            return String.format(Locale.ROOT, "avc1.%02X%02X%02X", profileIdc, constraints, resolvedLevel)
+        }
+
+        private fun formatHevcCodecs(
+            profile: Int,
+            level: Int,
+            constraintOrTier: Int,
+        ): String {
+            val compatHex =
+                if (profile in 0..HEVC_PROFILE_COMPAT_MAX_BIT) {
+                    String.format(Locale.ROOT, "%X", 1 shl profile)
+                } else {
+                    "0"
+                }
+            val tierChar = if (constraintOrTier == 1) 'H' else 'L'
+            val resolvedLevel = if (level != AV_LEVEL_UNKNOWN && level > 0) level else DEFAULT_HEVC_LEVEL
+            return "hvc1.$profile.$compatHex.$tierChar$resolvedLevel.90"
+        }
+
+        private fun formatAv1Codecs(
+            profile: Int,
+            level: Int,
+            constraintOrTier: Int,
+            bitdepth: Int,
+        ): String {
+            val tierChar = if (constraintOrTier == 1) 'H' else 'M'
+            val resolvedLevel = if (level != AV_LEVEL_UNKNOWN && level >= 0) level and AV1_LEVEL_MASK else 0
+            return String.format(Locale.ROOT, "av01.%d.%02d%c.%02d", profile, resolvedLevel, tierChar, bitdepth)
+        }
+
+        private fun formatVp9Codecs(
+            profile: Int,
+            level: Int,
+            bitdepth: Int,
+        ): String {
+            val resolvedLevel =
+                if (level != AV_LEVEL_UNKNOWN && level > 0) {
+                    level.coerceAtMost(BYTE_VALUE_MAX)
+                } else {
+                    DEFAULT_VP9_LEVEL
+                }
+            return String.format(Locale.ROOT, "vp09.%02d.%02d.%02d", profile, resolvedLevel, bitdepth)
+        }
     }
 }

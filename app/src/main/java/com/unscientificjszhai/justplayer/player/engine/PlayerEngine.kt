@@ -38,6 +38,34 @@ data class EngineTrack(
 )
 
 /**
+ * 描述当前媒体会话内可供用户临时选择的单个音频解码后端选项。
+ *
+ * @property backendKey 后端编码键（空值表示跟随全局策略，`system`、`ffmpeg` 或 `plugin:<pkg>/<cls>`）。
+ * @property label 面向用户的本地化或净化展示名称。
+ * @property isPlugin 该选项是否对应第三方解码器插件。
+ */
+@Immutable
+data class SessionAudioDecoderOption(
+    val backendKey: String?,
+    val label: String,
+    val isPlugin: Boolean = false,
+)
+
+/**
+ * 描述当前媒体会话内可供用户临时选择的单个视频解码后端选项。
+ *
+ * @property backendKey 后端编码键（空值表示跟随全局策略，`hardware`、`ffmpeg`、`fallback_system` 或 `plugin:<pkg>/<cls>`）。
+ * @property label 面向用户的本地化或净化展示名称。
+ * @property isPlugin 该选项是否对应第三方 8 位视频解码器插件。
+ */
+@Immutable
+data class SessionVideoDecoderOption(
+    val backendKey: String?,
+    val label: String,
+    val isPlugin: Boolean = false,
+)
+
+/**
  * 描述当前播放会话实际生效的音视频解码器、渲染路径及会话级覆盖/退避状态。
  *
  * @property effectiveMode 当前会话生效的主解码模式（全局默认或单会话临时覆盖）。
@@ -45,11 +73,28 @@ data class EngineTrack(
  * @property autoFallbackTriggered 是否在硬件优先模式下触发了运行期静默软解退避。
  * @property videoDecoderName 当前活跃视频解码器名称，未启用视频轨时为空。
  * @property videoIsHardware 当前活跃视频解码器是否为真实硬件加速解码器。
+ * @property videoIsPlugin 当前活跃视频解码器是否为第三方隔离 8 位视频插件。
+ * @property videoPluginVersion 当前活跃视频插件的版本展示文本，非插件解码时为空。
+ * @property videoPixelFormatLabel 当前活跃视频插件输出像素格式标签（如 `YUV420P (8-bit)`），非插件为空。
+ * @property videoColorInfoLabel 当前活跃视频插件色彩矩阵与范围标签（如 `BT.709 · Limited`），非插件为空。
+ * @property videoPreparing 视频插件是否正在等待首帧有效画面上屏（首帧上屏后置为假）。
+ * @property videoFallbackReason 当前会话最近一次视频自动回退的脱敏可读原因，未发生回退时为空。
+ * @property videoSourceCodec 当前选中视频轨的源编码格式，无视频轨时为空。
+ * @property videoColorOutputPath 当前视频色彩输出路径描述（如 HDR 直出、OpenGL SDR 或预留插件 10-bit 色调映射），无视频输出时为空。
  * @property audioDecoderName 当前活跃音频解码器名称，未启用音频轨时为空。
  * @property audioIsFfmpeg 当前活跃音频解码器是否为 FFmpeg 软解。
+ * @property audioIsPlugin 当前活跃音频解码器是否为第三方隔离解码器插件。
+ * @property audioPluginVersion 当前活跃音频插件的版本展示文本，非插件解码时为空。
+ * @property audioSourceCodec 当前选中音频轨的源编码格式，无音频轨时为空。
  * @property audioOutputFloat 当前音频输出轨是否使用 32-bit Float PCM 精度。
  * @property audioStereoDownmixed 当前音频输出是否由多声道经 ITU-R BS.775 下混为立体声。
+ * @property audioPreparing 音频插件或解码器是否正在等待首块有效输出（首帧产出后置为假）。
+ * @property audioFallbackReason 当前会话最近一次音频自动回退的脱敏可读原因，未发生回退时为空。
  * @property videoRenderPath 当前视频输出渲染路径描述（如 `OpenGL ES 2.0` 或 `Android Surface 直出`），无视频输出时为空。
+ * @property sessionAudioBackendOverrideKey 当前媒体会话临时选择的音频解码后端键，为空表示跟随全局设置。
+ * @property availableSessionAudioBackends 当前选中音轨可供临时切换的合法音频解码器选项列表。
+ * @property sessionVideoBackendOverrideKey 当前媒体会话临时选择的视频解码后端键，为空表示跟随全局设置。
+ * @property availableSessionVideoBackends 当前选中视频轨可供临时切换的合法视频解码器选项列表。
  */
 @Immutable
 data class ActiveDecoderInfo(
@@ -58,11 +103,28 @@ data class ActiveDecoderInfo(
     val autoFallbackTriggered: Boolean = false,
     val videoDecoderName: String? = null,
     val videoIsHardware: Boolean = false,
+    val videoIsPlugin: Boolean = false,
+    val videoPluginVersion: String? = null,
+    val videoPixelFormatLabel: String? = null,
+    val videoColorInfoLabel: String? = null,
+    val videoPreparing: Boolean = false,
+    val videoFallbackReason: String? = null,
+    val videoSourceCodec: String? = null,
+    val videoColorOutputPath: String? = null,
     val audioDecoderName: String? = null,
     val audioIsFfmpeg: Boolean = false,
+    val audioIsPlugin: Boolean = false,
+    val audioPluginVersion: String? = null,
+    val audioSourceCodec: String? = null,
     val audioOutputFloat: Boolean = false,
     val audioStereoDownmixed: Boolean = false,
+    val audioPreparing: Boolean = false,
+    val audioFallbackReason: String? = null,
     val videoRenderPath: String? = null,
+    val sessionAudioBackendOverrideKey: String? = null,
+    val availableSessionAudioBackends: List<SessionAudioDecoderOption> = emptyList(),
+    val sessionVideoBackendOverrideKey: String? = null,
+    val availableSessionVideoBackends: List<SessionVideoDecoderOption> = emptyList(),
 )
 
 /**
@@ -308,6 +370,28 @@ interface PlayerEngine : Closeable, PlaybackTransport, PlaybackPresentation, Ext
      * @param mode 当前媒体会话期望使用的解码模式，为空表示清除会话覆盖。
      */
     fun setSessionDecodeMode(mode: VideoDecodeMode?) = Unit
+
+    /**
+     * 仅为当前媒体会话临时选择音频解码器（空值恢复跟随全局策略，切换媒体自动清除）。
+     *
+     * 确认后按恢复位置重建播放会话，保留播放/暂停、字幕、音效、增益与倍速；
+     * 对于不支持非零偏移恢复的顺序流返回假，由界面提示需重新打开。
+     *
+     * @param backendKey 目标音频解码器键（`null`、`system`、`ffmpeg` 或 `plugin:<pkg>/<cls>`）。
+     * @return 成功应用或已在目标后端上返回真；顺序流不可恢复时返回假。
+     */
+    fun setSessionAudioBackend(backendKey: String?): Boolean = false
+
+    /**
+     * 仅为当前媒体会话临时选择视频解码器（空值恢复跟随全局策略，切换媒体自动清除）。
+     *
+     * 确认后按恢复位置重建播放会话，保留播放/暂停、音轨、字幕、音效、增益与倍速；
+     * 对于不支持非零偏移恢复的顺序流返回假，由界面提示需重新打开。
+     *
+     * @param backendKey 目标视频解码器键（`null`、`hardware`、`ffmpeg`、`fallback_system` 或 `plugin:<pkg>/<cls>`）。
+     * @return 成功应用或已在目标后端上返回真；顺序流不可恢复时返回假。
+     */
+    fun setSessionVideoBackend(backendKey: String?): Boolean = false
 
     /**
      * 调整播放速率。

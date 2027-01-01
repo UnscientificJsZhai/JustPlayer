@@ -10,6 +10,17 @@ tasks.named("check") {
     dependsOn(":detekt")
 }
 
+val configuredAbiFilters =
+    providers
+        .gradleProperty("justplayer.abiFilters")
+        .orNull
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.toSet()
+        ?.takeIf { it.isNotEmpty() }
+        ?: setOf("arm64-v8a", "x86_64")
+
 android {
     packaging.resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES", "META-INF/{AL2.0,LGPL2.1}")
     namespace = "com.unscientificjszhai.justplayer"
@@ -26,17 +37,6 @@ android {
         versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        val configuredAbiFilters =
-            providers
-                .gradleProperty("justplayer.abiFilters")
-                .orNull
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?.toSet()
-                ?.takeIf { it.isNotEmpty() }
-                ?: setOf("arm64-v8a", "x86_64")
 
         ndk {
             abiFilters += configuredAbiFilters
@@ -63,6 +63,7 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            proguardFiles("proguard-rules.pro")
             optimization {
                 enable = true
                 packageScope =
@@ -84,6 +85,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
+        aidl = true
         compose = true
     }
 }

@@ -49,7 +49,7 @@ private const val CICP_BT2020 = 9
 private const val CICP_PQ = 16
 private const val FFMPEG_DEMUXER_INFO_SIZE = 2
 private const val FFMPEG_IDX_STREAM_COUNT = 1
-private const val FFMPEG_TRACK_INT_SIZE = 10
+private const val FFMPEG_TRACK_INT_SIZE = 18
 private const val FFMPEG_TRACK_FLOAT_SIZE = 1
 private const val FFMPEG_TRACK_TYPE_VIDEO = 1
 private const val FFMPEG_IDX_TRACK_TYPE = 0
@@ -58,6 +58,9 @@ private const val FFMPEG_IDX_HEIGHT = 2
 private const val FFMPEG_IDX_ROTATION = 3
 private const val FFMPEG_IDX_SAR_NUM = 7
 private const val FFMPEG_IDX_SAR_DEN = 8
+private const val FFMPEG_IDX_COLOR_TRANSFER = 17
+private const val FFMPEG_COLOR_TRANSFER_ST2084 = 2
+private const val FFMPEG_COLOR_TRANSFER_HLG = 3
 private const val FFMPEG_WHENCE_SET = 0
 private const val FFMPEG_WHENCE_CUR = 1
 private const val FFMPEG_WHENCE_END = 2
@@ -132,9 +135,16 @@ internal class PlaybackInput : Closeable {
             }
         val format = videoFormat(context, local, prefix, source.displayName) ?: return
         videoMime = format.getString(MediaFormat.KEY_MIME)
-        hdrSource = format.containsKey(MediaFormat.KEY_COLOR_TRANSFER) &&
-            format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) == MediaFormat.COLOR_TRANSFER_ST2084
-        if (!hdrSource || !format.containsKey(MediaFormat.KEY_COLOR_STANDARD) ||
+        val transfer =
+            if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+            } else {
+                0
+            }
+        hdrSource =
+            transfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                transfer == MediaFormat.COLOR_TRANSFER_HLG
+        if (transfer != MediaFormat.COLOR_TRANSFER_ST2084 || !format.containsKey(MediaFormat.KEY_COLOR_STANDARD) ||
             format.getInteger(MediaFormat.KEY_COLOR_STANDARD) != MediaFormat.COLOR_STANDARD_BT2020
         ) {
             return
@@ -196,6 +206,62 @@ internal class PlaybackInput : Closeable {
 
     private var captionIndex: IndexedMatroskaCaptions? = null
     private var activeCaptionReader: ((Long, Int) -> ByteArray)? = null
+
+    /**
+     * 为轻量 PTS 扫描与暂停解码后端构造独立的可随机定位 FFmpeg AVIO 回调句柄（不干扰主播放读取偏移）。
+     *
+     * 支持本地文件描述符（POSIX `pread`）、已缓存顺序 FD 与所有支持精确定位的 SMB/FTP/WebDAV 局域网随机访问流。
+     *
+     * @param context 用于打开本地内容 URI 的应用上下文。
+     * @param source 当前正在播放的媒体来源。
+     * @return 可关闭的 [SeekableFfmpegAvioHandle]；流不支持精确定位或数据源不可用时返回空。
+     */
+    fun createSeekableFfmpegAvioHandle(
+        context: Context,
+        source: MediaSource,
+    ): SeekableFfmpegAvioHandle? {
+        val cachedFd = fd
+        val remote = directStream ?: stream
+        return when {
+            cachedFd != null && cachedFd.statSize > 0L ->
+                SeekableFfmpegAvioHandle(
+                    callback = PreadProbeAvioCallback(cachedFd, cachedFd.statSize),
+                    fileNameHint = source.displayName,
+                )
+
+            remote != null && remote.isExactSeekSupported -> {
+                val callback = SeekableRemoteAvioCallback(remote)
+                SeekableFfmpegAvioHandle(
+                    callback = callback,
+                    fileNameHint = source.displayName,
+                    resource = callback,
+                )
+            }
+
+            source is MediaSource.LocalVideo -> openLocalSeekableAvioHandle(context, source)
+            else -> null
+        }
+    }
+
+    private fun openLocalSeekableAvioHandle(
+        context: Context,
+        source: MediaSource.LocalVideo,
+    ): SeekableFfmpegAvioHandle? {
+        val openedFd =
+            runCatching {
+                context.contentResolver.openFileDescriptor(source.playbackUri.toUri(), "r")
+            }.getOrNull() ?: return null
+        val size = openedFd.statSize
+        if (size <= 0L) {
+            runCatching { openedFd.close() }
+            return null
+        }
+        return SeekableFfmpegAvioHandle(
+            callback = PreadProbeAvioCallback(openedFd, size),
+            fileNameHint = source.displayName,
+            resource = openedFd,
+        )
+    }
 
     /**
      * 为原生帧提取器绑定与当前播放输入独立的数据源，支持本地 URI、回环流和已缓存顺序文件描述符。
@@ -494,6 +560,10 @@ internal class PlaybackInput : Closeable {
                     val sampleMime = FfmpegLibrary.getDemuxerTrackMeta(handle, index, intInfo, frameRate) ?: continue
                     if (intInfo[FFMPEG_IDX_TRACK_TYPE] != FFMPEG_TRACK_TYPE_VIDEO) continue
                     videoMime = sampleMime
+                    val trc = intInfo[FFMPEG_IDX_COLOR_TRANSFER]
+                    if (trc == FFMPEG_COLOR_TRANSFER_ST2084 || trc == FFMPEG_COLOR_TRANSFER_HLG) {
+                        hdrSource = true
+                    }
                     updateVideoDimensions(
                         rawW = intInfo[FFMPEG_IDX_WIDTH],
                         rawH = intInfo[FFMPEG_IDX_HEIGHT],
@@ -928,6 +998,92 @@ internal class PlaybackInput : Closeable {
             val opened = input ?: return
             input = null
             runCatching { opened.close() }
+        }
+    }
+
+    /**
+     * 无上限读取预算的可随机定位远端流 AVIO 回调，供轻量 PTS 扫描与暂停后端按需定位读取局域网流。
+     *
+     * @param remote 支持精确定位的远端或分块缓存媒体流。
+     */
+    private class SeekableRemoteAvioCallback(
+        private val remote: RandomAccessRemoteStream,
+    ) : FfmpegAvioCallback,
+        Closeable {
+        private var input: InputStream? = null
+        private var streamOffset = -1L
+        private var position = 0L
+
+        override fun read(
+            buffer: ByteArray,
+            length: Int,
+        ): Int {
+            if (length <= 0) return 0
+            val total = remote.totalLengthBytes
+            if (total in 0..position) return 0
+            return try {
+                if (input == null || streamOffset != position) {
+                    val previous = input
+                    input = null
+                    streamOffset = -1L
+                    runCatching { previous?.close() }
+                    input = remote.openAt(position)
+                    streamOffset = position
+                }
+                val read = checkNotNull(input).read(buffer, 0, length)
+                if (read <= 0) return 0
+                position += read
+                streamOffset += read
+                read
+            } catch (_: Exception) {
+                -1
+            }
+        }
+
+        override fun seek(
+            offset: Long,
+            whence: Int,
+        ): Long {
+            val total = remote.totalLengthBytes
+            if (whence == FFMPEG_WHENCE_SIZE) return total
+            if (!remote.isExactSeekSupported) return -1L
+            val next =
+                when (whence) {
+                    FFMPEG_WHENCE_SET -> offset
+                    FFMPEG_WHENCE_CUR -> position + offset
+                    FFMPEG_WHENCE_END -> if (total >= 0L) total + offset else -1L
+                    else -> return -1L
+                }
+            val maxPosition = if (total >= 0L) total else Long.MAX_VALUE
+            return if (next in 0L..maxPosition) {
+                position = next
+                position
+            } else {
+                -1L
+            }
+        }
+
+        override fun close() {
+            val opened = input ?: return
+            input = null
+            runCatching { opened.close() }
+        }
+    }
+
+    /**
+     * 供轻量 PTS 窗口扫描与暂停解码后端复用的可随机定位 FFmpeg AVIO 回调句柄。
+     *
+     * @property callback 供原生解复用器读写的 AVIO 回调实现。
+     * @property fileNameHint 文件名提示（辅助容器格式探测）。
+     * @param resource 使用完毕后需释放的底层文件描述符或流资源。
+     */
+    internal class SeekableFfmpegAvioHandle(
+        val callback: FfmpegAvioCallback,
+        val fileNameHint: String?,
+        private val resource: Closeable? = null,
+    ) : Closeable {
+        override fun close() {
+            runCatching { resource?.close() }
         }
     }
 

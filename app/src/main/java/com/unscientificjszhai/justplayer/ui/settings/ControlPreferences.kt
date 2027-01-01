@@ -65,16 +65,31 @@ private fun ControlSectionTitle(@androidx.annotation.StringRes title: Int) {
 }
 
 /**
- * 显示影响播放引擎解码与缓冲行为的高级选项。
+ * 显示影响播放引擎解码与缓冲行为的高级选项，以及第三方解码器插件管理入口。
  *
  * @param advanced 当前网络和解码等高级设置。
+ * @param enabledPluginCount 当前已启用的第三方解码器插件数量。
+ * @param onOpenPlugins 打开解码器插件管理页面的回调。
  * @param dispatch 处理用户确认的高级设置更新。
  */
 @Composable
 internal fun AdvancedPreferences(
     advanced: AdvancedPlaybackSettings,
+    enabledPluginCount: Int = 0,
+    onOpenPlugins: () -> Unit = {},
     dispatch: (SettingsIntent) -> Unit,
 ) {
+    val pluginSummary =
+        if (enabledPluginCount > 0) {
+            stringResource(R.string.decoder_plugins_entry_enabled_count, enabledPluginCount)
+        } else {
+            stringResource(R.string.decoder_plugins_entry_none)
+        }
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.decoder_plugins_title)) },
+        supportingContent = { Text(pluginSummary) },
+        modifier = Modifier.clickable(onClick = onOpenPlugins),
+    )
     NetworkBufferPreference(advanced.networkCachingMs) { value -> dispatch(SettingsIntent.Advanced { it.copy(networkCachingMs = value) }) }
     ChoiceSetting(stringResource(R.string.renderer_mode), advanced.videoRenderer, VideoRendererOption.entries, label = {
         stringResource(

@@ -17,6 +17,8 @@ import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import com.unscientificjszhai.justplayer.domain.model.DeblockingMode
+import com.unscientificjszhai.justplayer.player.plugin.DecoderBackendId
+import com.unscientificjszhai.justplayer.player.plugin.DecoderRouter
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 
@@ -85,14 +87,21 @@ internal interface FfmpegVideoFrameSink {
  * @param config 解码线程数、去块、跳帧与 HDR 色调映射配置。
  * @param frameSink 可选的 OpenGL ES 2 YUV 软解帧槽；为空时回退直接渲染至 `Surface`。
  * @param audioDelayOffsetUsProvider 提供音画同步偏移量（微秒）的回调，用于调整视频释放时机。
+ * @param decoderRouter 可选的统一视频解码路由器，用于感知插件首选/临时覆盖精确让位。
+ * @param hardwareSupportsVideoFormat 判定真实芯片硬件解码器是否支持该格式的回调。
+ * @param fallbackSystemSupportsVideoFormat 判定系统软件兜底是否支持该格式的回调。
  */
 @OptIn(UnstableApi::class)
+@Suppress("LongParameterList") // 透传配置、帧槽与可选统一视频路由协作者。
 internal class FfmpegVideoRenderer(
     private val eventHandler: Handler?,
     private val eventListener: VideoRendererEventListener?,
     private val config: FfmpegVideoConfig,
     private val frameSink: FfmpegVideoFrameSink? = null,
     private val audioDelayOffsetUsProvider: () -> Long = { 0L },
+    private val decoderRouter: DecoderRouter? = null,
+    private val hardwareSupportsVideoFormat: (Format) -> Boolean = { false },
+    private val fallbackSystemSupportsVideoFormat: (Format) -> Boolean = { false },
 ) : BaseRenderer(C.TRACK_TYPE_VIDEO) {
     private val inputBuffer = DecoderInputBuffer(DecoderInputBuffer.BUFFER_REPLACEMENT_MODE_DIRECT)
     private val frameMeta = LongArray(META_FIELD_COUNT)
@@ -121,10 +130,21 @@ internal class FfmpegVideoRenderer(
         if (format.cryptoType != C.CRYPTO_TYPE_NONE) {
             return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_DRM)
         }
-        return if (FfmpegLibrary.supportsVideoMime(mime)) {
-            RendererCapabilities.create(C.FORMAT_HANDLED)
-        } else {
+        if (!FfmpegLibrary.supportsVideoMime(mime)) {
+            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        }
+        val shouldYield =
+            decoderRouter?.shouldVideoRendererYield(
+                selfBackend = DecoderBackendId.BuiltinFfmpeg,
+                format = format,
+                hardwareSupported = hardwareSupportsVideoFormat(format),
+                ffmpegSupported = true,
+                fallbackSystemSupported = fallbackSystemSupportsVideoFormat(format),
+            ) == true
+        return if (shouldYield) {
             RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+        } else {
+            RendererCapabilities.create(C.FORMAT_HANDLED)
         }
     }
 

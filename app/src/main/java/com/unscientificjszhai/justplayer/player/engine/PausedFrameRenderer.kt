@@ -1,70 +1,87 @@
 package com.unscientificjszhai.justplayer.player.engine
 
 import android.graphics.Bitmap
-import android.media.MediaCodec
-import android.media.MediaCodecList
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.os.SystemClock
 import androidx.core.graphics.scale
-import com.unscientificjszhai.justplayer.core.logging.RedactingLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.util.TreeMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
-private const val FALLBACK_CAPTURE_WIDTH = 640
-private const val FALLBACK_CAPTURE_HEIGHT = 360
-
 /**
- * 暂停逐帧查看的双向预载解码渲染器。
+ * 暂停逐帧查看的双向预载解码渲染器（阶段 5.1 已解耦为三类可插拔后端）。
  *
- * 在专用工作线程上复用离屏 `MediaCodec` 与 [OffscreenFrameCapturer]，围绕当前锚点帧建立前后双向内存位图滑动窗口：
- * 缓存命中时直接通过 [PausedVideoLayer.drawFrame] 快速上屏，后台异步推进前向连续解码和后向跨关键帧批量预载。
+ * 保留有界 `Bitmap` 滑动窗口缓存、锚点像素校准、换向/连按/退出即刻取消旧预取（拒绝迟到结果覆盖新画面），
+ * 底层依次驱动可插拔的 [PausedFrameDecoderBackend] 工厂链表（`插件暂停会话 | 离屏 MediaCodec | 内置 FFmpeg`）：
+ * 缓存命中时直接通过 [PausedVideoLayer.drawFrame] 快速上屏，后台异步推进前向连续解码和后向跨关键帧批量预载；
+ * 后端发生故障或暂停隔离进程死亡时自动切换至下一可用回退后端。
  *
- * @param layer 负责承载暂停画面、画幅比例与字幕覆盖层的图层控制器。
- * @param targetMaxEdgePx 缓存帧长边像素上限，用于平衡清晰度与内存占用。
- * @param configureSource 为新建提取器绑定数据源并返回目标视频轨下标的回调。
+ * @param drawFrame 负责将解码完成的暂停帧位图绘制到暂停图层的回调。
+ * @param backendFactories 按优先级排列的暂停解码后端创建工厂列表（至少提供一个）。
  */
+@Suppress("TooManyFunctions") // 集中管理暂停帧滑动窗口缓存、请求抢占取消、双向预载与多后端故障回退。
 internal class PausedFrameRenderer(
-    private val layer: PausedVideoLayer,
-    private val targetMaxEdgePx: Int,
-    private val configureSource: (MediaExtractor) -> Int?,
+    private val drawFrame: (Bitmap) -> Boolean,
+    private val backendFactories: List<() -> PausedFrameDecoderBackend?>,
 ) : Closeable {
+    /**
+     * 生产环境构造器：将缓存命中或解码完成的暂停帧提交至 [layer]。
+     *
+     * @param layer 负责承载暂停画面、画幅比例与字幕覆盖层的图层控制器。
+     * @param backendFactories 按优先级排列的暂停解码后端创建工厂列表（至少提供一个）。
+     */
+    constructor(
+        layer: PausedVideoLayer,
+        backendFactories: List<() -> PausedFrameDecoderBackend?>,
+    ) : this(
+        drawFrame = layer::drawFrame,
+        backendFactories = backendFactories,
+    )
+
+    @Volatile
+    private var workerThread: Thread? = null
     private val worker =
         Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "JustPlayer-FramePreload").apply { isDaemon = true }
+            Thread(runnable, "JustPlayer-FramePreload").apply {
+                isDaemon = true
+                workerThread = this
+            }
         }
     private val cacheLock = Any()
-    private val frameCache = TreeMap<Long, Bitmap>()
-    private val pendingWaiters = mutableMapOf<Long, MutableList<CompletableDeferred<Boolean>>>()
-    private var knownPtsUs: List<Long> = emptyList()
-    private var anchorPtsUs: Long? = null
-    private var highPriorityTargetUs: Long? = null
-    private var highPriorityBatch: List<Long> = emptyList()
+    private val frameCache = TreeMap<FrameTimestampKey, Bitmap>()
+    private val pendingWaiters = mutableMapOf<FrameTimestampKey, MutableList<CompletableDeferred<Boolean>>>()
+    private val requestGeneration = AtomicLong(0L)
+    private var knownFrames: List<FrameTimestampKey> = emptyList()
+    private var anchorFrame: FrameTimestampKey? = null
+    private var highPriorityTarget: FrameTimestampKey? = null
+    private var highPriorityBatch: List<FrameTimestampKey> = emptyList()
+    private var highPriorityGeneration: Long = 0L
     private var preloadScheduled = false
 
-    private var extractor: MediaExtractor? = null
-    private var codec: MediaCodec? = null
-    private var capturer: OffscreenFrameCapturer? = null
-    private var format: MediaFormat? = null
-    private var codecCandidates: List<String> = emptyList()
-    private var activeCodecIndex = 0
-    private var cacheWidth = 0
-    private var cacheHeight = 0
-    private var decoderLastPtsUs: Long? = null
-    private var decoderInputEnded = false
-    private var decoderOutputEnded = false
+    private var activeBackendFactoryIndex = 0
+    private var activeBackend: PausedFrameDecoderBackend? = null
+    private var lastCacheWidth = DEFAULT_FALLBACK_WIDTH
+    private var lastCacheHeight = DEFAULT_FALLBACK_HEIGHT
 
-    /** 从提取器视频轨格式解析出的显示宽高（已计入旋转角度），未初始化或不可用时为空。 */
+    /** 从当前活跃后端解析出的显示宽高（已计入旋转角度），未初始化或不可用时为空。 */
     @Volatile
     var decodedVideoSize: Pair<Int, Int>? = null
+        private set
+
+    /** 当前实际生效的暂停解码后端类型，尚未初始化时为空。 */
+    @Volatile
+    var activeBackendType: PausedFrameBackendType? = null
+        private set
+
+    /** 统计因换向/连按/退出被拒绝丢弃的迟到旧预取帧数（供状态机与测试核验）。 */
+    @Volatile
+    var stalePrefetchDiscardedCount: Long = 0L
         private set
 
     @Volatile
@@ -73,67 +90,97 @@ internal class PausedFrameRenderer(
     /**
      * 更新已知样本时间序列并显示目标时间戳对应的帧。
      *
-     * 目标帧已命中预载缓存时直接提交至 [layer] 并异步补足前后窗口；未命中时以高优先级抢占解码线程，
-     * 顺路缓存沿途邻近帧后立即上屏。
+     * 换向或连按新目标时立即递增 [requestGeneration] 中止正在运行的旧预取，拒绝迟到结果覆盖当前目标画面。
      *
      * @param targetUs 目标帧的呈现时间戳，单位为微秒。
-     * @param windowPtsUs 当前时间窗口内已排序去重的视频样本时间戳，单位为微秒。
+     * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。
      * @return 是否成功将目标帧提交至暂停图层。
      */
     suspend fun show(
         targetUs: Long,
         windowPtsUs: List<Long>,
+    ): Boolean = show(FrameTimestampKey(targetUs, 0), windowPtsUs)
+
+    /**
+     * 更新已知样本时间序列并显示指定稳定帧标识（含同时间戳出现次序）对应的帧。
+     *
+     * @param target 目标帧的稳定标识。
+     * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。
+     * @return 是否成功将目标帧提交至暂停图层。
+     */
+    suspend fun show(
+        target: FrameTimestampKey,
+        windowPtsUs: List<Long>,
     ): Boolean {
         if (closed) return false
         val waiter: CompletableDeferred<Boolean>
+        val myGen = requestGeneration.incrementAndGet()
         synchronized(cacheLock) {
             if (closed) return false
-            mergeKnownPtsLocked(windowPtsUs, targetUs)
-            anchorPtsUs = targetUs
-            if (drawCachedFrameLocked(targetUs)) return true
+            mergeKnownFramesLocked(windowPtsUs, target)
+            anchorFrame = target
+            if (drawCachedFrameLocked(target)) return true
             val deferred = CompletableDeferred<Boolean>()
-            pendingWaiters.getOrPut(targetUs) { mutableListOf() }.add(deferred)
-            highPriorityTargetUs = targetUs
+            pendingWaiters.getOrPut(target) { mutableListOf() }.add(deferred)
+            highPriorityTarget = target
             highPriorityBatch = emptyList()
+            highPriorityGeneration = myGen
             scheduleWorkerLocked()
             waiter = deferred
         }
         val ready = withTimeoutOrNull(DECODE_WAIT_TIMEOUT_MS.milliseconds) { waiter.await() } == true
-        return !(!ready || closed) && synchronized(cacheLock) { !closed && drawCachedFrameLocked(targetUs) }
+        if (!ready || closed || requestGeneration.get() != myGen) return false
+        return synchronized(cacheLock) {
+            !closed && requestGeneration.get() == myGen && drawCachedFrameLocked(target)
+        }
     }
 
-    private fun drawCachedFrameLocked(targetUs: Long): Boolean {
-        val cached = frameCache[targetUs]?.takeUnless(Bitmap::isRecycled) ?: return false
-        val drawn = layer.drawFrame(cached)
+    private fun drawCachedFrameLocked(target: FrameTimestampKey): Boolean {
+        val cached = frameCache[target]?.takeUnless(Bitmap::isRecycled) ?: return false
+        val drawn = drawFrame(cached)
         if (drawn) scheduleWorkerLocked()
         return drawn
     }
 
     /**
-     * 预载锚点及其前后双向帧缓存而不向 [layer] 提交画面，用于刚启用逐帧查看时保持原生暂停画面零抖动。
+     * 预载锚点及其前后双向帧缓存而不向暂停图层提交画面，用于刚启用逐帧查看时保持原生暂停画面零抖动。
      *
      * @param anchorUs 当前锚点帧的呈现时间戳，单位为微秒。
-     * @param windowPtsUs 当前时间窗口内已排序去重的视频样本时间戳，单位为微秒。
+     * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。
      * @return 解码管线是否成功预载了锚点帧。
      */
     suspend fun prepareInitialPreload(
         anchorUs: Long,
         windowPtsUs: List<Long>,
+    ): Boolean = prepareInitialPreload(FrameTimestampKey(anchorUs, 0), windowPtsUs)
+
+    /**
+     * 预载指定稳定锚点标识及其前后双向帧缓存而不向暂停图层提交画面。
+     *
+     * @param anchor 当前锚点帧的稳定标识。
+     * @param windowPtsUs 当前时间窗口内已排序的视频样本时间戳（允许含重复 PTS），单位为微秒。
+     * @return 解码管线是否成功预载了锚点帧。
+     */
+    suspend fun prepareInitialPreload(
+        anchor: FrameTimestampKey,
+        windowPtsUs: List<Long>,
     ): Boolean {
         if (closed) return false
         val waiter: CompletableDeferred<Boolean>
+        val myGen = requestGeneration.incrementAndGet()
         synchronized(cacheLock) {
             if (closed) return false
-            mergeKnownPtsLocked(windowPtsUs, anchorUs)
-            anchorPtsUs = anchorUs
-            if (frameCache[anchorUs]?.isRecycled == false) {
+            mergeKnownFramesLocked(windowPtsUs, anchor)
+            anchorFrame = anchor
+            if (frameCache[anchor]?.isRecycled == false) {
                 scheduleWorkerLocked()
                 return true
             }
             val deferred = CompletableDeferred<Boolean>()
-            pendingWaiters.getOrPut(anchorUs) { mutableListOf() }.add(deferred)
-            highPriorityTargetUs = anchorUs
+            pendingWaiters.getOrPut(anchor) { mutableListOf() }.add(deferred)
+            highPriorityTarget = anchor
             highPriorityBatch = emptyList()
+            highPriorityGeneration = myGen
             scheduleWorkerLocked()
             waiter = deferred
         }
@@ -149,7 +196,7 @@ internal class PausedFrameRenderer(
     /**
      * 预载初始候选帧并在提供了当前屏幕缩略图时执行像素级锚点校准，避免启用逐帧查看时因音频时钟偏差导致画面跳变。
      *
-     * @param candidatesUs 待比较的候选帧时间戳列表（通常覆盖默认锚点前后各 2 帧），单位为微秒。
+     * @param candidatesUs 待比较的候选帧时间戳列表，单位为微秒。
      * @param defaultAnchorUs 依据时钟截断补偿算出的默认锚点时间戳，单位为微秒。
      * @param windowPtsUs 当前窗口内已排序去重的视频样本时间戳，单位为微秒。
      * @param screenThumb 进入逐帧查看前截取的屏幕视频区域缩略图，不可用时为空。
@@ -175,7 +222,10 @@ internal class PausedFrameRenderer(
         )
     }
 
-    private fun copyCalibrationPixels(screenThumb: Bitmap, dimensions: PixelDimensions): IntArray? {
+    private fun copyCalibrationPixels(
+        screenThumb: Bitmap,
+        dimensions: PixelDimensions,
+    ): IntArray? {
         val (thumbWidth, thumbHeight) = dimensions
         if (thumbWidth <= 0 || thumbHeight <= 0) return null
         val screenPixels = IntArray(thumbWidth * thumbHeight)
@@ -192,20 +242,24 @@ internal class PausedFrameRenderer(
         dimensions: PixelDimensions,
     ): Long {
         val (thumbWidth, thumbHeight) = dimensions
-        val lastCandidate = orderedCandidates.last()
+        val candidateKeys = orderedCandidates.map { FrameTimestampKey(it, 0) }
+        val defaultKey = FrameTimestampKey(defaultAnchorUs, 0)
+        val lastCandidate = candidateKeys.last()
         val waiter: CompletableDeferred<Boolean>?
+        val myGen = requestGeneration.incrementAndGet()
         synchronized(cacheLock) {
             if (closed) return defaultAnchorUs
-            mergeKnownPtsLocked(windowPtsUs, defaultAnchorUs)
-            anchorPtsUs = defaultAnchorUs
-            val allCached = orderedCandidates.all { pts -> frameCache[pts]?.isRecycled == false }
+            mergeKnownFramesLocked(windowPtsUs, defaultKey)
+            anchorFrame = defaultKey
+            val allCached = candidateKeys.all { key -> frameCache[key]?.isRecycled == false }
             if (allCached) {
                 waiter = null
             } else {
                 val deferred = CompletableDeferred<Boolean>()
                 pendingWaiters.getOrPut(lastCandidate) { mutableListOf() }.add(deferred)
-                highPriorityTargetUs = lastCandidate
-                highPriorityBatch = orderedCandidates
+                highPriorityTarget = lastCandidate
+                highPriorityBatch = candidateKeys
+                highPriorityGeneration = myGen
                 scheduleWorkerLocked()
                 waiter = deferred
             }
@@ -213,7 +267,7 @@ internal class PausedFrameRenderer(
         if (waiter != null) {
             withTimeoutOrNull(INITIAL_CALIBRATION_TIMEOUT_MS.milliseconds) { waiter.await() }
         }
-        val candidatePixels = copyCachedAnchorPixels(orderedCandidates, thumbWidth, thumbHeight) ?: return defaultAnchorUs
+        val candidatePixels = copyCachedAnchorPixels(candidateKeys, thumbWidth, thumbHeight) ?: return defaultAnchorUs
         return FrameAnchorCalibrator.selectBestAnchorPtsUs(
             screenPixels = screenPixels,
             width = thumbWidth,
@@ -223,27 +277,31 @@ internal class PausedFrameRenderer(
         )
     }
 
-    private fun copyCachedAnchorPixels(orderedCandidates: List<Long>, thumbWidth: Int, thumbHeight: Int): List<Pair<Long, IntArray>>? {
+    private fun copyCachedAnchorPixels(
+        orderedCandidates: List<FrameTimestampKey>,
+        thumbWidth: Int,
+        thumbHeight: Int,
+    ): List<Pair<Long, IntArray>>? {
         if (closed) return null
         return synchronized(cacheLock) {
-                if (closed) return null
-                orderedCandidates.mapNotNull { pts ->
-                    val candidate = frameCache[pts]?.takeUnless(Bitmap::isRecycled) ?: return@mapNotNull null
-                    val scaled =
-                        if (candidate.width == thumbWidth && candidate.height == thumbHeight) {
-                            candidate
-                        } else {
-                            candidate.scale(thumbWidth, thumbHeight)
-                        }
-                    try {
-                        val pixels = IntArray(thumbWidth * thumbHeight)
-                        scaled.getPixels(pixels, 0, thumbWidth, 0, 0, thumbWidth, thumbHeight)
-                        pts to pixels
-                    } finally {
-                        if (scaled !== candidate) scaled.recycle()
+            if (closed) return null
+            orderedCandidates.mapNotNull { frameKey ->
+                val candidate = frameCache[frameKey]?.takeUnless(Bitmap::isRecycled) ?: return@mapNotNull null
+                val scaled =
+                    if (candidate.width == thumbWidth && candidate.height == thumbHeight) {
+                        candidate
+                    } else {
+                        candidate.scale(thumbWidth, thumbHeight)
                     }
+                try {
+                    val pixels = IntArray(thumbWidth * thumbHeight)
+                    scaled.getPixels(pixels, 0, thumbWidth, 0, 0, thumbWidth, thumbHeight)
+                    frameKey.ptsUs to pixels
+                } finally {
+                    if (scaled !== candidate) scaled.recycle()
                 }
             }
+        }
     }
 
     /**
@@ -257,36 +315,42 @@ internal class PausedFrameRenderer(
         windowPtsUs: List<Long>,
     ) {
         if (closed) return
+        val anchorKey = FrameTimestampKey(anchorUs, 0)
         synchronized(cacheLock) {
             if (closed) return
-            mergeKnownPtsLocked(windowPtsUs, anchorUs)
-            anchorPtsUs = anchorUs
+            mergeKnownFramesLocked(windowPtsUs, anchorKey)
+            anchorFrame = anchorKey
             scheduleWorkerLocked()
         }
     }
 
-    private fun mergeKnownPtsLocked(
+    /** 立即取消正在进行的预取任务（用于换向、退出或恢复播放前防止迟到预取继续占用后端）。 */
+    fun cancelPendingPrefetch() {
+        requestGeneration.incrementAndGet()
+    }
+
+    private fun mergeKnownFramesLocked(
         windowPtsUs: List<Long>,
-        mustIncludeUs: Long,
+        mustInclude: FrameTimestampKey,
     ) {
         if (windowPtsUs.isEmpty()) {
-            if (mustIncludeUs !in knownPtsUs) {
-                knownPtsUs = (knownPtsUs + mustIncludeUs).distinct().sorted()
+            if (mustInclude !in knownFrames) {
+                knownFrames = (knownFrames + mustInclude).distinct().sorted()
             }
             return
         }
+        val windowFrames = FrameTimestampKey.fromRawTimestamps(windowPtsUs)
         val merged =
             buildList {
-                addAll(knownPtsUs)
-                addAll(windowPtsUs)
-                add(mustIncludeUs)
+                addAll(knownFrames)
+                addAll(windowFrames)
+                add(mustInclude)
             }.distinct().sorted()
-        // 仅保留锚点周围较宽的样本时间表，避免超长视频无限增长。
-        val anchor = anchorPtsUs ?: mustIncludeUs
+        val anchor = anchorFrame ?: mustInclude
         val anchorIdx = merged.binarySearch(anchor).let { if (it >= 0) it else (-it - 1).coerceIn(0, merged.lastIndex) }
         val from = (anchorIdx - MAX_KNOWN_PTS_RADIUS).coerceAtLeast(0)
         val to = (anchorIdx + MAX_KNOWN_PTS_RADIUS).coerceAtMost(merged.lastIndex)
-        knownPtsUs = merged.subList(from, to + 1)
+        knownFrames = merged.subList(from, to + 1)
     }
 
     private fun scheduleWorkerLocked() {
@@ -297,32 +361,35 @@ internal class PausedFrameRenderer(
 
     private fun runDecodeLoop() {
         while (!closed) {
-            val priorityTarget: Long?
-            val priorityBatch: List<Long>
-            val currentAnchor: Long?
-            val ptsSnapshot: List<Long>
+            val priorityTarget: FrameTimestampKey?
+            val priorityBatch: List<FrameTimestampKey>
+            val priorityGen: Long
+            val currentAnchor: FrameTimestampKey?
+            val framesSnapshot: List<FrameTimestampKey>
             synchronized(cacheLock) {
-                priorityTarget = highPriorityTargetUs
+                priorityTarget = highPriorityTarget
                 priorityBatch = highPriorityBatch
-                highPriorityTargetUs = null
+                priorityGen = highPriorityGeneration
+                highPriorityTarget = null
                 highPriorityBatch = emptyList()
-                currentAnchor = anchorPtsUs
-                ptsSnapshot = knownPtsUs
+                currentAnchor = anchorFrame
+                framesSnapshot = knownFrames
             }
 
             if (priorityTarget != null) {
-                val ok = handlePriorityTarget(priorityTarget, priorityBatch, ptsSnapshot)
+                val ok = handlePriorityTarget(priorityTarget, priorityBatch, priorityGen, framesSnapshot)
                 completeWaiters(priorityTarget, ok)
                 continue
             }
 
-            if (currentAnchor != null && ptsSnapshot.isNotEmpty()) {
-                val progressed = stepBackgroundPreload(currentAnchor, ptsSnapshot)
+            if (currentAnchor != null && framesSnapshot.isNotEmpty()) {
+                val bgGen = requestGeneration.get()
+                val progressed = stepBackgroundPreload(currentAnchor, bgGen, framesSnapshot)
                 if (progressed) continue
             }
 
             synchronized(cacheLock) {
-                if (highPriorityTargetUs == null) {
+                if (highPriorityTarget == null) {
                     preloadScheduled = false
                     return
                 }
@@ -334,64 +401,86 @@ internal class PausedFrameRenderer(
     }
 
     private fun handlePriorityTarget(
-        targetUs: Long,
-        explicitBatch: List<Long>,
-        ptsSnapshot: List<Long>,
+        target: FrameTimestampKey,
+        explicitBatch: List<FrameTimestampKey>,
+        targetGen: Long,
+        framesSnapshot: List<FrameTimestampKey>,
     ): Boolean {
+        if (requestGeneration.get() != targetGen) {
+            stalePrefetchDiscardedCount++
+            return false
+        }
         val required =
             if (explicitBatch.isNotEmpty()) {
-                explicitBatch.toSet() + targetUs
+                explicitBatch.toSet() + target
             } else {
-                val idx = ptsSnapshot.indexOf(targetUs)
+                val idx = framesSnapshot.indexOf(target)
                 if (idx >= 0) {
                     val startIdx = (idx - BACKWARD_PRELOAD_COUNT).coerceAtLeast(0)
-                    ptsSnapshot.subList(startIdx, idx + 1).toSet()
+                    framesSnapshot.subList(startIdx, idx + 1).toSet()
                 } else {
-                    setOf(targetUs)
+                    setOf(target)
                 }
             }
-        if (isAlreadyCached(targetUs) && (explicitBatch.isEmpty() || explicitBatch.all(::isAlreadyCached))) {
+        if (isAlreadyCached(target) && (explicitBatch.isEmpty() || explicitBatch.all(::isAlreadyCached))) {
             return true
         }
         val missing = required.filterNot(::isAlreadyCached).sorted()
-        return missing.isEmpty() || decodePriorityTarget(targetUs, missing, ptsSnapshot)
+        return missing.isEmpty() || decodePriorityTarget(target, missing, targetGen, framesSnapshot)
     }
 
-    private fun decodePriorityTarget(targetUs: Long, missing: List<Long>, ptsSnapshot: List<Long>): Boolean {
-        val startUs = missing.first()
-        val endUs = missing.last()
+    @Suppress("ReturnCount") // 按续读、同后端重置、同后端备选、切下一后端逐级降级解码。
+    private fun decodePriorityTarget(
+        target: FrameTimestampKey,
+        missing: List<FrameTimestampKey>,
+        targetGen: Long,
+        framesSnapshot: List<FrameTimestampKey>,
+    ): Boolean {
+        val startUs = missing.first().ptsUs
+        val endUs = missing.last().ptsUs
         val wanted = missing.toSet()
-        val canContinue = canContinueSequentially(startUs, ptsSnapshot)
-        if (decodeRange(startUs, endUs, wanted, continueSequentially = canContinue, stopOnHighPriority = false)) {
-            if (isAlreadyCached(targetUs)) return true
-        }
-        // 首轮失败或被前一次流状态干扰时，重置解码资源后再尝试一次。
-        releaseDecoderOnly()
-        if (decodeRange(startUs, endUs, wanted, continueSequentially = false, stopOnHighPriority = false)) {
-            if (isAlreadyCached(targetUs)) return true
-        }
-        // 若硬件解码器异常，尝试切换至备选软件解码器。
-        if (activeCodecIndex + 1 < codecCandidates.size) {
-            activeCodecIndex++
-            releaseDecoderOnly()
-            return decodeRange(startUs, endUs, wanted, continueSequentially = false, stopOnHighPriority = false) &&
-                isAlreadyCached(targetUs)
+        val shouldCancel = { closed || requestGeneration.get() != targetGen }
+
+        while (!shouldCancel()) {
+            val backend = ensureBackend() ?: return false
+            val canContinue = canContinueSequentially(backend, missing.first(), framesSnapshot)
+            if (runBackendDecode(backend, startUs, endUs, wanted, canContinue, targetGen, shouldCancel)) {
+                if (isAlreadyCached(target)) return true
+            }
+            if (shouldCancel()) return false
+            // 首轮失败时重置当前后端再试一次（覆盖暂停隔离进程重启或流状态异常）
+            backend.resetDecoderState()
+            if (runBackendDecode(backend, startUs, endUs, wanted, continueSequentially = false, targetGen, shouldCancel)) {
+                if (isAlreadyCached(target)) return true
+            }
+            if (shouldCancel()) return false
+            // 尝试同后端内部备选（如离屏硬解切离屏软解）
+            if (backend.advanceFallbackCandidate()) {
+                if (runBackendDecode(backend, startUs, endUs, wanted, continueSequentially = false, targetGen, shouldCancel)) {
+                    if (isAlreadyCached(target)) return true
+                }
+                if (shouldCancel()) return false
+            }
+            // 当前后端彻底失败（例如插件进程死亡），安全销毁并切换至下一优先级回退后端
+            if (!switchToNextBackend()) return false
         }
         return false
     }
 
     private fun stepBackgroundPreload(
-        anchorUs: Long,
-        ptsSnapshot: List<Long>,
+        anchor: FrameTimestampKey,
+        bgGen: Long,
+        framesSnapshot: List<FrameTimestampKey>,
     ): Boolean {
-        val anchorIdx = ptsSnapshot.indexOf(anchorUs)
-        if (anchorIdx < 0) return false
+        val anchorIdx = framesSnapshot.indexOf(anchor)
+        val backend = if (anchorIdx >= 0) ensureBackend() else null
+        if (anchorIdx < 0 || backend == null) return false
+        val shouldCancel = { closed || hasHighPriorityRequest() || requestGeneration.get() != bgGen }
 
-        // 1. 优先补齐前向预载窗口（常驻解码器连续推进零 Seek）。
-        val forwardEnd = min(ptsSnapshot.lastIndex, anchorIdx + FORWARD_PRELOAD_COUNT)
+        val forwardEnd = min(framesSnapshot.lastIndex, anchorIdx + FORWARD_PRELOAD_COUNT)
         val forwardTargets =
             if (anchorIdx < forwardEnd) {
-                ptsSnapshot.subList(anchorIdx + 1, forwardEnd + 1)
+                framesSnapshot.subList(anchorIdx + 1, forwardEnd + 1)
             } else {
                 emptyList()
             }
@@ -399,235 +488,117 @@ internal class PausedFrameRenderer(
         if (missingForward.isNotEmpty()) {
             val firstMissing = missingForward.first()
             val lastMissing = missingForward.last()
-            val sequential = canContinueSequentially(firstMissing, ptsSnapshot)
-            decodeRange(
-                startUs = firstMissing,
-                endUs = lastMissing,
+            val sequential = canContinueSequentially(backend, firstMissing, framesSnapshot)
+            runBackendDecode(
+                backend = backend,
+                startUs = firstMissing.ptsUs,
+                endUs = lastMissing.ptsUs,
                 captureTargets = missingForward.toSet(),
                 continueSequentially = sequential,
-                stopOnHighPriority = true,
+                expectedGen = bgGen,
+                shouldCancel = shouldCancel,
             )
             return true
         }
 
-        // 2. 检查后向预载窗口：当锚点左侧连续已缓存帧少于阈值且未触达首帧时，批量预载前驱帧。
         var consecutiveBackward = 0
         var scanIdx = anchorIdx - 1
         while (scanIdx >= 0 && consecutiveBackward < BACKWARD_PRELOAD_COUNT) {
-            if (!isAlreadyCached(ptsSnapshot[scanIdx])) break
+            if (!isAlreadyCached(framesSnapshot[scanIdx])) break
             consecutiveBackward++
             scanIdx--
         }
         val needsBackwardRefill =
             scanIdx >= 0 &&
                 (consecutiveBackward < BACKWARD_REFILL_THRESHOLD || consecutiveBackward < min(BACKWARD_PRELOAD_COUNT, anchorIdx))
-        if (needsBackwardRefill) {
-            val batchEndIdx = scanIdx
-            val batchStartIdx = (batchEndIdx - BACKWARD_BATCH_SIZE + 1).coerceAtLeast(0)
-            val backwardTargets = ptsSnapshot.subList(batchStartIdx, batchEndIdx + 1).filterNot(::isAlreadyCached)
-            if (backwardTargets.isNotEmpty()) {
-                decodeRange(
-                    startUs = backwardTargets.first(),
-                    endUs = backwardTargets.last(),
-                    captureTargets = backwardTargets.toSet(),
-                    continueSequentially = false,
-                    stopOnHighPriority = true,
-                )
-                return true
+        val backwardTargets =
+            if (needsBackwardRefill) {
+                val batchStartIdx = (scanIdx - BACKWARD_BATCH_SIZE + 1).coerceAtLeast(0)
+                framesSnapshot.subList(batchStartIdx, scanIdx + 1).filterNot(::isAlreadyCached)
+            } else {
+                emptyList()
             }
+        if (backwardTargets.isNotEmpty()) {
+            runBackendDecode(
+                backend = backend,
+                startUs = backwardTargets.first().ptsUs,
+                endUs = backwardTargets.last().ptsUs,
+                captureTargets = backwardTargets.toSet(),
+                continueSequentially = false,
+                expectedGen = bgGen,
+                shouldCancel = shouldCancel,
+            )
+            return true
         }
         return false
     }
 
-    private fun canContinueSequentially(
-        firstNeededUs: Long,
-        ptsSnapshot: List<Long>,
+    @Suppress("LongParameterList") // 直接转发单次解码批次并执行迟到结果代次过滤。
+    private fun runBackendDecode(
+        backend: PausedFrameDecoderBackend,
+        startUs: Long,
+        endUs: Long,
+        captureTargets: Set<FrameTimestampKey>,
+        continueSequentially: Boolean,
+        expectedGen: Long,
+        shouldCancel: () -> Boolean,
     ): Boolean {
-        val lastDecoded = decoderLastPtsUs ?: return false
-        if (codec == null || extractor == null || decoderOutputEnded) return false
-        if (firstNeededUs <= lastDecoded) return false
-        val lastIdx = ptsSnapshot.indexOf(lastDecoded)
-        val neededIdx = ptsSnapshot.indexOf(firstNeededUs)
+        val ok =
+            backend.decodeRange(
+                startUs = startUs,
+                endUs = endUs,
+                captureTargets = captureTargets,
+                continueSequentially = continueSequentially,
+                shouldCancel = shouldCancel,
+            ) { frameKey, bitmap ->
+                if (closed || requestGeneration.get() != expectedGen) {
+                    stalePrefetchDiscardedCount++
+                    bitmap.recycle()
+                } else {
+                    putFrame(frameKey, bitmap)
+                }
+            }
+        backend.decodedVideoSize?.let { decodedVideoSize = it }
+        return ok
+    }
+
+    private fun canContinueSequentially(
+        backend: PausedFrameDecoderBackend,
+        firstNeeded: FrameTimestampKey,
+        framesSnapshot: List<FrameTimestampKey>,
+    ): Boolean {
+        val lastDecoded = backend.lastDecodedFrameKey ?: return false
+        if (!backend.isDecoderActive || backend.isOutputEnded) return false
+        if (firstNeeded <= lastDecoded) return false
+        val lastIdx = framesSnapshot.indexOf(lastDecoded)
+        val neededIdx = framesSnapshot.indexOf(firstNeeded)
         return lastIdx >= 0 && neededIdx >= 0 && neededIdx - lastIdx <= MAX_SEQUENTIAL_SKIP_FRAMES
     }
 
-    @Suppress("TooGenericExceptionCaught") // 专用线程需将数据源和解码器异常转换为失败结果，交还预载队列处理。
-    private fun decodeRange(
-        startUs: Long,
-        endUs: Long,
-        captureTargets: Set<Long>,
-        continueSequentially: Boolean,
-        stopOnHighPriority: Boolean,
-    ): Boolean =
-        !(closed || captureTargets.isEmpty()) && try {
-            ensureInitialized()
-            val source = checkNotNull(extractor)
-            val frameCapturer = checkNotNull(capturer)
-            val decoder = ensureDecoder(frameCapturer)
-            if (!continueSequentially) restartDecode(source, decoder, frameCapturer, startUs)
-            val activeDecoder = checkNotNull(codec)
-            val remaining = captureTargets.toMutableSet()
-            val info = MediaCodec.BufferInfo()
-            val deadline = SystemClock.elapsedRealtime() + DECODE_BATCH_TIMEOUT_MS
-            var trailingInputPackets = 0
-            var stopFeeding = false
-
-            while (!closed && remaining.isNotEmpty() && SystemClock.elapsedRealtime() < deadline) {
-                if (stopOnHighPriority && hasHighPriorityRequest()) return false
-                if (!decoderInputEnded && !stopFeeding) {
-                    val sampleTime = feedPacket(source, activeDecoder)
-                    if (sampleTime != null && sampleTime > endUs) {
-                        // 超出尾目标后继续喂入足以排空 B-pyramid 重排深度的包。
-                        stopFeeding = ++trailingInputPackets >= B_FRAME_REORDER_MARGIN
-                    }
-                }
-                val outputIndex = activeDecoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
-                if (outputIndex >= 0) {
-                    if (readDecodedFrame(activeDecoder, frameCapturer, outputIndex, info, remaining)) break
-                } else if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER && stopFeeding && !decoderInputEnded) {
-                    // 若重排池还留有目标帧，再送入一个包驱动输出。
-                    stopFeeding = false
-                    trailingInputPackets = B_FRAME_REORDER_MARGIN - 2
-                }
+    private fun ensureBackend(): PausedFrameDecoderBackend? {
+        activeBackend?.let { return it }
+        while (activeBackendFactoryIndex < backendFactories.size) {
+            val created = runCatching { backendFactories[activeBackendFactoryIndex]() }.getOrNull()
+            if (created != null) {
+                activeBackend = created
+                activeBackendType = created.backendType
+                return created
             }
-            remaining.isEmpty()
-        } catch (failure: Exception) {
-            RedactingLogger.w("FrameStep", "暂停预载解码失败：" + failure.javaClass.simpleName)
-            releaseDecoderOnly()
-            false
+            activeBackendFactoryIndex++
         }
-
-    private fun restartDecode(
-        source: MediaExtractor,
-        decoder: MediaCodec,
-        capturer: OffscreenFrameCapturer,
-        startUs: Long,
-    ) {
-        runCatching { decoder.flush() }.onFailure {
-            releaseDecoderOnly()
-            ensureDecoder(capturer)
-        }
-        decoderInputEnded = false
-        decoderOutputEnded = false
-        decoderLastPtsUs = null
-        source.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        return null
     }
 
-    private fun feedPacket(
-        source: MediaExtractor,
-        decoder: MediaCodec,
-    ): Long? {
-        val index = decoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
-        if (index < 0) return null
-        val buffer = checkNotNull(decoder.getInputBuffer(index))
-        val size = source.readSampleData(buffer, 0)
-        if (size < 0) {
-            decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            decoderInputEnded = true
-            return null
-        }
-        val pts = source.sampleTime
-        decoder.queueInputBuffer(index, 0, size, pts, 0)
-        source.advance()
-        return pts
-    }
-
-    private fun readDecodedFrame(
-        decoder: MediaCodec,
-        capturer: OffscreenFrameCapturer,
-        index: Int,
-        info: MediaCodec.BufferInfo,
-        remaining: MutableSet<Long>,
-    ): Boolean {
-        val pts = info.presentationTimeUs
-        val capture = info.size > 0 && pts in remaining && !closed
-        if (capture) capturer.resetPendingFrame()
-        decoder.releaseOutputBuffer(index, capture)
-        if (capture) {
-            capturer.captureRenderedFrame()?.let { bitmap ->
-                putFrame(pts, bitmap)
-                remaining.remove(pts)
-            }
-        }
-        if (info.size > 0) decoderLastPtsUs = max(decoderLastPtsUs ?: Long.MIN_VALUE, pts)
-        val ended = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-        if (ended) decoderOutputEnded = true
-        return ended
-    }
-
-    private fun MediaFormat.intOrZero(key: String): Int = if (containsKey(key)) getInteger(key) else 0
-
-    private fun ensureInitialized() {
-        if (extractor != null && capturer != null) return
-        val source = MediaExtractor()
-        extractor = source
-        val videoTrack = checkNotNull(configureSource(source)) { "无法匹配当前视频轨" }
-        source.selectTrack(videoTrack)
-        val trackFormat = source.getTrackFormat(videoTrack)
-        format = trackFormat
-        val rawWidth = trackFormat.intOrZero(MediaFormat.KEY_WIDTH)
-        val rawHeight = trackFormat.intOrZero(MediaFormat.KEY_HEIGHT)
-        val rotation = trackFormat.intOrZero(MediaFormat.KEY_ROTATION)
-        val rotated = rotation == 90 || rotation == 270
-        val displayW = if (rotated) rawHeight else rawWidth
-        val displayH = if (rotated) rawWidth else rawHeight
-        if (displayW > 0 && displayH > 0) {
-            decodedVideoSize = displayW to displayH
-            val boundedEdge = targetMaxEdgePx.coerceIn(MIN_CACHE_EDGE_PX, MAX_CACHE_EDGE_PX)
-            val maxDim = max(displayW, displayH)
-            val scale = if (maxDim > boundedEdge) boundedEdge.toDouble() / maxDim else 1.0
-            cacheWidth = ((displayW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
-            cacheHeight = ((displayH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
-        } else {
-            cacheWidth = FALLBACK_CAPTURE_WIDTH
-            cacheHeight = FALLBACK_CAPTURE_HEIGHT
-        }
-
-        val mime = checkNotNull(trackFormat.getString(MediaFormat.KEY_MIME))
-        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-        val softwareCodecs =
-            codecs.codecInfos
-                .filter { info ->
-                    !info.isEncoder && info.isSoftwareOnly &&
-                        info.supportedTypes.any { it.equals(mime, true) } &&
-                        info.getCapabilitiesForType(mime).isFormatSupported(trackFormat)
-                }.map { it.name }
-        val hardwareCodecs =
-            codecs.codecInfos
-                .filter { info ->
-                    !info.isEncoder && info.isHardwareAccelerated &&
-                        !info.name.contains("goldfish", true) && !info.name.contains("ranchu", true) &&
-                        info.supportedTypes.any { it.equals(mime, true) } &&
-                        info.getCapabilitiesForType(mime).isFormatSupported(trackFormat)
-                }.map { it.name }
-        val isUhd = displayW.toLong() * displayH.toLong() > 1920L * 1088L
-        val ordered =
-            if (isUhd) {
-                hardwareCodecs + softwareCodecs
-            } else {
-                softwareCodecs + hardwareCodecs
-            }.distinct()
-        codecCandidates = ordered.ifEmpty { listOfNotNull(codecs.findDecoderForFormat(trackFormat)) }
-        check(codecCandidates.isNotEmpty()) { "没有可用的视频解码器：$mime" }
-        activeCodecIndex = 0
-        capturer = OffscreenFrameCapturer(cacheWidth, cacheHeight)
-    }
-
-    private fun ensureDecoder(frameCapturer: OffscreenFrameCapturer): MediaCodec {
-        codec?.let { return it }
-        val codecName = codecCandidates[activeCodecIndex.coerceIn(0, codecCandidates.lastIndex)]
-        val decoder = MediaCodec.createByCodecName(codecName)
-        decoder.configure(checkNotNull(format), frameCapturer.surface, null, 0)
-        decoder.start()
-        codec = decoder
-        decoderLastPtsUs = null
-        decoderInputEnded = false
-        decoderOutputEnded = false
-        return decoder
+    private fun switchToNextBackend(): Boolean {
+        val old = activeBackend.also { activeBackend = null }
+        runCatching { old?.close() }
+        activeBackendFactoryIndex++
+        activeBackendType = null
+        return ensureBackend() != null
     }
 
     private fun putFrame(
-        ptsUs: Long,
+        frameKey: FrameTimestampKey,
         bitmap: Bitmap,
     ) {
         synchronized(cacheLock) {
@@ -635,78 +606,84 @@ internal class PausedFrameRenderer(
                 bitmap.recycle()
                 return
             }
-            val old = frameCache.put(ptsUs, bitmap)
+            if (bitmap.width > 0 && bitmap.height > 0) {
+                lastCacheWidth = bitmap.width
+                lastCacheHeight = bitmap.height
+            }
+            val old = frameCache.put(frameKey, bitmap)
             if (old != null && old !== bitmap && !old.isRecycled) old.recycle()
             evictLocked()
         }
     }
 
     private fun evictLocked() {
-        val frameBytes = max(1L, cacheWidth.toLong() * cacheHeight.toLong() * 4L)
+        val frameBytes = max(1L, lastCacheWidth.toLong() * lastCacheHeight.toLong() * 4L)
         val capacity = (MAX_CACHE_BYTES / frameBytes).toInt().coerceIn(MIN_CACHED_FRAMES, MAX_CACHED_FRAMES)
-        val anchor = anchorPtsUs ?: return
+        val anchor = anchorFrame ?: return
         while (frameCache.size > capacity) {
-            val farthest = frameCache.keys.maxByOrNull { abs(it - anchor) } ?: break
+            val farthest =
+                frameCache.keys.maxByOrNull { key ->
+                    abs(key.ptsUs - anchor.ptsUs) + abs(key.occurrenceIndex - anchor.occurrenceIndex)
+                } ?: break
             if (farthest == anchor) break
             val removed = frameCache.remove(farthest)
             if (removed != null && !removed.isRecycled) removed.recycle()
         }
     }
 
-    private fun isAlreadyCached(ptsUs: Long): Boolean =
+    private fun isAlreadyCached(frameKey: FrameTimestampKey): Boolean =
         synchronized(cacheLock) {
-            frameCache[ptsUs]?.isRecycled == false
+            frameCache[frameKey]?.isRecycled == false
         }
 
     private fun hasHighPriorityRequest(): Boolean =
         synchronized(cacheLock) {
-            highPriorityTargetUs != null
+            highPriorityTarget != null
         }
 
     private fun completeWaiters(
-        targetUs: Long,
+        target: FrameTimestampKey,
         success: Boolean,
     ) {
-        val waiters = synchronized(cacheLock) { pendingWaiters.remove(targetUs) } ?: return
+        val waiters = synchronized(cacheLock) { pendingWaiters.remove(target) } ?: return
         waiters.forEach { it.complete(success) }
     }
 
-    private fun releaseDecoderOnly() {
-        val active = codec
-        codec = null
-        decoderLastPtsUs = null
-        decoderInputEnded = false
-        decoderOutputEnded = false
-        runCatching { active?.release() }
-    }
-
     private fun releaseWorkerResources() {
-        releaseDecoderOnly()
-        runCatching { capturer?.close() }
-        capturer = null
-        runCatching { extractor?.release() }
-        extractor = null
+        val active = activeBackend.also { activeBackend = null }
+        runCatching { active?.close() }
+        activeBackendType = null
     }
 
-    /** 释放解码器、离屏 EGL 资源、帧缓存位图与工作线程。 */
+    /** 释放解码后端、帧缓存位图与工作线程。 */
     override fun close() {
         if (closed) return
         closed = true
+        requestGeneration.incrementAndGet()
         val waitersToFail: List<CompletableDeferred<Boolean>>
         synchronized(cacheLock) {
             waitersToFail = pendingWaiters.values.flatten()
             pendingWaiters.clear()
             frameCache.values.forEach { bitmap -> if (!bitmap.isRecycled) bitmap.recycle() }
             frameCache.clear()
-            knownPtsUs = emptyList()
+            knownFrames = emptyList()
         }
         waitersToFail.forEach { it.complete(false) }
         runCatching { worker.execute(::releaseWorkerResources) }
         worker.shutdown()
+        if (Thread.currentThread() !== workerThread) {
+            runCatching {
+                if (!worker.awaitTermination(CLOSE_AWAIT_MS, TimeUnit.MILLISECONDS)) {
+                    worker.shutdownNow()
+                }
+            }
+        }
     }
 
     /** 预载窗口半径、内存预算及解码等待超时常量。 */
     private companion object {
+        const val DEFAULT_FALLBACK_WIDTH = 640
+        const val DEFAULT_FALLBACK_HEIGHT = 360
         const val BACKWARD_PRELOAD_COUNT = 12
         const val FORWARD_PRELOAD_COUNT = 12
         const val BACKWARD_REFILL_THRESHOLD = 8
@@ -714,14 +691,10 @@ internal class PausedFrameRenderer(
         const val MIN_CACHED_FRAMES = 8
         const val MAX_CACHED_FRAMES = 28
         const val MAX_CACHE_BYTES = 96L * 1024L * 1024L
-        const val MIN_CACHE_EDGE_PX = 640
-        const val MAX_CACHE_EDGE_PX = 1600
         const val MAX_KNOWN_PTS_RADIUS = 120
         const val MAX_SEQUENTIAL_SKIP_FRAMES = 6
-        const val B_FRAME_REORDER_MARGIN = 20
-        const val DEQUEUE_TIMEOUT_US = 4_000L
-        const val DECODE_BATCH_TIMEOUT_MS = 8_000L
         const val DECODE_WAIT_TIMEOUT_MS = 8_500L
         const val INITIAL_CALIBRATION_TIMEOUT_MS = 2_500L
+        const val CLOSE_AWAIT_MS = 1_500L
     }
 }

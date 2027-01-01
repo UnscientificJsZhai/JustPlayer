@@ -22,8 +22,8 @@
         "ffmpeg · LICENSE.md"
       ],
       "notices": [
-        "FFmpeg 9.1 is dynamically linked as unmodified shared libraries (libavutil, libswresample, libswscale, libavcodec, libavformat) built strictly under GNU LGPL v2.1 or later (--disable-gpl --disable-version3 --disable-nonfree --enable-shared).",
-        "Corresponding FFmpeg 9.1 source archive:\nhttps://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\nSHA-256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433\nBuild configuration and relinking scripts are provided in app/src/main/cpp/CMakeLists.txt of the JustPlayer open-source repository.",
+        "FFmpeg 9.1 is dynamically linked as unmodified shared libraries (libavutil, libswresample, libswscale, libavcodec, libavformat) built strictly under GNU LGPL v2.1 or later (--disable-gpl --disable-version3 --disable-nonfree --enable-shared --disable-everything) with an explicit royalty-free / expired-patent decoder whitelist (22 decoders: vp8, vp9, libdav1d, mjpeg, flac, alac, opus, vorbis, mp3, mp3float, and 12 PCM variants), container demuxers/parsers, and Annex-B bitstream filters.",
+        "Corresponding FFmpeg 9.1 source archive:\nhttps://ffmpeg.org/releases/ffmpeg-9.1.tar.xz\nSHA-256: 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433\nBuild configuration, explicit component whitelist, and relinking scripts are provided in app/src/main/cpp/CMakeLists.txt of the JustPlayer open-source repository.",
         "This software is based in part on the work of the Independent JPEG Group (IJG), via FFmpeg's mjpeg decoder components."
       ],
       "usageNotice": true

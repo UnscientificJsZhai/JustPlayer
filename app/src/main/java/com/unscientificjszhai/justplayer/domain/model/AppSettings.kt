@@ -46,6 +46,44 @@ enum class VideoRendererOption { AUTO, OPENGL_ES2, ANDROID_SURFACE }
 enum class DeblockingMode { AUTO, DISABLED, LOW, MEDIUM, FULL }
 
 /**
+ * 第三方解码器插件的全局选路策略（存入可备份 [AppSettings]，独立于本机不可备份信任记录）。
+ */
+enum class DecoderPluginPolicy {
+    /** 全局禁用所有第三方插件，覆盖所有优先级与格式首选。 */
+    DISABLED,
+
+    /** 自动补充（默认）：系统与内置解码器优先，插件自动补充缺失或高阶格式。 */
+    AUTO_SUPPLEMENT,
+
+    /** 插件软解优先：在软件解码层中优先选用已授权插件，再回退内置 FFmpeg。 */
+    PREFER_PLUGIN_SOFTWARE,
+
+    /** 指定格式优先：仅对用户显式指定插件首选的格式启用插件。 */
+    FORMAT_PREFERRED,
+}
+
+/**
+ * 存入可备份 [AppSettings] 的第三方解码器插件全局偏好（不含本机信任与健康状态）。
+ *
+ * 换机备份恢复后，若音视频排序或格式首选中引用了本机未授权的插件组件，
+ * 选路器不会隐式启用该插件，界面会明确提示需在本机重新确认授权并允许清除。
+ *
+ * @property policy 全局插件选路策略，默认 [DecoderPluginPolicy.AUTO_SUPPLEMENT]。
+ * @property audioPluginOrder 音频软件解码中用户自定义的插件排序（`packageName/className` 列表，靠前优先）。
+ * @property audioFormatPreferred 按音频规范小写 MIME 指定的首选后端编码键（`system`、`ffmpeg` 或 `plugin:<pkg>/<cls>`）。
+ * @property videoPluginOrder 8 位视频软件解码中用户自定义的插件排序（`packageName/className` 列表，靠前优先）。
+ * @property videoFormatPreferred 按视频规范小写 MIME 指定的首选后端编码键（`hardware`、`ffmpeg`、`fallback_system` 或 `plugin:<pkg>/<cls>`）。
+ */
+@Serializable
+data class DecoderPluginPreferences(
+    val policy: DecoderPluginPolicy = DecoderPluginPolicy.AUTO_SUPPLEMENT,
+    val audioPluginOrder: List<String> = emptyList(),
+    val audioFormatPreferred: Map<String, String> = emptyMap(),
+    val videoPluginOrder: List<String> = emptyList(),
+    val videoFormatPreferred: Map<String, String> = emptyMap(),
+)
+
+/**
  * 应用主题、系统动态配色与目录展示偏好。
  *
  * @property themeMode 应用界面的明暗模式。
@@ -154,7 +192,8 @@ data class SubtitleSettings(
  * @property deblockingMode 解码器的去块滤波策略。
  * @property frameSkipEnabled 连续播放时是否允许解码器跳帧。
  * @property stereoDownmixEnabled 是否启用多声道音频的 ITU-R BS.775 立体声下混。
- * @property preferFfmpegAudio 是否优先使用 FFmpeg 软解全部音轨。
+ * @property preferFfmpegAudio 是否优先使用软件解码音频（无可用插件时默认优先内置 FFmpeg）。
+ * @property pluginPreferences 可备份的第三方解码器插件策略、音频软解排序与格式首选偏好。
  */
 @Serializable
 data class AdvancedPlaybackSettings(
@@ -165,6 +204,7 @@ data class AdvancedPlaybackSettings(
     val frameSkipEnabled: Boolean = false,
     val stereoDownmixEnabled: Boolean = false,
     val preferFfmpegAudio: Boolean = false,
+    val pluginPreferences: DecoderPluginPreferences = DecoderPluginPreferences(),
 )
 
 /**

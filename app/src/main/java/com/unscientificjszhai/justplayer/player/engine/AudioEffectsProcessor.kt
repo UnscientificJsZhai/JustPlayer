@@ -159,7 +159,7 @@ internal class AudioEffectsProcessor : BaseAudioProcessor() {
         var channel = 0
         while (input.remaining() >= Short.SIZE_BYTES) {
             var sample = input.short.toDouble() / PCM16_MAX_DOUBLE
-            sample = applyEffects(sample, states[channel], active)
+            sample = applyEffects(sample, states[channel], active, clampOutput = true)
             val quantized = (sample * PCM16_MAX_DOUBLE).roundToInt().coerceIn(PCM16_MIN_DOUBLE.toInt(), PCM16_MAX_DOUBLE.toInt())
             output.putShort(quantized.toShort())
             channel++
@@ -176,8 +176,9 @@ internal class AudioEffectsProcessor : BaseAudioProcessor() {
         val states = ensureStates(channels)
         var channel = 0
         while (input.remaining() >= Float.SIZE_BYTES) {
-            val sample = applyEffects(input.float.toDouble(), states[channel], active)
-            output.putFloat(sample.coerceIn(-1.0, 1.0).toFloat())
+            // 浮点路径保留 > 0 dBFS 峰值余量，交由下游宿主量化桥接统一限幅与转 16-bit，避免中间削波
+            val sample = applyEffects(input.float.toDouble(), states[channel], active, clampOutput = false)
+            output.putFloat(sample.toFloat())
             channel++
             if (channel >= channels) channel = 0
         }
@@ -187,6 +188,7 @@ internal class AudioEffectsProcessor : BaseAudioProcessor() {
         inputSample: Double,
         channelState: DoubleArray,
         active: AudioFilterSnapshot,
+        clampOutput: Boolean,
     ): Double {
         var sample = inputSample * active.preAmpLinear
         if (active.hasActiveFilters) {
@@ -207,7 +209,7 @@ internal class AudioEffectsProcessor : BaseAudioProcessor() {
                 sample = y0
             }
         }
-        return sample.coerceIn(-1.0, 1.0)
+        return if (clampOutput) sample.coerceIn(-1.0, 1.0) else sample
     }
 
     private fun ensureStates(channels: Int): Array<DoubleArray> {
